@@ -1,0 +1,341 @@
+use name_resolution::{ProgramFile, resolve_names};
+use source_files::SourceFile;
+use type_checking::check_types;
+
+use crate::check_effects;
+
+/// Сообщения проверки эффектов: `error: ... (help: ...)`. Текст обязан быть без ошибок
+/// разбора, имён и типов, чтобы тест проверял именно эффекты.
+fn effect_messages(files: &[(&str, &str)]) -> Vec<String> {
+    let source_files: Vec<SourceFile> = files
+        .iter()
+        .map(|(name, text)| SourceFile::new(*name, *text))
+        .collect();
+    let parsed: Vec<parser::ParsedFile> = source_files.iter().map(parser::parse).collect();
+    for parsed_file in &parsed {
+        assert!(
+            parsed_file.diagnostics.is_empty(),
+            "{:?}",
+            parsed_file.diagnostics
+        );
+    }
+    let program_files: Vec<ProgramFile> = source_files
+        .iter()
+        .zip(&parsed)
+        .map(|(source_file, parsed_file)| ProgramFile {
+            source_file,
+            tree: &parsed_file.tree,
+        })
+        .collect();
+    let program = resolve_names(&program_files);
+    let typed = check_types(&program_files, &program);
+    for diagnostic in program
+        .diagnostics
+        .iter()
+        .chain(&typed.diagnostics)
+        .flatten()
+    {
+        assert!(
+            diagnostic.severity != diagnostics::Severity::Error,
+            "the test text has errors before effects: {diagnostic:?}"
+        );
+    }
+
+    check_effects(&program_files, &program, &typed)
+        .into_iter()
+        .flatten()
+        .map(|diagnostic| match &diagnostic.help {
+            Some(help) => format!("error: {} (help: {help})", diagnostic.message),
+            None => format!("error: {}", diagnostic.message),
+        })
+        .collect()
+}
+
+fn lines(items: &[&str]) -> String {
+    items.join("\n") + "\n"
+}
+
+/// Один файл модуля `game`.
+fn messages_of(body: &[&str]) -> Vec<String> {
+    let text = format!("module game\n\n{}", lines(body));
+    effect_messages(&[("main.flick", &text)])
+}
+
+/// Сообщения без подсказок.
+fn short(messages: Vec<String>) -> Vec<String> {
+    messages
+        .into_iter()
+        .map(|message| {
+            message
+                .split(" (help: ")
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+const EXAMPLE_PROGRAM: [(&str, &str); 3] = [
+    (
+        "engine/math.flick",
+        include_str!("../../../examples/program/engine/math.flick"),
+    ),
+    (
+        "game/input.flick",
+        include_str!("../../../examples/program/game/input.flick"),
+    ),
+    (
+        "game/simulation.flick",
+        include_str!("../../../examples/program/game/simulation.flick"),
+    ),
+];
+
+#[test]
+fn example_program_respects_its_effects() {
+    assert_eq!(effect_messages(&EXAMPLE_PROGRAM), Vec::<String>::new());
+}
+
+#[test]
+fn realtime_code_calls_only_realtime_code() {
+    assert_eq!(
+        messages_of(&[
+            "function int32 Slow()",
+            "{",
+            "    return 1",
+            "}",
+            "realtime function int32 Fast()",
+            "{",
+            "    return 2",
+            "}",
+            "realtime function int32 Frame(int32 value)",
+            "{",
+            "    let wide = int64.From(value)",
+            "    return Fast() + Slow() + value.WrappingAdd(1)",
+            "}",
+        ]),
+        vec![
+            "error: `Frame` is `realtime`, but it calls `Slow`, which is not \
+             (help: mark `Slow` as `realtime` if it always finishes in bounded time)"
+        ]
+    );
+}
+
+#[test]
+fn realtime_loops_are_bounded() {
+    assert_eq!(
+        short(messages_of(&[
+            "realtime function void Frame(Array<int32> values, boolean running)",
+            "{",
+            "    for (let value in values)",
+            "    {",
+            "    }",
+            "    while (running) maximum_iterations 100",
+            "    {",
+            "    }",
+            "    while (running)",
+            "    {",
+            "    }",
+            "    loop",
+            "    {",
+            "        break",
+            "    }",
+            "}",
+            "interrupt_handler function void OnTimer(boolean pending)",
+            "{",
+            "    while (pending)",
+            "    {",
+            "    }",
+            "}",
+        ])),
+        vec![
+            "error: `while` in `realtime` code needs `maximum_iterations`",
+            "error: an endless `loop` is not allowed in `realtime` code",
+            "error: `while` in `interrupt_handler` code needs `maximum_iterations`",
+        ]
+    );
+}
+
+#[test]
+fn realtime_code_cannot_recurse() {
+    assert_eq!(
+        short(messages_of(&[
+            "realtime function int32 Countdown(int32 value)",
+            "{",
+            "    if (value == 0)",
+            "    {",
+            "        return 0",
+            "    }",
+            "    return Countdown(value - 1)",
+            "}",
+            "realtime function int32 Ping(int32 value)",
+            "{",
+            "    return Pong(value)",
+            "}",
+            "realtime function int32 Pong(int32 value)",
+            "{",
+            "    return Ping(value)",
+            "}",
+            "function int32 Ordinary(int32 value)",
+            "{",
+            "    return Ordinary(value)",
+            "}",
+        ])),
+        vec![
+            "error: `Countdown` is `realtime` and calls itself",
+            "error: `realtime` functions `Ping`, `Pong` call each other in a cycle",
+        ]
+    );
+}
+
+#[test]
+fn waiting_is_visible_up_the_call_graph() {
+    assert_eq!(
+        messages_of(&[
+            "may_block function void ReadDisk()",
+            "{",
+            "}",
+            "may_block function void LoadLevel()",
+            "{",
+            "    ReadDisk()",
+            "}",
+            "function void Start()",
+            "{",
+            "    ReadDisk()",
+            "}",
+            "realtime function void Frame()",
+            "{",
+            "    ReadDisk()",
+            "}",
+        ]),
+        vec![
+            "error: `ReadDisk` may block, so `Start` must be marked `may_block` \
+             (help: add `may_block` before `function`: waiting must be visible in the code)",
+            "error: `realtime` code cannot call `ReadDisk`: it may block \
+             (help: pass the work to non-realtime code through a queue)",
+        ]
+    );
+}
+
+#[test]
+fn hardware_access_is_visible_and_permitted() {
+    assert_eq!(
+        short(messages_of(&[
+            "touches_hardware function void Reset()",
+            "{",
+            "    hardware",
+            "    {",
+            "    }",
+            "}",
+            "function void Hidden()",
+            "{",
+            "    hardware",
+            "    {",
+            "    }",
+            "}",
+            "function void Caller()",
+            "{",
+            "    Reset()",
+            "}",
+        ])),
+        vec![
+            "error: module `game` uses `hardware` but has no `hardware_permissions`",
+            "error: `Hidden` uses `hardware`, so it must be marked `touches_hardware`",
+            "error: module `game` uses `hardware` but has no `hardware_permissions`",
+            "error: `Reset` touches hardware, so `Caller` must be marked `touches_hardware`",
+        ]
+    );
+}
+
+#[test]
+fn a_module_with_permissions_may_use_hardware() {
+    assert_eq!(
+        messages_of(&[
+            "hardware_permissions",
+            "{",
+            "    map_device_registers",
+            "}",
+            "realtime touches_hardware function void Acknowledge()",
+            "{",
+            "    hardware",
+            "    {",
+            "    }",
+            "}",
+            "interrupt_handler touches_hardware function void OnDevice()",
+            "{",
+            "    Acknowledge()",
+            "}",
+        ]),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn compile_time_code_and_constants_call_only_compile_time_functions() {
+    assert_eq!(
+        short(messages_of(&[
+            "compile_time function int32 TableSize()",
+            "{",
+            "    return Double(8)",
+            "}",
+            "compile_time function int32 Square(int32 value)",
+            "{",
+            "    return value * value",
+            "}",
+            "function int32 Double(int32 value)",
+            "{",
+            "    return value * 2",
+            "}",
+            "constant int32 Good = Square(4)",
+            "constant int32 Bad = Double(4)",
+            "constant int64 Converted = int64.From(Good)",
+        ])),
+        vec![
+            "error: `compile_time` function `TableSize` can only call `compile_time` functions; `Double` is not one",
+            "error: constant `Bad` can only call `compile_time` functions; `Double` is not one",
+        ]
+    );
+}
+
+#[test]
+fn some_effects_cannot_be_combined() {
+    assert_eq!(
+        messages_of(&[
+            "realtime may_block function void Wait()",
+            "{",
+            "}",
+            "compile_time touches_hardware function void Probe()",
+            "{",
+            "}",
+        ]),
+        vec![
+            "error: a function cannot be both `realtime` and `may_block` \
+             (help: `realtime` code must never wait)",
+            "error: a function cannot be both `compile_time` and `touches_hardware` \
+             (help: the compiler has no access to the hardware of the target machine)",
+        ]
+    );
+}
+
+#[test]
+fn methods_have_effects_too() {
+    assert_eq!(
+        short(messages_of(&[
+            "struct Counter",
+            "{",
+            "    int32 value",
+            "}",
+            "extend Counter",
+            "{",
+            "    function int32 Slow(this)",
+            "    {",
+            "        return this.value",
+            "    }",
+            "    realtime function int32 Fast(this)",
+            "    {",
+            "        return this.Slow()",
+            "    }",
+            "}",
+        ])),
+        vec!["error: `Counter.Fast` is `realtime`, but it calls `Counter.Slow`, which is not"]
+    );
+}

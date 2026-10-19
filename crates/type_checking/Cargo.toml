@@ -1,0 +1,16 @@
+[package]
+name = "type_checking"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+source_files = { path = "../source_files" }
+diagnostics = { path = "../diagnostics" }
+syntax_tree = { path = "../syntax_tree" }
+name_resolution = { path = "../name_resolution" }
+
+[dev-dependencies]
+parser = { path = "../parser" }
+
+[lints]
+workspace = true

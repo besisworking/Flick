@@ -7,7 +7,10 @@ use diagnostics::Diagnostic;
 use source_files::{FileId, Span};
 use syntax_tree::Name;
 
-use crate::builtins::{LIBRARY_TYPES, OPTION_TYPE, OPTION_VARIANTS, PRIMITIVE_TYPES};
+use crate::builtins::{
+    CONTRACTS, CONVERSION_METHODS, INTEGER_METHODS, INTEGER_TYPES, LIBRARY_TYPES, NUMERIC_TYPES,
+    OPTION_TYPE, OPTION_VARIANTS, PRIMITIVE_TYPES,
+};
 use crate::naming::{NamingStyle, most_similar_name};
 use crate::symbols::{Module, ModuleId, Symbol, SymbolId, SymbolKind};
 use crate::{Location, ProgramFile, Resolution, ResolvedProgram};
@@ -54,6 +57,8 @@ pub(crate) struct Resolver<'a> {
     builtins: BTreeMap<String, SymbolId>,
     /// Варианты каждого перечисления по именам.
     pub(crate) enum_variants: HashMap<SymbolId, BTreeMap<String, SymbolId>>,
+    /// Методы каждого типа по именам: из блоков `extend` и встроенные.
+    pub(crate) methods: HashMap<SymbolId, BTreeMap<String, SymbolId>>,
     resolutions: BTreeMap<Location, Resolution>,
     diagnostics: Vec<Vec<Diagnostic>>,
     /// Файл, который сейчас обрабатывается.
@@ -75,6 +80,7 @@ impl<'a> Resolver<'a> {
             imports: files.iter().map(|_| BTreeMap::new()).collect(),
             builtins: BTreeMap::new(),
             enum_variants: HashMap::new(),
+            methods: HashMap::new(),
             resolutions: BTreeMap::new(),
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
             current_file: FileId(0),
@@ -91,6 +97,11 @@ impl<'a> Resolver<'a> {
             self.builtins.insert(name.to_string(), symbol);
         }
 
+        for name in CONTRACTS {
+            let symbol = self.add_builtin(name, SymbolKind::Contract);
+            self.builtins.insert(name.to_string(), symbol);
+        }
+
         let option = self.add_builtin(OPTION_TYPE, SymbolKind::Enum);
         self.builtins.insert(OPTION_TYPE.to_string(), option);
         let mut variants = BTreeMap::new();
@@ -104,6 +115,23 @@ impl<'a> Resolver<'a> {
             variants.insert(variant_name.to_string(), variant);
         }
         self.enum_variants.insert(option, variants);
+
+        let method_groups = [
+            (NUMERIC_TYPES.as_slice(), CONVERSION_METHODS.as_slice()),
+            (INTEGER_TYPES.as_slice(), INTEGER_METHODS.as_slice()),
+        ];
+        for (type_names, method_names) in method_groups {
+            for type_name in type_names {
+                let owner = self.builtins[*type_name];
+                for method_name in method_names {
+                    let method = self.add_builtin(method_name, SymbolKind::Method { owner });
+                    self.methods
+                        .entry(owner)
+                        .or_default()
+                        .insert(method_name.to_string(), method);
+                }
+            }
+        }
     }
 
     fn add_builtin(&mut self, name: &str, kind: SymbolKind) -> SymbolId {
@@ -125,6 +153,7 @@ impl<'a> Resolver<'a> {
             symbols: self.symbols,
             modules: self.modules,
             resolutions: self.resolutions,
+            methods: self.methods,
             diagnostics: self.diagnostics,
         }
     }
@@ -320,6 +349,51 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Контракт параметра типа: `Comparable` в `<Comparable T>`.
+    pub(crate) fn resolve_contract(&mut self, name: &Name) {
+        let Some(symbol) = self.lookup_root(&name.text, PathPosition::Type) else {
+            let help = most_similar_name(&name.text, CONTRACTS)
+                .map(|similar| format!("did you mean `{similar}`?"))
+                .unwrap_or_else(|| format!("the built-in contracts are {}", CONTRACTS.join(", ")));
+            self.error(
+                name.span,
+                format!("unknown contract `{}`", name.text),
+                Some(help),
+            );
+            return;
+        };
+        self.record(name.span, Resolution::Reference(symbol));
+        if self.kind_of(symbol) != SymbolKind::Contract {
+            let description = self.kind_of(symbol).description();
+            self.error(
+                name.span,
+                format!("`{}` is a {description}, not a contract", name.text),
+                Some(format!(
+                    "the built-in contracts are {}",
+                    CONTRACTS.join(", ")
+                )),
+            );
+        }
+    }
+
+    /// `this` в выражении: ссылка на `this` метода, в котором стоит выражение.
+    pub(crate) fn resolve_this(&mut self, span: Span) {
+        let receiver = self.use_local("this", PathPosition::Value);
+        match receiver {
+            Some(receiver) if self.kind_of(receiver) == SymbolKind::Receiver => {
+                self.record(span, Resolution::Reference(receiver));
+            }
+            _ => self.error(
+                span,
+                "`this` can only be used in a method that takes `this`".to_string(),
+                Some(
+                    "add `this` as the first parameter: `function float32 Length(shared this)`"
+                        .to_string(),
+                ),
+            ),
+        }
+    }
+
     fn find_local(&self, name: &str) -> Option<SymbolId> {
         self.scopes
             .iter()
@@ -347,6 +421,24 @@ impl<'a> Resolver<'a> {
     }
 
     // ----- Поиск имён -----
+
+    /// Константа с таким именем, видимая здесь (в модуле или через импорт). Импорт
+    /// отмечается использованным: имя в шаблоне может оказаться именно этой константой.
+    pub(crate) fn find_constant(&mut self, name: &str) -> Option<SymbolId> {
+        let is_constant =
+            |symbols: &[Symbol], symbol: SymbolId| symbols[symbol.0].kind == SymbolKind::Constant;
+        if let Some(module) = self.current_module()
+            && let Some(&symbol) = self.modules[module.0].items.get(name)
+        {
+            return is_constant(&self.symbols, symbol).then_some(symbol);
+        }
+        let import = self.imports[self.current_file.0].get_mut(name)?;
+        if !is_constant(&self.symbols, import.symbol) {
+            return None;
+        }
+        import.is_used = true;
+        Some(import.symbol)
+    }
 
     /// Первое имя пути: сначала локальные имена, затем модуль, импорты и встроенные имена.
     fn lookup_root(&mut self, name: &str, position: PathPosition) -> Option<SymbolId> {
@@ -386,21 +478,32 @@ impl<'a> Resolver<'a> {
                 return None;
             };
 
-        // `InputEvent.MouseMoved`: после имени перечисления идёт имя варианта.
-        if consumed < segments.len() && self.kind_of(symbol) == SymbolKind::Enum {
-            let variant_name = segments[consumed];
+        // `InputEvent.MouseMoved`: после имени перечисления идёт имя варианта,
+        // `Vector3.Zero`: после имени типа — имя метода.
+        if consumed < segments.len() && self.kind_of(symbol).is_type() {
+            let member_name = segments[consumed];
             let variant = self
                 .enum_variants
                 .get(&symbol)
-                .and_then(|variants| variants.get(&variant_name.text))
+                .and_then(|variants| variants.get(&member_name.text))
                 .copied();
-            match variant {
-                Some(variant) => {
-                    self.record(variant_name.span, Resolution::Reference(variant));
-                    symbol = variant;
+            let method = self
+                .methods
+                .get(&symbol)
+                .and_then(|methods| methods.get(&member_name.text))
+                .copied();
+            match variant.or(method) {
+                Some(member) => {
+                    self.record(member_name.span, Resolution::Reference(member));
+                    if method.is_some() {
+                        self.check_visibility(member, member_name.span);
+                    }
+                    symbol = member;
                     consumed += 1;
                 }
+                None if self.kind_of(symbol) != SymbolKind::Enum => {}
                 None => {
+                    let variant_name = member_name;
                     let help = self.enum_variants.get(&symbol).and_then(|variants| {
                         most_similar_name(&variant_name.text, variants.keys().map(String::as_str))
                             .map(|similar| format!("did you mean `{similar}`?"))
@@ -556,7 +659,7 @@ impl<'a> Resolver<'a> {
 
     fn similar_name_hint(&self, name: &str, position: PathPosition) -> Option<String> {
         let is_suitable = |symbol: SymbolId| match position {
-            PathPosition::Value => true,
+            PathPosition::Value => self.kind_of(symbol) != SymbolKind::Contract,
             PathPosition::Type => self.kind_of(symbol).is_type(),
         };
         let mut candidates: Vec<&str> = Vec::new();
@@ -579,7 +682,11 @@ impl<'a> Resolver<'a> {
                 candidates.push(import_name);
             }
         }
-        candidates.extend(self.builtins.keys().map(String::as_str));
+        for (builtin_name, symbol) in &self.builtins {
+            if is_suitable(*symbol) {
+                candidates.push(builtin_name);
+            }
+        }
         most_similar_name(name, candidates).map(|similar| format!("did you mean `{similar}`?"))
     }
 }

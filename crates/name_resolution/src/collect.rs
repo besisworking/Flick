@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
 use source_files::FileId;
-use syntax_tree::{FunctionKind, Item, ItemKind, Name, Path};
+use syntax_tree::{ExtendDeclaration, FunctionKind, Item, ItemKind, Name, Path};
 
 use crate::Resolution;
 use crate::naming::{NamingStyle, most_similar_name};
@@ -33,6 +33,19 @@ impl Resolver<'_> {
             };
             for item in &file.tree.items {
                 self.declare_item(item, module);
+            }
+        }
+
+        // Методы: после всех типов, ведь `extend` может стоять выше объявления типа.
+        for (index, file) in files.iter().enumerate() {
+            self.current_file = FileId(index);
+            let Some(module) = self.file_modules[index] else {
+                continue;
+            };
+            for item in &file.tree.items {
+                if let ItemKind::Extend(declaration) = &item.kind {
+                    self.declare_methods(declaration, module);
+                }
             }
         }
 
@@ -106,7 +119,7 @@ impl Resolver<'_> {
                 SymbolKind::Registers,
                 "register block name",
             ),
-            ItemKind::Import(_) | ItemKind::HardwarePermissions(_) => return,
+            ItemKind::Import(_) | ItemKind::HardwarePermissions(_) | ItemKind::Extend(_) => return,
         };
 
         self.check_naming(name, NamingStyle::PascalCase, what);
@@ -163,6 +176,85 @@ impl Resolver<'_> {
                 }
             }
             self.enum_variants.insert(symbol, variants);
+        }
+    }
+
+    /// Методы блока `extend`. Добавлять методы можно только типам своего модуля:
+    /// так все методы типа лежат рядом с ним и не конфликтуют между библиотеками.
+    fn declare_methods(&mut self, declaration: &ExtendDeclaration, module: ModuleId) {
+        let type_name = &declaration.type_name;
+        let Some(&owner) = self.modules[module.0].items.get(&type_name.text) else {
+            let help =
+                "methods can only be added to a type declared in the same module".to_string();
+            self.error(
+                type_name.span,
+                format!("there is no type `{}` in this module", type_name.text),
+                Some(help),
+            );
+            return;
+        };
+        self.record(type_name.span, Resolution::Reference(owner));
+        let owner_kind = self.symbol(owner).kind;
+        if !matches!(
+            owner_kind,
+            SymbolKind::Struct | SymbolKind::Enum | SymbolKind::DistinctType
+        ) {
+            self.error(
+                type_name.span,
+                format!(
+                    "methods can only be added to a struct, an enum or a distinct type; `{}` is a {}",
+                    type_name.text,
+                    owner_kind.description()
+                ),
+                None,
+            );
+            return;
+        }
+
+        for method in &declaration.methods {
+            let ItemKind::Function(function) = &method.kind else {
+                continue;
+            };
+            let name = &function.name;
+            self.check_naming(name, NamingStyle::PascalCase, "method name");
+            let symbol = self.add_symbol(Symbol {
+                name: name.text.clone(),
+                kind: SymbolKind::Method { owner },
+                location: Some(self.location(name.span)),
+                module: Some(module),
+                is_public: method.is_public,
+            });
+            self.record(name.span, Resolution::Declaration(symbol));
+
+            if self
+                .enum_variants
+                .get(&owner)
+                .is_some_and(|variants| variants.contains_key(&name.text))
+            {
+                self.error(
+                    name.span,
+                    format!(
+                        "`{}` is already a variant of `{}`",
+                        name.text, type_name.text
+                    ),
+                    Some("a method and a variant of one enum need different names".to_string()),
+                );
+                continue;
+            }
+            let methods = self.methods.entry(owner).or_default();
+            if let Some(&first) = methods.get(&name.text) {
+                let help = self.describe_declaration_place(first);
+                self.error(
+                    name.span,
+                    format!(
+                        "method `{}` is declared twice for `{}`",
+                        name.text, type_name.text
+                    ),
+                    Some(help),
+                );
+                continue;
+            }
+            methods.insert(name.text.clone(), symbol);
         }
     }
 

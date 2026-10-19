@@ -43,7 +43,7 @@ registers NvmeControllerRegisters
 Использование (фрагмент функции, возвращающей `Result`):
 
 ```
-function Result<void, DriverError> EnableController(exclusive DeviceRegisters<NvmeControllerRegisters> controller)
+touches_hardware function Result<void, DriverError> EnableController(exclusive DeviceRegisters<NvmeControllerRegisters> controller)
 {
     hardware
     {

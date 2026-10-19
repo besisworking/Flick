@@ -4,9 +4,9 @@ use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
     BitField, BitPosition, ConstantDeclaration, Effect, EffectKind, EnumDeclaration, EnumVariant,
-    FieldDeclaration, FunctionDeclaration, FunctionKind, Item, ItemKind, Name, NumberLiteral,
-    Parameter, RegisterAccess, RegisterDeclaration, RegistersDeclaration, StructDeclaration,
-    TypeAliasDeclaration, VariantField,
+    ExtendDeclaration, FieldDeclaration, FunctionDeclaration, FunctionKind, Item, ItemKind, Name,
+    NumberLiteral, Parameter, Receiver, RegisterAccess, RegisterDeclaration, RegistersDeclaration,
+    StructDeclaration, TypeAliasDeclaration, VariantField,
 };
 
 use crate::parser::{Abort, ParseResult, Parser};
@@ -45,17 +45,23 @@ impl Parser<'_> {
             TokenKind::Keyword(Keyword::Function | Keyword::Task) => {
                 ItemKind::Function(self.parse_function()?)
             }
+            TokenKind::Keyword(Keyword::Extend) => ItemKind::Extend(self.parse_extend()?),
             kind if effect_kind(kind).is_some() => ItemKind::Function(self.parse_function()?),
             _ => return Err(self.error_expected("a declaration")),
         };
 
         if let Some(public_token) = public_token
-            && matches!(kind, ItemKind::Import(_) | ItemKind::HardwarePermissions(_))
+            && matches!(
+                kind,
+                ItemKind::Import(_) | ItemKind::HardwarePermissions(_) | ItemKind::Extend(_)
+            )
         {
+            let help = matches!(kind, ItemKind::Extend(_))
+                .then_some("mark each method inside `extend` as `public` instead");
             self.report_error(
                 public_token.span,
                 "`public` cannot be applied to this declaration",
-                None,
+                help,
             );
         }
 
@@ -201,13 +207,32 @@ impl Parser<'_> {
         let return_type = self.parse_type()?;
         let name = self.expect_identifier()?;
         let type_parameters = self.parse_type_parameters()?;
-        let (parameters, _) = self.parse_bracketed(
+        let (elements, _) = self.parse_bracketed(
             TokenKind::LeftParenthesis,
             "`(`",
             TokenKind::RightParenthesis,
             "`)`",
             Self::parse_parameter,
         )?;
+
+        let mut receiver = None;
+        let mut parameters = Vec::new();
+        for (position, element) in elements.into_iter().enumerate() {
+            match element {
+                ParameterElement::Parameter(parameter) => parameters.push(parameter),
+                ParameterElement::Receiver(this) if !self.is_inside_extend => {
+                    self.report_error(
+                        this.span,
+                        "`this` can only be a parameter of a method inside `extend`",
+                        Some("declare methods in a block `extend TypeName { ... }`"),
+                    );
+                }
+                ParameterElement::Receiver(this) if position != 0 => {
+                    self.report_error(this.span, "`this` must be the first parameter", None);
+                }
+                ParameterElement::Receiver(this) => receiver = Some(this),
+            }
+        }
         let body = self.parse_block()?;
 
         Ok(FunctionDeclaration {
@@ -216,25 +241,64 @@ impl Parser<'_> {
             return_type,
             name,
             type_parameters,
+            receiver,
             parameters,
             body,
         })
     }
 
-    fn parse_parameter(&mut self) -> ParseResult<Parameter> {
+    /// `extend Vector3 { ... }` или `extend Box<T> { ... }`.
+    fn parse_extend(&mut self) -> ParseResult<ExtendDeclaration> {
+        let extend_token = self.advance(); // `extend`
+        if self.is_inside_extend {
+            self.report_error(extend_token.span, "`extend` cannot be nested", None);
+        }
+        let type_name = self.expect_identifier()?;
+        let type_parameters = self.parse_type_parameters()?;
+        self.skip_line_breaks();
+        self.expect(TokenKind::LeftBrace, "`{`")?;
+        let members = self.parse_extend_members();
+
+        let mut methods = Vec::new();
+        for member in members {
+            if matches!(member.kind, ItemKind::Function(_)) {
+                methods.push(member);
+            } else {
+                self.report_error(
+                    member.span,
+                    "only functions can be declared inside `extend`",
+                    None,
+                );
+            }
+        }
+        Ok(ExtendDeclaration {
+            type_name,
+            type_parameters,
+            methods,
+        })
+    }
+
+    /// Параметр (`exclusive Projectile projectile`) или `this` метода (`exclusive this`).
+    fn parse_parameter(&mut self) -> ParseResult<ParameterElement> {
         let start = self.current().span.start;
         let passing = passing_mode(self.current().kind);
         if passing.is_some() {
             self.advance();
         }
+        if let Some(this) = self.eat_keyword(Keyword::This) {
+            return Ok(ParameterElement::Receiver(Receiver {
+                passing,
+                span: Span::new(start, this.span.end),
+            }));
+        }
         let type_reference = self.parse_type()?;
         let name = self.expect_identifier()?;
-        Ok(Parameter {
+        Ok(ParameterElement::Parameter(Parameter {
             passing,
             type_reference,
             name,
             span: Span::new(start, self.previous_end()),
-        })
+        }))
     }
 
     // ----- Железо -----
@@ -342,4 +406,10 @@ fn effect_kind(kind: TokenKind) -> Option<EffectKind> {
         TokenKind::Keyword(Keyword::InterruptHandler) => Some(EffectKind::InterruptHandler),
         _ => None,
     }
+}
+
+/// Элемент списка параметров: обычный параметр или `this`.
+enum ParameterElement {
+    Parameter(Parameter),
+    Receiver(Receiver),
 }

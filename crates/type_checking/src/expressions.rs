@@ -1,0 +1,1057 @@
+//! Типы выражений.
+//!
+//! Проверка двусторонняя: в выражение передаётся ожидаемый тип (если он известен),
+//! а обратно возвращается фактический. Ожидание нужно литералам (`uint8 x = 5`) и обобщениям
+//! (`Option.None` там, где ожидается `Option<int32>`). Сама функция `check_expression`
+//! о несовпадении с ожиданием не сообщает — это делает `check_expression_against`.
+
+use name_resolution::{Resolution, SymbolId, SymbolKind};
+use source_files::Span;
+use syntax_tree::{
+    Argument, BinaryOperator, Expression, ExpressionKind, Name, TypeReference, UnaryOperator,
+};
+
+use crate::checker::{Checker, FieldInfo};
+use crate::literals::{parse_float, parse_integer};
+use crate::types::{Primitive, Type};
+
+/// Наибольшее целое, которое `float32` и `float64` хранят без потери точности.
+const LARGEST_EXACT_FLOAT32_INTEGER: u128 = 1 << 24;
+const LARGEST_EXACT_FLOAT64_INTEGER: u128 = 1 << 53;
+
+impl Checker<'_> {
+    /// Тип выражения. Ожидаемый тип только подсказывает (литералам и обобщениям).
+    pub(crate) fn check_expression(
+        &mut self,
+        expression: &Expression,
+        expected: Option<&Type>,
+    ) -> Type {
+        let expression_type = self.check_expression_kind(expression, expected);
+        let location = self.location(expression.span);
+        self.expression_types
+            .insert(location, expression_type.clone());
+        expression_type
+    }
+
+    /// Проверяет, что выражение имеет нужный тип, и сообщает, если нет.
+    pub(crate) fn check_expression_against(
+        &mut self,
+        expression: &Expression,
+        expected: &Type,
+    ) -> Type {
+        let actual = self.check_expression(expression, Some(expected));
+        if !actual.is_compatible_with(expected) {
+            self.report_type_mismatch(expression.span, expected, &actual);
+        }
+        actual
+    }
+
+    fn check_expression_kind(&mut self, expression: &Expression, expected: Option<&Type>) -> Type {
+        match &expression.kind {
+            ExpressionKind::IntegerLiteral(text) => {
+                self.integer_literal(text, false, expected, expression.span)
+            }
+            ExpressionKind::FloatLiteral(text) => {
+                self.float_literal(text, false, expected, expression.span)
+            }
+            ExpressionKind::StringLiteral(_) => self.text_type(),
+            ExpressionKind::BooleanLiteral(_) => Type::boolean(),
+            ExpressionKind::Name(name) => self.named_value(name, expected),
+            ExpressionKind::Member { object, member } => self.member(object, member, expected),
+            ExpressionKind::Call {
+                callee,
+                type_arguments,
+                arguments,
+            } => self.call(callee, type_arguments, arguments, expected, expression.span),
+            ExpressionKind::Index { object, index } => {
+                let object_type = self.check_expression(object, None);
+                if object_type.is_error() {
+                    self.check_expression(index, Some(&Type::index()));
+                    return Type::Error;
+                }
+                match self.array_element(&object_type) {
+                    Some(element) => {
+                        self.check_expression_against(index, &Type::index());
+                        element
+                    }
+                    None => {
+                        self.check_expression(index, None);
+                        let message =
+                            format!("`{}` cannot be indexed", self.describe(&object_type));
+                        self.error(
+                            object.span,
+                            message,
+                            Some("only an `Array` has elements `[...]`".to_string()),
+                        );
+                        Type::Error
+                    }
+                }
+            }
+            ExpressionKind::Unary { operator, operand } => {
+                self.unary(*operator, operand, expected, expression.span)
+            }
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            } => self.binary(*operator, left, right, expected, expression.span),
+            ExpressionKind::Try(inner) => self.try_expression(inner, expected, expression.span),
+            ExpressionKind::Parenthesized(inner) => self.check_expression(inner, expected),
+            ExpressionKind::ValueLiteral {
+                type_reference,
+                fields,
+            } => self.value_literal(type_reference, fields, expected, expression.span),
+            ExpressionKind::Success(value) => {
+                self.result_constructor(value.as_deref(), true, expected, expression.span)
+            }
+            ExpressionKind::Failure(value) => {
+                self.result_constructor(Some(value), false, expected, expression.span)
+            }
+            ExpressionKind::Match(match_expression) => {
+                self.check_match(match_expression, expected, false)
+            }
+            ExpressionKind::This => match self.resolution(expression.span) {
+                Some(Resolution::Reference(receiver)) => self
+                    .local_types
+                    .get(receiver)
+                    .cloned()
+                    .unwrap_or(Type::Error),
+                _ => Type::Error,
+            },
+        }
+    }
+
+    // ----- Литералы -----
+
+    fn integer_literal(
+        &mut self,
+        text: &str,
+        is_negative: bool,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let written = if is_negative {
+            format!("-{text}")
+        } else {
+            text.to_string()
+        };
+        let Some(magnitude) = parse_integer(text) else {
+            self.error(
+                span,
+                format!("`{written}` is too large for any integer type"),
+                None,
+            );
+            return Type::Error;
+        };
+
+        // Литерал принимает ожидаемый тип, если это число. Иначе — `int32`.
+        let target = expected
+            .filter(|expected| self.is_numeric(expected))
+            .cloned()
+            .unwrap_or(Type::Primitive(Primitive::Int32));
+        let Some(primitive) = self.underlying_primitive(&target) else {
+            return target;
+        };
+
+        if primitive.is_float() {
+            let largest_exact = if primitive == Primitive::Float32 {
+                LARGEST_EXACT_FLOAT32_INTEGER
+            } else {
+                LARGEST_EXACT_FLOAT64_INTEGER
+            };
+            if magnitude > largest_exact {
+                let message = format!(
+                    "`{written}` cannot be stored exactly in `{}`",
+                    self.describe(&target)
+                );
+                self.error(
+                    span,
+                    message,
+                    Some("write it as a fraction, for example `16777216.0`".to_string()),
+                );
+            }
+            return target;
+        }
+
+        if let Some((minimum, maximum)) = primitive.integer_range() {
+            let value = i128::try_from(magnitude).unwrap_or(i128::MAX);
+            let value = if is_negative { -value } else { value };
+            if value < minimum || value > maximum {
+                let message = format!("`{written}` does not fit in `{}`", self.describe(&target));
+                let help = format!(
+                    "`{}` holds values from {minimum} to {maximum}",
+                    primitive.name()
+                );
+                self.error(span, message, Some(help));
+            }
+        }
+        target
+    }
+
+    fn float_literal(
+        &mut self,
+        text: &str,
+        is_negative: bool,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let target = expected
+            .filter(|expected| {
+                self.underlying_primitive(expected)
+                    .is_some_and(Primitive::is_float)
+            })
+            .cloned()
+            .unwrap_or(Type::Primitive(Primitive::Float32));
+        if let Some(value) = parse_float(text)
+            && self.underlying_primitive(&target) == Some(Primitive::Float32)
+            && value.abs() > f64::from(f32::MAX)
+        {
+            let written = if is_negative {
+                format!("-{text}")
+            } else {
+                text.to_string()
+            };
+            self.error(
+                span,
+                format!("`{written}` is too large for `float32`"),
+                None,
+            );
+        }
+        target
+    }
+
+    // ----- Имена -----
+
+    /// Значение, названное именем или путём: переменная, константа, вариант без данных.
+    fn named_value(&mut self, name: &Name, expected: Option<&Type>) -> Type {
+        let Some(Resolution::Reference(symbol)) = self.resolution(name.span) else {
+            return Type::Error;
+        };
+        let symbol = *symbol;
+        match self.symbol_kind(symbol) {
+            SymbolKind::Parameter
+            | SymbolKind::Variable { .. }
+            | SymbolKind::LoopVariable
+            | SymbolKind::PatternBinding => self
+                .local_types
+                .get(&symbol)
+                .cloned()
+                .unwrap_or(Type::Error),
+            SymbolKind::Constant => self
+                .constant_types
+                .get(&symbol)
+                .cloned()
+                .unwrap_or(Type::Error),
+            SymbolKind::EnumVariant { enumeration } => {
+                self.variant_value(symbol, enumeration, expected, name.span)
+            }
+            SymbolKind::Receiver => self
+                .local_types
+                .get(&symbol)
+                .cloned()
+                .unwrap_or(Type::Error),
+            SymbolKind::Method { .. } => {
+                let method_name = self.symbol_name(symbol);
+                self.error(
+                    name.span,
+                    format!("`{method_name}` is a method, not a value"),
+                    Some(format!("call it: `{method_name}(...)`")),
+                );
+                Type::Error
+            }
+            SymbolKind::Function | SymbolKind::Task => {
+                let function_name = self.symbol_name(symbol);
+                self.error(
+                    name.span,
+                    format!("`{function_name}` is a function, not a value"),
+                    Some(format!("call it: `{function_name}(...)`")),
+                );
+                Type::Error
+            }
+            kind if kind.is_type() => {
+                let type_name = self.symbol_name(symbol);
+                self.error(
+                    name.span,
+                    format!("`{type_name}` is a type, not a value"),
+                    None,
+                );
+                Type::Error
+            }
+            _ => Type::Error,
+        }
+    }
+
+    /// Вариант без данных как значение: `InputEvent.WindowLostFocus`, `Option.None`.
+    fn variant_value(
+        &mut self,
+        variant: SymbolId,
+        enumeration: SymbolId,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let has_payload = self
+            .variant_info(enumeration, variant)
+            .is_some_and(|info| !info.payload.is_empty());
+        let variant_name = self.symbol_name(variant);
+        if has_payload {
+            self.error(
+                span,
+                format!("variant `{variant_name}` carries data"),
+                Some(format!("create it with its values: `{variant_name}(...)`")),
+            );
+            return Type::Error;
+        }
+
+        let parameter_count = self
+            .type_parameter_counts
+            .get(&enumeration)
+            .copied()
+            .unwrap_or(0);
+        if parameter_count == 0 {
+            return Type::Named {
+                symbol: enumeration,
+                arguments: Vec::new(),
+            };
+        }
+        match expected {
+            Some(expected @ Type::Named { symbol, .. }) if *symbol == enumeration => {
+                expected.clone()
+            }
+            _ => {
+                let enumeration_name = self.symbol_name(enumeration);
+                self.error(
+                    span,
+                    format!("the type arguments of `{enumeration_name}` cannot be inferred here"),
+                    Some(format!(
+                        "state the type where the value goes, for example `{enumeration_name}<int32> value = {enumeration_name}.{variant_name}`"
+                    )),
+                );
+                Type::Error
+            }
+        }
+    }
+
+    pub(crate) fn variant_info(
+        &self,
+        enumeration: SymbolId,
+        variant: SymbolId,
+    ) -> Option<&crate::checker::VariantInfo> {
+        self.enum_variants
+            .get(&enumeration)?
+            .iter()
+            .find(|info| info.symbol == variant)
+    }
+
+    /// `object.member`: путь к объявлению (`engine.math.Pi`, `InputEvent.WindowLostFocus`)
+    /// или поле значения (`state.buttons`).
+    fn member(&mut self, object: &Expression, member: &Name, expected: Option<&Type>) -> Type {
+        match self.resolution(member.span) {
+            Some(Resolution::Reference(_)) => return self.named_value(member, expected),
+            Some(Resolution::ModulePath(_)) => return Type::Error,
+            _ => {}
+        }
+        if let Some(type_symbol) = self.referenced_type(object) {
+            let type_name = self.symbol_name(type_symbol);
+            self.error(
+                member.span,
+                format!("`{type_name}` has no member `{}`", member.text),
+                None,
+            );
+            return Type::Error;
+        }
+        let object_type = self.check_expression(object, None);
+        self.field_type(&object_type, member)
+    }
+
+    /// Символ типа, если выражение — это имя типа (`int64` в `int64.From`).
+    pub(crate) fn referenced_type(&self, expression: &Expression) -> Option<SymbolId> {
+        let symbol = self.referenced_symbol(expression)?;
+        self.symbol_kind(symbol).is_type().then_some(symbol)
+    }
+
+    /// Символ, который называет выражение-имя или выражение-путь.
+    pub(crate) fn referenced_symbol(&self, expression: &Expression) -> Option<SymbolId> {
+        let name = match &expression.kind {
+            ExpressionKind::Name(name) => name,
+            ExpressionKind::Member { member, .. } => member,
+            _ => return None,
+        };
+        match self.resolution(name.span)? {
+            Resolution::Reference(symbol) => Some(*symbol),
+            _ => None,
+        }
+    }
+
+    /// Тип поля `member` значения типа `object_type`.
+    pub(crate) fn field_type(&mut self, object_type: &Type, member: &Name) -> Type {
+        let underlying = self.underlying(object_type);
+        match &underlying {
+            Type::Error => return Type::Error,
+            Type::Named { symbol, arguments } => {
+                if let Some(fields) = self.struct_fields.get(symbol) {
+                    if let Some(field) = fields
+                        .iter()
+                        .find(|field| field.name.as_deref() == Some(member.text.as_str()))
+                    {
+                        return field.field_type.substitute(*symbol, arguments);
+                    }
+                    let names: Vec<String> = fields
+                        .iter()
+                        .filter_map(|field| field.name.clone())
+                        .collect();
+                    self.report_unknown_member(object_type, member, &names);
+                    return Type::Error;
+                }
+                if Some(*symbol) == self.library.array && member.text == "count" {
+                    return Type::index();
+                }
+            }
+            Type::Primitive(primitive)
+                if primitive
+                    .vector_components()
+                    .contains(&member.text.as_str()) =>
+            {
+                return Type::Primitive(Primitive::Float32);
+            }
+            _ => {}
+        }
+        self.report_unknown_member(object_type, member, &[]);
+        Type::Error
+    }
+
+    fn report_unknown_member(&mut self, object_type: &Type, member: &Name, known: &[String]) {
+        if self.has_method(object_type, &member.text) {
+            self.error(
+                member.span,
+                format!("`{}` is a method, not a field", member.text),
+                Some(format!("call it: `{}(...)`", member.text)),
+            );
+            return;
+        }
+        let help =
+            most_similar(&member.text, known).map(|similar| format!("did you mean `{similar}`?"));
+        let message = format!(
+            "`{}` has no field `{}`",
+            self.describe(object_type),
+            member.text
+        );
+        self.error(member.span, message, help);
+    }
+
+    // ----- Операции -----
+
+    fn unary(
+        &mut self,
+        operator: UnaryOperator,
+        operand: &Expression,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        match operator {
+            UnaryOperator::LogicalNot => {
+                self.check_expression_against(operand, &Type::boolean());
+                Type::boolean()
+            }
+            UnaryOperator::Negate => {
+                // `-128` — это литерал со знаком, а не минус, применённый к `128`.
+                match &operand.kind {
+                    ExpressionKind::IntegerLiteral(text) => {
+                        let literal_type = self.integer_literal(text, true, expected, span);
+                        let location = self.location(operand.span);
+                        self.expression_types.insert(location, literal_type.clone());
+                        return literal_type;
+                    }
+                    ExpressionKind::FloatLiteral(text) => {
+                        let literal_type = self.float_literal(text, true, expected, span);
+                        let location = self.location(operand.span);
+                        self.expression_types.insert(location, literal_type.clone());
+                        return literal_type;
+                    }
+                    _ => {}
+                }
+                let operand_type = self.check_expression(operand, expected);
+                if !operand_type.is_error() && !self.supports_negation(&operand_type) {
+                    self.report_operator_not_supported("-", &operand_type, span);
+                    return Type::Error;
+                }
+                operand_type
+            }
+            UnaryOperator::BitwiseNot => {
+                let operand_type = self.check_expression(operand, expected);
+                if !operand_type.is_error() && !self.is_integer(&operand_type) {
+                    self.report_operator_not_supported("~", &operand_type, span);
+                    return Type::Error;
+                }
+                operand_type
+            }
+        }
+    }
+
+    fn binary(
+        &mut self,
+        operator: BinaryOperator,
+        left: &Expression,
+        right: &Expression,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        use BinaryOperator as Operator;
+        let symbol = operator.symbol();
+        match operator {
+            Operator::LogicalAnd | Operator::LogicalOr => {
+                self.check_expression_against(left, &Type::boolean());
+                self.check_expression_against(right, &Type::boolean());
+                Type::boolean()
+            }
+            Operator::ShiftLeft | Operator::ShiftRight => {
+                let left_type = self.check_expression(left, expected);
+                // Величина сдвига может быть любым целым; литерал берёт тип левой части.
+                let right_type = if is_untyped_literal(right) {
+                    self.check_expression(right, Some(&left_type))
+                } else {
+                    self.check_expression(right, None)
+                };
+                for (operand_type, operand) in [(&left_type, left), (&right_type, right)] {
+                    if !operand_type.is_error() && !self.is_integer(operand_type) {
+                        self.report_operator_not_supported(symbol, operand_type, operand.span);
+                        return Type::Error;
+                    }
+                }
+                left_type
+            }
+            Operator::Add
+            | Operator::Subtract
+            | Operator::Multiply
+            | Operator::Divide
+            | Operator::Remainder
+            | Operator::BitwiseAnd
+            | Operator::BitwiseOr
+            | Operator::BitwiseXor => {
+                let (left_type, right_type) = self.check_operands(left, right, expected);
+                let Some(operand_type) =
+                    self.common_operand_type(symbol, &left_type, &right_type, span)
+                else {
+                    return Type::Error;
+                };
+                let is_supported = match operator {
+                    Operator::BitwiseAnd | Operator::BitwiseOr | Operator::BitwiseXor => {
+                        self.is_integer(&operand_type)
+                    }
+                    Operator::Remainder => self.supports_arithmetic(&operand_type, true),
+                    _ => self.supports_arithmetic(&operand_type, false),
+                };
+                if !operand_type.is_error() && !is_supported {
+                    self.report_operator_not_supported(symbol, &operand_type, span);
+                    return Type::Error;
+                }
+                operand_type
+            }
+            Operator::Equal | Operator::NotEqual => {
+                let (left_type, right_type) = self.check_operands(left, right, None);
+                if let Some(operand_type) =
+                    self.common_operand_type(symbol, &left_type, &right_type, span)
+                    && !self.supports_equality(&operand_type)
+                {
+                    self.report_operator_not_supported(symbol, &operand_type, span);
+                }
+                Type::boolean()
+            }
+            Operator::Less
+            | Operator::LessOrEqual
+            | Operator::Greater
+            | Operator::GreaterOrEqual => {
+                let (left_type, right_type) = self.check_operands(left, right, None);
+                if let Some(operand_type) =
+                    self.common_operand_type(symbol, &left_type, &right_type, span)
+                    && !operand_type.is_error()
+                    && !self.supports_ordering(&operand_type)
+                {
+                    self.report_operator_not_supported(symbol, &operand_type, span);
+                }
+                Type::boolean()
+            }
+            Operator::Range => {
+                let (left_type, right_type) = self.check_operands(left, right, None);
+                let Some(bound) = self.common_operand_type(symbol, &left_type, &right_type, span)
+                else {
+                    return Type::Error;
+                };
+                if !bound.is_error() && !self.is_integer(&bound) {
+                    self.report_operator_not_supported(symbol, &bound, span);
+                    return Type::Error;
+                }
+                Type::Range(Box::new(bound))
+            }
+        }
+    }
+
+    /// Типы двух операндов. Литерал подстраивается под другую сторону: в `count + 1`
+    /// единица получает тип `count`, а в `1 + count` сначала проверяется `count`.
+    fn check_operands(
+        &mut self,
+        left: &Expression,
+        right: &Expression,
+        expected: Option<&Type>,
+    ) -> (Type, Type) {
+        if is_untyped_literal(left) && !is_untyped_literal(right) {
+            let right_type = self.check_expression(right, expected);
+            let left_type = self.check_expression(left, Some(&right_type));
+            (left_type, right_type)
+        } else {
+            let left_type = self.check_expression(left, expected);
+            let right_type = self.check_expression(right, Some(&left_type));
+            (left_type, right_type)
+        }
+    }
+
+    /// Общий тип операндов. `None`, если типы разные (ошибка уже выдана).
+    fn common_operand_type(
+        &mut self,
+        symbol: &str,
+        left: &Type,
+        right: &Type,
+        span: Span,
+    ) -> Option<Type> {
+        if left.is_error() {
+            return Some(right.clone());
+        }
+        if right.is_error() || left.is_compatible_with(right) {
+            return Some(left.clone());
+        }
+        let message = format!(
+            "`{symbol}` needs both sides of the same type, found `{}` and `{}`",
+            self.describe(left),
+            self.describe(right)
+        );
+        self.error(
+            span,
+            message,
+            Some("Flick has no implicit conversions; convert one side explicitly".to_string()),
+        );
+        None
+    }
+
+    fn report_operator_not_supported(&mut self, symbol: &str, operand_type: &Type, span: Span) {
+        let help = self.is_type_parameter(operand_type).then(|| {
+            let parameter = self.describe(operand_type);
+            match symbol {
+                "==" | "!=" => format!("declare the type parameter as `<Equatable {parameter}>`"),
+                "<" | "<=" | ">" | ">=" => {
+                    format!("declare the type parameter as `<Comparable {parameter}>`")
+                }
+                "+" | "-" | "*" | "/" | "%" => {
+                    format!("declare the type parameter as `<Number {parameter}>`")
+                }
+                _ => format!("`{symbol}` is not available for type parameters"),
+            }
+        });
+        let message = format!(
+            "`{symbol}` cannot be applied to `{}`",
+            self.describe(operand_type)
+        );
+        self.error(span, message, help);
+    }
+
+    // ----- try, ok, error -----
+
+    fn try_expression(&mut self, inner: &Expression, expected: Option<&Type>, span: Span) -> Type {
+        let function_result = self.result_parts(&self.current_return_type);
+        // Подсказка внутрь: `let header = try Read()` ждёт `Result<..., ошибка функции>`.
+        let inner_expected = match (expected, &function_result, self.library.result) {
+            (Some(value), Some((_, error)), Some(result)) => Some(Type::Named {
+                symbol: result,
+                arguments: vec![value.clone(), error.clone()],
+            }),
+            _ => None,
+        };
+        let inner_type = self.check_expression(inner, inner_expected.as_ref());
+        if inner_type.is_error() {
+            return Type::Error;
+        }
+        let Some((value, error)) = self.result_parts(&inner_type) else {
+            let message = format!(
+                "`try` needs a `Result`, found `{}`",
+                self.describe(&inner_type)
+            );
+            self.error(inner.span, message, None);
+            return Type::Error;
+        };
+        match function_result {
+            None => {
+                let message = format!(
+                    "`try` can only be used in a function that returns a `Result`; this one returns `{}`",
+                    self.describe(&self.current_return_type.clone())
+                );
+                self.error(span, message, None);
+                return Type::Error;
+            }
+            Some((_, function_error)) if !function_error.is_compatible_with(&error) => {
+                let message = format!(
+                    "`try` passes on an error of type `{}`, but the function returns errors of type `{}`",
+                    self.describe(&error),
+                    self.describe(&function_error)
+                );
+                self.error(
+                    span,
+                    message,
+                    Some("convert the error explicitly with `match`".to_string()),
+                );
+            }
+            Some(_) => {}
+        }
+        value
+    }
+
+    /// `ok(value)`, `ok()` и `error(value)`: тип берётся из ожидаемого `Result`.
+    fn result_constructor(
+        &mut self,
+        value: Option<&Expression>,
+        is_success: bool,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let keyword = if is_success { "ok" } else { "error" };
+        let Some(expected) = expected.filter(|expected| self.result_parts(expected).is_some())
+        else {
+            if let Some(value) = value {
+                self.check_expression(value, None);
+            }
+            if expected.is_none_or(|expected| !expected.is_error()) {
+                self.error(
+                    span,
+                    format!("the type of `{keyword}(...)` is unknown here"),
+                    Some(
+                        "use it where a `Result` is expected, for example after `return`"
+                            .to_string(),
+                    ),
+                );
+            }
+            return Type::Error;
+        };
+        let (value_type, error_type) = self
+            .result_parts(expected)
+            .unwrap_or((Type::Error, Type::Error));
+        let inner_type = if is_success { value_type } else { error_type };
+        match value {
+            Some(value) => {
+                self.check_expression_against(value, &inner_type);
+            }
+            None if !inner_type.is_void() && !inner_type.is_error() => {
+                let message = format!(
+                    "`ok()` needs a value of type `{}`",
+                    self.describe(&inner_type)
+                );
+                self.error(span, message, None);
+            }
+            None => {}
+        }
+        expected.clone()
+    }
+
+    // ----- Литералы значений -----
+
+    /// `Vector3{x: 1.0, y: 0.0, z: 0.0}`, `Microseconds{500}`, `Box<int32>{5}`.
+    fn value_literal(
+        &mut self,
+        type_reference: &TypeReference,
+        fields: &[Argument],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let symbol =
+            type_reference
+                .path
+                .segments
+                .last()
+                .and_then(|last| match self.resolution(last.span) {
+                    Some(Resolution::Reference(symbol)) => Some(*symbol),
+                    _ => None,
+                });
+        let Some(symbol) = symbol else {
+            self.check_loose_arguments(fields);
+            return Type::Error;
+        };
+
+        // Псевдоним раскрывается, остальным типам аргументы можно не писать — их выведет компилятор.
+        let (target_symbol, mut inferred): (SymbolId, Vec<Option<Type>>) =
+            match self.symbol_kind(symbol) {
+                SymbolKind::TypeAlias => {
+                    let arguments = type_reference
+                        .arguments
+                        .iter()
+                        .map(|argument| self.lower_type(argument))
+                        .collect();
+                    match self.named_type(symbol, arguments, type_reference.span) {
+                        Type::Named { symbol, arguments } => {
+                            (symbol, arguments.into_iter().map(Some).collect())
+                        }
+                        Type::Error => {
+                            self.check_loose_arguments(fields);
+                            return Type::Error;
+                        }
+                        other => {
+                            let message = format!(
+                                "values of `{}` cannot be created with braces",
+                                self.describe(&other)
+                            );
+                            self.error(span, message, None);
+                            self.check_loose_arguments(fields);
+                            return Type::Error;
+                        }
+                    }
+                }
+                _ => {
+                    let count = self
+                        .type_parameter_counts
+                        .get(&symbol)
+                        .copied()
+                        .unwrap_or(0);
+                    if type_reference.arguments.is_empty() {
+                        (symbol, vec![None; count])
+                    } else {
+                        let arguments: Vec<Type> = type_reference
+                            .arguments
+                            .iter()
+                            .map(|argument| self.lower_type(argument))
+                            .collect();
+                        if arguments.len() != count {
+                            let name = self.symbol_name(symbol);
+                            self.report_type_argument_count(
+                                type_reference.span,
+                                name,
+                                count,
+                                arguments.len(),
+                            );
+                            self.check_loose_arguments(fields);
+                            return Type::Error;
+                        }
+                        (symbol, arguments.into_iter().map(Some).collect())
+                    }
+                }
+            };
+        // Аргументы, взятые из ожидаемого типа, уже проверены там, где этот тип написан.
+        let mut taken_from_expected: Vec<usize> = Vec::new();
+        if let Some(Type::Named {
+            symbol: expected_symbol,
+            arguments,
+        }) = expected
+            && *expected_symbol == target_symbol
+            && arguments.len() == inferred.len()
+        {
+            for (index, (slot, argument)) in inferred.iter_mut().zip(arguments).enumerate() {
+                if slot.is_none() {
+                    *slot = Some(argument.clone());
+                    taken_from_expected.push(index);
+                }
+            }
+        }
+
+        let type_name = self.symbol_name(target_symbol);
+        let field_list: Vec<FieldInfo> =
+            if let Some(fields) = self.struct_fields.get(&target_symbol) {
+                fields.clone()
+            } else if let Some(base) = self.distinct_bases.get(&target_symbol) {
+                vec![FieldInfo::new(None, base.clone())]
+            } else {
+                let help = self
+                    .enum_variants
+                    .contains_key(&target_symbol)
+                    .then(|| format!("create an enum value with a variant: `{type_name}.Variant`"));
+                self.error(
+                    span,
+                    format!("values of `{type_name}` cannot be created with braces"),
+                    help,
+                );
+                self.check_loose_arguments(fields);
+                return Type::Error;
+            };
+        let is_distinct = self.distinct_bases.contains_key(&target_symbol);
+
+        let all_positional = fields.iter().all(|field| field.name.is_none());
+        let mut assigned: Vec<Option<&Argument>> = vec![None; field_list.len()];
+        if all_positional && !fields.is_empty() {
+            if field_list.len() != 1 || fields.len() != 1 {
+                let help = if is_distinct || field_list.len() == 1 {
+                    format!("`{type_name}` holds one value: `{type_name}{{value}}`")
+                } else {
+                    let names: Vec<String> = field_list
+                        .iter()
+                        .filter_map(|field| field.name.clone())
+                        .collect();
+                    format!(
+                        "`{type_name}` has {} fields; name each of them: `{type_name}{{{}: ...}}`",
+                        field_list.len(),
+                        names.first().cloned().unwrap_or_default()
+                    )
+                };
+                self.error(
+                    span,
+                    "values without field names are only for types with one field".to_string(),
+                    Some(help),
+                );
+                self.check_loose_arguments(fields);
+                return Type::Error;
+            }
+            assigned[0] = Some(&fields[0]);
+        } else {
+            for field in fields {
+                let Some(name) = &field.name else {
+                    continue;
+                };
+                if is_distinct {
+                    self.error(
+                        name.span,
+                        format!("`{type_name}` holds one value without a name"),
+                        Some(format!("write `{type_name}{{value}}`")),
+                    );
+                    self.check_expression(&field.value, None);
+                    continue;
+                }
+                match field_list
+                    .iter()
+                    .position(|info| info.name.as_deref() == Some(name.text.as_str()))
+                {
+                    Some(position) if assigned[position].is_some() => {
+                        self.error(
+                            name.span,
+                            format!("field `{}` is given twice", name.text),
+                            None,
+                        );
+                        self.check_expression(&field.value, None);
+                    }
+                    Some(position) => assigned[position] = Some(field),
+                    None => {
+                        let known: Vec<String> = field_list
+                            .iter()
+                            .filter_map(|info| info.name.clone())
+                            .collect();
+                        let help = most_similar(&name.text, &known)
+                            .map(|similar| format!("did you mean `{similar}`?"));
+                        self.error(
+                            name.span,
+                            format!("`{type_name}` has no field `{}`", name.text),
+                            help,
+                        );
+                        self.check_expression(&field.value, None);
+                    }
+                }
+            }
+        }
+
+        let mut missing = Vec::new();
+        for (info, field) in field_list.iter().zip(&assigned) {
+            let Some(field) = field else {
+                missing.push(info.name.clone().unwrap_or_else(|| "value".to_string()));
+                continue;
+            };
+            let expected_field = info.field_type.substitute_known(target_symbol, &inferred);
+            let actual = self.check_expression(&field.value, expected_field.as_ref());
+            if !info
+                .field_type
+                .infer_parameters(&actual, target_symbol, &mut inferred)
+            {
+                let expected_type = info
+                    .field_type
+                    .substitute_known(target_symbol, &inferred)
+                    .unwrap_or_else(|| info.field_type.clone());
+                self.report_type_mismatch(field.value.span, &expected_type, &actual);
+            }
+        }
+        if !missing.is_empty() && !(is_distinct && !fields.is_empty()) {
+            let message = if is_distinct {
+                format!("`{type_name}` needs a value: `{type_name}{{value}}`")
+            } else {
+                format!(
+                    "missing field{} {} in `{type_name}`",
+                    if missing.len() == 1 { "" } else { "s" },
+                    quote_list(&missing)
+                )
+            };
+            self.error(
+                span,
+                message,
+                Some("Flick has no default values: every field is written".to_string()),
+            );
+        }
+
+        let arguments: Vec<Type> = inferred
+            .into_iter()
+            .map(|argument| argument.unwrap_or(Type::Error))
+            .collect();
+        if !matches!(self.symbol_kind(symbol), SymbolKind::TypeAlias) {
+            // Аргументы псевдонима проверены при его раскрытии; остальные проверяются здесь.
+            let values: Vec<(crate::types::TypeParameter, Type)> = arguments
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !taken_from_expected.contains(index))
+                .map(|(index, argument)| {
+                    (
+                        crate::types::TypeParameter {
+                            owner: target_symbol,
+                            index,
+                        },
+                        argument.clone(),
+                    )
+                })
+                .collect();
+            self.check_contracts(&values, span, type_name);
+        }
+        Type::Named {
+            symbol: target_symbol,
+            arguments,
+        }
+    }
+}
+
+/// Литерал без своего типа: число, которое подстроится под соседа.
+pub(crate) fn is_untyped_literal(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::IntegerLiteral(_) | ExpressionKind::FloatLiteral(_) => true,
+        ExpressionKind::Unary {
+            operator: UnaryOperator::Negate,
+            operand,
+        }
+        | ExpressionKind::Parenthesized(operand) => is_untyped_literal(operand),
+        _ => false,
+    }
+}
+
+/// `` `a`, `b` and `c` ``.
+pub(crate) fn quote_list(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    match quoted.as_slice() {
+        [] => String::new(),
+        [single] => single.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Похожее имя для подсказки «did you mean».
+pub(crate) fn most_similar<'a>(name: &str, candidates: &'a [String]) -> Option<&'a str> {
+    // Для коротких имён (до трёх букв) подсказка по опечатке была бы угадыванием.
+    let allowed = name.chars().count() / 3;
+    candidates
+        .iter()
+        .map(|candidate| (edit_distance(name, candidate), candidate.as_str()))
+        .filter(|(distance, candidate)| *distance <= allowed && *candidate != name)
+        .min()
+        .map(|(_, candidate)| candidate)
+}
+
+fn edit_distance(first: &str, second: &str) -> usize {
+    let second: Vec<char> = second.chars().collect();
+    let mut previous: Vec<usize> = (0..=second.len()).collect();
+    for (row, first_character) in first.chars().enumerate() {
+        let mut current = vec![row + 1];
+        for (column, second_character) in second.iter().enumerate() {
+            let cost = usize::from(first_character != *second_character);
+            current.push(
+                (previous[column] + cost)
+                    .min(previous[column + 1] + 1)
+                    .min(current[column] + 1),
+            );
+        }
+        previous = current;
+    }
+    previous[second.len()]
+}

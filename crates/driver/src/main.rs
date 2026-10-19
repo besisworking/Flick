@@ -2,17 +2,28 @@
 //!
 //! Пока это отладочные команды для проверки первых этапов компилятора:
 //! `flick tokens <файл>` показывает токены, `flick parse <файл>` показывает дерево программы,
-//! `flick check <путь>` проверяет программу (разбор и анализ имён),
-//! `flick names <путь>` показывает, к какому объявлению относится каждое имя.
-//! Остальные команды появятся вместе с остальными частями компилятора.
+//! `flick check <путь>` проверяет программу (разбор, анализ имён, типы, эффекты),
+//! `flick names <путь>` показывает, к какому объявлению относится каждое имя,
+//! `flick types <путь>` показывает тип каждого выражения,
+//! `flick ir [--unoptimized] <путь>` показывает программу в промежуточном представлении (IR),
+//! `flick run [--interpreter] [--time] <путь> <функция> [аргументы]` переводит функцию в
+//! машинный код и выполняет её (или выполняет интерпретатором IR).
+//! Остальные команды появятся вместе с генератором машинного кода.
 
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use diagnostics::{Diagnostic, Severity, has_errors};
+use effect_checking::check_effects;
+use intermediate_representation::{IrType, Module, render_module, verify_module};
+use interpreter::{Machine, Value};
+use lowering::lower_program;
 use name_resolution::{ProgramFile, render_resolutions, resolve_names};
+use native_execution::{CompiledProgram, NativeValue, TRAP_EXIT_CODE};
 use source_files::SourceFile;
+use type_checking::{check_types, render_types};
 
 const USAGE: &str = "\
 flick: the Flick compiler (early development)
@@ -21,7 +32,16 @@ Usage:
   flick tokens <file>    print the tokens of a source file (lexer debugging)
   flick parse <file>     print the syntax tree of a source file (parser debugging)
   flick check <path>     check a program: a .flick file or a folder with .flick files
-  flick names <path>     print what every name in the program refers to";
+  flick names <path>     print what every name in the program refers to
+  flick types <path>     print the type of every expression in the program
+  flick ir [--unoptimized] <path>
+                         print the program in the intermediate representation (IR),
+                         after optimizations unless --unoptimized is given
+  flick run [--interpreter] [--time] <path> <function> [arguments...]
+                         compile a function to machine code and run it, for example:
+                         flick run examples/program engine.math.SumOfSquares 10
+                         --interpreter runs the IR interpreter instead of machine code,
+                         --time prints how long compiling and running took";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -29,9 +49,26 @@ fn main() -> ExitCode {
         [command, path] if command == "tokens" => run_on_file(path, show_tokens),
         [command, path] if command == "parse" => run_on_file(path, show_syntax_tree),
         [command, path] if command == "check" => {
-            run_on_program(path, ProgramOutput::DiagnosticsOnly)
+            run_on_program(path, &ProgramOutput::DiagnosticsOnly)
         }
-        [command, path] if command == "names" => run_on_program(path, ProgramOutput::Names),
+        [command, path] if command == "types" => run_on_program(path, &ProgramOutput::Types),
+        [command, path] if command == "names" => run_on_program(path, &ProgramOutput::Names),
+        [command, path] if command == "ir" => {
+            run_on_program(path, &ProgramOutput::Ir { is_optimized: true })
+        }
+        [command, flag, path] if command == "ir" && flag == "--unoptimized" => run_on_program(
+            path,
+            &ProgramOutput::Ir {
+                is_optimized: false,
+            },
+        ),
+        [command, rest @ ..] if command == "run" => match parse_run_options(rest) {
+            Some((path, run)) => run_on_program(path, &ProgramOutput::Run(run)),
+            None => {
+                eprintln!("{USAGE}");
+                ExitCode::from(2)
+            }
+        },
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -96,14 +133,22 @@ fn show_syntax_tree(source_file: &SourceFile) -> (String, Vec<Diagnostic>) {
 
 // ----- Команды для всей программы -----
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ProgramOutput {
     DiagnosticsOnly,
     Names,
+    Types,
+    /// Перевести в IR и напечатать (только для программы без ошибок).
+    Ir {
+        is_optimized: bool,
+    },
+    /// Перевести в IR и выполнить функцию.
+    Run(RunOptions),
 }
 
-/// Разбирает все файлы программы, анализирует имена и печатает сообщения обо всех файлах.
-fn run_on_program(path: &str, output_kind: ProgramOutput) -> ExitCode {
+/// Разбирает все файлы программы, анализирует имена, проверяет типы и эффекты
+/// и печатает сообщения обо всех файлах. Для `ir` и `run` затем переводит программу в IR.
+fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     let file_paths = match collect_source_paths(Path::new(path)) {
         Ok(file_paths) => file_paths,
         Err(error) => {
@@ -137,11 +182,17 @@ fn run_on_program(path: &str, output_kind: ProgramOutput) -> ExitCode {
         })
         .collect();
     let program = resolve_names(&program_files);
+    let typed_program = check_types(&program_files, &program);
+    let effect_diagnostics = check_effects(&program_files, &program, &typed_program);
 
-    if output_kind == ProgramOutput::Names
-        && let Some(exit_code) =
-            print_to_standard_output(&render_resolutions(&program, &program_files))
-    {
+    let output = match output_kind {
+        ProgramOutput::DiagnosticsOnly | ProgramOutput::Ir { .. } | ProgramOutput::Run(_) => {
+            String::new()
+        }
+        ProgramOutput::Names => render_resolutions(&program, &program_files),
+        ProgramOutput::Types => render_types(&typed_program, &program, &program_files),
+    };
+    if let Some(exit_code) = print_to_standard_output(&output) {
         return exit_code;
     }
 
@@ -149,16 +200,21 @@ fn run_on_program(path: &str, output_kind: ProgramOutput) -> ExitCode {
     let mut warning_count = 0;
     for (index, source_file) in source_files.iter().enumerate() {
         // Если в файле есть синтаксические ошибки, часть кода выпала из дерева, и предупреждения
-        // анализа имён (например, «переменная не используется») были бы ложными.
+        // следующих этапов (например, «переменная не используется») были бы ложными.
         let has_syntax_errors = has_errors(&parsed_files[index].diagnostics);
-        let mut diagnostics: Vec<&Diagnostic> =
-            parsed_files[index]
-                .diagnostics
-                .iter()
-                .chain(program.diagnostics[index].iter().filter(|diagnostic| {
-                    !has_syntax_errors || diagnostic.severity == Severity::Error
-                }))
-                .collect();
+        let mut diagnostics: Vec<&Diagnostic> = parsed_files[index]
+            .diagnostics
+            .iter()
+            .chain(
+                program.diagnostics[index]
+                    .iter()
+                    .chain(&typed_program.diagnostics[index])
+                    .chain(&effect_diagnostics[index])
+                    .filter(|diagnostic| {
+                        !has_syntax_errors || diagnostic.severity == Severity::Error
+                    }),
+            )
+            .collect();
         diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
         for diagnostic in diagnostics {
             eprintln!("\n{}", diagnostic.render(source_file));
@@ -174,14 +230,236 @@ fn run_on_program(path: &str, output_kind: ProgramOutput) -> ExitCode {
     } else {
         "files"
     };
-    eprintln!(
-        "\nchecked {} {file_word}: {error_count} error(s), {warning_count} warning(s)",
-        source_files.len()
-    );
+    // Для `ir` и `run` итог проверки печатается, только если есть что сообщить.
+    let is_quiet = matches!(
+        output_kind,
+        ProgramOutput::Ir { .. } | ProgramOutput::Run(_)
+    ) && error_count + warning_count == 0;
+    if !is_quiet {
+        eprintln!(
+            "\nchecked {} {file_word}: {error_count} error(s), {warning_count} warning(s)",
+            source_files.len()
+        );
+    }
     if error_count > 0 {
-        ExitCode::FAILURE
+        return ExitCode::FAILURE;
+    }
+    if !matches!(
+        output_kind,
+        ProgramOutput::Ir { .. } | ProgramOutput::Run(_)
+    ) {
+        return ExitCode::SUCCESS;
+    }
+
+    let lowered = lower_program(&program_files, &program, &typed_program);
+    let mut is_lowered = true;
+    for (source_file, diagnostics) in source_files.iter().zip(&lowered.diagnostics) {
+        for diagnostic in diagnostics {
+            eprintln!("\n{}", diagnostic.render(source_file));
+            is_lowered = false;
+        }
+    }
+    if !is_lowered {
+        return ExitCode::FAILURE;
+    }
+    // Ошибка в IR — это ошибка компилятора, а не программы.
+    let verification_errors = verify_module(&lowered.module);
+    if !verification_errors.is_empty() {
+        eprintln!("internal compiler error: the generated IR is malformed");
+        for error in &verification_errors {
+            eprintln!("  {error}");
+        }
+        return ExitCode::from(3);
+    }
+    let mut module = lowered.module;
+    if !matches!(
+        output_kind,
+        ProgramOutput::Ir {
+            is_optimized: false
+        }
+    ) {
+        optimization::optimize_module(&mut module);
+        let verification_errors = verify_module(&module);
+        if !verification_errors.is_empty() {
+            eprintln!("internal compiler error: an optimization produced malformed IR");
+            for error in &verification_errors {
+                eprintln!("  {error}");
+            }
+            return ExitCode::from(3);
+        }
+    }
+    match output_kind {
+        ProgramOutput::Run(options) => run_function(&module, options),
+        _ => print_to_standard_output(&render_module(&module)).unwrap_or(ExitCode::SUCCESS),
+    }
+}
+
+/// Выполняет функцию интерпретатором. Из командной строки можно передать только числа
+/// и `true`/`false`: их тип берётся из параметров функции.
+fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
+    let function_name = options.function.as_str();
+    let written_arguments = options.arguments.as_slice();
+    let Some(function_id) = module.function_by_name(function_name) else {
+        eprintln!("error: there is no function `{function_name}`");
+        let mut names: Vec<&str> = module
+            .functions
+            .iter()
+            .map(|function| function.name.as_str())
+            .collect();
+        names.sort_unstable();
+        eprintln!("the program has these functions:\n  {}", names.join("\n  "));
+        return ExitCode::from(2);
+    };
+    let function = &module.functions[function_id.0];
+    if written_arguments.len() != function.parameters.len() {
+        eprintln!(
+            "error: `{function_name}` takes {} argument(s), got {}",
+            function.parameters.len(),
+            written_arguments.len()
+        );
+        return ExitCode::from(2);
+    }
+    let mut arguments = Vec::new();
+    for (written, parameter) in written_arguments.iter().zip(&function.parameters) {
+        let parameter_type = function.value_type(*parameter);
+        match parse_argument(written, parameter_type) {
+            Some(value) => arguments.push(value),
+            None => {
+                eprintln!(
+                    "error: `{written}` is not a value of type `{}`",
+                    intermediate_representation::render_type(module, parameter_type)
+                );
+                eprintln!(
+                    "note: only numbers and `true`/`false` can be passed from the command line"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let started = Instant::now();
+    let (result, compile_time) = if options.use_interpreter {
+        let mut machine = Machine::new(module);
+        match machine.call(function_id, arguments) {
+            Ok(value) => (value, None),
+            Err(trap) => {
+                eprintln!("the program stopped: {trap}");
+                return ExitCode::from(TRAP_EXIT_CODE as u8);
+            }
+        }
     } else {
-        ExitCode::SUCCESS
+        let program = match CompiledProgram::compile(module, function_id) {
+            Ok(program) => program,
+            Err(error) => {
+                eprintln!("error: {error}");
+                eprintln!("note: `flick run --interpreter` runs the program without machine code");
+                return ExitCode::FAILURE;
+            }
+        };
+        let compile_time = started.elapsed();
+        let native_arguments: Vec<NativeValue> = arguments.iter().map(native_value).collect();
+        // Остановка программы в машинном коде завершает процесс сама (код 101).
+        match program.run(&native_arguments) {
+            Ok(value) => (interpreter_value(value), Some(compile_time)),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    let total_time = started.elapsed();
+    let text = match result {
+        Value::Unit => String::new(),
+        value => format!("{value}\n"),
+    };
+    let exit_code = print_to_standard_output(&text).unwrap_or(ExitCode::SUCCESS);
+    if options.show_time {
+        match compile_time {
+            Some(compile_time) => eprintln!(
+                "machine code: compiled in {:.3} ms, ran in {:.3} ms",
+                compile_time.as_secs_f64() * 1000.0,
+                (total_time - compile_time).as_secs_f64() * 1000.0
+            ),
+            None => eprintln!(
+                "interpreter: ran in {:.3} ms",
+                total_time.as_secs_f64() * 1000.0
+            ),
+        }
+    }
+    exit_code
+}
+
+/// `flick run [--interpreter] [--time] <путь> <функция> [аргументы]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunOptions {
+    function: String,
+    arguments: Vec<String>,
+    use_interpreter: bool,
+    show_time: bool,
+}
+
+fn parse_run_options(written: &[String]) -> Option<(&str, RunOptions)> {
+    let mut use_interpreter = false;
+    let mut show_time = false;
+    let mut rest = written;
+    while let Some((first, remaining)) = rest.split_first() {
+        match first.as_str() {
+            "--interpreter" => use_interpreter = true,
+            "--time" => show_time = true,
+            _ => break,
+        }
+        rest = remaining;
+    }
+    let [path, function, arguments @ ..] = rest else {
+        return None;
+    };
+    Some((
+        path,
+        RunOptions {
+            function: function.clone(),
+            arguments: arguments.to_vec(),
+            use_interpreter,
+            show_time,
+        },
+    ))
+}
+
+fn native_value(value: &Value) -> NativeValue {
+    match value {
+        Value::Boolean(value) => NativeValue::Boolean(*value),
+        Value::Integer(value) => NativeValue::Integer(*value),
+        Value::Float(value) => NativeValue::Float(*value),
+        _ => NativeValue::Unit,
+    }
+}
+
+fn interpreter_value(value: NativeValue) -> Value {
+    match value {
+        NativeValue::Unit => Value::Unit,
+        NativeValue::Boolean(value) => Value::Boolean(value),
+        NativeValue::Integer(value) => Value::Integer(value),
+        NativeValue::Float(value) => Value::Float(value),
+    }
+}
+
+fn parse_argument(written: &str, parameter_type: &IrType) -> Option<Value> {
+    match parameter_type {
+        IrType::Boolean => match written {
+            "true" => Some(Value::Boolean(true)),
+            "false" => Some(Value::Boolean(false)),
+            _ => None,
+        },
+        IrType::Integer(integer_type) => {
+            let value: i128 = written.replace('_', "").parse().ok()?;
+            integer_type
+                .contains(value)
+                .then_some(Value::Integer(value))
+        }
+        IrType::Float32 | IrType::Float64 => {
+            let value: f64 = written.replace('_', "").parse().ok()?;
+            Some(Value::Float(value))
+        }
+        _ => None,
     }
 }
 

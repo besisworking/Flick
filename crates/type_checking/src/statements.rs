@@ -1,0 +1,482 @@
+//! Тела функций: команды, `match` и шаблоны.
+
+use name_resolution::{Resolution, SymbolKind};
+use source_files::{FileId, Span};
+use syntax_tree::{
+    Block, ElseBranch, Expression, ExpressionKind, FunctionDeclaration, IfStatement, ItemKind,
+    MatchArmBody, MatchExpression, Name, PassingMode, Pattern, PatternKind, Statement,
+    StatementKind,
+};
+
+use crate::checker::{Access, Checker, FieldInfo, ReadOnlyReason};
+use crate::flow::{Exit, block_always_exits, statement_always_exits};
+use crate::types::Type;
+
+impl Checker<'_> {
+    pub(crate) fn check_bodies(&mut self) {
+        let files = self.files;
+        for (index, file) in files.iter().enumerate() {
+            self.current_file = FileId(index);
+            if file.tree.module.is_none() {
+                continue;
+            }
+            for item in &file.tree.items {
+                match &item.kind {
+                    ItemKind::Function(declaration) => self.check_function(declaration),
+                    ItemKind::Extend(declaration) => {
+                        for method in &declaration.methods {
+                            if let ItemKind::Function(function) = &method.kind {
+                                self.check_function(function);
+                            }
+                        }
+                    }
+                    ItemKind::Constant(declaration) => {
+                        let constant_type = self
+                            .symbol_at(declaration.name.span)
+                            .and_then(|symbol| self.constant_types.get(&symbol).cloned())
+                            .unwrap_or(Type::Error);
+                        self.current_return_type = Type::void();
+                        self.check_expression_against(&declaration.value, &constant_type);
+                    }
+                    ItemKind::Registers(declaration) => self.check_registers(declaration),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn check_function(&mut self, declaration: &FunctionDeclaration) {
+        let signature = self
+            .symbol_at(declaration.name.span)
+            .and_then(|symbol| self.functions.get(&symbol).cloned());
+        let Some(signature) = signature else {
+            return;
+        };
+        if let (Some(receiver), Some((passing, receiver_type))) =
+            (&declaration.receiver, &signature.receiver)
+            && let Some(symbol) = self.symbol_at(receiver.span)
+        {
+            self.local_types.insert(symbol, receiver_type.clone());
+            self.local_access.insert(
+                symbol,
+                access_for_passing(*passing, ReadOnlyReason::SharedReceiver),
+            );
+        }
+        for (parameter, info) in declaration.parameters.iter().zip(&signature.parameters) {
+            if let Some(symbol) = self.symbol_at(parameter.name.span) {
+                self.local_types.insert(symbol, info.field_type.clone());
+                self.local_access.insert(
+                    symbol,
+                    access_for_passing(parameter.passing, ReadOnlyReason::SharedParameter),
+                );
+            }
+        }
+        self.current_return_type = signature.return_type.clone();
+        self.check_block(&declaration.body);
+
+        let return_type = &signature.return_type;
+        if !return_type.is_void()
+            && !return_type.is_error()
+            && !block_always_exits(&declaration.body, Exit::Function)
+        {
+            let message = format!(
+                "`{}` does not return a value on every path",
+                declaration.name.text
+            );
+            let help = format!(
+                "end every path with `return` and a value of type `{}`",
+                self.describe(return_type)
+            );
+            self.error(declaration.name.span, message, Some(help));
+        }
+    }
+
+    /// Команды блока. После `return`, `break` или `continue` следующие команды не выполнятся.
+    pub(crate) fn check_block(&mut self, block: &Block) {
+        let mut has_exited = false;
+        let mut reported_unreachable = false;
+        for statement in &block.statements {
+            if has_exited && !reported_unreachable {
+                reported_unreachable = true;
+                self.warning(
+                    statement.span,
+                    "this code is never reached".to_string(),
+                    Some("the command before it always leaves the block".to_string()),
+                );
+            }
+            self.check_statement(statement);
+            if statement_always_exits(statement, Exit::AnyJump) {
+                has_exited = true;
+            }
+        }
+    }
+
+    fn check_statement(&mut self, statement: &Statement) {
+        match &statement.kind {
+            StatementKind::VariableDeclaration(declaration) => {
+                let variable_type = match &declaration.declared_type {
+                    Some(declared_type) => {
+                        let variable_type = self.lower_type(declared_type);
+                        self.check_expression_against(&declaration.initializer, &variable_type);
+                        variable_type
+                    }
+                    None => {
+                        let variable_type = self.check_expression(&declaration.initializer, None);
+                        if variable_type.is_void() {
+                            self.error(
+                                declaration.initializer.span,
+                                "this expression has no value: it is `void`".to_string(),
+                                None,
+                            );
+                            Type::Error
+                        } else {
+                            variable_type
+                        }
+                    }
+                };
+                let access = match (declaration.is_mutable, &declaration.declared_type) {
+                    (true, _) => Access::Changeable,
+                    (false, None) => Access::ReadOnly(ReadOnlyReason::LetVariable),
+                    (false, Some(_)) => Access::ReadOnly(ReadOnlyReason::TypedVariable),
+                };
+                self.remember_local(&declaration.name, variable_type, access);
+            }
+            StatementKind::Assignment { target, value } => {
+                let target_type = self.check_expression(target, None);
+                self.require_changeable(target, None);
+                self.check_expression_against(value, &target_type);
+            }
+            StatementKind::Expression(expression) => self.check_discarded_expression(expression),
+            StatementKind::If(if_statement) => self.check_if(if_statement),
+            StatementKind::For(for_statement) => {
+                let iterable_type = self.check_expression(&for_statement.iterable, None);
+                let element_type = if iterable_type.is_error() {
+                    Type::Error
+                } else if let Some(element) = self.array_element(&iterable_type) {
+                    element
+                } else if let Type::Range(bound) = &iterable_type {
+                    (**bound).clone()
+                } else {
+                    let message = format!(
+                        "`for` goes over an `Array` or a range `first..last`, found `{}`",
+                        self.describe(&iterable_type)
+                    );
+                    self.error(for_statement.iterable.span, message, None);
+                    Type::Error
+                };
+
+                let variable = &for_statement.variable;
+                let variable_type = match &variable.declared_type {
+                    Some(declared_type) => {
+                        let declared = self.lower_type(declared_type);
+                        if !declared.is_compatible_with(&element_type) {
+                            let message = format!(
+                                "the loop variable is declared as `{}`, but the elements are `{}`",
+                                self.describe(&declared),
+                                self.describe(&element_type)
+                            );
+                            self.error(declared_type.span, message, None);
+                        }
+                        declared
+                    }
+                    None => element_type,
+                };
+                let access = if variable.passing == Some(PassingMode::Exclusive) {
+                    self.require_changeable(
+                        &for_statement.iterable,
+                        Some("`for (exclusive ...)` changes the elements".to_string()),
+                    );
+                    Access::Changeable
+                } else if variable.is_mutable {
+                    Access::Changeable
+                } else {
+                    Access::ReadOnly(ReadOnlyReason::LoopVariable)
+                };
+                self.remember_local(&variable.name, variable_type, access);
+                self.check_block(&for_statement.body);
+            }
+            StatementKind::While(while_statement) => {
+                self.check_expression_against(&while_statement.condition, &Type::boolean());
+                if let Some(maximum_iterations) = &while_statement.maximum_iterations {
+                    self.check_expression_against(maximum_iterations, &Type::index());
+                }
+                self.check_block(&while_statement.body);
+            }
+            StatementKind::Loop(body) | StatementKind::Hardware(body) => self.check_block(body),
+            StatementKind::Return(value) => self.check_return(value.as_ref(), statement.span),
+            StatementKind::Break | StatementKind::Continue => {}
+        }
+    }
+
+    fn check_if(&mut self, if_statement: &IfStatement) {
+        self.check_expression_against(&if_statement.condition, &Type::boolean());
+        self.check_block(&if_statement.then_block);
+        match &if_statement.else_branch {
+            Some(ElseBranch::If(else_if)) => self.check_if(else_if),
+            Some(ElseBranch::Block(block)) => self.check_block(block),
+            None => {}
+        }
+    }
+
+    fn check_return(&mut self, value: Option<&Expression>, span: Span) {
+        let return_type = self.current_return_type.clone();
+        match value {
+            None if !return_type.is_void() && !return_type.is_error() => {
+                let message = format!(
+                    "this function must return a value of type `{}`",
+                    self.describe(&return_type)
+                );
+                self.error(span, message, None);
+            }
+            None => {}
+            Some(value) if return_type.is_void() => {
+                self.check_expression(value, None);
+                self.error(
+                    value.span,
+                    "a `void` function cannot return a value".to_string(),
+                    Some("remove the value or declare the type of the result".to_string()),
+                );
+            }
+            Some(value) => {
+                self.check_expression_against(value, &return_type);
+            }
+        }
+    }
+
+    /// Выражение, значение которого отбрасывается: `Tick()`, `match` без присваивания.
+    /// Потерять ошибку нельзя, поэтому отброшенный `Result` — ошибка компиляции.
+    fn check_discarded_expression(&mut self, expression: &Expression) {
+        if let ExpressionKind::Match(match_expression) = &expression.kind {
+            self.check_match(match_expression, None, true);
+            return;
+        }
+        let value_type = self.check_expression(expression, None);
+        if self.result_parts(&value_type).is_some() {
+            self.error(
+                expression.span,
+                "the `Result` of this expression is ignored".to_string(),
+                Some("handle the error with `try` or `match`".to_string()),
+            );
+        } else if !value_type.is_void() && !value_type.is_error() {
+            let message = format!(
+                "the value of this expression (`{}`) is not used",
+                self.describe(&value_type)
+            );
+            self.warning(expression.span, message, None);
+        }
+    }
+
+    fn remember_local(&mut self, name: &Name, local_type: Type, access: Access) {
+        if let Some(symbol) = self.symbol_at(name.span) {
+            self.local_types.insert(symbol, local_type);
+            self.local_access.insert(symbol, access);
+        }
+    }
+
+    // ----- match -----
+
+    /// `match` как значение (`as_statement == false`) или как команда.
+    /// Ветки значения должны давать один тип; ветка-блок значения не даёт,
+    /// поэтому в `match`-значении она обязана закончиться `return`, `break` или `continue`.
+    pub(crate) fn check_match(
+        &mut self,
+        match_expression: &MatchExpression,
+        expected: Option<&Type>,
+        as_statement: bool,
+    ) -> Type {
+        let scrutinee_type = self.check_expression(&match_expression.scrutinee, None);
+        let mut result_type: Option<Type> = expected.cloned();
+        for arm in &match_expression.arms {
+            self.check_pattern(&arm.pattern, &scrutinee_type);
+            match &arm.body {
+                MatchArmBody::Expression(expression) if as_statement => {
+                    self.check_discarded_expression(expression);
+                }
+                MatchArmBody::Expression(expression) => match &result_type {
+                    Some(result) => {
+                        let result = result.clone();
+                        self.check_expression_against(expression, &result);
+                    }
+                    None => {
+                        let arm_type = self.check_expression(expression, None);
+                        if !arm_type.is_error() {
+                            result_type = Some(arm_type);
+                        }
+                    }
+                },
+                MatchArmBody::Block(block) => {
+                    self.check_block(block);
+                    if !as_statement && !block_always_exits(block, Exit::AnyJump) {
+                        self.error(
+                            block.span,
+                            "a block in a `match` that gives a value must end with `return`, `break` or `continue`"
+                                .to_string(),
+                            Some("a block has no value; to produce a value write the expression after `=>`".to_string()),
+                        );
+                    }
+                }
+            }
+        }
+        self.check_exhaustive(match_expression, &scrutinee_type);
+        if as_statement {
+            Type::void()
+        } else {
+            result_type.unwrap_or(Type::Error)
+        }
+    }
+
+    /// Проверяет шаблон против типа разбираемого значения и даёт типы переменным шаблона.
+    fn check_pattern(&mut self, pattern: &Pattern, expected: &Type) {
+        match &pattern.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Literal(expression) => {
+                self.check_expression_against(expression, expected);
+            }
+            PatternKind::Name(path) => {
+                let Some(last) = path.segments.last() else {
+                    return;
+                };
+                match self.resolution(last.span) {
+                    Some(Resolution::Declaration(binding)) => {
+                        self.local_types.insert(*binding, expected.clone());
+                        self.local_access
+                            .insert(*binding, Access::ReadOnly(ReadOnlyReason::PatternVariable));
+                    }
+                    Some(Resolution::VariantOfMatchedValue { .. })
+                    | Some(Resolution::Reference(_)) => {
+                        if let Some(payload) = self.pattern_variant(last, expected, pattern.span)
+                            && !payload.is_empty()
+                        {
+                            self.error(
+                                pattern.span,
+                                format!("variant `{}` carries data", last.text),
+                                Some(format!(
+                                    "match its values: `{}(...)`, or ignore them with `_`",
+                                    last.text
+                                )),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            PatternKind::Constructor { path, arguments } => {
+                let payload = path
+                    .segments
+                    .last()
+                    .and_then(|last| self.pattern_variant(last, expected, pattern.span));
+                let Some(payload) = payload else {
+                    for argument in arguments {
+                        self.check_pattern(argument, &Type::Error);
+                    }
+                    return;
+                };
+                if payload.len() != arguments.len() {
+                    let name = path.segments.last().map_or("", |last| last.text.as_str());
+                    self.error(
+                        pattern.span,
+                        format!(
+                            "variant `{name}` has {} value{}, but the pattern has {}",
+                            payload.len(),
+                            if payload.len() == 1 { "" } else { "s" },
+                            arguments.len()
+                        ),
+                        None,
+                    );
+                }
+                for (index, argument) in arguments.iter().enumerate() {
+                    let field_type = payload
+                        .get(index)
+                        .map_or(Type::Error, |field| field.field_type.clone());
+                    self.check_pattern(argument, &field_type);
+                }
+            }
+        }
+    }
+
+    /// Вариант перечисления в шаблоне: его данные с подставленными аргументами типа.
+    /// `None`, если вариант не подходит (сообщение уже выдано).
+    fn pattern_variant(
+        &mut self,
+        name: &Name,
+        expected: &Type,
+        span: Span,
+    ) -> Option<Vec<FieldInfo>> {
+        let expected = self.underlying(expected);
+        let (enumeration, arguments) = match &expected {
+            Type::Error => return None,
+            Type::Named { symbol, arguments } if self.enum_variants.contains_key(symbol) => {
+                (*symbol, arguments.clone())
+            }
+            other => {
+                let constant = match self.resolution(name.span) {
+                    Some(Resolution::Reference(symbol)) => Some(*symbol),
+                    Some(Resolution::VariantOfMatchedValue { constant }) => *constant,
+                    _ => None,
+                };
+                if let Some(symbol) = constant
+                    && self.symbol_kind(symbol) == SymbolKind::Constant
+                {
+                    let constant_type = self
+                        .constant_types
+                        .get(&symbol)
+                        .cloned()
+                        .unwrap_or(Type::Error);
+                    if !constant_type.is_compatible_with(other) {
+                        self.report_type_mismatch(span, other, &constant_type);
+                    }
+                    return Some(Vec::new());
+                }
+                let message = format!(
+                    "`{}` is not a variant of `{}`: only enum values are matched by variants",
+                    name.text,
+                    self.describe(other)
+                );
+                self.error(span, message, None);
+                return None;
+            }
+        };
+
+        let variants = self.enum_variants[&enumeration].clone();
+        let found = match self.resolution(name.span) {
+            Some(Resolution::Reference(symbol)) => {
+                variants.iter().find(|variant| variant.symbol == *symbol)
+            }
+            _ => variants.iter().find(|variant| variant.name == name.text),
+        };
+        let Some(variant) = found else {
+            let enumeration_name = self.symbol_name(enumeration);
+            let names: Vec<&str> = variants
+                .iter()
+                .map(|variant| variant.name.as_str())
+                .collect();
+            let message = format!("enum `{enumeration_name}` has no variant `{}`", name.text);
+            self.error(
+                name.span,
+                message,
+                Some(format!("its variants are {}", names.join(", "))),
+            );
+            return None;
+        };
+        Some(
+            variant
+                .payload
+                .iter()
+                .map(|field| {
+                    FieldInfo::new(
+                        field.name.clone(),
+                        field.field_type.substitute(enumeration, &arguments),
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
+/// `exclusive` и `owned` значения можно менять, `shared` (по умолчанию) — нельзя.
+fn access_for_passing(passing: Option<PassingMode>, reason: ReadOnlyReason) -> Access {
+    match passing {
+        Some(PassingMode::Exclusive | PassingMode::Owned) => Access::Changeable,
+        Some(PassingMode::Shared) | None => Access::ReadOnly(reason),
+    }
+}

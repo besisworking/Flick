@@ -15,6 +15,11 @@ public enum InputEvent
     WindowLostFocus
 }
 
+public enum InputError
+{
+    UnknownKey(uint32 scanCode)
+}
+
 public struct ControllerState
 {
     uint32 buttons
@@ -41,6 +46,27 @@ public realtime function void ApplyEvent(exclusive ControllerState state, InputE
     }
 }
 
+/// Код клавиши по скан-коду клавиатуры.
+public function Result<KeyCode, InputError> DecodeKey(uint32 scanCode)
+{
+    if (scanCode == 57)
+    {
+        return ok(KeyCode.Jump)
+    }
+    if (scanCode == 29)
+    {
+        return ok(KeyCode.Fire)
+    }
+    return error(InputError.UnknownKey(scanCode))
+}
+
+public function Result<void, InputError> PressByScanCode(exclusive ControllerState state, uint32 scanCode)
+{
+    let key = try DecodeKey(scanCode)
+    PressKey(state, key)
+    return ok()
+}
+
 public function boolean IsFocusEvent(InputEvent event)
 {
     return match (event)
@@ -58,11 +84,25 @@ public function InputEvent FocusLost()
 // Закрытая функция: видна только внутри модуля game.input.
 realtime function void PressKey(exclusive ControllerState state, KeyCode key)
 {
-    let pressedMask = match (key)
+    // Без указания типа литералы стали бы `int32`, и `|` с `uint32` не сошёлся бы.
+    uint32 pressedMask = match (key)
     {
         Jump     => 0b01
         Fire     => 0b10
         Other(_) => 0
     }
-    state.buttons = state.buttons | pressedMask
+    state.Press(pressedMask)
+}
+
+extend ControllerState
+{
+    public realtime function void Press(exclusive this, uint32 mask)
+    {
+        this.buttons = this.buttons | mask
+    }
+
+    public realtime function boolean IsPressed(this, uint32 mask)
+    {
+        return this.buttons & mask != 0
+    }
 }

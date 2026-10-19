@@ -1,0 +1,27 @@
+[package]
+name = "native_execution"
+version.workspace = true
+edition.workspace = true
+
+# Запуск машинного кода в памяти. Единственный модуль компилятора, где разрешён `unsafe`
+# (решение 23): вызвать только что созданный код можно лишь по его адресу.
+[dependencies]
+intermediate_representation = { path = "../intermediate_representation" }
+machine_code = { path = "../machine_code" }
+cranelift-codegen = "0.135"
+cranelift-module = "0.135"
+cranelift-jit = "0.135"
+cranelift-native = "0.135"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[dev-dependencies]
+source_files = { path = "../source_files" }
+diagnostics = { path = "../diagnostics" }
+parser = { path = "../parser" }
+name_resolution = { path = "../name_resolution" }
+type_checking = { path = "../type_checking" }
+lowering = { path = "../lowering" }
+optimization = { path = "../optimization" }
+interpreter = { path = "../interpreter" }

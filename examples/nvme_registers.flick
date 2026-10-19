@@ -22,7 +22,7 @@ registers NvmeControllerRegisters
     }
 }
 
-function Result<void, DriverError> EnableController(exclusive DeviceRegisters<NvmeControllerRegisters> controller)
+touches_hardware function Result<void, DriverError> EnableController(exclusive DeviceRegisters<NvmeControllerRegisters> controller)
 {
     hardware
     {

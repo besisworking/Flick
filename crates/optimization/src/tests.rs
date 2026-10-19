@@ -1,0 +1,256 @@
+//! Проверка оптимизаций на функциях, собранных вручную. Перевод настоящих программ и
+//! сравнение ответов до и после оптимизаций — в тестах `lowering`.
+
+use intermediate_representation::{
+    ArithmeticMode, BinaryOperator, Comparison, Constant, Function, FunctionBuilder, IrType,
+    Module, Operation, Terminator, render_module, verify_module,
+};
+
+use crate::optimize_function;
+
+fn render(function: Function) -> String {
+    let module = Module {
+        functions: vec![function],
+        structs: Vec::new(),
+        enums: Vec::new(),
+    };
+    let errors = verify_module(&module);
+    assert!(errors.is_empty(), "the IR is malformed: {errors:?}");
+    render_module(&module)
+}
+
+fn int32() -> IrType {
+    IrType::integer(32, true)
+}
+
+/// `var total = 0; var number = 0; while (number < limit) { total = total + number; number = number + 1 }`
+fn counting_loop() -> Function {
+    let mut builder = FunctionBuilder::new("Sum".to_string(), vec![int32()], int32());
+    let limit = builder.parameters()[0];
+    let pointer = IrType::pointer_to(int32());
+    let zero = builder.append(Operation::Constant(Constant::Integer(0)), int32());
+    let total = builder.append(Operation::StackSlot { slot_type: int32() }, pointer.clone());
+    builder.append(
+        Operation::Store {
+            pointer: total,
+            value: zero,
+        },
+        IrType::Unit,
+    );
+    let number = builder.append(Operation::StackSlot { slot_type: int32() }, pointer);
+    builder.append(
+        Operation::Store {
+            pointer: number,
+            value: zero,
+        },
+        IrType::Unit,
+    );
+    let header = builder.create_block();
+    let body = builder.create_block();
+    let exit = builder.create_block();
+    builder.jump(header, Vec::new());
+
+    builder.switch_to(header);
+    let current = builder.append(Operation::Load { pointer: number }, int32());
+    let is_inside = builder.append(
+        Operation::Compare {
+            comparison: Comparison::Less,
+            left: current,
+            right: limit,
+        },
+        IrType::Boolean,
+    );
+    builder.terminate(Terminator::Branch {
+        condition: is_inside,
+        if_true: body,
+        if_false: exit,
+    });
+
+    builder.switch_to(body);
+    let old_total = builder.append(Operation::Load { pointer: total }, int32());
+    let old_number = builder.append(Operation::Load { pointer: number }, int32());
+    let new_total = builder.append(add(old_total, old_number), int32());
+    builder.append(
+        Operation::Store {
+            pointer: total,
+            value: new_total,
+        },
+        IrType::Unit,
+    );
+    let one = builder.append(Operation::Constant(Constant::Integer(1)), int32());
+    let new_number = builder.append(add(old_number, one), int32());
+    builder.append(
+        Operation::Store {
+            pointer: number,
+            value: new_number,
+        },
+        IrType::Unit,
+    );
+    builder.jump(header, Vec::new());
+
+    builder.switch_to(exit);
+    let result = builder.append(Operation::Load { pointer: total }, int32());
+    builder.terminate(Terminator::Return(Some(result)));
+    builder.finish()
+}
+
+fn add(
+    left: intermediate_representation::ValueId,
+    right: intermediate_representation::ValueId,
+) -> Operation {
+    Operation::Binary {
+        operator: BinaryOperator::Add,
+        mode: ArithmeticMode::Checked,
+        left,
+        right,
+    }
+}
+
+#[test]
+fn loop_variables_become_block_parameters() {
+    let mut function = counting_loop();
+    optimize_function(&mut function);
+    assert_eq!(
+        render(function),
+        "\
+function Sum(v0: i32) -> i32
+  block0(v0: i32):
+    v1 = constant 0 : i32
+    jump block1(v1, v1)
+  block1(v2: i32, v3: i32):
+    v4 = less v3, v0 : bool
+    branch v4, block2, block3
+  block2():
+    v5 = add v2, v3 : i32
+    v6 = constant 1 : i32
+    v7 = add v3, v6 : i32
+    jump block1(v5, v7)
+  block3():
+    return v2
+"
+    );
+}
+
+#[test]
+fn constant_conditions_remove_branches() {
+    let mut builder = FunctionBuilder::new("Pick".to_string(), Vec::new(), int32());
+    let two = builder.append(Operation::Constant(Constant::Integer(2)), int32());
+    let three = builder.append(Operation::Constant(Constant::Integer(3)), int32());
+    let five = builder.append(add(two, three), int32());
+    let is_greater = builder.append(
+        Operation::Compare {
+            comparison: Comparison::Greater,
+            left: five,
+            right: three,
+        },
+        IrType::Boolean,
+    );
+    let then_block = builder.create_block();
+    let else_block = builder.create_block();
+    builder.terminate(Terminator::Branch {
+        condition: is_greater,
+        if_true: then_block,
+        if_false: else_block,
+    });
+    builder.switch_to(then_block);
+    builder.terminate(Terminator::Return(Some(five)));
+    builder.switch_to(else_block);
+    builder.terminate(Terminator::Return(Some(two)));
+
+    let mut function = builder.finish();
+    optimize_function(&mut function);
+    assert_eq!(
+        render(function),
+        "\
+function Pick() -> i32
+  block0():
+    v0 = constant 5 : i32
+    return v0
+"
+    );
+}
+
+#[test]
+fn operations_that_stop_the_program_are_kept() {
+    let int8 = IrType::integer(8, true);
+    let mut builder = FunctionBuilder::new("Overflow".to_string(), Vec::new(), IrType::Unit);
+    let big = builder.append(Operation::Constant(Constant::Integer(100)), int8.clone());
+    // Результат не нужен, но `100 + 100` в `int8` обязано остановить программу.
+    builder.append(add(big, big), int8.clone());
+    let zero = builder.append(Operation::Constant(Constant::Integer(0)), int8.clone());
+    // А `100 & 0` ничего не делает и не может остановить программу: удаляется.
+    builder.append(
+        Operation::Binary {
+            operator: BinaryOperator::BitwiseAnd,
+            mode: ArithmeticMode::Checked,
+            left: big,
+            right: zero,
+        },
+        int8,
+    );
+    builder.terminate(Terminator::Return(None));
+    let mut function = builder.finish();
+    optimize_function(&mut function);
+    assert_eq!(
+        render(function),
+        "\
+function Overflow() -> unit
+  block0():
+    v0 = constant 100 : i8
+    v1 = add v0, v0 : i8
+    return
+"
+    );
+}
+
+#[test]
+fn repeated_computations_reuse_the_first_answer() {
+    let int32 = int32();
+    let mut builder = FunctionBuilder::new(
+        "Twice".to_string(),
+        vec![int32.clone(), int32.clone()],
+        int32.clone(),
+    );
+    let parameters = builder.parameters().to_vec();
+    let first = builder.append(add(parameters[0], parameters[1]), int32.clone());
+    let is_positive = builder.append(
+        Operation::Compare {
+            comparison: Comparison::Greater,
+            left: first,
+            right: parameters[1],
+        },
+        IrType::Boolean,
+    );
+    let then_block = builder.create_block();
+    let else_block = builder.create_block();
+    builder.terminate(Terminator::Branch {
+        condition: is_positive,
+        if_true: then_block,
+        if_false: else_block,
+    });
+    // Вход в ветку проходит через block0: сумма там уже посчитана.
+    builder.switch_to(then_block);
+    let second = builder.append(add(parameters[0], parameters[1]), int32.clone());
+    let doubled = builder.append(add(first, second), int32);
+    builder.terminate(Terminator::Return(Some(doubled)));
+    builder.switch_to(else_block);
+    builder.terminate(Terminator::Return(Some(first)));
+
+    let mut function = builder.finish();
+    optimize_function(&mut function);
+    assert_eq!(
+        render(function),
+        "\
+function Twice(v0: i32, v1: i32) -> i32
+  block0(v0: i32, v1: i32):
+    v2 = add v0, v1 : i32
+    v3 = greater v2, v1 : bool
+    branch v3, block1, block2
+  block1():
+    v4 = add v2, v2 : i32
+    return v4
+  block2():
+    return v2
+"
+    );
+}

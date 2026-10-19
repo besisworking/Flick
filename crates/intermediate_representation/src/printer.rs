@@ -1,0 +1,255 @@
+//! Текстовый вид IR: для отладки, тестов и команды `flick ir`.
+
+use std::fmt::Write;
+
+use crate::{
+    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, Function, IrType, Module,
+    Operation, Terminator, UnaryOperator, ValueId,
+};
+
+pub fn render_module(module: &Module) -> String {
+    let mut output = String::new();
+    for layout in &module.structs {
+        let fields: Vec<String> = layout
+            .fields
+            .iter()
+            .map(|(name, field_type)| format!("{name}: {}", render_type(module, field_type)))
+            .collect();
+        let _ = writeln!(output, "struct {} {{ {} }}", layout.name, fields.join(", "));
+    }
+    for layout in &module.enums {
+        let variants: Vec<String> = layout
+            .variants
+            .iter()
+            .map(|variant| {
+                if variant.payload.is_empty() {
+                    variant.name.clone()
+                } else {
+                    let payload: Vec<String> = variant
+                        .payload
+                        .iter()
+                        .map(|payload_type| render_type(module, payload_type))
+                        .collect();
+                    format!("{}({})", variant.name, payload.join(", "))
+                }
+            })
+            .collect();
+        let _ = writeln!(output, "enum {} {{ {} }}", layout.name, variants.join(", "));
+    }
+    for function in &module.functions {
+        // Пустая строка отделяет функцию от предыдущего текста.
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        render_function(&mut output, module, function);
+    }
+    output
+}
+
+pub fn render_type(module: &Module, value_type: &IrType) -> String {
+    match value_type {
+        IrType::Unit => "unit".to_string(),
+        IrType::Boolean => "bool".to_string(),
+        IrType::Integer(integer) => integer.name(),
+        IrType::Float32 => "f32".to_string(),
+        IrType::Float64 => "f64".to_string(),
+        IrType::Text => "text".to_string(),
+        IrType::Struct(id) => module
+            .structs
+            .get(id.0)
+            .map_or_else(|| format!("struct{}", id.0), |layout| layout.name.clone()),
+        IrType::Enum(id) => module
+            .enums
+            .get(id.0)
+            .map_or_else(|| format!("enum{}", id.0), |layout| layout.name.clone()),
+        IrType::Array(element) => format!("array<{}>", render_type(module, element)),
+        IrType::Pointer(target) => format!("ptr<{}>", render_type(module, target)),
+    }
+}
+
+fn values(list: &[ValueId]) -> String {
+    let names: Vec<String> = list.iter().map(|value| format!("v{}", value.0)).collect();
+    names.join(", ")
+}
+
+fn render_function(output: &mut String, module: &Module, function: &Function) {
+    let parameters: Vec<String> = function
+        .parameters
+        .iter()
+        .map(|value| {
+            format!(
+                "v{}: {}",
+                value.0,
+                render_type(module, function.value_type(*value))
+            )
+        })
+        .collect();
+    let _ = writeln!(
+        output,
+        "function {}({}) -> {}",
+        function.name,
+        parameters.join(", "),
+        render_type(module, &function.return_type)
+    );
+    for (index, block) in function.blocks.iter().enumerate() {
+        let block_parameters: Vec<String> = block
+            .parameters
+            .iter()
+            .map(|value| {
+                format!(
+                    "v{}: {}",
+                    value.0,
+                    render_type(module, function.value_type(*value))
+                )
+            })
+            .collect();
+        let _ = writeln!(output, "  block{index}({}):", block_parameters.join(", "));
+        for instruction in &block.instructions {
+            let result_type = function.value_type(instruction.result);
+            let text = render_operation(module, &instruction.operation);
+            if *result_type == IrType::Unit {
+                let _ = writeln!(output, "    {text}");
+            } else {
+                let _ = writeln!(
+                    output,
+                    "    v{} = {text} : {}",
+                    instruction.result.0,
+                    render_type(module, result_type)
+                );
+            }
+        }
+        let terminator = match &block.terminator {
+            Terminator::Jump { target, arguments } => {
+                format!("jump block{}({})", target.0, values(arguments))
+            }
+            Terminator::Branch {
+                condition,
+                if_true,
+                if_false,
+            } => format!(
+                "branch v{}, block{}, block{}",
+                condition.0, if_true.0, if_false.0
+            ),
+            Terminator::Return(Some(value)) => format!("return v{}", value.0),
+            Terminator::Return(None) => "return".to_string(),
+            Terminator::Unreachable => "unreachable".to_string(),
+            Terminator::Trap(code) => format!("trap {code:?}"),
+        };
+        let _ = writeln!(output, "    {terminator}");
+    }
+}
+
+fn render_operation(module: &Module, operation: &Operation) -> String {
+    match operation {
+        Operation::Constant(constant) => match constant {
+            Constant::Unit => "constant unit".to_string(),
+            Constant::Boolean(value) => format!("constant {value}"),
+            Constant::Integer(value) => format!("constant {value}"),
+            Constant::Float(value) => format!("constant {value:?}"),
+            Constant::Text(value) => format!("constant {value:?}"),
+        },
+        Operation::Unary { operator, operand } => {
+            let name = match operator {
+                UnaryOperator::Negate => "negate",
+                UnaryOperator::BitwiseNot => "bitwise_not",
+                UnaryOperator::LogicalNot => "not",
+            };
+            format!("{name} v{}", operand.0)
+        }
+        Operation::Binary {
+            operator,
+            mode,
+            left,
+            right,
+        } => {
+            let name = match operator {
+                BinaryOperator::Add => "add",
+                BinaryOperator::Subtract => "subtract",
+                BinaryOperator::Multiply => "multiply",
+                BinaryOperator::Divide => "divide",
+                BinaryOperator::Remainder => "remainder",
+                BinaryOperator::BitwiseAnd => "bitwise_and",
+                BinaryOperator::BitwiseOr => "bitwise_or",
+                BinaryOperator::BitwiseXor => "bitwise_xor",
+                BinaryOperator::ShiftLeft => "shift_left",
+                BinaryOperator::ShiftRight => "shift_right",
+            };
+            let mode = match mode {
+                ArithmeticMode::Checked => "",
+                ArithmeticMode::Wrapping => ".wrapping",
+                ArithmeticMode::Saturating => ".saturating",
+                ArithmeticMode::Optional(_) => ".optional",
+            };
+            format!("{name}{mode} v{}, v{}", left.0, right.0)
+        }
+        Operation::Compare {
+            comparison,
+            left,
+            right,
+        } => {
+            let name = match comparison {
+                Comparison::Equal => "equal",
+                Comparison::NotEqual => "not_equal",
+                Comparison::Less => "less",
+                Comparison::LessOrEqual => "less_or_equal",
+                Comparison::Greater => "greater",
+                Comparison::GreaterOrEqual => "greater_or_equal",
+            };
+            format!("{name} v{}, v{}", left.0, right.0)
+        }
+        Operation::Convert { value, mode } => match mode {
+            ConversionMode::Exact => format!("convert v{}", value.0),
+            ConversionMode::Checked(_) => format!("try_convert v{}", value.0),
+        },
+        Operation::MakeStruct { layout, fields } => format!(
+            "make {} {{{}}}",
+            module
+                .structs
+                .get(layout.0)
+                .map_or("?", |layout| layout.name.as_str()),
+            values(fields)
+        ),
+        Operation::ExtractField { value, field } => format!("field v{}.{field}", value.0),
+        Operation::MakeVariant {
+            layout,
+            variant,
+            payload,
+        } => {
+            let variant_name = module
+                .enums
+                .get(layout.0)
+                .and_then(|layout| layout.variants.get(*variant))
+                .map_or("?", |variant| variant.name.as_str());
+            format!("variant {variant_name}({})", values(payload))
+        }
+        Operation::VariantTag { value } => format!("tag v{}", value.0),
+        Operation::ExtractVariantField {
+            value,
+            variant,
+            field,
+        } => format!("variant_field v{}.{variant}.{field}", value.0),
+        Operation::StackSlot { slot_type } => {
+            format!("stack_slot {}", render_type(module, slot_type))
+        }
+        Operation::Load { pointer } => format!("load v{}", pointer.0),
+        Operation::Store { pointer, value } => format!("store v{}, v{}", pointer.0, value.0),
+        Operation::FieldAddress { pointer, field } => {
+            format!("field_address v{}.{field}", pointer.0)
+        }
+        Operation::ArrayCount { array } => format!("array_count v{}", array.0),
+        Operation::ArrayElementAddress { array, index } => {
+            format!("element_address v{}[v{}]", array.0, index.0)
+        }
+        Operation::Call {
+            function,
+            arguments,
+        } => format!(
+            "call {}({})",
+            module
+                .functions
+                .get(function.0)
+                .map_or("?", |function| function.name.as_str()),
+            values(arguments)
+        ),
+    }
+}

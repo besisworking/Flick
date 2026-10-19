@@ -49,3 +49,29 @@ pub(crate) const HARDWARE_PERMISSIONS: [&str; 6] = [
     "cpu_special_registers",
     "raw_memory_access",
 ];
+
+/// Числовые примитивы: у каждого есть преобразования `From` (без потерь) и `TryFrom` (с проверкой).
+pub(crate) const NUMERIC_TYPES: [&str; 11] = [
+    "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "index", "float32",
+    "float64",
+];
+pub(crate) const CONVERSION_METHODS: [&str; 2] = ["From", "TryFrom"];
+
+/// Целые примитивы: у каждого есть явные варианты арифметики при переполнении.
+pub(crate) const INTEGER_TYPES: [&str; 9] = [
+    "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "index",
+];
+pub(crate) const INTEGER_METHODS: [&str; 8] = [
+    "WrappingAdd",
+    "WrappingSubtract",
+    "WrappingMultiply",
+    "SaturatingAdd",
+    "SaturatingSubtract",
+    "CheckedAdd",
+    "CheckedSubtract",
+    "CheckedMultiply",
+];
+
+/// Встроенные контракты для параметров типа (`<Comparable T>`). Каждый следующий включает
+/// предыдущий: `Number` умеет всё, что `Comparable`, а `Comparable` — всё, что `Equatable`.
+pub(crate) const CONTRACTS: [&str; 3] = ["Equatable", "Comparable", "Number"];

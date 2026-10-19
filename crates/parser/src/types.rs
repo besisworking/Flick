@@ -3,7 +3,7 @@
 
 use lexer::{Keyword, TokenKind};
 use source_files::Span;
-use syntax_tree::{Name, PassingMode, Path, TypeReference};
+use syntax_tree::{PassingMode, Path, TypeParameterDeclaration, TypeReference};
 
 use crate::parser::{ParseResult, Parser};
 
@@ -63,9 +63,9 @@ impl Parser<'_> {
         })
     }
 
-    /// Параметры типа после имени объявления: `<T>`, `<Key, Value>`.
+    /// Параметры типа после имени объявления: `<T>`, `<Key, Value>`, `<Comparable T>`.
     /// Если `<` нет, объявление не обобщённое и список пуст.
-    pub(crate) fn parse_type_parameters(&mut self) -> ParseResult<Vec<Name>> {
+    pub(crate) fn parse_type_parameters(&mut self) -> ParseResult<Vec<TypeParameterDeclaration>> {
         if !self.at(TokenKind::LessThan) {
             return Ok(Vec::new());
         }
@@ -74,7 +74,7 @@ impl Parser<'_> {
             "`<`",
             TokenKind::GreaterThan,
             "`>`",
-            Self::expect_identifier,
+            Self::parse_type_parameter,
         )?;
         if type_parameters.is_empty() {
             self.report_error(
@@ -84,6 +84,22 @@ impl Parser<'_> {
             );
         }
         Ok(type_parameters)
+    }
+
+    /// `T` или `Comparable T`: контракт, как и тип, пишется перед именем.
+    fn parse_type_parameter(&mut self) -> ParseResult<TypeParameterDeclaration> {
+        let first = self.expect_identifier()?;
+        if self.at(TokenKind::Identifier) {
+            let name = self.expect_identifier()?;
+            return Ok(TypeParameterDeclaration {
+                contract: Some(first),
+                name,
+            });
+        }
+        Ok(TypeParameterDeclaration {
+            contract: None,
+            name: first,
+        })
     }
 
     /// `<int32, Array<float32>>`. Закрывающие `>` лексер выдаёт по одному,

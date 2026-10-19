@@ -34,6 +34,14 @@ pub struct NumberLiteral {
     pub span: Span,
 }
 
+/// Параметр типа обобщённого объявления: `T` или `Comparable T` (с контрактом —
+/// требованием к типу, который подставят вместо `T`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeParameterDeclaration {
+    pub contract: Option<Name>,
+    pub name: Name,
+}
+
 /// Ссылка на тип: `int32`, `Array<Projectile>`, `Result<void, DriverError>`,
 /// `engine.math.Vector3` (путь к типу из другого модуля без `import`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,13 +104,24 @@ pub enum ItemKind {
     Function(FunctionDeclaration),
     Registers(RegistersDeclaration),
     HardwarePermissions(Vec<Name>),
+    Extend(ExtendDeclaration),
+}
+
+/// `extend Vector3 { ... }`: методы типа. Каждый метод — объявление-функция (`ItemKind::Function`)
+/// со своими `public` и документацией.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtendDeclaration {
+    pub type_name: Name,
+    /// `T` в `extend Box<T>`: имена параметров типа, под которыми тип виден в методах.
+    pub type_parameters: Vec<TypeParameterDeclaration>,
+    pub methods: Vec<Item>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDeclaration {
     pub name: Name,
     /// Параметры типа обобщённого объявления: `T` в `struct Box<T>`. Пусто у обычных.
-    pub type_parameters: Vec<Name>,
+    pub type_parameters: Vec<TypeParameterDeclaration>,
     pub fields: Vec<FieldDeclaration>,
 }
 
@@ -116,7 +135,7 @@ pub struct FieldDeclaration {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumDeclaration {
     pub name: Name,
-    pub type_parameters: Vec<Name>,
+    pub type_parameters: Vec<TypeParameterDeclaration>,
     pub variants: Vec<EnumVariant>,
 }
 
@@ -139,7 +158,7 @@ pub struct TypeAliasDeclaration {
     /// `distinct type` создаёт новый тип, который нельзя смешивать с исходным.
     pub is_distinct: bool,
     pub name: Name,
-    pub type_parameters: Vec<Name>,
+    pub type_parameters: Vec<TypeParameterDeclaration>,
     pub aliased_type: TypeReference,
 }
 
@@ -156,9 +175,18 @@ pub struct FunctionDeclaration {
     pub kind: FunctionKind,
     pub return_type: TypeReference,
     pub name: Name,
-    pub type_parameters: Vec<Name>,
+    pub type_parameters: Vec<TypeParameterDeclaration>,
+    /// `this` у метода: `function float32 Length(shared this)`. У обычных функций — `None`.
+    pub receiver: Option<Receiver>,
     pub parameters: Vec<Parameter>,
     pub body: Block,
+}
+
+/// Параметр `this` метода и способ его передачи.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Receiver {
+    pub passing: Option<PassingMode>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,6 +379,8 @@ pub enum ExpressionKind {
     StringLiteral(String),
     BooleanLiteral(bool),
     Name(Name),
+    /// `this` внутри метода.
+    This,
     Member {
         object: Box<Expression>,
         member: Name,

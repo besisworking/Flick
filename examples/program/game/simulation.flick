@@ -12,13 +12,13 @@ public struct Projectile
     float32 remainingLifetimeSeconds
 }
 
-constant uint32 MaximumProjectiles = 4096
+constant index MaximumProjectiles = 4096
 
 public realtime task void AdvanceProjectiles(exclusive Array<Projectile> projectiles, float32 elapsedSeconds)
 {
     for (exclusive Projectile projectile in projectiles)
     {
-        let step = engine.math.Scale(projectile.velocity, elapsedSeconds)
+        let step = projectile.velocity.Scaled(elapsedSeconds)
         projectile.position = engine.math.Add(projectile.position, step)
         projectile.remainingLifetimeSeconds = projectile.remainingLifetimeSeconds - elapsedSeconds
     }
@@ -30,19 +30,24 @@ public function Option<Projectile> SpawnProjectile(shared Array<Projectile> proj
     {
         return Option.None
     }
+    if (direction.LengthSquared() == 0.0)
+    {
+        return Option.None
+    }
 
-    let speed = engine.math.Max<float32>(direction.x, 1.0)
+    let speed = engine.math.Max(direction.x, 1.0)
+    let lifetime = engine.math.Choose(speed > 10.0, 1.0, 2.0)
     let projectile = Projectile{
         position: origin,
-        velocity: engine.math.Scale(direction, speed),
-        remainingLifetimeSeconds: 2.0
+        velocity: direction.Scaled(speed),
+        remainingLifetimeSeconds: lifetime
     }
     return Option.Some(projectile)
 }
 
 public realtime task void ProcessInput(exclusive ControllerState state, shared Array<InputEvent> events)
 {
-    var processed = 0
+    mutable index processed = 0
     while (processed < events.count) maximum_iterations 256
     {
         game.input.ApplyEvent(state, events[processed])

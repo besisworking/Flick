@@ -134,6 +134,7 @@ while (elementsRemaining > 0) maximum_iterations 4096
 | Ошибки | `try`, `ok`, `error` |
 | Железо | `hardware`, `hardware_permissions`, `bit`, `bits`, `at`, `read_only`, `write_only`, `write_one_to_clear` |
 | Видимость | `public` |
+| Методы | `extend`, `this` |
 
 ## Принятые решения
 

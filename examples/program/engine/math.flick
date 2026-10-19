@@ -10,22 +10,67 @@ public struct Vector3
 
 public constant float32 Epsilon = 0.0001
 
-public function Vector3 Add(Vector3 first, Vector3 second)
+public realtime function Vector3 Add(Vector3 first, Vector3 second)
 {
     return Vector3{x: first.x + second.x, y: first.y + second.y, z: first.z + second.z}
 }
 
-public function Vector3 Scale(Vector3 value, float32 factor)
+extend Vector3
 {
-    return Vector3{x: value.x * factor, y: value.y * factor, z: value.z * factor}
+    /// Вектор, умноженный на число.
+    public realtime function Vector3 Scaled(this, float32 factor)
+    {
+        return Vector3{x: this.x * factor, y: this.y * factor, z: this.z * factor}
+    }
+
+    public realtime function float32 LengthSquared(this)
+    {
+        return this.x * this.x + this.y * this.y + this.z * this.z
+    }
+
+    /// Меняет сам вектор, поэтому `this` передаётся как `exclusive`.
+    public realtime function void Reverse(exclusive this)
+    {
+        this.x = -this.x
+        this.y = -this.y
+        this.z = -this.z
+    }
+
+    public function Vector3 Zero()
+    {
+        return Vector3{x: 0.0, y: 0.0, z: 0.0}
+    }
 }
 
-/// Большее из двух значений любого сравнимого типа.
-public function T Max<T>(T first, T second)
+/// Большее из двух значений. Контракт `Comparable` разрешает сравнивать значения типа `T`.
+public realtime function T Max<Comparable T>(T first, T second)
 {
     if (first > second)
     {
         return first
     }
     return second
+}
+
+/// Одно из двух значений любого типа. Обобщённой функции не нужно знать, что это за тип:
+/// она только передаёт значения дальше.
+public realtime function T Choose<T>(boolean condition, T whenTrue, T whenFalse)
+{
+    if (condition)
+    {
+        return whenTrue
+    }
+    return whenFalse
+}
+
+/// Сумма квадратов чисел от 1 до `limit` (без самого `limit`).
+/// Пример для `flick run examples/program engine.math.SumOfSquares 10`.
+public function int64 SumOfSquares(int64 limit)
+{
+    mutable int64 total = 0
+    for (let number in 1..limit)
+    {
+        total = total + number * number
+    }
+    return total
 }

@@ -1,0 +1,16 @@
+[package]
+name = "machine_code"
+version.workspace = true
+edition.workspace = true
+
+# Перевод IR в машинный код через Cranelift (решение 22) и запуск этого кода (решение 23).
+[dependencies]
+intermediate_representation = { path = "../intermediate_representation" }
+cranelift-codegen = "0.135"
+cranelift-frontend = "0.135"
+cranelift-module = "0.135"
+cranelift-jit = "0.135"
+cranelift-native = "0.135"
+
+[lints]
+workspace = true

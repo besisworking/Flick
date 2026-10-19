@@ -1,0 +1,10 @@
+[package]
+name = "optimization"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+intermediate_representation = { path = "../intermediate_representation" }
+
+[lints]
+workspace = true

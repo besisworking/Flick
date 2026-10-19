@@ -7,6 +7,14 @@ members = [
     "crates/syntax_tree",
     "crates/parser",
     "crates/name_resolution",
+    "crates/type_checking",
+    "crates/effect_checking",
+    "crates/intermediate_representation",
+    "crates/lowering",
+    "crates/optimization",
+    "crates/interpreter",
+    "crates/machine_code",
+    "crates/native_execution",
     "crates/driver",
 ]
 

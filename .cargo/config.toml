@@ -1,0 +1,9 @@
+# Библиотеки Rust (Cranelift и его зависимости) хранятся в проекте, в папке `vendor`:
+# сборка не ходит в интернет и всегда берёт одни и те же версии.
+# Обновить библиотеки: удалить этот файл, поправить версии в Cargo.toml,
+# выполнить `cargo vendor vendor` и вернуть файл.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

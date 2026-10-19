@@ -24,7 +24,7 @@ mod symbols;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use diagnostics::Diagnostic;
 use source_files::{FileId, SourceFile, Span};
@@ -58,7 +58,9 @@ pub enum Resolution {
     ModulePath(String),
     /// Вариант без имени перечисления в шаблоне `match` (`KeyPressed(code)`, `WindowLostFocus`).
     /// Какое это перечисление, станет ясно из типа разбираемого значения при проверке типов.
-    VariantOfMatchedValue,
+    /// `constant` — видимая константа с тем же именем: если разбирается не перечисление,
+    /// шаблон сравнивает значение с ней (`MaximumSpeed => ...`).
+    VariantOfMatchedValue { constant: Option<SymbolId> },
 }
 
 /// Результат анализа имён всей программы.
@@ -70,6 +72,8 @@ pub struct ResolvedProgram {
     pub modules: Vec<Module>,
     /// Смысл каждого имени в программе, кроме тех, что зависят от типов (см. описание модуля).
     pub resolutions: BTreeMap<Location, Resolution>,
+    /// Методы каждого типа по именам (из блоков `extend` и встроенные, как `int64.From`).
+    pub methods: HashMap<SymbolId, BTreeMap<String, SymbolId>>,
     /// Сообщения для каждого файла: `diagnostics[file.0]`, упорядочены по положению в файле.
     pub diagnostics: Vec<Vec<Diagnostic>>,
 }

@@ -27,9 +27,15 @@ pub fn render_resolutions(program: &ResolvedProgram, files: &[ProgramFile]) -> S
                 format!("refers to {}{place}", describe_symbol(program, *symbol))
             }
             Resolution::ModulePath(path) => format!("module path {path}"),
-            Resolution::VariantOfMatchedValue => {
+            Resolution::VariantOfMatchedValue { constant: None } => {
                 "variant of the matched value (checked with types)".to_string()
             }
+            Resolution::VariantOfMatchedValue {
+                constant: Some(constant),
+            } => format!(
+                "variant of the matched value, or {} if the value is not an enum",
+                describe_symbol(program, *constant)
+            ),
         };
         let _ = writeln!(
             output,
@@ -62,6 +68,9 @@ fn full_name(program: &ResolvedProgram, symbol: SymbolId) -> String {
     match (declaration.kind, declaration.module) {
         (SymbolKind::EnumVariant { enumeration }, _) => {
             format!("{}.{}", full_name(program, enumeration), declaration.name)
+        }
+        (SymbolKind::Method { owner }, _) => {
+            format!("{}.{}", full_name(program, owner), declaration.name)
         }
         (_, Some(module)) => format!("{}.{}", program.modules[module.0].path, declaration.name),
         _ => declaration.name.clone(),

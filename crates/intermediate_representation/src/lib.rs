@@ -1,0 +1,534 @@
+//! Промежуточное представление Flick (IR), версия 1.
+//!
+//! Программа после проверок переводится в простую форму, удобную для оптимизаций и для
+//! перевода в машинный код:
+//!
+//! - **Типизированное SSA.** Каждое значение (`v7`) вычисляется ровно один раз и имеет тип.
+//!   Изменяемые переменные живут в памяти (`stack_slot`, `load`, `store`).
+//! - **Базовые блоки с параметрами.** Блок — команды без ветвлений и один переход в конце.
+//!   Вместо φ-функций значения передаются в блоки как аргументы перехода (как в Cranelift и MLIR).
+//! - **Без обобщений.** Каждая обобщённая функция и тип развёрнуты в отдельную копию
+//!   для каждого набора типов (`Max<float32>`).
+//! - **Определённое поведение.** Переполнение, деление на ноль, выход за границы массива
+//!   останавливают программу (`trap`), а не дают «что получится».
+
+pub mod arithmetic;
+mod builder;
+mod cleanup;
+mod layout;
+mod printer;
+mod types;
+mod verifier;
+
+use std::collections::HashMap;
+
+pub use builder::FunctionBuilder;
+pub use cleanup::{simplify_control_flow, simplify_module};
+pub use layout::{DataLayout, EnumPlacement, POINTER_SIZE, StructPlacement, TypeLayout};
+pub use printer::{render_module, render_type};
+pub use types::{IntegerType, IrType};
+pub use verifier::{VerificationError, verify_module};
+
+/// Номер функции в `Module::functions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FunctionId(pub usize);
+
+/// Номер раскладки структуры в `Module::structs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StructId(pub usize);
+
+/// Номер раскладки перечисления в `Module::enums`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EnumId(pub usize);
+
+/// Значение внутри функции: `v0`, `v1`...
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ValueId(pub usize);
+
+/// Блок внутри функции: `block0` — вход.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlockId(pub usize);
+
+/// Вся программа.
+#[derive(Debug, Clone, Default)]
+pub struct Module {
+    pub functions: Vec<Function>,
+    pub structs: Vec<StructLayout>,
+    pub enums: Vec<EnumLayout>,
+}
+
+impl Module {
+    pub fn function_by_name(&self, name: &str) -> Option<FunctionId> {
+        self.functions
+            .iter()
+            .position(|function| function.name == name)
+            .map(FunctionId)
+    }
+}
+
+/// Структура: поля в порядке объявления (порядок в памяти — тот же, без перестановок).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructLayout {
+    pub name: String,
+    pub fields: Vec<(String, IrType)>,
+}
+
+/// Перечисление с данными: номер варианта и его значения.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumLayout {
+    pub name: String,
+    pub variants: Vec<VariantLayout>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantLayout {
+    pub name: String,
+    pub payload: Vec<IrType>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Function {
+    /// Полное имя: `engine.math.Max<float32>`, `game.input.ControllerState.Press`.
+    pub name: String,
+    /// Параметры — это параметры входного блока.
+    pub parameters: Vec<ValueId>,
+    pub return_type: IrType,
+    /// `blocks[0]` — вход.
+    pub blocks: Vec<Block>,
+    /// Тип каждого значения: `value_types[v.0]`.
+    pub value_types: Vec<IrType>,
+}
+
+impl Function {
+    pub fn value_type(&self, value: ValueId) -> &IrType {
+        &self.value_types[value.0]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub parameters: Vec<ValueId>,
+    pub instructions: Vec<Instruction>,
+    pub terminator: Terminator,
+}
+
+/// Команда всегда даёт значение; у команд «ради действия» (`store`) его тип — `unit`.
+#[derive(Debug, Clone)]
+pub struct Instruction {
+    pub result: ValueId,
+    pub operation: Operation,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Constant {
+    Unit,
+    Boolean(bool),
+    /// Значение целого; ширину и знак задаёт тип результата.
+    Integer(i128),
+    Float(f64),
+    Text(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOperator {
+    /// Смена знака; для целых — с проверкой переполнения (`-int8.min`).
+    Negate,
+    BitwiseNot,
+    LogicalNot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOperator {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    BitwiseAnd,
+    BitwiseOr,
+    BitwiseXor,
+    ShiftLeft,
+    ShiftRight,
+}
+
+/// Что делать с переполнением целых.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArithmeticMode {
+    /// Остановить программу (обычные `+ - *`).
+    Checked,
+    /// Завернуть по модулю (`WrappingAdd`).
+    Wrapping,
+    /// Остановиться на границе типа (`SaturatingAdd`).
+    Saturating,
+    /// Вернуть `Option`: `None` при переполнении (`CheckedAdd`). Раскладка — этот `Option`.
+    Optional(EnumId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comparison {
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+/// Преобразование числа.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversionMode {
+    /// Без потерь — проверено компилятором (`int64.From`).
+    Exact,
+    /// С проверкой: `Option` с этой раскладкой, `None`, если не помещается (`int8.TryFrom`).
+    Checked(EnumId),
+}
+
+#[derive(Debug, Clone)]
+pub enum Operation {
+    Constant(Constant),
+    Unary {
+        operator: UnaryOperator,
+        operand: ValueId,
+    },
+    Binary {
+        operator: BinaryOperator,
+        mode: ArithmeticMode,
+        left: ValueId,
+        right: ValueId,
+    },
+    Compare {
+        comparison: Comparison,
+        left: ValueId,
+        right: ValueId,
+    },
+    Convert {
+        value: ValueId,
+        mode: ConversionMode,
+    },
+    MakeStruct {
+        layout: StructId,
+        fields: Vec<ValueId>,
+    },
+    ExtractField {
+        value: ValueId,
+        field: usize,
+    },
+    MakeVariant {
+        layout: EnumId,
+        variant: usize,
+        payload: Vec<ValueId>,
+    },
+    /// Номер варианта значения перечисления (`uint32`).
+    VariantTag {
+        value: ValueId,
+    },
+    /// Значение номер `field` варианта `variant` (вариант должен совпадать).
+    ExtractVariantField {
+        value: ValueId,
+        variant: usize,
+        field: usize,
+    },
+    /// Место в памяти функции для значения типа `slot_type`; результат — указатель.
+    StackSlot {
+        slot_type: IrType,
+    },
+    Load {
+        pointer: ValueId,
+    },
+    Store {
+        pointer: ValueId,
+        value: ValueId,
+    },
+    /// Адрес поля структуры, на которую указывает `pointer`.
+    FieldAddress {
+        pointer: ValueId,
+        field: usize,
+    },
+    /// Число элементов массива (`index`).
+    ArrayCount {
+        array: ValueId,
+    },
+    /// Адрес элемента; выход за границы останавливает программу.
+    ArrayElementAddress {
+        array: ValueId,
+        index: ValueId,
+    },
+    Call {
+        function: FunctionId,
+        arguments: Vec<ValueId>,
+    },
+}
+
+impl Operation {
+    /// Значения, которые читает команда.
+    pub fn operands(&self) -> Vec<ValueId> {
+        let mut operands = Vec::new();
+        let mut operation = self.clone();
+        visit_operands_mut(&mut operation, |value| operands.push(*value));
+        operands
+    }
+}
+
+/// Обходит все значения, которые читает команда, с возможностью их заменить.
+pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut ValueId)) {
+    match operation {
+        Operation::Constant(_) | Operation::StackSlot { .. } => {}
+        Operation::Unary { operand, .. } => visit(operand),
+        Operation::Binary { left, right, .. } | Operation::Compare { left, right, .. } => {
+            visit(left);
+            visit(right);
+        }
+        Operation::Convert { value, .. }
+        | Operation::ExtractField { value, .. }
+        | Operation::VariantTag { value }
+        | Operation::ExtractVariantField { value, .. } => visit(value),
+        Operation::MakeStruct { fields: values, .. }
+        | Operation::MakeVariant {
+            payload: values, ..
+        }
+        | Operation::Call {
+            arguments: values, ..
+        } => values.iter_mut().for_each(visit),
+        Operation::Load { pointer } | Operation::FieldAddress { pointer, .. } => visit(pointer),
+        Operation::Store { pointer, value } => {
+            visit(pointer);
+            visit(value);
+        }
+        Operation::ArrayCount { array } => visit(array),
+        Operation::ArrayElementAddress { array, index } => {
+            visit(array);
+            visit(index);
+        }
+    }
+}
+
+/// Переход в конце блока.
+#[derive(Debug, Clone)]
+pub enum Terminator {
+    Jump {
+        target: BlockId,
+        arguments: Vec<ValueId>,
+    },
+    Branch {
+        condition: ValueId,
+        if_true: BlockId,
+        if_false: BlockId,
+    },
+    Return(Option<ValueId>),
+    /// Сюда выполнение не доходит (например, после полного `match`); если дошло — остановка.
+    Unreachable,
+    /// Остановка программы по правилу языка.
+    Trap(TrapCode),
+}
+
+impl Terminator {
+    /// Блоки, в которые ведёт переход.
+    pub fn targets(&self) -> Vec<BlockId> {
+        match self {
+            Terminator::Jump { target, .. } => vec![*target],
+            Terminator::Branch {
+                if_true, if_false, ..
+            } => vec![*if_true, *if_false],
+            Terminator::Return(_) | Terminator::Unreachable | Terminator::Trap(_) => Vec::new(),
+        }
+    }
+
+    pub fn targets_mut(&mut self) -> Vec<&mut BlockId> {
+        match self {
+            Terminator::Jump { target, .. } => vec![target],
+            Terminator::Branch {
+                if_true, if_false, ..
+            } => vec![if_true, if_false],
+            Terminator::Return(_) | Terminator::Unreachable | Terminator::Trap(_) => Vec::new(),
+        }
+    }
+
+    /// Значения, которые читает переход.
+    pub fn operands(&self) -> Vec<ValueId> {
+        match self {
+            Terminator::Jump { arguments, .. } => arguments.clone(),
+            Terminator::Branch { condition, .. } => vec![*condition],
+            Terminator::Return(value) => value.iter().copied().collect(),
+            Terminator::Unreachable | Terminator::Trap(_) => Vec::new(),
+        }
+    }
+
+    pub fn visit_operands_mut(&mut self, mut visit: impl FnMut(&mut ValueId)) {
+        match self {
+            Terminator::Jump { arguments, .. } => arguments.iter_mut().for_each(visit),
+            Terminator::Branch { condition, .. } => visit(condition),
+            Terminator::Return(Some(value)) => visit(value),
+            Terminator::Return(None) | Terminator::Unreachable | Terminator::Trap(_) => {}
+        }
+    }
+}
+
+impl Function {
+    /// Входы каждого блока: `predecessors[b]` — блоки, переходы которых ведут в `b`
+    /// (блок встречается дважды, если обе ветки `branch` ведут в `b`).
+    pub fn predecessors(&self) -> Vec<Vec<BlockId>> {
+        let mut predecessors = vec![Vec::new(); self.blocks.len()];
+        for (index, block) in self.blocks.iter().enumerate() {
+            for target in block.terminator.targets() {
+                if let Some(list) = predecessors.get_mut(target.0) {
+                    list.push(BlockId(index));
+                }
+            }
+        }
+        predecessors
+    }
+
+    /// Блоки в обратном порядке обхода в глубину от входа (недостижимых здесь нет).
+    pub fn reverse_postorder(&self) -> Vec<BlockId> {
+        let mut is_visited = vec![false; self.blocks.len()];
+        let mut postorder = Vec::with_capacity(self.blocks.len());
+        let mut stack = vec![(0usize, false)];
+        while let Some((block, is_expanded)) = stack.pop() {
+            if is_expanded {
+                postorder.push(BlockId(block));
+                continue;
+            }
+            if block >= self.blocks.len() || is_visited[block] {
+                continue;
+            }
+            is_visited[block] = true;
+            stack.push((block, true));
+            for target in self.blocks[block].terminator.targets() {
+                if target.0 < self.blocks.len() && !is_visited[target.0] {
+                    stack.push((target.0, false));
+                }
+            }
+        }
+        postorder.reverse();
+        postorder
+    }
+
+    /// Ближайший доминатор каждого блока: последний блок, через который проходит любой путь
+    /// от входа к этому. У входа и недостижимых блоков его нет.
+    /// Алгоритм Купера, Харви и Кеннеди (2001): простой и быстрый для графов функций.
+    pub fn immediate_dominators(&self) -> Vec<Option<BlockId>> {
+        let order = self.reverse_postorder();
+        let mut position = vec![usize::MAX; self.blocks.len()];
+        for (index, block) in order.iter().enumerate() {
+            position[block.0] = index;
+        }
+        let predecessors = self.predecessors();
+        let mut dominator: Vec<Option<usize>> = vec![None; self.blocks.len()];
+        if self.blocks.is_empty() {
+            return Vec::new();
+        }
+        dominator[0] = Some(0);
+        let intersect = |dominator: &[Option<usize>], mut first: usize, mut second: usize| {
+            while first != second {
+                while position[first] > position[second] {
+                    first = dominator[first].unwrap_or(0);
+                }
+                while position[second] > position[first] {
+                    second = dominator[second].unwrap_or(0);
+                }
+            }
+            first
+        };
+        let mut is_changed = true;
+        while is_changed {
+            is_changed = false;
+            for block in order.iter().skip(1) {
+                let mut new_dominator: Option<usize> = None;
+                for predecessor in &predecessors[block.0] {
+                    if dominator[predecessor.0].is_none() {
+                        continue;
+                    }
+                    new_dominator = Some(match new_dominator {
+                        None => predecessor.0,
+                        Some(current) => intersect(&dominator, predecessor.0, current),
+                    });
+                }
+                if new_dominator.is_some() && dominator[block.0] != new_dominator {
+                    dominator[block.0] = new_dominator;
+                    is_changed = true;
+                }
+            }
+        }
+        dominator[0] = None;
+        dominator
+            .into_iter()
+            .map(|block| block.map(BlockId))
+            .collect()
+    }
+
+    /// Добавляет новое значение типа `value_type` (ещё нигде не определённое).
+    pub fn new_value(&mut self, value_type: IrType) -> ValueId {
+        self.value_types.push(value_type);
+        ValueId(self.value_types.len() - 1)
+    }
+
+    /// Перенумеровывает значения подряд в порядке определения (`v0`, `v1`, ...): после
+    /// оптимизаций в номерах остаются дыры, а IR удобнее читать без них.
+    pub fn renumber_values(&mut self) {
+        let mut new_numbers: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut new_types = Vec::new();
+        let mut assign = |value: &mut ValueId, value_types: &[IrType]| {
+            let new_value = ValueId(new_types.len());
+            new_types.push(value_types[value.0].clone());
+            new_numbers.insert(*value, new_value);
+            *value = new_value;
+        };
+        for block in &mut self.blocks {
+            for parameter in &mut block.parameters {
+                assign(parameter, &self.value_types);
+            }
+            for instruction in &mut block.instructions {
+                assign(&mut instruction.result, &self.value_types);
+            }
+        }
+        let rename = |value: &mut ValueId| {
+            if let Some(new_value) = new_numbers.get(value) {
+                *value = *new_value;
+            }
+        };
+        for block in &mut self.blocks {
+            for instruction in &mut block.instructions {
+                visit_operands_mut(&mut instruction.operation, rename);
+            }
+            block.terminator.visit_operands_mut(rename);
+        }
+        self.parameters = self
+            .blocks
+            .first()
+            .map(|entry| entry.parameters.clone())
+            .unwrap_or_default();
+        self.value_types = new_types;
+    }
+
+    /// Заменяет все использования значений по таблице. Замены применяются цепочкой:
+    /// если `a → b` и `b → c`, то `a` станет `c`.
+    pub fn replace_uses(&mut self, replacements: &HashMap<ValueId, ValueId>) {
+        if replacements.is_empty() {
+            return;
+        }
+        let resolve = |value: &mut ValueId| {
+            let mut current = *value;
+            // Цепочка не длиннее таблицы: так не зациклимся на ошибочной таблице.
+            for _ in 0..=replacements.len() {
+                match replacements.get(&current) {
+                    Some(next) if *next != current => current = *next,
+                    _ => break,
+                }
+            }
+            *value = current;
+        };
+        for block in &mut self.blocks {
+            for instruction in &mut block.instructions {
+                visit_operands_mut(&mut instruction.operation, resolve);
+            }
+            block.terminator.visit_operands_mut(resolve);
+        }
+    }
+}
+
+/// Почему программа останавливается командой `trap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrapCode {
+    /// Цикл `while` прошёл больше раз, чем обещал `maximum_iterations`.
+    IterationLimitExceeded,
+}

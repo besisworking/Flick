@@ -876,6 +876,194 @@ fn hardware_permissions_must_be_known() {
     );
 }
 
+// ----- Методы -----
+
+#[test]
+fn methods_are_found_through_their_type() {
+    let analysis = analyze_one(&[
+        "struct Vector3",
+        "{",
+        "    float32 x",
+        "}",
+        "extend Vector3",
+        "{",
+        "    function float32 Length(this)",
+        "    {",
+        "        return this.x",
+        "    }",
+        "    function Vector3 Zero()",
+        "    {",
+        "        return Vector3{x: 0.0}",
+        "    }",
+        "}",
+        "function float32 Use()",
+        "{",
+        "    let zero = Vector3.Zero()",
+        "    let wide = int64.From(1)",
+        "    return zero.Length() + wide",
+        "}",
+    ]);
+    analysis.assert_clean();
+    analysis.assert_names_contain("main.flick:9:29 this -> declares receiver this");
+    analysis.assert_names_contain(
+        "main.flick:11:16 this -> refers to receiver this declared at main.flick:9:29",
+    );
+    analysis.assert_names_contain("main.flick:20:24 Zero -> refers to method game.Vector3.Zero");
+    analysis.assert_names_contain("main.flick:21:22 From -> refers to method int64.From");
+}
+
+#[test]
+fn method_declaration_errors() {
+    assert_eq!(
+        analyze_one(&[
+            "enum Key",
+            "{",
+            "    Jump",
+            "}",
+            "function void Helper()",
+            "{",
+            "}",
+            "extend Key",
+            "{",
+            "    function void Jump()",
+            "    {",
+            "    }",
+            "    function void Press(this)",
+            "    {",
+            "    }",
+            "    function void Press(this)",
+            "    {",
+            "    }",
+            "    function void lowercase()",
+            "    {",
+            "    }",
+            "}",
+            "extend Helper",
+            "{",
+            "}",
+            "extend Missing",
+            "{",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `Jump` is already a variant of `Key`",
+            "error: method `Press` is declared twice for `Key`",
+            "error: method name `lowercase` must be in PascalCase",
+            "error: methods can only be added to a struct, an enum or a distinct type; `Helper` is a function",
+            "error: there is no type `Missing` in this module",
+        ]
+    );
+}
+
+#[test]
+fn methods_are_added_only_in_the_module_of_the_type() {
+    let main = lines(&[
+        "module game",
+        "import engine.geometry.Vector3",
+        "extend Vector3",
+        "{",
+        "}",
+    ]);
+    assert_eq!(
+        analyze(&[("geometry.flick", &geometry()), ("main.flick", &main)]).messages(),
+        vec![
+            "warning: import `engine.geometry.Vector3` is never used",
+            "error: there is no type `Vector3` in this module",
+        ]
+    );
+}
+
+#[test]
+fn this_only_exists_in_methods_that_take_it() {
+    assert_eq!(
+        analyze_one(&[
+            "struct Point",
+            "{",
+            "    int32 x",
+            "}",
+            "extend Point",
+            "{",
+            "    function int32 Origin()",
+            "    {",
+            "        return this.x",
+            "    }",
+            "}",
+            "function int32 Free()",
+            "{",
+            "    return this.x",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `this` can only be used in a method that takes `this`",
+            "error: `this` can only be used in a method that takes `this`",
+        ]
+    );
+}
+
+#[test]
+fn private_methods_are_not_reachable_through_the_type_from_other_modules() {
+    let shapes = lines(&[
+        "module engine.shapes",
+        "public struct Circle",
+        "{",
+        "    float32 radius",
+        "}",
+        "extend Circle",
+        "{",
+        "    function Circle Unit()",
+        "    {",
+        "        return Circle{radius: 1.0}",
+        "    }",
+        "    public function Circle Empty()",
+        "    {",
+        "        return Circle{radius: 0.0}",
+        "    }",
+        "}",
+    ]);
+    let main = lines(&[
+        "module game",
+        "import engine.shapes.Circle",
+        "function Circle Make()",
+        "{",
+        "    let empty = Circle.Empty()",
+        "    return Choose(empty, Circle.Unit())",
+        "}",
+        "function Circle Choose(Circle first, Circle second)",
+        "{",
+        "    return Choose(second, first)",
+        "}",
+    ]);
+    assert_eq!(
+        analyze(&[("shapes.flick", &shapes), ("main.flick", &main)]).messages(),
+        vec!["error: `Unit` is not public"]
+    );
+}
+
+#[test]
+fn contracts_are_names_of_their_own_kind() {
+    assert_eq!(
+        analyze_one(&[
+            "struct Point",
+            "{",
+            "    int32 x",
+            "}",
+            "function void Test<Comparabel T, Point U, Number V>(Comparable value, V number)",
+            "{",
+            "    Test<int32, int32, int32>(value, number)",
+            "}",
+        ])
+        .messages_with_help(),
+        vec![
+            "error: unknown contract `Comparabel` (help: did you mean `Comparable`?)",
+            "error: `Point` is a struct, not a contract \
+             (help: the built-in contracts are Equatable, Comparable, Number)",
+            "error: `Comparable` is a contract, not a type",
+        ]
+    );
+}
+
 // ----- Устойчивость -----
 
 /// Анализ имён не должен паниковать даже на дереве, построенном из испорченного текста.

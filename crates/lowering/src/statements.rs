@@ -1,0 +1,394 @@
+//! Перевод команд: переменные, присваивания, ветвления и циклы.
+
+use intermediate_representation::{
+    ArithmeticMode, BinaryOperator, Comparison, Constant, IntegerType, IrType, Operation,
+    Terminator, TrapCode,
+};
+use name_resolution::SymbolKind;
+use syntax_tree::{
+    BinaryOperator as SourceBinaryOperator, Block, ElseBranch, Expression, ExpressionKind,
+    ForStatement, IfStatement, PassingMode, Statement, StatementKind, WhileStatement,
+};
+
+use crate::lowerer::{FunctionState, Local, Lowerer, LoweringResult, substitute, unsupported};
+
+impl Lowerer<'_> {
+    pub(crate) fn lower_block(
+        &mut self,
+        state: &mut FunctionState,
+        block: &Block,
+    ) -> LoweringResult<()> {
+        for statement in &block.statements {
+            self.lower_statement(state, statement)?;
+        }
+        Ok(())
+    }
+
+    fn lower_statement(
+        &mut self,
+        state: &mut FunctionState,
+        statement: &Statement,
+    ) -> LoweringResult<()> {
+        match &statement.kind {
+            StatementKind::VariableDeclaration(declaration) => {
+                let value = self.lower_expression(state, &declaration.initializer)?;
+                let Some(symbol) = self.symbol_at(state.file, declaration.name.span) else {
+                    return Ok(());
+                };
+                let is_mutable = matches!(
+                    self.program.symbol(symbol).kind,
+                    SymbolKind::Variable { is_mutable: true }
+                );
+                let local = if is_mutable {
+                    self.store_in_new_slot(state, value)
+                } else {
+                    Local::Value(value)
+                };
+                state.locals.insert(symbol, local);
+            }
+            StatementKind::Assignment { target, value } => {
+                let pointer = self.lower_place(state, target)?;
+                let value = self.lower_expression(state, value)?;
+                state
+                    .builder
+                    .append(Operation::Store { pointer, value }, IrType::Unit);
+            }
+            StatementKind::Expression(expression) => {
+                if let ExpressionKind::Match(match_expression) = &expression.kind {
+                    self.lower_match(state, match_expression, expression.span, true)?;
+                } else {
+                    self.lower_expression(state, expression)?;
+                }
+            }
+            StatementKind::If(if_statement) => self.lower_if(state, if_statement)?,
+            StatementKind::For(for_statement) => self.lower_for(state, for_statement)?,
+            StatementKind::While(while_statement) => self.lower_while(state, while_statement)?,
+            StatementKind::Loop(body) => {
+                let body_block = state.builder.create_block();
+                let exit = state.builder.create_block();
+                state.builder.jump(body_block, Vec::new());
+                state.builder.switch_to(body_block);
+                state.loops.push((body_block, exit));
+                self.lower_block(state, body)?;
+                state.loops.pop();
+                state.builder.jump(body_block, Vec::new());
+                state.builder.switch_to(exit);
+            }
+            StatementKind::Return(value) => {
+                let value = match value {
+                    Some(value) => {
+                        let lowered = self.lower_expression(state, value)?;
+                        if *state.builder.return_type() == IrType::Unit {
+                            None
+                        } else {
+                            Some(lowered)
+                        }
+                    }
+                    None => None,
+                };
+                state.builder.terminate(Terminator::Return(value));
+            }
+            StatementKind::Break => {
+                let Some(&(_, exit)) = state.loops.last() else {
+                    return unsupported(statement.span, "`break` outside of a loop");
+                };
+                state.builder.jump(exit, Vec::new());
+            }
+            StatementKind::Continue => {
+                let Some(&(next, _)) = state.loops.last() else {
+                    return unsupported(statement.span, "`continue` outside of a loop");
+                };
+                state.builder.jump(next, Vec::new());
+            }
+            StatementKind::Hardware(body) => self.lower_block(state, body)?,
+        }
+        Ok(())
+    }
+
+    /// Кладёт значение в новое место памяти: так живут изменяемые переменные.
+    pub(crate) fn store_in_new_slot(
+        &mut self,
+        state: &mut FunctionState,
+        value: intermediate_representation::ValueId,
+    ) -> Local {
+        let value_type = state.builder.value_type(value).clone();
+        let slot = state.builder.append(
+            Operation::StackSlot {
+                slot_type: value_type.clone(),
+            },
+            IrType::pointer_to(value_type),
+        );
+        state.builder.append(
+            Operation::Store {
+                pointer: slot,
+                value,
+            },
+            IrType::Unit,
+        );
+        Local::Pointer(slot)
+    }
+
+    fn lower_if(
+        &mut self,
+        state: &mut FunctionState,
+        if_statement: &IfStatement,
+    ) -> LoweringResult<()> {
+        let condition = self.lower_expression(state, &if_statement.condition)?;
+        let then_block = state.builder.create_block();
+        let else_block = state.builder.create_block();
+        let join = state.builder.create_block();
+        state.builder.terminate(Terminator::Branch {
+            condition,
+            if_true: then_block,
+            if_false: else_block,
+        });
+
+        state.builder.switch_to(then_block);
+        self.lower_block(state, &if_statement.then_block)?;
+        state.builder.jump(join, Vec::new());
+
+        state.builder.switch_to(else_block);
+        match &if_statement.else_branch {
+            Some(ElseBranch::If(else_if)) => self.lower_if(state, else_if)?,
+            Some(ElseBranch::Block(block)) => self.lower_block(state, block)?,
+            None => {}
+        }
+        state.builder.jump(join, Vec::new());
+        state.builder.switch_to(join);
+        Ok(())
+    }
+
+    /// `while (условие) maximum_iterations N`: превышение границы останавливает программу —
+    /// граница здесь обещание, а не способ выйти из цикла.
+    fn lower_while(
+        &mut self,
+        state: &mut FunctionState,
+        while_statement: &WhileStatement,
+    ) -> LoweringResult<()> {
+        let counter = match &while_statement.maximum_iterations {
+            Some(maximum) => {
+                let limit = self.lower_expression(state, maximum)?;
+                let zero = state.builder.append(
+                    Operation::Constant(Constant::Integer(0)),
+                    IrType::Integer(IntegerType::INDEX),
+                );
+                let Local::Pointer(slot) = self.store_in_new_slot(state, zero) else {
+                    unreachable!("store_in_new_slot всегда даёт указатель");
+                };
+                Some((slot, limit))
+            }
+            None => None,
+        };
+
+        let header = state.builder.create_block();
+        let body = state.builder.create_block();
+        let exit = state.builder.create_block();
+        state.builder.jump(header, Vec::new());
+        state.builder.switch_to(header);
+        let condition = self.lower_expression(state, &while_statement.condition)?;
+        state.builder.terminate(Terminator::Branch {
+            condition,
+            if_true: body,
+            if_false: exit,
+        });
+
+        state.builder.switch_to(body);
+        if let Some((slot, limit)) = counter {
+            let index = IrType::Integer(IntegerType::INDEX);
+            let current = state
+                .builder
+                .append(Operation::Load { pointer: slot }, index.clone());
+            let one = state
+                .builder
+                .append(Operation::Constant(Constant::Integer(1)), index.clone());
+            let next = state.builder.append(
+                Operation::Binary {
+                    operator: BinaryOperator::Add,
+                    mode: ArithmeticMode::Checked,
+                    left: current,
+                    right: one,
+                },
+                index,
+            );
+            state.builder.append(
+                Operation::Store {
+                    pointer: slot,
+                    value: next,
+                },
+                IrType::Unit,
+            );
+            let exceeded = state.builder.append(
+                Operation::Compare {
+                    comparison: Comparison::Greater,
+                    left: next,
+                    right: limit,
+                },
+                IrType::Boolean,
+            );
+            let trap = state.builder.create_block();
+            let work = state.builder.create_block();
+            state.builder.terminate(Terminator::Branch {
+                condition: exceeded,
+                if_true: trap,
+                if_false: work,
+            });
+            state.builder.switch_to(trap);
+            state
+                .builder
+                .terminate(Terminator::Trap(TrapCode::IterationLimitExceeded));
+            state.builder.switch_to(work);
+        }
+        state.loops.push((header, exit));
+        self.lower_block(state, &while_statement.body)?;
+        state.loops.pop();
+        state.builder.jump(header, Vec::new());
+        state.builder.switch_to(exit);
+        Ok(())
+    }
+
+    /// `for` по диапазону `first..last` (без `last`) или по массиву.
+    fn lower_for(
+        &mut self,
+        state: &mut FunctionState,
+        for_statement: &ForStatement,
+    ) -> LoweringResult<()> {
+        let index_type = IrType::Integer(IntegerType::INDEX);
+        // Диапазон: счётчик от начала до конца. Массив: номер элемента от 0 до числа элементов.
+        let (start, end, array, counter_type) = match &for_statement.iterable.kind {
+            ExpressionKind::Binary {
+                operator: SourceBinaryOperator::Range,
+                left,
+                right,
+            } => {
+                let start = self.lower_expression(state, left)?;
+                let end = self.lower_expression(state, right)?;
+                let counter_type = state.builder.value_type(start).clone();
+                (start, end, None, counter_type)
+            }
+            _ => {
+                let array = self.lower_expression(state, &for_statement.iterable)?;
+                let start = state.builder.append(
+                    Operation::Constant(Constant::Integer(0)),
+                    index_type.clone(),
+                );
+                let end = state
+                    .builder
+                    .append(Operation::ArrayCount { array }, index_type.clone());
+                (start, end, Some(array), index_type.clone())
+            }
+        };
+        let Local::Pointer(counter) = self.store_in_new_slot(state, start) else {
+            unreachable!("store_in_new_slot всегда даёт указатель");
+        };
+
+        let header = state.builder.create_block();
+        let body = state.builder.create_block();
+        let step = state.builder.create_block();
+        let exit = state.builder.create_block();
+        state.builder.jump(header, Vec::new());
+        state.builder.switch_to(header);
+        let current = state
+            .builder
+            .append(Operation::Load { pointer: counter }, counter_type.clone());
+        let is_inside = state.builder.append(
+            Operation::Compare {
+                comparison: Comparison::Less,
+                left: current,
+                right: end,
+            },
+            IrType::Boolean,
+        );
+        state.builder.terminate(Terminator::Branch {
+            condition: is_inside,
+            if_true: body,
+            if_false: exit,
+        });
+
+        state.builder.switch_to(body);
+        let variable = &for_statement.variable;
+        let local = match array {
+            Some(array) => {
+                let element_type = match state.builder.value_type(array) {
+                    IrType::Array(element) => (**element).clone(),
+                    _ => return unsupported(for_statement.iterable.span, "a loop over this value"),
+                };
+                let element = state.builder.append(
+                    Operation::ArrayElementAddress {
+                        array,
+                        index: current,
+                    },
+                    IrType::pointer_to(element_type.clone()),
+                );
+                if variable.passing == Some(PassingMode::Exclusive) {
+                    Local::Pointer(element)
+                } else {
+                    let value = state
+                        .builder
+                        .append(Operation::Load { pointer: element }, element_type);
+                    if variable.is_mutable {
+                        self.store_in_new_slot(state, value)
+                    } else {
+                        Local::Value(value)
+                    }
+                }
+            }
+            None if variable.is_mutable => self.store_in_new_slot(state, current),
+            None => Local::Value(current),
+        };
+        if let Some(symbol) = self.symbol_at(state.file, variable.name.span) {
+            state.locals.insert(symbol, local);
+        }
+        state.loops.push((step, exit));
+        self.lower_block(state, &for_statement.body)?;
+        state.loops.pop();
+        state.builder.jump(step, Vec::new());
+
+        // Шаг: счётчик меньше конца, поэтому `+ 1` не переполняется.
+        state.builder.switch_to(step);
+        let current = state
+            .builder
+            .append(Operation::Load { pointer: counter }, counter_type.clone());
+        let one = state.builder.append(
+            Operation::Constant(Constant::Integer(1)),
+            counter_type.clone(),
+        );
+        let next = state.builder.append(
+            Operation::Binary {
+                operator: BinaryOperator::Add,
+                mode: ArithmeticMode::Checked,
+                left: current,
+                right: one,
+            },
+            counter_type,
+        );
+        state.builder.append(
+            Operation::Store {
+                pointer: counter,
+                value: next,
+            },
+            IrType::Unit,
+        );
+        state.builder.jump(header, Vec::new());
+        state.builder.switch_to(exit);
+        Ok(())
+    }
+
+    /// Тип выражения из проверки типов, с подставленными параметрами копии.
+    pub(crate) fn expression_type(
+        &self,
+        state: &FunctionState,
+        expression: &Expression,
+    ) -> type_checking::Type {
+        let location = name_resolution::Location {
+            file: state.file,
+            span: expression.span,
+        };
+        let value_type = self
+            .typed
+            .expression_types
+            .get(&location)
+            .cloned()
+            .unwrap_or(type_checking::Type::Error);
+        substitute(&value_type, &state.substitution)
+    }
+}

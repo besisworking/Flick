@@ -27,13 +27,16 @@ pub fn render_type(type_reference: &TypeReference) -> String {
 }
 
 /// `<T, Item>` после имени обобщённого объявления; пустая строка у обычного.
-fn render_type_parameters(type_parameters: &[Name]) -> String {
+fn render_type_parameters(type_parameters: &[TypeParameterDeclaration]) -> String {
     if type_parameters.is_empty() {
         return String::new();
     }
-    let names: Vec<&str> = type_parameters
+    let names: Vec<String> = type_parameters
         .iter()
-        .map(|name| name.text.as_str())
+        .map(|parameter| match &parameter.contract {
+            Some(contract) => format!("{} {}", contract.text, parameter.name.text),
+            None => parameter.name.text.clone(),
+        })
         .collect();
     format!("<{}>", names.join(", "))
 }
@@ -44,6 +47,7 @@ pub fn render_expression(expression: &Expression) -> String {
         | ExpressionKind::FloatLiteral(text)
         | ExpressionKind::StringLiteral(text) => text.clone(),
         ExpressionKind::BooleanLiteral(value) => value.to_string(),
+        ExpressionKind::This => "this".to_string(),
         ExpressionKind::Name(name) => name.text.clone(),
         ExpressionKind::Member { object, member } => {
             format!("{}.{}", render_expression(object), member.text)
@@ -282,6 +286,18 @@ impl Printer {
                     .collect();
                 self.line(&format!("hardware_permissions {}", names.join(", ")));
             }
+            ItemKind::Extend(declaration) => {
+                self.line(&format!(
+                    "extend {}{}",
+                    declaration.type_name.text,
+                    render_type_parameters(&declaration.type_parameters)
+                ));
+                self.indented(|printer| {
+                    for method in &declaration.methods {
+                        printer.item(method);
+                    }
+                });
+            }
         }
     }
 
@@ -455,10 +471,15 @@ fn render_function_signature(declaration: &FunctionDeclaration) -> String {
         FunctionKind::Function => "function",
         FunctionKind::Task => "task",
     };
-    let parameters: Vec<String> = declaration
-        .parameters
-        .iter()
-        .map(|parameter| {
+    let receiver = declaration.receiver.map(|receiver| {
+        let passing = receiver
+            .passing
+            .map_or(String::new(), |mode| format!("{} ", mode.keyword()));
+        format!("{passing}this")
+    });
+    let parameters: Vec<String> = receiver
+        .into_iter()
+        .chain(declaration.parameters.iter().map(|parameter| {
             let passing = parameter
                 .passing
                 .map_or(String::new(), |mode| format!("{} ", mode.keyword()));
@@ -467,7 +488,7 @@ fn render_function_signature(declaration: &FunctionDeclaration) -> String {
                 render_type(&parameter.type_reference),
                 parameter.name.text
             )
-        })
+        }))
         .collect();
     format!(
         "{effects}{kind} {} {}{}({})",

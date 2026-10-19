@@ -1,0 +1,105 @@
+//! Повторные вычисления («нумерация значений»).
+//!
+//! Если то же самое вычисление с теми же значениями уже сделано раньше — в этом блоке или в
+//! блоке, через который проходит любой путь сюда, — второе не нужно: берётся первый ответ.
+//! Так исчезают повторные `tag v1`, одинаковые адреса полей и одинаковые константы.
+//!
+//! Повторять можно только вычисления, ответ которых зависит лишь от значений: чтение памяти
+//! (`load`) между двумя одинаковыми командами могло измениться, поэтому не повторяется.
+//! Вычисление, которое может остановить программу (`a + b` с проверкой), повторяется
+//! безопасно: если первое не остановило программу, второе с теми же значениями тоже не
+//! остановит.
+
+use std::collections::HashMap;
+
+use intermediate_representation::{Function, Operation, ValueId, visit_operands_mut};
+
+/// Возвращает `true`, если что-то изменилось.
+pub fn remove_repeated_computations(function: &mut Function) -> bool {
+    if function.blocks.is_empty() {
+        return false;
+    }
+    let dominators = function.immediate_dominators();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); function.blocks.len()];
+    for (block, dominator) in dominators.iter().enumerate() {
+        if let Some(dominator) = dominator {
+            children[dominator.0].push(block);
+        }
+    }
+
+    let mut replacements: HashMap<ValueId, ValueId> = HashMap::new();
+    // Известные вычисления: запись вычисления → значение. Видимость — по дереву доминаторов:
+    // при выходе из поддерева добавленные в нём записи убираются.
+    let mut known: HashMap<String, ValueId> = HashMap::new();
+    // Обход дерева доминаторов без рекурсии: (блок, вошли ли уже в него, добавленные записи).
+    let mut stack: Vec<(usize, bool, Vec<String>)> = vec![(0, false, Vec::new())];
+    while let Some((block, is_entered, added)) = stack.pop() {
+        if is_entered {
+            for key in added {
+                known.remove(&key);
+            }
+            continue;
+        }
+        let mut added_here = Vec::new();
+        let mut removed = Vec::new();
+        for (index, instruction) in function.blocks[block].instructions.iter_mut().enumerate() {
+            visit_operands_mut(&mut instruction.operation, |value| {
+                if let Some(replacement) = replacements.get(value) {
+                    *value = *replacement;
+                }
+            });
+            if !is_pure(&instruction.operation) {
+                continue;
+            }
+            let key = format!(
+                "{:?}: {:?}",
+                instruction.operation, function.value_types[instruction.result.0]
+            );
+            match known.get(&key) {
+                Some(existing) => {
+                    replacements.insert(instruction.result, *existing);
+                    removed.push(index);
+                }
+                None => {
+                    known.insert(key.clone(), instruction.result);
+                    added_here.push(key);
+                }
+            }
+        }
+        for index in removed.into_iter().rev() {
+            function.blocks[block].instructions.remove(index);
+        }
+        stack.push((block, true, added_here));
+        for child in children[block].iter().rev() {
+            stack.push((*child, false, Vec::new()));
+        }
+    }
+    let is_changed = !replacements.is_empty();
+    function.replace_uses(&replacements);
+    is_changed
+}
+
+/// Ответ зависит только от значений-операндов.
+fn is_pure(operation: &Operation) -> bool {
+    match operation {
+        Operation::Constant(_)
+        | Operation::Unary { .. }
+        | Operation::Binary { .. }
+        | Operation::Compare { .. }
+        | Operation::Convert { .. }
+        | Operation::MakeStruct { .. }
+        | Operation::ExtractField { .. }
+        | Operation::MakeVariant { .. }
+        | Operation::VariantTag { .. }
+        | Operation::ExtractVariantField { .. }
+        | Operation::FieldAddress { .. } => true,
+        // Память, вызовы и новые места памяти — не только значения. Число элементов и адрес
+        // элемента пока тоже не повторяются: размер массива может стать изменяемым.
+        Operation::StackSlot { .. }
+        | Operation::Load { .. }
+        | Operation::Store { .. }
+        | Operation::Call { .. }
+        | Operation::ArrayCount { .. }
+        | Operation::ArrayElementAddress { .. } => false,
+    }
+}

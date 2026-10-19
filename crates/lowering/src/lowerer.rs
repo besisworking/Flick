@@ -1,0 +1,584 @@
+//! Общее состояние перевода: объявления, развёрнутые копии обобщений и перевод типов.
+
+use std::collections::HashMap;
+
+use diagnostics::Diagnostic;
+use intermediate_representation::{
+    EnumId, EnumLayout, Function, FunctionBuilder, FunctionId, IntegerType, IrType, Module,
+    StructId, StructLayout, Terminator, ValueId, VariantLayout,
+};
+use name_resolution::{Location, ProgramFile, Resolution, ResolvedProgram, SymbolId, SymbolKind};
+use source_files::{FileId, Span};
+use syntax_tree::{ConstantDeclaration, FunctionDeclaration, ItemKind, PassingMode};
+use type_checking::{Primitive, Type, TypeParameter, TypedProgram};
+
+/// Значения параметров типа в развёрнутой копии.
+pub(crate) type Substitution = HashMap<TypeParameter, Type>;
+
+/// Ошибка перевода: возможность языка, которую IR пока не поддерживает.
+#[derive(Debug)]
+pub(crate) struct Unsupported {
+    pub(crate) span: Span,
+    pub(crate) message: String,
+}
+
+pub(crate) type LoweringResult<T> = Result<T, Unsupported>;
+
+pub(crate) fn unsupported<T>(span: Span, message: impl Into<String>) -> LoweringResult<T> {
+    Err(Unsupported {
+        span,
+        message: message.into(),
+    })
+}
+
+/// Где хранится локальное имя.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Local {
+    /// Неизменяемое значение SSA.
+    Value(ValueId),
+    /// Указатель на место в памяти: изменяемая переменная или `exclusive`-параметр.
+    Pointer(ValueId),
+}
+
+/// Состояние перевода одной функции.
+pub(crate) struct FunctionState {
+    pub(crate) builder: FunctionBuilder,
+    pub(crate) file: FileId,
+    pub(crate) substitution: Substitution,
+    pub(crate) locals: HashMap<SymbolId, Local>,
+    /// Для `break` и `continue`: куда идти дальше и куда выйти.
+    pub(crate) loops: Vec<(
+        intermediate_representation::BlockId,
+        intermediate_representation::BlockId,
+    )>,
+    /// Тип результата функции (уже с подставленными параметрами типа).
+    pub(crate) return_type: Type,
+}
+
+struct PendingFunction {
+    id: FunctionId,
+    symbol: SymbolId,
+    substitution: Substitution,
+}
+
+pub(crate) struct Lowerer<'a> {
+    pub(crate) files: &'a [ProgramFile<'a>],
+    pub(crate) program: &'a ResolvedProgram,
+    pub(crate) typed: &'a TypedProgram,
+    pub(crate) module: Module,
+    functions: HashMap<SymbolId, (FileId, &'a FunctionDeclaration)>,
+    pub(crate) constants: HashMap<SymbolId, (FileId, &'a ConstantDeclaration)>,
+    function_instances: HashMap<(SymbolId, Vec<Type>), FunctionId>,
+    pending: Vec<PendingFunction>,
+    struct_instances: HashMap<(SymbolId, Vec<Type>), StructId>,
+    enum_instances: HashMap<(SymbolId, Vec<Type>), EnumId>,
+    result_symbol: Option<SymbolId>,
+    array_symbol: Option<SymbolId>,
+    text_symbol: Option<SymbolId>,
+    diagnostics: Vec<Vec<Diagnostic>>,
+}
+
+impl<'a> Lowerer<'a> {
+    pub(crate) fn new(
+        files: &'a [ProgramFile<'a>],
+        program: &'a ResolvedProgram,
+        typed: &'a TypedProgram,
+    ) -> Self {
+        let builtin = |name: &str| {
+            program
+                .symbols
+                .iter()
+                .position(|symbol| symbol.location.is_none() && symbol.name == name)
+                .map(SymbolId)
+        };
+        Lowerer {
+            files,
+            program,
+            typed,
+            module: Module::default(),
+            functions: HashMap::new(),
+            constants: HashMap::new(),
+            function_instances: HashMap::new(),
+            pending: Vec::new(),
+            struct_instances: HashMap::new(),
+            enum_instances: HashMap::new(),
+            result_symbol: builtin("Result"),
+            array_symbol: builtin("Array"),
+            text_symbol: builtin("Text"),
+            diagnostics: files.iter().map(|_| Vec::new()).collect(),
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> crate::LoweredProgram {
+        for file_diagnostics in &mut self.diagnostics {
+            file_diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
+        }
+        crate::LoweredProgram {
+            module: self.module,
+            diagnostics: self.diagnostics,
+        }
+    }
+
+    pub(crate) fn resolution(&self, file: FileId, span: Span) -> Option<&'a Resolution> {
+        self.program.resolutions.get(&Location { file, span })
+    }
+
+    pub(crate) fn symbol_at(&self, file: FileId, span: Span) -> Option<SymbolId> {
+        match self.resolution(file, span)? {
+            Resolution::Declaration(symbol) | Resolution::Reference(symbol) => Some(*symbol),
+            _ => None,
+        }
+    }
+
+    // ----- Объявления -----
+
+    pub(crate) fn collect_declarations(&mut self) {
+        let files = self.files;
+        for (index, file) in files.iter().enumerate() {
+            let file_id = FileId(index);
+            if file.tree.module.is_none() {
+                continue;
+            }
+            for item in &file.tree.items {
+                match &item.kind {
+                    ItemKind::Function(declaration) => self.add_function(file_id, declaration),
+                    ItemKind::Extend(extend) => {
+                        for method in &extend.methods {
+                            if let ItemKind::Function(declaration) = &method.kind {
+                                self.add_function(file_id, declaration);
+                            }
+                        }
+                    }
+                    ItemKind::Constant(declaration) => {
+                        if let Some(symbol) = self.symbol_at(file_id, declaration.name.span) {
+                            self.constants.insert(symbol, (file_id, declaration));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn add_function(&mut self, file: FileId, declaration: &'a FunctionDeclaration) {
+        if let Some(symbol) = self.symbol_at(file, declaration.name.span) {
+            self.functions.insert(symbol, (file, declaration));
+        }
+    }
+
+    /// Переводит все необобщённые функции, а затем все копии обобщённых, которые понадобились.
+    pub(crate) fn lower_all(&mut self) {
+        let mut roots: Vec<(FileId, Span, SymbolId)> = self
+            .functions
+            .iter()
+            .filter(|(symbol, _)| {
+                self.typed
+                    .functions
+                    .get(symbol)
+                    .is_some_and(|signature| signature.inferred_parameters.is_empty())
+            })
+            .map(|(symbol, (file, declaration))| (*file, declaration.name.span, *symbol))
+            .collect();
+        // Порядок объявлений в исходных файлах — чтобы IR печатался предсказуемо.
+        roots.sort_by_key(|(file, span, _)| (*file, span.start));
+        for (_, _, symbol) in roots {
+            self.request_function(symbol, &Substitution::new());
+        }
+        while let Some(pending) = self.pending.pop() {
+            self.lower_function(pending);
+        }
+    }
+
+    /// Номер функции (или копии обобщённой функции) в модуле; создаёт её при первом запросе.
+    pub(crate) fn request_function(
+        &mut self,
+        symbol: SymbolId,
+        substitution: &Substitution,
+    ) -> FunctionId {
+        let parameters = self
+            .typed
+            .functions
+            .get(&symbol)
+            .map(|signature| signature.inferred_parameters.clone())
+            .unwrap_or_default();
+        let arguments: Vec<Type> = parameters
+            .iter()
+            .map(|parameter| substitution.get(parameter).cloned().unwrap_or(Type::Error))
+            .collect();
+        let key = (symbol, arguments.clone());
+        if let Some(&id) = self.function_instances.get(&key) {
+            return id;
+        }
+        let id = FunctionId(self.module.functions.len());
+        self.module.functions.push(Function {
+            name: self.function_name(symbol, &arguments),
+            parameters: Vec::new(),
+            return_type: IrType::Unit,
+            blocks: Vec::new(),
+            value_types: Vec::new(),
+        });
+        self.function_instances.insert(key, id);
+        let substitution: Substitution = parameters.into_iter().zip(arguments).collect();
+        self.pending.push(PendingFunction {
+            id,
+            symbol,
+            substitution,
+        });
+        id
+    }
+
+    /// `engine.math.Max<float32>`, `game.input.ControllerState.Press`.
+    pub(crate) fn function_name(&self, symbol: SymbolId, arguments: &[Type]) -> String {
+        let declaration = self.program.symbol(symbol);
+        let module_path = declaration
+            .module
+            .map(|module| self.program.modules[module.0].path.clone());
+        let mut name = match (declaration.kind, module_path) {
+            (SymbolKind::Method { owner }, Some(path)) => {
+                format!(
+                    "{path}.{}.{}",
+                    self.program.symbol(owner).name,
+                    declaration.name
+                )
+            }
+            (SymbolKind::Method { owner }, None) => {
+                format!("{}.{}", self.program.symbol(owner).name, declaration.name)
+            }
+            (_, Some(path)) => format!("{path}.{}", declaration.name),
+            (_, None) => declaration.name.clone(),
+        };
+        if !arguments.is_empty() {
+            let arguments: Vec<String> = arguments
+                .iter()
+                .map(|argument| self.typed.describe_type(self.program, argument))
+                .collect();
+            name.push_str(&format!("<{}>", arguments.join(", ")));
+        }
+        name
+    }
+
+    fn report(&mut self, file: FileId, unsupported: Unsupported) {
+        self.diagnostics[file.0].push(
+            Diagnostic::error(
+                format!("not supported by the IR yet: {}", unsupported.message),
+                unsupported.span,
+            )
+            .with_help("the program is correct, but it cannot be compiled yet".to_string()),
+        );
+    }
+
+    fn lower_function(&mut self, pending: PendingFunction) {
+        let Some(&(file, declaration)) = self.functions.get(&pending.symbol) else {
+            return;
+        };
+        let Some(signature) = self.typed.functions.get(&pending.symbol).cloned() else {
+            return;
+        };
+        let name = self.module.functions[pending.id.0].name.clone();
+        let result =
+            self.lower_function_body(&name, file, declaration, &signature, pending.substitution);
+        match result {
+            Ok(function) => self.module.functions[pending.id.0] = function,
+            Err(unsupported) => {
+                self.report(file, unsupported);
+                // Функция остаётся, но её вызов остановит программу.
+                let mut builder = FunctionBuilder::new(name, Vec::new(), IrType::Unit);
+                builder.terminate(Terminator::Unreachable);
+                self.module.functions[pending.id.0] = builder.finish();
+            }
+        }
+    }
+
+    fn lower_function_body(
+        &mut self,
+        name: &str,
+        file: FileId,
+        declaration: &FunctionDeclaration,
+        signature: &type_checking::Signature,
+        substitution: Substitution,
+    ) -> LoweringResult<Function> {
+        let span = declaration.name.span;
+        let mut parameter_types = Vec::new();
+        if let Some((passing, receiver_type)) = &signature.receiver {
+            let receiver = self.lower_type(&substitute(receiver_type, &substitution), span)?;
+            parameter_types.push(passed_type(*passing, receiver));
+        }
+        for parameter in &signature.parameters {
+            let parameter_type =
+                self.lower_type(&substitute(&parameter.field_type, &substitution), span)?;
+            parameter_types.push(passed_type(parameter.passing, parameter_type));
+        }
+        let return_type = substitute(&signature.return_type, &substitution);
+        let ir_return_type = self.lower_type(&return_type, span)?;
+
+        let builder = FunctionBuilder::new(name.to_string(), parameter_types, ir_return_type);
+        let parameters: Vec<ValueId> = builder.parameters().to_vec();
+        let mut state = FunctionState {
+            builder,
+            file,
+            substitution,
+            locals: HashMap::new(),
+            loops: Vec::new(),
+            return_type,
+        };
+
+        let mut next_parameter = parameters.into_iter();
+        if let (Some(receiver), Some((passing, _))) = (&declaration.receiver, &signature.receiver) {
+            let value = next_parameter
+                .next()
+                .expect("параметр this есть в сигнатуре");
+            if let Some(symbol) = self.symbol_at(file, receiver.span) {
+                let local = self.bind_parameter(&mut state, value, *passing);
+                state.locals.insert(symbol, local);
+            }
+        }
+        for (parameter, info) in declaration.parameters.iter().zip(&signature.parameters) {
+            let value = next_parameter
+                .next()
+                .expect("каждый параметр есть в сигнатуре");
+            if let Some(symbol) = self.symbol_at(file, parameter.name.span) {
+                let local = self.bind_parameter(&mut state, value, info.passing);
+                state.locals.insert(symbol, local);
+            }
+        }
+
+        self.lower_block(&mut state, &declaration.body)?;
+        if !state.builder.is_current_terminated() {
+            if *state.builder.return_type() == IrType::Unit {
+                state.builder.terminate(Terminator::Return(None));
+            } else {
+                state.builder.terminate(Terminator::Unreachable);
+            }
+        }
+        Ok(state.builder.finish())
+    }
+
+    /// `exclusive` — уже указатель; `owned` — копия в своём месте памяти (его можно менять);
+    /// `shared` — просто значение.
+    fn bind_parameter(
+        &mut self,
+        state: &mut FunctionState,
+        value: ValueId,
+        passing: Option<PassingMode>,
+    ) -> Local {
+        match passing {
+            Some(PassingMode::Exclusive) => Local::Pointer(value),
+            Some(PassingMode::Owned) => {
+                let value_type = state.builder.value_type(value).clone();
+                let slot = state.builder.append(
+                    intermediate_representation::Operation::StackSlot {
+                        slot_type: value_type.clone(),
+                    },
+                    IrType::pointer_to(value_type),
+                );
+                state.builder.append(
+                    intermediate_representation::Operation::Store {
+                        pointer: slot,
+                        value,
+                    },
+                    IrType::Unit,
+                );
+                Local::Pointer(slot)
+            }
+            Some(PassingMode::Shared) | None => Local::Value(value),
+        }
+    }
+
+    // ----- Типы -----
+
+    /// Тип IR для типа языка (параметры типа уже подставлены).
+    pub(crate) fn lower_type(&mut self, value_type: &Type, span: Span) -> LoweringResult<IrType> {
+        match value_type {
+            Type::Primitive(primitive) => match primitive {
+                Primitive::Void => Ok(IrType::Unit),
+                Primitive::Boolean => Ok(IrType::Boolean),
+                Primitive::Int8 => Ok(IrType::integer(8, true)),
+                Primitive::Int16 => Ok(IrType::integer(16, true)),
+                Primitive::Int32 => Ok(IrType::integer(32, true)),
+                Primitive::Int64 => Ok(IrType::integer(64, true)),
+                Primitive::UInt8 => Ok(IrType::integer(8, false)),
+                Primitive::UInt16 => Ok(IrType::integer(16, false)),
+                Primitive::UInt32 => Ok(IrType::integer(32, false)),
+                Primitive::UInt64 => Ok(IrType::integer(64, false)),
+                Primitive::Index => Ok(IrType::Integer(IntegerType::INDEX)),
+                Primitive::Float32 => Ok(IrType::Float32),
+                Primitive::Float64 => Ok(IrType::Float64),
+                Primitive::Vector2Float32
+                | Primitive::Vector3Float32
+                | Primitive::Vector4Float32 => {
+                    unsupported(span, format!("vector type `{}`", primitive.name()))
+                }
+            },
+            Type::Named { symbol, arguments } => self.lower_named_type(*symbol, arguments, span),
+            Type::Parameter(_) => unsupported(span, "a type parameter without a concrete type"),
+            Type::Range(_) => unsupported(span, "a range used as a value"),
+            Type::Error => unsupported(span, "a value of unknown type"),
+        }
+    }
+
+    fn lower_named_type(
+        &mut self,
+        symbol: SymbolId,
+        arguments: &[Type],
+        span: Span,
+    ) -> LoweringResult<IrType> {
+        if let Some(base) = self.typed.distinct_bases.get(&symbol) {
+            let base = base.substitute_parameters(symbol, arguments);
+            return self.lower_type(&base, span);
+        }
+        if Some(symbol) == self.text_symbol {
+            return Ok(IrType::Text);
+        }
+        if Some(symbol) == self.array_symbol {
+            let element = self.lower_type(&arguments[0], span)?;
+            return Ok(IrType::Array(Box::new(element)));
+        }
+        if self.typed.struct_fields.contains_key(&symbol) {
+            return Ok(IrType::Struct(
+                self.struct_instance(symbol, arguments, span)?,
+            ));
+        }
+        if self.typed.enum_variants.contains_key(&symbol) || Some(symbol) == self.result_symbol {
+            return Ok(IrType::Enum(self.enum_instance(symbol, arguments, span)?));
+        }
+        let name = &self.program.symbol(symbol).name;
+        unsupported(span, format!("type `{name}`"))
+    }
+
+    fn type_display(&self, symbol: SymbolId, arguments: &[Type]) -> String {
+        let declaration = self.program.symbol(symbol);
+        let mut name = match declaration.module {
+            Some(module) => format!(
+                "{}.{}",
+                self.program.modules[module.0].path, declaration.name
+            ),
+            None => declaration.name.clone(),
+        };
+        if !arguments.is_empty() {
+            let arguments: Vec<String> = arguments
+                .iter()
+                .map(|argument| self.typed.describe_type(self.program, argument))
+                .collect();
+            name.push_str(&format!("<{}>", arguments.join(", ")));
+        }
+        name
+    }
+
+    pub(crate) fn struct_instance(
+        &mut self,
+        symbol: SymbolId,
+        arguments: &[Type],
+        span: Span,
+    ) -> LoweringResult<StructId> {
+        let key = (symbol, arguments.to_vec());
+        if let Some(&id) = self.struct_instances.get(&key) {
+            return Ok(id);
+        }
+        let id = StructId(self.module.structs.len());
+        self.module.structs.push(StructLayout {
+            name: self.type_display(symbol, arguments),
+            fields: Vec::new(),
+        });
+        self.struct_instances.insert(key, id);
+        let fields = self.typed.struct_fields[&symbol].clone();
+        let mut lowered = Vec::new();
+        for field in fields {
+            let field_type = field.field_type.substitute_parameters(symbol, arguments);
+            lowered.push((
+                field.name.unwrap_or_default(),
+                self.lower_type(&field_type, span)?,
+            ));
+        }
+        self.module.structs[id.0].fields = lowered;
+        Ok(id)
+    }
+
+    pub(crate) fn enum_instance(
+        &mut self,
+        symbol: SymbolId,
+        arguments: &[Type],
+        span: Span,
+    ) -> LoweringResult<EnumId> {
+        let key = (symbol, arguments.to_vec());
+        if let Some(&id) = self.enum_instances.get(&key) {
+            return Ok(id);
+        }
+        let id = EnumId(self.module.enums.len());
+        self.module.enums.push(EnumLayout {
+            name: self.type_display(symbol, arguments),
+            variants: Vec::new(),
+        });
+        self.enum_instances.insert(key, id);
+
+        let mut variants = Vec::new();
+        if Some(symbol) == self.result_symbol {
+            // `Result<T, E>`: варианты `Ok(T)` и `Error(E)`; у `Result<void, E>` вариант `Ok` пуст.
+            let value = self.lower_type(&arguments[0], span)?;
+            let error = self.lower_type(&arguments[1], span)?;
+            let ok_payload = if value == IrType::Unit {
+                Vec::new()
+            } else {
+                vec![value]
+            };
+            variants.push(VariantLayout {
+                name: "Ok".to_string(),
+                payload: ok_payload,
+            });
+            variants.push(VariantLayout {
+                name: "Error".to_string(),
+                payload: vec![error],
+            });
+        } else {
+            for variant in self.typed.enum_variants[&symbol].clone() {
+                let mut payload = Vec::new();
+                for field in &variant.payload {
+                    let field_type = field.field_type.substitute_parameters(symbol, arguments);
+                    payload.push(self.lower_type(&field_type, span)?);
+                }
+                variants.push(VariantLayout {
+                    name: variant.name.clone(),
+                    payload,
+                });
+            }
+        }
+        self.module.enums[id.0].variants = variants;
+        Ok(id)
+    }
+
+    /// Номер варианта `Ok` или `Error` в раскладке `Result`.
+    pub(crate) fn result_variant(&self, layout: EnumId, name: &str) -> usize {
+        self.module.enums[layout.0]
+            .variants
+            .iter()
+            .position(|variant| variant.name == name)
+            .unwrap_or(0)
+    }
+}
+
+/// Тип параметра в IR: `exclusive` передаётся указателем.
+fn passed_type(passing: Option<PassingMode>, value_type: IrType) -> IrType {
+    if passing == Some(PassingMode::Exclusive) {
+        IrType::pointer_to(value_type)
+    } else {
+        value_type
+    }
+}
+
+/// Подставляет значения параметров типа развёрнутой копии.
+pub(crate) fn substitute(value_type: &Type, substitution: &Substitution) -> Type {
+    match value_type {
+        Type::Parameter(parameter) => substitution
+            .get(parameter)
+            .cloned()
+            .unwrap_or_else(|| value_type.clone()),
+        Type::Named { symbol, arguments } => Type::Named {
+            symbol: *symbol,
+            arguments: arguments
+                .iter()
+                .map(|argument| substitute(argument, substitution))
+                .collect(),
+        },
+        Type::Range(bound) => Type::Range(Box::new(substitute(bound, substitution))),
+        _ => value_type.clone(),
+    }
+}

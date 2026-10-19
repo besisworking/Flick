@@ -5,8 +5,9 @@ use std::collections::hash_map::Entry;
 
 use source_files::FileId;
 use syntax_tree::{
-    Block, ElseBranch, Expression, ExpressionKind, IfStatement, Item, ItemKind, MatchArmBody,
-    MatchExpression, Name, Pattern, PatternKind, Statement, StatementKind, TypeReference,
+    Block, ElseBranch, Expression, ExpressionKind, FunctionDeclaration, IfStatement, Item,
+    ItemKind, MatchArmBody, MatchExpression, Name, Pattern, PatternKind, Statement, StatementKind,
+    TypeParameterDeclaration, TypeReference,
 };
 
 use crate::Resolution;
@@ -86,20 +87,16 @@ impl Resolver<'_> {
                 self.resolve_type(&declaration.type_reference);
                 self.resolve_expression(&declaration.value);
             }
-            ItemKind::Function(declaration) => {
-                // Параметры типа видны уже в типе результата: `function T Max<T>(T a, T b)`.
+            ItemKind::Function(declaration) => self.resolve_function(declaration),
+            ItemKind::Extend(declaration) => {
+                // Параметры типа из `extend Box<T>` видны во всех методах блока.
                 self.push_scope();
                 self.declare_type_parameters(&declaration.type_parameters);
-                self.resolve_type(&declaration.return_type);
-
-                self.push_scope();
-                for parameter in &declaration.parameters {
-                    self.resolve_type(&parameter.type_reference);
-                    self.declare_local(&parameter.name, SymbolKind::Parameter, true);
+                for method in &declaration.methods {
+                    if let ItemKind::Function(function) = &method.kind {
+                        self.resolve_function(function);
+                    }
                 }
-                self.loop_depth = 0;
-                self.resolve_block(&declaration.body);
-                self.pop_scope();
                 self.pop_scope();
             }
             ItemKind::Registers(declaration) => {
@@ -138,9 +135,36 @@ impl Resolver<'_> {
         }
     }
 
-    fn declare_type_parameters(&mut self, type_parameters: &[Name]) {
+    fn resolve_function(&mut self, declaration: &FunctionDeclaration) {
+        // Параметры типа видны уже в типе результата: `function T Max<T>(T a, T b)`.
+        self.push_scope();
+        self.declare_type_parameters(&declaration.type_parameters);
+        self.resolve_type(&declaration.return_type);
+
+        self.push_scope();
+        if let Some(receiver) = &declaration.receiver {
+            let this = Name {
+                text: "this".to_string(),
+                span: receiver.span,
+            };
+            self.declare_local(&this, SymbolKind::Receiver, false);
+        }
+        for parameter in &declaration.parameters {
+            self.resolve_type(&parameter.type_reference);
+            self.declare_local(&parameter.name, SymbolKind::Parameter, true);
+        }
+        self.loop_depth = 0;
+        self.resolve_block(&declaration.body);
+        self.pop_scope();
+        self.pop_scope();
+    }
+
+    fn declare_type_parameters(&mut self, type_parameters: &[TypeParameterDeclaration]) {
         for type_parameter in type_parameters {
-            self.declare_local(type_parameter, SymbolKind::TypeParameter, false);
+            if let Some(contract) = &type_parameter.contract {
+                self.resolve_contract(contract);
+            }
+            self.declare_local(&type_parameter.name, SymbolKind::TypeParameter, false);
         }
     }
 
@@ -337,6 +361,7 @@ impl Resolver<'_> {
             }
             ExpressionKind::Failure(value) => self.resolve_expression(value),
             ExpressionKind::Match(match_expression) => self.resolve_match(match_expression),
+            ExpressionKind::This => self.resolve_this(expression.span),
         }
     }
 
@@ -372,8 +397,8 @@ impl Resolver<'_> {
     }
 
     /// В шаблоне имя со строчной буквы — новая переменная (`keyCode`), с заглавной — вариант
-    /// перечисления (`WindowLostFocus`). Вариант без имени перечисления проверит проверка типов:
-    /// только она знает тип разбираемого значения.
+    /// перечисления (`WindowLostFocus`) или константа (`MaximumSpeed`). Что именно, решит
+    /// проверка типов: только она знает тип разбираемого значения.
     fn resolve_pattern(&mut self, pattern: &Pattern) {
         match &pattern.kind {
             PatternKind::Wildcard => {}
@@ -383,7 +408,8 @@ impl Resolver<'_> {
                     if starts_with_lowercase(&name.text) {
                         self.declare_local(name, SymbolKind::PatternBinding, true);
                     } else {
-                        self.record(name.span, Resolution::VariantOfMatchedValue);
+                        let constant = self.find_constant(&name.text);
+                        self.record(name.span, Resolution::VariantOfMatchedValue { constant });
                     }
                 } else {
                     let segments: Vec<&Name> = path.segments.iter().collect();
@@ -392,7 +418,10 @@ impl Resolver<'_> {
             }
             PatternKind::Constructor { path, arguments } => {
                 if let [name] = path.segments.as_slice() {
-                    self.record(name.span, Resolution::VariantOfMatchedValue);
+                    self.record(
+                        name.span,
+                        Resolution::VariantOfMatchedValue { constant: None },
+                    );
                 } else {
                     let segments: Vec<&Name> = path.segments.iter().collect();
                     self.resolve_path(&segments, PathPosition::Value);

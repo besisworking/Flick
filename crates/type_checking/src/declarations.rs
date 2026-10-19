@@ -1,0 +1,557 @@
+//! Сбор сигнатур объявлений и перевод записей типов (`Array<Projectile>`) в типы компилятора.
+
+use name_resolution::{Resolution, SymbolId, SymbolKind};
+use source_files::{FileId, Span};
+use syntax_tree::{
+    BitPosition, ExtendDeclaration, FunctionDeclaration, Item, ItemKind, Name,
+    RegistersDeclaration, TypeParameterDeclaration, TypeReference,
+};
+
+use crate::checker::{AliasState, Checker, FieldInfo, Signature, VariantInfo};
+use crate::literals::parse_integer;
+use crate::types::{Contract, Primitive, Type, TypeParameter};
+
+impl<'a> Checker<'a> {
+    pub(crate) fn collect_declarations(&mut self) {
+        let files = self.files;
+
+        // Сначала все объявления и их параметры типа: дальше любые типы можно переводить
+        // в любом порядке, ведь известно, сколько аргументов ждёт каждый тип.
+        for (index, file) in files.iter().enumerate() {
+            self.current_file = FileId(index);
+            if file.tree.module.is_none() {
+                continue;
+            }
+            for item in &file.tree.items {
+                let Some((name, type_parameters)) = name_and_type_parameters(item) else {
+                    continue;
+                };
+                let Some(symbol) = self.symbol_at(name.span) else {
+                    continue;
+                };
+                self.items.insert(symbol, (FileId(index), item));
+                self.type_parameter_counts
+                    .insert(symbol, type_parameters.len());
+                self.register_type_parameters(symbol, type_parameters, false);
+            }
+        }
+
+        // Блоки `extend`: параметры типа (`T` в `extend Box<T>`) и методы. Нужны все типы,
+        // поэтому отдельным проходом.
+        for (index, file) in files.iter().enumerate() {
+            self.current_file = FileId(index);
+            if file.tree.module.is_none() {
+                continue;
+            }
+            for item in &file.tree.items {
+                if let ItemKind::Extend(declaration) = &item.kind {
+                    self.register_extend(declaration, FileId(index));
+                }
+            }
+        }
+
+        for (index, file) in files.iter().enumerate() {
+            self.current_file = FileId(index);
+            if file.tree.module.is_none() {
+                continue;
+            }
+            for item in &file.tree.items {
+                self.collect_signature(item);
+            }
+        }
+
+        self.reject_distinct_cycles();
+    }
+
+    /// Запоминает параметры типа объявления и их контракты. В `extend Box<T>` параметры
+    /// принадлежат типу `Box`: контракт там можно повторить или не писать, но не изменить.
+    fn register_type_parameters(
+        &mut self,
+        owner: SymbolId,
+        declarations: &[TypeParameterDeclaration],
+        is_extend: bool,
+    ) {
+        for (position, declaration) in declarations.iter().enumerate() {
+            let parameter = TypeParameter {
+                owner,
+                index: position,
+            };
+            if let Some(parameter_symbol) = self.symbol_at(declaration.name.span) {
+                self.type_parameters.insert(parameter_symbol, parameter);
+                self.type_parameter_names
+                    .entry(parameter)
+                    .or_insert_with(|| declaration.name.text.clone());
+            }
+            let contract = declaration.contract.as_ref().and_then(|contract| {
+                let symbol = self.symbol_at(contract.span)?;
+                Contract::from_name(self.symbol_name(symbol))
+            });
+            if !is_extend {
+                if let Some(contract) = contract {
+                    self.type_parameter_contracts.insert(parameter, contract);
+                }
+                continue;
+            }
+            let declared = self.type_parameter_contracts.get(&parameter).copied();
+            if let (Some(written), Some(contract_name)) = (contract, &declaration.contract)
+                && Some(written) != declared
+            {
+                let type_name = self.symbol_name(owner);
+                let help = match declared {
+                    Some(declared) => format!(
+                        "`{type_name}` declares it as `{} {}`; write that or just `{}`",
+                        declared.name(),
+                        declaration.name.text,
+                        declaration.name.text
+                    ),
+                    None => format!("write just `{}`", declaration.name.text),
+                };
+                self.error(
+                    contract_name.span,
+                    format!(
+                        "the contract of a type parameter is set where `{type_name}` is declared"
+                    ),
+                    Some(help),
+                );
+            }
+        }
+    }
+
+    /// `extend Box<T>`: `T` блока — это первый параметр типа `Box`. Методы блока
+    /// запоминаются как объявления со своими параметрами типа.
+    fn register_extend(&mut self, declaration: &'a ExtendDeclaration, file: FileId) {
+        let Some(Resolution::Reference(owner)) = self.resolution(declaration.type_name.span) else {
+            return;
+        };
+        let owner = *owner;
+        let expected = self.type_parameter_counts.get(&owner).copied().unwrap_or(0);
+        let given = declaration.type_parameters.len();
+        if given != expected {
+            let name = self.symbol_name(owner);
+            let names: Vec<String> = (0..expected)
+                .map(|index| {
+                    self.type_parameter_names
+                        .get(&TypeParameter { owner, index })
+                        .cloned()
+                        .unwrap_or_else(|| "T".to_string())
+                })
+                .collect();
+            let help = if expected == 0 {
+                format!("write `extend {name}`")
+            } else {
+                format!(
+                    "name its type parameters: `extend {name}<{}>`",
+                    names.join(", ")
+                )
+            };
+            self.error(
+                declaration.type_name.span,
+                format!(
+                    "`{name}` has {expected} type parameter{}, but this `extend` names {given}",
+                    if expected == 1 { "" } else { "s" }
+                ),
+                Some(help),
+            );
+        }
+        let usable = &declaration.type_parameters[..given.min(expected)];
+        self.register_type_parameters(owner, usable, true);
+
+        for method in &declaration.methods {
+            let ItemKind::Function(function) = &method.kind else {
+                continue;
+            };
+            let Some(method_symbol) = self.symbol_at(function.name.span) else {
+                continue;
+            };
+            self.items.insert(method_symbol, (file, method));
+            self.type_parameter_counts
+                .insert(method_symbol, function.type_parameters.len());
+            self.register_type_parameters(method_symbol, &function.type_parameters, false);
+        }
+    }
+
+    /// Сигнатура функции или метода. `owner` — тип, которому принадлежит метод.
+    fn function_signature(
+        &mut self,
+        declaration: &FunctionDeclaration,
+        symbol: SymbolId,
+        owner: Option<SymbolId>,
+    ) -> Signature {
+        let own_parameters: Vec<TypeParameter> = (0..declaration.type_parameters.len())
+            .map(|index| TypeParameter {
+                owner: symbol,
+                index,
+            })
+            .collect();
+        let mut inferred_parameters = Vec::new();
+        let mut receiver = None;
+        if let Some(owner) = owner {
+            let count = self.type_parameter_counts.get(&owner).copied().unwrap_or(0);
+            let owner_parameters: Vec<TypeParameter> = (0..count)
+                .map(|index| TypeParameter { owner, index })
+                .collect();
+            let receiver_type = Type::Named {
+                symbol: owner,
+                arguments: owner_parameters
+                    .iter()
+                    .map(|parameter| Type::Parameter(*parameter))
+                    .collect(),
+            };
+            receiver = declaration
+                .receiver
+                .map(|this| (this.passing, receiver_type));
+            inferred_parameters.extend(owner_parameters);
+        }
+        inferred_parameters.extend(own_parameters.iter().copied());
+
+        let parameters = declaration
+            .parameters
+            .iter()
+            .map(|parameter| FieldInfo {
+                name: Some(parameter.name.text.clone()),
+                field_type: self.lower_type(&parameter.type_reference),
+                passing: parameter.passing,
+            })
+            .collect();
+        let return_type = self.lower_type(&declaration.return_type);
+        Signature {
+            inferred_parameters,
+            explicit_parameters: own_parameters,
+            receiver,
+            parameters,
+            return_type,
+        }
+    }
+
+    fn collect_signature(&mut self, item: &Item) {
+        if let ItemKind::Extend(declaration) = &item.kind {
+            for method in &declaration.methods {
+                let ItemKind::Function(function) = &method.kind else {
+                    continue;
+                };
+                let Some(method_symbol) = self.symbol_at(function.name.span) else {
+                    continue;
+                };
+                let SymbolKind::Method { owner } = self.symbol_kind(method_symbol) else {
+                    continue;
+                };
+                let signature = self.function_signature(function, method_symbol, Some(owner));
+                self.functions.insert(method_symbol, signature);
+            }
+            return;
+        }
+        let Some((name, _)) = name_and_type_parameters(item) else {
+            return;
+        };
+        let Some(symbol) = self.symbol_at(name.span) else {
+            return;
+        };
+        match &item.kind {
+            ItemKind::Struct(declaration) => {
+                let fields = declaration
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        FieldInfo::new(
+                            Some(field.name.text.clone()),
+                            self.lower_type(&field.type_reference),
+                        )
+                    })
+                    .collect();
+                self.struct_fields.insert(symbol, fields);
+            }
+            ItemKind::Enum(declaration) => {
+                let mut variants = Vec::new();
+                for variant in &declaration.variants {
+                    let Some(variant_symbol) = self.symbol_at(variant.name.span) else {
+                        continue;
+                    };
+                    let payload = variant
+                        .payload
+                        .iter()
+                        .map(|field| {
+                            FieldInfo::new(
+                                field.name.as_ref().map(|name| name.text.clone()),
+                                self.lower_type(&field.type_reference),
+                            )
+                        })
+                        .collect();
+                    variants.push(VariantInfo {
+                        symbol: variant_symbol,
+                        name: variant.name.text.clone(),
+                        payload,
+                    });
+                }
+                self.enum_variants.insert(symbol, variants);
+            }
+            ItemKind::TypeAlias(declaration) => {
+                if declaration.is_distinct {
+                    let base = self.lower_type(&declaration.aliased_type);
+                    self.distinct_bases.insert(symbol, base);
+                } else {
+                    self.alias_target(symbol);
+                }
+            }
+            ItemKind::Constant(declaration) => {
+                let constant_type = self.lower_type(&declaration.type_reference);
+                self.constant_types.insert(symbol, constant_type);
+            }
+            ItemKind::Function(declaration) => {
+                let signature = self.function_signature(declaration, symbol, None);
+                self.functions.insert(symbol, signature);
+            }
+            _ => {}
+        }
+    }
+
+    /// `distinct type A = B` и `distinct type B = A`: у таких типов нет основы.
+    fn reject_distinct_cycles(&mut self) {
+        let mut distinct_types: Vec<SymbolId> = self.distinct_bases.keys().copied().collect();
+        distinct_types.sort();
+        for start in distinct_types {
+            let mut current = self.distinct_bases[&start].clone();
+            let mut steps = 0;
+            while let Type::Named { symbol, .. } = current {
+                if symbol == start {
+                    let (file, item) = self.items[&start];
+                    let span =
+                        name_and_type_parameters(item).map_or(item.span, |(name, _)| name.span);
+                    let saved_file = self.current_file;
+                    self.current_file = file;
+                    self.error(
+                        span,
+                        format!(
+                            "distinct type `{}` is defined through itself",
+                            self.symbol_name(start)
+                        ),
+                        None,
+                    );
+                    self.current_file = saved_file;
+                    self.distinct_bases.insert(start, Type::Error);
+                    break;
+                }
+                steps += 1;
+                match self.distinct_bases.get(&symbol) {
+                    Some(base) if steps < 64 => current = base.clone(),
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    // ----- Перевод записи типа в тип -----
+
+    pub(crate) fn lower_type(&mut self, type_reference: &TypeReference) -> Type {
+        let arguments: Vec<Type> = type_reference
+            .arguments
+            .iter()
+            .map(|argument| self.lower_type(argument))
+            .collect();
+        let Some(last) = type_reference.path.segments.last() else {
+            return Type::Error;
+        };
+        let Some(Resolution::Reference(symbol)) = self.resolution(last.span) else {
+            // Имя не найдено: об этом уже сообщил анализ имён.
+            return Type::Error;
+        };
+        self.named_type(*symbol, arguments, type_reference.span)
+    }
+
+    /// Тип по символу и аргументам типа, с проверкой их числа.
+    pub(crate) fn named_type(
+        &mut self,
+        symbol: SymbolId,
+        arguments: Vec<Type>,
+        span: Span,
+    ) -> Type {
+        let kind = self.symbol_kind(symbol);
+        let name = self.symbol_name(symbol);
+        if kind == SymbolKind::TypeParameter {
+            if !arguments.is_empty() {
+                self.error(
+                    span,
+                    format!("type parameter `{name}` takes no type arguments"),
+                    None,
+                );
+            }
+            return self
+                .type_parameters
+                .get(&symbol)
+                .map_or(Type::Error, |parameter| Type::Parameter(*parameter));
+        }
+        if kind == SymbolKind::BuiltinType
+            && let Some(primitive) = Primitive::from_name(name)
+        {
+            if !arguments.is_empty() {
+                self.error(span, format!("`{name}` takes no type arguments"), None);
+            }
+            return Type::Primitive(primitive);
+        }
+        if !kind.is_type() {
+            return Type::Error;
+        }
+
+        let expected_count = self
+            .type_parameter_counts
+            .get(&symbol)
+            .copied()
+            .unwrap_or(0);
+        if arguments.len() != expected_count {
+            self.report_type_argument_count(span, name, expected_count, arguments.len());
+            return Type::Error;
+        }
+        let values: Vec<(TypeParameter, Type)> = arguments
+            .iter()
+            .enumerate()
+            .map(|(index, argument)| {
+                (
+                    TypeParameter {
+                        owner: symbol,
+                        index,
+                    },
+                    argument.clone(),
+                )
+            })
+            .collect();
+        self.check_contracts(&values, span, name);
+        if kind == SymbolKind::TypeAlias {
+            return self.alias_target(symbol).substitute(symbol, &arguments);
+        }
+        Type::Named { symbol, arguments }
+    }
+
+    pub(crate) fn report_type_argument_count(
+        &mut self,
+        span: Span,
+        name: &str,
+        expected: usize,
+        given: usize,
+    ) {
+        let message = if expected == 0 {
+            format!("`{name}` takes no type arguments")
+        } else {
+            format!(
+                "`{name}` takes {expected} type argument{}, but {given} {} given",
+                if expected == 1 { "" } else { "s" },
+                if given == 1 { "was" } else { "were" }
+            )
+        };
+        self.error(span, message, None);
+    }
+
+    /// Во что раскрывается псевдоним `type Grid<T> = Array<Array<T>>`.
+    pub(crate) fn alias_target(&mut self, symbol: SymbolId) -> Type {
+        match self.alias_targets.get(&symbol) {
+            Some(AliasState::Done(target)) => return target.clone(),
+            Some(AliasState::InProgress) => {
+                self.alias_targets
+                    .insert(symbol, AliasState::Done(Type::Error));
+                if let Some(&(file, item)) = self.items.get(&symbol) {
+                    let span =
+                        name_and_type_parameters(item).map_or(item.span, |(name, _)| name.span);
+                    let saved_file = self.current_file;
+                    self.current_file = file;
+                    self.error(
+                        span,
+                        format!("type alias `{}` refers to itself", self.symbol_name(symbol)),
+                        None,
+                    );
+                    self.current_file = saved_file;
+                }
+                return Type::Error;
+            }
+            None => {}
+        }
+
+        let Some(&(file, item)) = self.items.get(&symbol) else {
+            return Type::Error;
+        };
+        let ItemKind::TypeAlias(declaration) = &item.kind else {
+            return Type::Error;
+        };
+        self.alias_targets.insert(symbol, AliasState::InProgress);
+        let saved_file = self.current_file;
+        self.current_file = file;
+        let target = self.lower_type(&declaration.aliased_type);
+        self.current_file = saved_file;
+        let target = match self.alias_targets.get(&symbol) {
+            Some(AliasState::Done(Type::Error)) => Type::Error,
+            _ => target,
+        };
+        self.alias_targets
+            .insert(symbol, AliasState::Done(target.clone()));
+        target
+    }
+
+    // ----- Регистры -----
+
+    /// Регистр — беззнаковое целое, а битовые поля помещаются в его ширину.
+    pub(crate) fn check_registers(&mut self, declaration: &RegistersDeclaration) {
+        for register in &declaration.registers {
+            let register_type = self.lower_type(&register.type_reference);
+            let width = match &register_type {
+                Type::Error => continue,
+                Type::Primitive(primitive)
+                    if primitive.is_unsigned_integer() && *primitive != Primitive::Index =>
+                {
+                    primitive.bit_width().unwrap_or(64)
+                }
+                other => {
+                    let message = format!(
+                        "a register must have an unsigned integer type such as `uint32`, found `{}`",
+                        self.describe(other)
+                    );
+                    self.error(register.type_reference.span, message, None);
+                    continue;
+                }
+            };
+
+            for field in &register.fields {
+                let (first, last) = match &field.position {
+                    BitPosition::Single(bit) => (bit, bit),
+                    BitPosition::Range { first, last } => (first, last),
+                };
+                let (Some(first_bit), Some(last_bit)) =
+                    (parse_integer(&first.text), parse_integer(&last.text))
+                else {
+                    continue;
+                };
+                if first_bit > last_bit {
+                    self.error(
+                        field.span,
+                        format!("bit range `{}..{}` goes backwards", first.text, last.text),
+                        Some(format!("write `{}..{}`", last.text, first.text)),
+                    );
+                } else if last_bit >= u128::from(width) {
+                    self.error(
+                        field.span,
+                        format!(
+                            "bit {} does not exist in the {width}-bit register `{}`",
+                            last.text, register.name.text
+                        ),
+                        Some(format!(
+                            "bits of `{}` are numbered 0..{}",
+                            register.name.text,
+                            width - 1
+                        )),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Имя объявления и его параметры типа. `None` у объявлений без имени типа или функции.
+pub(crate) fn name_and_type_parameters(
+    item: &Item,
+) -> Option<(&Name, &[TypeParameterDeclaration])> {
+    match &item.kind {
+        ItemKind::Struct(declaration) => Some((&declaration.name, &declaration.type_parameters)),
+        ItemKind::Enum(declaration) => Some((&declaration.name, &declaration.type_parameters)),
+        ItemKind::TypeAlias(declaration) => Some((&declaration.name, &declaration.type_parameters)),
+        ItemKind::Function(declaration) => Some((&declaration.name, &declaration.type_parameters)),
+        ItemKind::Constant(declaration) => Some((&declaration.name, &[])),
+        ItemKind::Registers(declaration) => Some((&declaration.name, &[])),
+        ItemKind::Import(_) | ItemKind::HardwarePermissions(_) | ItemKind::Extend(_) => None,
+    }
+}

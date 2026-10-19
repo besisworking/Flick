@@ -35,6 +35,10 @@ pub enum SymbolKind {
     EnumVariant {
         enumeration: SymbolId,
     },
+    /// Метод из блока `extend` (или встроенный, как `int64.From`). `owner` — тип, которому он принадлежит.
+    Method {
+        owner: SymbolId,
+    },
     TypeAlias,
     DistinctType,
     Registers,
@@ -50,6 +54,10 @@ pub enum SymbolKind {
     LoopVariable,
     /// Новая переменная в шаблоне `match`: `keyCode` в `KeyPressed(keyCode)`.
     PatternBinding,
+    /// `this` внутри метода.
+    Receiver,
+    /// Контракт — требование к параметру типа: `Comparable` в `<Comparable T>`.
+    Contract,
 }
 
 impl SymbolKind {
@@ -60,6 +68,7 @@ impl SymbolKind {
             SymbolKind::Struct => "struct",
             SymbolKind::Enum => "enum",
             SymbolKind::EnumVariant { .. } => "enum variant",
+            SymbolKind::Method { .. } => "method",
             SymbolKind::TypeAlias => "type alias",
             SymbolKind::DistinctType => "distinct type",
             SymbolKind::Registers => "register block",
@@ -71,6 +80,8 @@ impl SymbolKind {
             SymbolKind::Variable { .. } => "variable",
             SymbolKind::LoopVariable => "loop variable",
             SymbolKind::PatternBinding => "pattern variable",
+            SymbolKind::Receiver => "receiver",
+            SymbolKind::Contract => "contract",
         }
     }
 
@@ -97,6 +108,7 @@ impl SymbolKind {
                 | SymbolKind::Variable { .. }
                 | SymbolKind::LoopVariable
                 | SymbolKind::PatternBinding
+                | SymbolKind::Receiver
         )
     }
 }

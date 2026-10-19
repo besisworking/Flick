@@ -1,0 +1,227 @@
+//! Упрощение графа блоков после перевода.
+//!
+//! Перевод создаёт много лишних блоков: пустые «перекладные» (`block2(): jump block3()`),
+//! блоки после `return`, до которых нельзя дойти, и цепочки блоков, соединённых одним
+//! переходом. Здесь они убираются. Смысл программы не меняется.
+
+use std::collections::HashMap;
+
+use crate::{Block, Function, Module, Terminator, ValueId};
+
+/// Упрощает все функции модуля.
+pub fn simplify_module(module: &mut Module) {
+    for function in &mut module.functions {
+        simplify_control_flow(function);
+    }
+}
+
+/// Убирает пустые перекладные блоки, недостижимые блоки и склеивает блок с единственным
+/// продолжением, если у продолжения нет других входов.
+pub fn simplify_control_flow(function: &mut Function) {
+    if function.blocks.is_empty() {
+        return;
+    }
+    skip_forwarding_blocks(function);
+    merge_straight_chains(function);
+    remove_unreachable_blocks(function);
+}
+
+/// Блок без команд и параметров, который только переходит дальше без значений, заменяется
+/// своей целью во всех переходах.
+fn skip_forwarding_blocks(function: &mut Function) {
+    let forwarding: HashMap<usize, usize> = function
+        .blocks
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(index, block)| match &block.terminator {
+            Terminator::Jump { target, arguments }
+                if block.instructions.is_empty()
+                    && block.parameters.is_empty()
+                    && arguments.is_empty()
+                    && target.0 != index =>
+            {
+                Some((index, target.0))
+            }
+            _ => None,
+        })
+        .collect();
+    let final_target = |start: usize| {
+        let mut current = start;
+        // Число шагов ограничено: цепочка пустых блоков может замкнуться в бесконечный цикл.
+        for _ in 0..forwarding.len() {
+            match forwarding.get(&current) {
+                Some(&next) => current = next,
+                None => break,
+            }
+        }
+        current
+    };
+    for block in &mut function.blocks {
+        for target in block.terminator.targets_mut() {
+            target.0 = final_target(target.0);
+        }
+    }
+}
+
+/// `A: ... jump B(x)`, и в `B` больше никто не входит → команды `B` дописываются в `A`,
+/// параметр `B` заменяется на `x`.
+fn merge_straight_chains(function: &mut Function) {
+    loop {
+        let mut predecessor_count = vec![0usize; function.blocks.len()];
+        for block in &function.blocks {
+            for target in block.terminator.targets() {
+                predecessor_count[target.0] += 1;
+            }
+        }
+        let candidate = function
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(index, block)| match &block.terminator {
+                Terminator::Jump { target, .. }
+                    if target.0 != index && target.0 != 0 && predecessor_count[target.0] == 1 =>
+                {
+                    Some((index, target.0))
+                }
+                _ => None,
+            });
+        let Some((first, second)) = candidate else {
+            return;
+        };
+        let Terminator::Jump { arguments, .. } = std::mem::replace(
+            &mut function.blocks[first].terminator,
+            Terminator::Unreachable,
+        ) else {
+            unreachable!("кандидат найден по переходу `jump`");
+        };
+        let absorbed = std::mem::replace(
+            &mut function.blocks[second],
+            Block {
+                parameters: Vec::new(),
+                instructions: Vec::new(),
+                terminator: Terminator::Unreachable,
+            },
+        );
+        let replacements: HashMap<ValueId, ValueId> =
+            absorbed.parameters.iter().copied().zip(arguments).collect();
+        let target = &mut function.blocks[first];
+        target.instructions.extend(absorbed.instructions);
+        target.terminator = absorbed.terminator;
+        function.replace_uses(&replacements);
+    }
+}
+
+/// Убирает блоки, до которых нельзя дойти от входа, и расставляет оставшиеся в обратном
+/// порядке обхода в глубину (reverse postorder): блок стоит раньше всех, в которые из него
+/// входят (кроме обратных переходов циклов). Так IR читается сверху вниз, а определения
+/// значений стоят раньше их использований — это удобно и для генератора кода.
+fn remove_unreachable_blocks(function: &mut Function) {
+    let block_count = function.blocks.len();
+    let mut is_visited = vec![false; block_count];
+    let mut postorder = Vec::with_capacity(block_count);
+    // Обход без рекурсии: (блок, обработаны ли его продолжения).
+    let mut stack = vec![(0usize, false)];
+    while let Some((block, is_expanded)) = stack.pop() {
+        if is_expanded {
+            postorder.push(block);
+            continue;
+        }
+        if is_visited[block] {
+            continue;
+        }
+        is_visited[block] = true;
+        stack.push((block, true));
+        // В обратном порядке обхода раньше окажется блок, обойдённый последним, поэтому
+        // ветку `true` кладём в стек первой: её обойдут позже, и она встанет выше `false`.
+        for target in function.blocks[block].terminator.targets() {
+            if !is_visited[target.0] {
+                stack.push((target.0, false));
+            }
+        }
+    }
+    let order: Vec<usize> = postorder.into_iter().rev().collect();
+    let mut new_numbers = vec![usize::MAX; block_count];
+    for (new_number, old_number) in order.iter().enumerate() {
+        new_numbers[*old_number] = new_number;
+    }
+    let mut old_blocks: Vec<Option<Block>> = std::mem::take(&mut function.blocks)
+        .into_iter()
+        .map(Some)
+        .collect();
+    function.blocks = order
+        .iter()
+        .map(|old_number| {
+            old_blocks[*old_number]
+                .take()
+                .expect("каждый блок берётся один раз")
+        })
+        .collect();
+    for block in &mut function.blocks {
+        for target in block.terminator.targets_mut() {
+            target.0 = new_numbers[target.0];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Constant, FunctionBuilder, IrType, Operation, render_module, verify_module};
+
+    #[test]
+    fn empty_and_unreachable_blocks_disappear() {
+        let int32 = IrType::integer(32, true);
+        let mut builder =
+            FunctionBuilder::new("Pick".to_string(), vec![IrType::Boolean], int32.clone());
+        let condition = builder.parameters()[0];
+        let then_block = builder.create_block();
+        let else_block = builder.create_block();
+        let join = builder.create_block();
+        let result = builder.add_block_parameter(join, int32.clone());
+        builder.terminate(Terminator::Branch {
+            condition,
+            if_true: then_block,
+            if_false: else_block,
+        });
+        builder.switch_to(then_block);
+        let one = builder.append(Operation::Constant(Constant::Integer(1)), int32.clone());
+        builder.jump(join, vec![one]);
+        builder.switch_to(else_block);
+        let empty = builder.create_block();
+        builder.jump(empty, Vec::new());
+        builder.switch_to(empty);
+        let two = builder.append(Operation::Constant(Constant::Integer(2)), int32);
+        builder.jump(join, vec![two]);
+        builder.switch_to(join);
+        builder.terminate(Terminator::Return(Some(result)));
+        // Блок после `return`: до него не дойти.
+        let dead = builder.create_block();
+        builder.switch_to(dead);
+        builder.terminate(Terminator::Unreachable);
+
+        let mut module = Module {
+            functions: vec![builder.finish()],
+            structs: Vec::new(),
+            enums: Vec::new(),
+        };
+        simplify_module(&mut module);
+        assert!(verify_module(&module).is_empty());
+        assert_eq!(
+            render_module(&module),
+            "\
+function Pick(v0: bool) -> i32
+  block0(v0: bool):
+    branch v0, block1, block2
+  block1():
+    v2 = constant 1 : i32
+    jump block3(v2)
+  block2():
+    v3 = constant 2 : i32
+    jump block3(v3)
+  block3(v1: i32):
+    return v1
+"
+        );
+    }
+}

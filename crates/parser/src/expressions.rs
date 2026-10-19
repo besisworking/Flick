@@ -374,6 +374,10 @@ impl Parser<'_> {
                 self.advance();
                 ExpressionKind::BooleanLiteral(false)
             }
+            TokenKind::Keyword(Keyword::This) => {
+                self.advance();
+                ExpressionKind::This
+            }
             TokenKind::Identifier => {
                 self.advance();
                 ExpressionKind::Name(self.name_from_token(token))

@@ -859,10 +859,10 @@ fn generic_declaration_errors() {
     let parsed = parse_text("module test\nstruct Box<T,>\n{\n}\n");
     assert_eq!(messages(&parsed), vec!["trailing commas are not allowed"]);
 
-    let parsed = parse_text("module test\nstruct Box<int32 T>\n{\n}\n");
+    let parsed = parse_text("module test\nstruct Box<Comparable T Extra>\n{\n}\n");
     assert_eq!(
         messages(&parsed),
-        vec!["expected `>`, found identifier `T`"]
+        vec!["expected `>`, found identifier `Extra`"]
     );
 }
 
@@ -1010,7 +1010,7 @@ fn nvme_example_tree() {
             "  register read_only uint32 controllerStatus at 0x1C",
             "    bit ready at 0",
             "    bit fatalError at 1",
-            "function Result<void, DriverError> EnableController(exclusive DeviceRegisters<NvmeControllerRegisters> controller)",
+            "touches_hardware function Result<void, DriverError> EnableController(exclusive DeviceRegisters<NvmeControllerRegisters> controller)",
             "  hardware",
             "    controller.controllerConfiguration.Modify(enable: true)",
             "    try WaitUntil(controller.controllerStatus.Read().ready, timeout: Microseconds{500})",
@@ -1036,6 +1036,124 @@ fn level_loading_example_uses_try_generic_calls_and_error_constructors() {
             "missing `{expected}` in:\n{rendered}"
         );
     }
+}
+
+// ----- Методы: extend и this -----
+
+#[test]
+fn extend_blocks_hold_methods_with_this() {
+    let text = lines(&[
+        "module test",
+        "extend Box<T>",
+        "{",
+        "    /// documented method",
+        "    public function T Get(this)",
+        "    {",
+        "        return this.value",
+        "    }",
+        "",
+        "    realtime function void Set(exclusive this, T value)",
+        "    {",
+        "        this.value = value",
+        "    }",
+        "",
+        "    function Box<T> Wrap(T value)",
+        "    {",
+        "        return Box{value}",
+        "    }",
+        "}",
+        "",
+    ]);
+    assert_eq!(
+        tree(&text),
+        lines(&[
+            "module test",
+            "extend Box<T>",
+            "  public function T Get(this) [documented]",
+            "    return this.value",
+            "  realtime function void Set(exclusive this, T value)",
+            "    this.value = value",
+            "  function Box<T> Wrap(T value)",
+            "    return Box{value}",
+        ])
+        .trim_end()
+    );
+}
+
+#[test]
+fn this_is_only_a_first_parameter_of_a_method() {
+    let parsed = parse_text("module test\nfunction void F(shared this)\n{\n}\n");
+    assert_eq!(
+        messages(&parsed),
+        vec!["`this` can only be a parameter of a method inside `extend`"]
+    );
+    let parsed = parse_text(
+        "module test\nextend Point\n{\n    function void F(int32 a, this)\n    {\n    }\n}\n",
+    );
+    assert_eq!(
+        messages(&parsed),
+        vec!["`this` must be the first parameter"]
+    );
+}
+
+#[test]
+fn extend_holds_only_functions_and_is_not_public() {
+    let parsed = parse_text(
+        "module test\npublic extend Point\n{\n    struct Inner\n    {\n    }\n    extend Other\n    {\n    }\n}\n",
+    );
+    assert_eq!(
+        messages(&parsed),
+        vec![
+            "`public` cannot be applied to this declaration",
+            "only functions can be declared inside `extend`",
+            "`extend` cannot be nested",
+            "only functions can be declared inside `extend`",
+        ]
+    );
+}
+
+#[test]
+fn broken_method_does_not_swallow_the_next_one() {
+    let text = lines(&[
+        "module test",
+        "extend Point",
+        "{",
+        "    function void Broken(int32 )",
+        "    {",
+        "    }",
+        "    function void Good(this)",
+        "    {",
+        "    }",
+        "}",
+        "function void After()",
+        "{",
+        "}",
+        "",
+    ]);
+    let parsed = parse_text(&text);
+    assert_eq!(messages(&parsed), vec!["expected a name, found `)`"]);
+    let rendered = render_tree(&parsed.tree);
+    assert!(rendered.contains("function void Good(this)"), "{rendered}");
+    assert!(rendered.contains("function void After()"), "{rendered}");
+}
+
+#[test]
+fn type_parameters_may_have_a_contract() {
+    let text = lines(&[
+        "module test",
+        "function T Max<Comparable T, U>(T first, U second)",
+        "{",
+        "}",
+        "",
+    ]);
+    assert_eq!(
+        tree(&text),
+        lines(&[
+            "module test",
+            "function T Max<Comparable T, U>(T first, U second)"
+        ])
+        .trim_end()
+    );
 }
 
 // ----- Устойчивость к мусору -----

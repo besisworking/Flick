@@ -3,7 +3,7 @@
 use diagnostics::Diagnostic;
 use lexer::{Keyword, Token, TokenKind};
 use source_files::{SourceFile, Span};
-use syntax_tree::{ModuleDeclaration, Name, Path, SyntaxTree};
+use syntax_tree::{Item, ModuleDeclaration, Name, Path, SyntaxTree};
 
 /// Признак того, что разбор конструкции не удался. Сообщение об ошибке к этому моменту
 /// уже записано, поэтому сам признак ничего не несёт: он лишь прерывает разбор
@@ -31,6 +31,8 @@ pub(crate) struct Parser<'source> {
     /// Больше нуля внутри скобок `( )`, `[ ]` и литерала `Type{ }`:
     /// там переводы строк ничего не значат и пропускаются.
     newline_insensitive_depth: usize,
+    /// Разбираются ли сейчас методы внутри `extend`: только там разрешён параметр `this`.
+    pub(crate) is_inside_extend: bool,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -63,6 +65,7 @@ impl<'source> Parser<'source> {
             documentation,
             position: 0,
             newline_insensitive_depth: 0,
+            is_inside_extend: false,
             diagnostics: Vec::new(),
         }
     }
@@ -99,6 +102,43 @@ impl<'source> Parser<'source> {
         }
 
         SyntaxTree { module, items }
+    }
+
+    /// Объявления внутри `{ ... }` блока `extend` до закрывающей скобки (сама `{` уже прочитана).
+    pub(crate) fn parse_extend_members(&mut self) -> Vec<Item> {
+        let mut members = Vec::new();
+        loop {
+            self.skip_line_breaks();
+            match self.current().kind {
+                TokenKind::RightBrace => {
+                    self.advance();
+                    break;
+                }
+                TokenKind::EndOfFile => {
+                    let _ = self.error_expected("`}` to close `extend`");
+                    break;
+                }
+                _ => {}
+            }
+
+            let start_position = self.position;
+            let saved_depth = self.newline_insensitive_depth;
+            let was_inside_extend = self.is_inside_extend;
+            self.is_inside_extend = true;
+            let result = self.parse_item();
+            self.is_inside_extend = was_inside_extend;
+            match result {
+                Ok(item) => members.push(item),
+                Err(Abort) => {
+                    self.newline_insensitive_depth = saved_depth;
+                    self.recover_to_next_method();
+                    if self.position == start_position {
+                        self.position += 1;
+                    }
+                }
+            }
+        }
+        members
     }
 
     fn parse_module_declaration(&mut self) -> Option<ModuleDeclaration> {
@@ -551,6 +591,38 @@ impl<'source> Parser<'source> {
     /// Восстановление на верхнем уровне: пропускает всё до начала следующего объявления.
     /// Началом считается ключевое слово объявления в начале строки: либо в первом столбце,
     /// либо вне фигурных скобок.
+    /// Восстановление внутри `extend`: до следующего объявления или закрывающей `}` блока.
+    pub(crate) fn recover_to_next_method(&mut self) {
+        let mut nesting = 0usize;
+        loop {
+            let token = self.tokens[self.position];
+            match token.kind {
+                TokenKind::EndOfFile => return,
+                TokenKind::Newline => {
+                    self.position += 1;
+                    let next = self.tokens[self.position];
+                    if nesting == 0
+                        && (is_item_start(next.kind) || next.kind == TokenKind::RightBrace)
+                    {
+                        return;
+                    }
+                }
+                TokenKind::LeftBrace => {
+                    nesting += 1;
+                    self.position += 1;
+                }
+                TokenKind::RightBrace => {
+                    if nesting == 0 {
+                        return;
+                    }
+                    nesting -= 1;
+                    self.position += 1;
+                }
+                _ => self.position += 1,
+            }
+        }
+    }
+
     pub(crate) fn recover_to_next_item(&mut self) {
         let mut nesting = 0usize;
         loop {
@@ -597,6 +669,7 @@ fn is_item_start(kind: TokenKind) -> bool {
                 | Keyword::Task
                 | Keyword::Registers
                 | Keyword::HardwarePermissions
+                | Keyword::Extend
                 | Keyword::Public
                 | Keyword::Realtime
                 | Keyword::MayBlock

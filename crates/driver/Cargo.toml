@@ -15,6 +15,13 @@ lexer = { path = "../lexer" }
 syntax_tree = { path = "../syntax_tree" }
 parser = { path = "../parser" }
 name_resolution = { path = "../name_resolution" }
+type_checking = { path = "../type_checking" }
+effect_checking = { path = "../effect_checking" }
+intermediate_representation = { path = "../intermediate_representation" }
+lowering = { path = "../lowering" }
+optimization = { path = "../optimization" }
+interpreter = { path = "../interpreter" }
+native_execution = { path = "../native_execution" }
 
 [lints]
 workspace = true

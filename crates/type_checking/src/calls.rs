@@ -1,0 +1,667 @@
+//! Вызовы: функции, конструкторы вариантов, методы и встроенные преобразования чисел.
+
+use name_resolution::{Resolution, SymbolId, SymbolKind};
+use source_files::Span;
+use syntax_tree::{Argument, Expression, ExpressionKind, Name, PassingMode, TypeReference};
+
+use crate::checker::{Checker, FieldInfo, Signature};
+use crate::expressions::{is_untyped_literal, most_similar, quote_list};
+use crate::types::{Inference, Primitive, Type, TypeParameter};
+
+/// Встроенные методы преобразования чисел: `int64.From(x)` и `int8.TryFrom(x)`.
+const CONVERSION_METHODS: [&str; 2] = ["From", "TryFrom"];
+
+impl Checker<'_> {
+    pub(crate) fn call(
+        &mut self,
+        callee: &Expression,
+        type_arguments: &[TypeReference],
+        arguments: &[Argument],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let target = self.referenced_symbol(callee);
+        if let Some(symbol) = target
+            && matches!(
+                self.symbol_kind(symbol),
+                SymbolKind::Function | SymbolKind::Task | SymbolKind::Method { .. }
+            )
+        {
+            let location = self.location(span);
+            self.call_targets.insert(location, symbol);
+        }
+        match target.map(|symbol| (symbol, self.symbol_kind(symbol))) {
+            Some((symbol, SymbolKind::Function | SymbolKind::Task)) => {
+                let Some(signature) = self.functions.get(&symbol).cloned() else {
+                    self.check_loose_arguments(arguments);
+                    return Type::Error;
+                };
+                let name = self.symbol_name(symbol);
+                let inference = Inference::new(signature.inferred_parameters.clone());
+                self.check_call_arguments(
+                    &signature,
+                    name,
+                    type_arguments,
+                    arguments,
+                    expected,
+                    span,
+                    inference,
+                )
+            }
+            Some((symbol, SymbolKind::EnumVariant { enumeration })) => self.variant_constructor(
+                symbol,
+                enumeration,
+                callee,
+                type_arguments,
+                arguments,
+                expected,
+                span,
+            ),
+            Some((method, SymbolKind::Method { owner })) => self.static_method_call(
+                method,
+                owner,
+                callee,
+                type_arguments,
+                arguments,
+                expected,
+                span,
+            ),
+            Some((_, kind)) if kind.is_type() => {
+                // Об этой ошибке уже сообщил анализ имён: тип нельзя вызвать.
+                self.check_loose_arguments(arguments);
+                Type::Error
+            }
+            Some(_) | None => {
+                if let ExpressionKind::Member { object, member } = &callee.kind
+                    && target.is_none()
+                    && !matches!(
+                        self.resolution(member.span),
+                        Some(Resolution::ModulePath(_))
+                    )
+                {
+                    if let Some(type_symbol) = self.referenced_type(object) {
+                        let type_name = self.symbol_name(type_symbol);
+                        self.error(
+                            member.span,
+                            format!("`{type_name}` has no method `{}`", member.text),
+                            self.similar_method_hint(type_symbol, &member.text),
+                        );
+                    } else {
+                        return self.method_call(
+                            object,
+                            member,
+                            type_arguments,
+                            arguments,
+                            expected,
+                            span,
+                        );
+                    }
+                } else if target.is_some() || !matches!(callee.kind, ExpressionKind::Name(_)) {
+                    let callee_type = self.check_expression(callee, None);
+                    if !callee_type.is_error() {
+                        let message = format!(
+                            "a value of type `{}` cannot be called",
+                            self.describe(&callee_type)
+                        );
+                        self.error(callee.span, message, None);
+                    }
+                }
+                self.check_loose_arguments(arguments);
+                Type::Error
+            }
+        }
+    }
+
+    /// Аргументы вызова, о котором уже сообщено как об ошибке: проверяются, чтобы найти ошибки внутри.
+    pub(crate) fn check_loose_arguments(&mut self, arguments: &[Argument]) {
+        for argument in arguments {
+            self.check_expression(&argument.value, None);
+        }
+    }
+
+    /// `InputEvent.MouseMoved(1, 2)`, `Option.Some(value)`.
+    #[allow(clippy::too_many_arguments)]
+    fn variant_constructor(
+        &mut self,
+        variant: SymbolId,
+        enumeration: SymbolId,
+        callee: &Expression,
+        type_arguments: &[TypeReference],
+        arguments: &[Argument],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let Some(info) = self.variant_info(enumeration, variant).cloned() else {
+            self.check_loose_arguments(arguments);
+            return Type::Error;
+        };
+        let name = self.symbol_name(variant);
+        if info.payload.is_empty() {
+            self.error(
+                callee.span,
+                format!("variant `{name}` carries no data"),
+                Some(format!("write it without parentheses: `{name}`")),
+            );
+            self.check_loose_arguments(arguments);
+            return Type::Error;
+        }
+        let count = self
+            .type_parameter_counts
+            .get(&enumeration)
+            .copied()
+            .unwrap_or(0);
+        let parameters: Vec<TypeParameter> = (0..count)
+            .map(|index| TypeParameter {
+                owner: enumeration,
+                index,
+            })
+            .collect();
+        let signature = Signature {
+            inferred_parameters: parameters.clone(),
+            explicit_parameters: parameters.clone(),
+            receiver: None,
+            parameters: info.payload,
+            return_type: Type::Named {
+                symbol: enumeration,
+                arguments: parameters
+                    .iter()
+                    .map(|parameter| Type::Parameter(*parameter))
+                    .collect(),
+            },
+        };
+        let inference = Inference::new(parameters);
+        self.check_call_arguments(
+            &signature,
+            name,
+            type_arguments,
+            arguments,
+            expected,
+            span,
+            inference,
+        )
+    }
+
+    // ----- Методы -----
+
+    /// `Vector3.Zero()`, `int64.From(x)`: метод, вызванный через имя типа.
+    #[allow(clippy::too_many_arguments)]
+    fn static_method_call(
+        &mut self,
+        method: SymbolId,
+        owner: SymbolId,
+        callee: &Expression,
+        type_arguments: &[TypeReference],
+        arguments: &[Argument],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let method_name = self.symbol_name(method);
+        if let Some(primitive) = self.primitive_of_symbol(owner)
+            && CONVERSION_METHODS.contains(&method_name)
+        {
+            return self.conversion_call(primitive, method_name, arguments, span);
+        }
+        let Some(signature) = self.method_signature(method, owner) else {
+            self.check_loose_arguments(arguments);
+            return Type::Error;
+        };
+        let display_name = format!("{}.{method_name}", self.symbol_name(owner));
+        if signature.receiver.is_some() {
+            self.error(
+                callee.span,
+                format!("`{display_name}` works on a value"),
+                Some(format!("call it on a value: `value.{method_name}(...)`")),
+            );
+            self.check_loose_arguments(arguments);
+            return Type::Error;
+        }
+        let inference = Inference::new(signature.inferred_parameters.clone());
+        self.check_call_arguments(
+            &signature,
+            &display_name,
+            type_arguments,
+            arguments,
+            expected,
+            span,
+            inference,
+        )
+    }
+
+    /// `vector.Length()`: метод, вызванный у значения.
+    fn method_call(
+        &mut self,
+        object: &Expression,
+        member: &Name,
+        type_arguments: &[TypeReference],
+        arguments: &[Argument],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let object_type = self.check_expression(object, None);
+        if object_type.is_error() {
+            self.check_loose_arguments(arguments);
+            return Type::Error;
+        }
+        let owner = self.method_owner(&object_type);
+        let method = owner.and_then(|owner| {
+            self.program
+                .methods
+                .get(&owner)
+                .and_then(|methods| methods.get(&member.text))
+                .copied()
+        });
+        let (Some(owner), Some(method)) = (owner, method) else {
+            let type_name = self.describe(&object_type);
+            let message = if self.has_field(&object_type, &member.text) {
+                format!(
+                    "`{}` is a field of `{type_name}`, not a method",
+                    member.text
+                )
+            } else {
+                format!("`{type_name}` has no method `{}`", member.text)
+            };
+            let help = owner.and_then(|owner| self.similar_method_hint(owner, &member.text));
+            self.error(member.span, message, help);
+            self.check_loose_arguments(arguments);
+            return Type::Error;
+        };
+
+        self.check_method_visibility(method, member.span);
+        let location = self.location(span);
+        self.call_targets.insert(location, method);
+        let method_name = &member.text;
+        let type_name = self.symbol_name(owner);
+        let signature = if CONVERSION_METHODS.contains(&method_name.as_str()) {
+            None
+        } else {
+            self.method_signature(method, owner)
+        };
+        let Some(signature) = signature.filter(|signature| signature.receiver.is_some()) else {
+            self.error(
+                member.span,
+                format!("`{method_name}` does not take `this`"),
+                Some(format!(
+                    "call it through the type: `{type_name}.{method_name}(...)`"
+                )),
+            );
+            self.check_loose_arguments(arguments);
+            return Type::Error;
+        };
+        if let Some((Some(PassingMode::Exclusive), _)) = signature.receiver {
+            self.require_changeable(object, Some(format!("`{method_name}` changes its value")));
+        }
+
+        let mut inference = Inference::new(signature.inferred_parameters.clone());
+        if let Type::Named {
+            arguments: object_arguments,
+            ..
+        } = &object_type
+        {
+            for (index, argument) in object_arguments.iter().enumerate() {
+                inference
+                    .values
+                    .insert(TypeParameter { owner, index }, argument.clone());
+            }
+        }
+        let display_name = format!("{type_name}.{method_name}");
+        self.check_call_arguments(
+            &signature,
+            &display_name,
+            type_arguments,
+            arguments,
+            expected,
+            span,
+            inference,
+        )
+    }
+
+    /// Тип, в котором ищутся методы значения: сама структура или встроенный тип примитива.
+    fn method_owner(&self, value_type: &Type) -> Option<SymbolId> {
+        match value_type {
+            Type::Named { symbol, .. } => Some(*symbol),
+            Type::Primitive(primitive) => self.primitive_symbols.get(primitive).copied(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn primitive_of_symbol(&self, symbol: SymbolId) -> Option<Primitive> {
+        (self.symbol_kind(symbol) == SymbolKind::BuiltinType)
+            .then(|| Primitive::from_name(self.symbol_name(symbol)))
+            .flatten()
+    }
+
+    /// Сигнатура метода из `extend` или встроенного метода целых чисел.
+    fn method_signature(&self, method: SymbolId, owner: SymbolId) -> Option<Signature> {
+        if let Some(signature) = self.functions.get(&method) {
+            return Some(signature.clone());
+        }
+        let primitive = self.primitive_of_symbol(owner)?;
+        let value = Type::Primitive(primitive);
+        let return_type = match self.symbol_name(method) {
+            "WrappingAdd" | "WrappingSubtract" | "WrappingMultiply" | "SaturatingAdd"
+            | "SaturatingSubtract" => value.clone(),
+            "CheckedAdd" | "CheckedSubtract" | "CheckedMultiply" => self.option_of(value.clone()),
+            _ => return None,
+        };
+        Some(Signature {
+            inferred_parameters: Vec::new(),
+            explicit_parameters: Vec::new(),
+            receiver: Some((None, value.clone())),
+            parameters: vec![FieldInfo::new(Some("other".to_string()), value)],
+            return_type,
+        })
+    }
+
+    pub(crate) fn option_of(&self, value_type: Type) -> Type {
+        self.library
+            .option
+            .map_or(Type::Error, |option| Type::Named {
+                symbol: option,
+                arguments: vec![value_type],
+            })
+    }
+
+    fn has_field(&self, value_type: &Type, name: &str) -> bool {
+        match self.underlying(value_type) {
+            Type::Named { symbol, .. } => self.struct_fields.get(&symbol).is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|field| field.name.as_deref() == Some(name))
+            }),
+            Type::Primitive(primitive) => primitive.vector_components().contains(&name),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn has_method(&self, value_type: &Type, name: &str) -> bool {
+        self.method_owner(value_type).is_some_and(|owner| {
+            self.program
+                .methods
+                .get(&owner)
+                .is_some_and(|methods| methods.contains_key(name))
+        })
+    }
+
+    fn similar_method_hint(&self, owner: SymbolId, name: &str) -> Option<String> {
+        let methods = self.program.methods.get(&owner)?;
+        let names: Vec<String> = methods.keys().cloned().collect();
+        most_similar(name, &names).map(|similar| format!("did you mean `{similar}`?"))
+    }
+
+    /// Закрытый метод можно вызывать только в модуле, где объявлен тип.
+    fn check_method_visibility(&mut self, method: SymbolId, span: Span) {
+        let symbol = self.program.symbol(method);
+        if symbol.is_public || symbol.module == self.file_modules[self.current_file.0] {
+            return;
+        }
+        let module_path = symbol.module.map_or(String::new(), |module| {
+            self.program.modules[module.0].path.clone()
+        });
+        self.error(
+            span,
+            format!("method `{}` is not public", symbol.name),
+            Some(format!(
+                "add `public` to the method in module `{module_path}`"
+            )),
+        );
+    }
+
+    // ----- Преобразования чисел -----
+
+    /// `int64.From(value)` — без потерь, проверяется при компиляции. Так же достаётся число
+    /// из `distinct`-типа: `uint64.From(duration)`.
+    /// `int8.TryFrom(value)` — `Option<int8>`: `None`, если значение не помещается
+    /// (у дробных чисел отбрасывается дробная часть; `NaN` не помещается никуда).
+    fn conversion_call(
+        &mut self,
+        target: Primitive,
+        method_name: &str,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Type {
+        let target_type = Type::Primitive(target);
+        let result = if method_name == "From" {
+            target_type.clone()
+        } else {
+            self.option_of(target_type.clone())
+        };
+        let callee = format!("{}.{method_name}", target.name());
+        let [argument] = arguments else {
+            self.error(span, format!("`{callee}` takes one value"), None);
+            self.check_loose_arguments(arguments);
+            return result;
+        };
+        if let Some(name) = &argument.name {
+            self.error(
+                name.span,
+                format!("`{callee}` takes one value without a name"),
+                None,
+            );
+        }
+
+        let hint = is_untyped_literal(&argument.value).then_some(&target_type);
+        let source = self.check_expression(&argument.value, hint);
+        if source.is_error() {
+            return result;
+        }
+        // `uint64.From(duration)`: значение `distinct`-типа преобразуется как его основа.
+        let source_primitive = match self.underlying(&source) {
+            Type::Primitive(primitive) if primitive.is_integer() || primitive.is_float() => {
+                primitive
+            }
+            _ => {
+                let message = format!(
+                    "`{callee}` converts numbers, found `{}`",
+                    self.describe(&source)
+                );
+                self.error(argument.value.span, message, None);
+                return result;
+            }
+        };
+        if method_name == "From" && !source_primitive.converts_losslessly_to(target) {
+            let source_name = source_primitive.name();
+            let target_name = target.name();
+            self.error(
+                argument.value.span,
+                format!(
+                    "`{callee}` cannot take `{source_name}`: not every `{source_name}` value fits in `{target_name}`"
+                ),
+                Some(format!(
+                    "use `{target_name}.TryFrom(value)`, which gives `Option<{target_name}>`"
+                )),
+            );
+        }
+        result
+    }
+
+    // ----- Сопоставление аргументов -----
+
+    /// Сопоставляет аргументы параметрам и выводит параметры типа обобщённой функции.
+    /// Сначала идут позиционные аргументы, затем именованные; каждый параметр задаётся ровно один раз.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_call_arguments(
+        &mut self,
+        signature: &Signature,
+        callee_name: &str,
+        explicit_type_arguments: &[TypeReference],
+        arguments: &[Argument],
+        expected: Option<&Type>,
+        span: Span,
+        mut inference: Inference,
+    ) -> Type {
+        if !explicit_type_arguments.is_empty() {
+            let lowered: Vec<Type> = explicit_type_arguments
+                .iter()
+                .map(|type_reference| self.lower_type(type_reference))
+                .collect();
+            let explicit = &signature.explicit_parameters;
+            if lowered.len() == explicit.len() {
+                for (parameter, argument) in explicit.iter().zip(lowered) {
+                    inference.values.insert(*parameter, argument);
+                }
+            } else {
+                self.report_type_argument_count(span, callee_name, explicit.len(), lowered.len());
+                for parameter in explicit {
+                    inference.values.insert(*parameter, Type::Error);
+                }
+            }
+        } else if let Some(expected) = expected {
+            // Ожидаемый результат подсказывает параметры: `return Option.Some(x)` в функции,
+            // которая возвращает `Option<Projectile>`. Несовпадение здесь не ошибка — её найдут позже.
+            let mut attempt = inference.clone();
+            if attempt.unify(&signature.return_type, expected) {
+                inference = attempt;
+            }
+        }
+
+        let parameters = &signature.parameters;
+        let mut assigned: Vec<Option<&Argument>> = vec![None; parameters.len()];
+        let mut seen_named = false;
+        let mut reported_count = false;
+        for (position, argument) in arguments.iter().enumerate() {
+            match &argument.name {
+                None if seen_named => {
+                    self.error(
+                        argument.value.span,
+                        "positional arguments must come before named ones".to_string(),
+                        None,
+                    );
+                    self.check_expression(&argument.value, None);
+                }
+                None if position < parameters.len() => assigned[position] = Some(argument),
+                None => {
+                    if !reported_count {
+                        reported_count = true;
+                        let message = format!(
+                            "`{callee_name}` takes {} argument{}, but {} {} given",
+                            parameters.len(),
+                            if parameters.len() == 1 { "" } else { "s" },
+                            arguments.len(),
+                            if arguments.len() == 1 { "was" } else { "were" }
+                        );
+                        self.error(argument.value.span, message, None);
+                    }
+                    self.check_expression(&argument.value, None);
+                }
+                Some(name) => {
+                    seen_named = true;
+                    let position = parameters.iter().position(|parameter| {
+                        parameter.name.as_deref() == Some(name.text.as_str())
+                    });
+                    match position {
+                        Some(position) if assigned[position].is_some() => {
+                            self.error(name.span, format!("`{}` is given twice", name.text), None);
+                            self.check_expression(&argument.value, None);
+                        }
+                        Some(position) => assigned[position] = Some(argument),
+                        None => {
+                            let known: Vec<String> = parameters
+                                .iter()
+                                .filter_map(|parameter| parameter.name.clone())
+                                .collect();
+                            let help = most_similar(&name.text, &known)
+                                .map(|similar| format!("did you mean `{similar}`?"));
+                            self.error(
+                                name.span,
+                                format!("`{callee_name}` has no parameter `{}`", name.text),
+                                help,
+                            );
+                            self.check_expression(&argument.value, None);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut missing: Vec<String> = Vec::new();
+        for (parameter, argument) in parameters.iter().zip(&assigned) {
+            let Some(argument) = argument else {
+                missing.push(
+                    parameter
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| "a value".to_string()),
+                );
+                continue;
+            };
+            let expected_argument = inference.apply_known(&parameter.field_type);
+            let actual = self.check_expression(&argument.value, expected_argument.as_ref());
+            if !inference.unify(&parameter.field_type, &actual) {
+                let expected_type = inference
+                    .apply_known(&parameter.field_type)
+                    .unwrap_or_else(|| parameter.field_type.clone());
+                self.report_type_mismatch(argument.value.span, &expected_type, &actual);
+            }
+            if parameter.passing == Some(PassingMode::Exclusive) {
+                let parameter_name = parameter.name.as_deref().unwrap_or("value");
+                self.require_changeable(
+                    &argument.value,
+                    Some(format!(
+                        "`{callee_name}` may change `{parameter_name}` (it is `exclusive`)"
+                    )),
+                );
+            }
+        }
+        if !missing.is_empty() && !reported_count {
+            let message = if parameters.iter().all(|parameter| parameter.name.is_none()) {
+                format!(
+                    "`{callee_name}` takes {} value{}, but {} {} given",
+                    parameters.len(),
+                    if parameters.len() == 1 { "" } else { "s" },
+                    arguments.len(),
+                    if arguments.len() == 1 { "was" } else { "were" }
+                )
+            } else {
+                format!(
+                    "missing argument{} {}",
+                    if missing.len() == 1 { "" } else { "s" },
+                    quote_list(&missing)
+                )
+            };
+            self.error(span, message, None);
+        }
+
+        let known: Vec<(TypeParameter, Type)> = signature
+            .inferred_parameters
+            .iter()
+            .filter_map(|parameter| {
+                inference
+                    .values
+                    .get(parameter)
+                    .map(|value| (*parameter, value.clone()))
+            })
+            .collect();
+        self.check_contracts(&known, span, callee_name);
+        let location = self.location(span);
+        let recorded: Vec<(TypeParameter, Type)> = signature
+            .inferred_parameters
+            .iter()
+            .map(|parameter| (*parameter, inference.apply(&Type::Parameter(*parameter))))
+            .collect();
+        self.call_type_arguments.insert(location, recorded);
+
+        let unknown = inference.unknown_parameters();
+        if !unknown.is_empty() {
+            let names: Vec<String> = unknown
+                .iter()
+                .map(|parameter| {
+                    self.type_parameter_names
+                        .get(parameter)
+                        .cloned()
+                        .unwrap_or_else(|| "?".to_string())
+                })
+                .collect();
+            self.error(
+                span,
+                format!(
+                    "cannot infer the type of {} for `{callee_name}`",
+                    quote_list(&names)
+                ),
+                Some(format!(
+                    "write the types explicitly: `{callee_name}<...>(...)`"
+                )),
+            );
+        }
+        inference.apply(&signature.return_type)
+    }
+}

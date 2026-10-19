@@ -1,0 +1,1531 @@
+use name_resolution::{ProgramFile, resolve_names};
+use source_files::SourceFile;
+
+use crate::{check_types, render_types};
+
+// ----- Вспомогательные функции -----
+
+struct Analysis {
+    /// `main.flick:3:5 error: message (help: ...)`.
+    diagnostics: Vec<String>,
+    /// Вывод `render_types`.
+    types: String,
+}
+
+impl Analysis {
+    /// Сообщения без места и подсказки.
+    fn messages(&self) -> Vec<String> {
+        self.diagnostics
+            .iter()
+            .map(|line| {
+                let without_location = line.split_once(' ').map_or(line.as_str(), |(_, rest)| rest);
+                without_location
+                    .split(" (help: ")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// Сообщения с подсказками, без места.
+    fn messages_with_help(&self) -> Vec<String> {
+        self.diagnostics
+            .iter()
+            .map(|line| {
+                line.split_once(' ')
+                    .map_or(line.clone(), |(_, rest)| rest.to_string())
+            })
+            .collect()
+    }
+
+    fn assert_clean(&self) {
+        assert!(self.diagnostics.is_empty(), "{:#?}", self.diagnostics);
+    }
+
+    /// Проверяет, что выражение с таким текстом имеет такой тип.
+    fn assert_type(&self, expression: &str, expected_type: &str) {
+        let suffix = format!(" {expression} : {expected_type}");
+        assert!(
+            self.types.lines().any(|line| line.ends_with(&suffix)),
+            "no expression `{expression}` of type `{expected_type}`:\n{}",
+            self.types
+        );
+    }
+}
+
+fn analyze(files: &[(&str, &str)]) -> Analysis {
+    let source_files: Vec<SourceFile> = files
+        .iter()
+        .map(|(name, text)| SourceFile::new(*name, *text))
+        .collect();
+    let parsed_files: Vec<parser::ParsedFile> = source_files.iter().map(parser::parse).collect();
+    for (source_file, parsed_file) in source_files.iter().zip(&parsed_files) {
+        assert!(
+            parsed_file.diagnostics.is_empty(),
+            "the test text of {} has syntax errors: {:?}",
+            source_file.name(),
+            parsed_file.diagnostics
+        );
+    }
+    let program_files: Vec<ProgramFile> = source_files
+        .iter()
+        .zip(&parsed_files)
+        .map(|(source_file, parsed_file)| ProgramFile {
+            source_file,
+            tree: &parsed_file.tree,
+        })
+        .collect();
+    let program = resolve_names(&program_files);
+    let name_errors: Vec<_> = program
+        .diagnostics
+        .iter()
+        .flatten()
+        .filter(|diagnostic| diagnostic.severity == diagnostics::Severity::Error)
+        .collect();
+    assert!(
+        name_errors.is_empty(),
+        "the test text has name errors: {name_errors:?}"
+    );
+
+    let typed = check_types(&program_files, &program);
+    let mut lines = Vec::new();
+    for (source_file, file_diagnostics) in source_files.iter().zip(&typed.diagnostics) {
+        for diagnostic in file_diagnostics {
+            let position = source_file.locate(diagnostic.span.start);
+            let severity = match diagnostic.severity {
+                diagnostics::Severity::Error => "error",
+                diagnostics::Severity::Warning => "warning",
+            };
+            let help = diagnostic
+                .help
+                .as_ref()
+                .map_or(String::new(), |help| format!(" (help: {help})"));
+            lines.push(format!(
+                "{}:{}:{} {severity}: {}{help}",
+                source_file.name(),
+                position.line,
+                position.column,
+                diagnostic.message
+            ));
+        }
+    }
+    Analysis {
+        diagnostics: lines,
+        types: render_types(&typed, &program, &program_files),
+    }
+}
+
+fn lines(items: &[&str]) -> String {
+    items.join("\n") + "\n"
+}
+
+/// Один файл `main.flick` модуля `game`; код начинается с третьей строки.
+fn analyze_one(body: &[&str]) -> Analysis {
+    let text = format!("module game\n\n{}", lines(body));
+    analyze(&[("main.flick", &text)])
+}
+
+/// Команды внутри функции `void Test()` с параметрами `parameters`.
+fn analyze_statements(parameters: &str, statements: &[&str]) -> Analysis {
+    let mut body = vec![format!("function void Test({parameters})"), "{".to_string()];
+    body.extend(
+        statements
+            .iter()
+            .map(|statement| format!("    {statement}")),
+    );
+    body.push("}".to_string());
+    let body: Vec<&str> = body.iter().map(String::as_str).collect();
+    analyze_one(&body)
+}
+
+// ----- Пример программы -----
+
+const EXAMPLE_PROGRAM: [(&str, &str); 3] = [
+    (
+        "engine/math.flick",
+        include_str!("../../../examples/program/engine/math.flick"),
+    ),
+    (
+        "game/input.flick",
+        include_str!("../../../examples/program/game/input.flick"),
+    ),
+    (
+        "game/simulation.flick",
+        include_str!("../../../examples/program/game/simulation.flick"),
+    ),
+];
+
+#[test]
+fn example_program_has_no_type_errors() {
+    let analysis = analyze(&EXAMPLE_PROGRAM);
+    analysis.assert_clean();
+    analysis.assert_type("projectiles.count", "index");
+    analysis.assert_type("Option.Some(projectile)", "Option<Projectile>");
+    analysis.assert_type("engine.math.Max(direction.x, 1.0)", "float32");
+    analysis.assert_type("events[processed]", "InputEvent");
+    analysis.assert_type("try DecodeKey(scanCode)", "KeyCode");
+}
+
+// ----- Литералы -----
+
+#[test]
+fn literals_take_the_expected_type_or_a_default() {
+    let analysis = analyze_statements(
+        "",
+        &[
+            "let whole = 5",
+            "let fraction = 2.5",
+            "uint8 small = 200",
+            "int64 large = 0xFFFF_FFFF_FF",
+            "float64 precise = 7",
+            "int8 lowest = -128",
+        ],
+    );
+    analysis.assert_type("5", "int32");
+    analysis.assert_type("2.5", "float32");
+    analysis.assert_type("200", "uint8");
+    analysis.assert_type("7", "float64");
+    analysis.assert_type("-128", "int8");
+}
+
+#[test]
+fn literal_values_must_fit_their_type() {
+    assert_eq!(
+        analyze_statements(
+            "",
+            &[
+                "uint8 tooLarge = 300",
+                "uint32 negative = -1",
+                "int8 tooSmall = -129",
+                "float32 inexact = 16777217",
+                "int32 notWhole = 2.5",
+                "int32 huge = 99999999999999999999999999999999999999999",
+            ]
+        )
+        .messages_with_help(),
+        vec![
+            "error: `300` does not fit in `uint8` (help: `uint8` holds values from 0 to 255)",
+            "error: `-1` does not fit in `uint32` (help: `uint32` holds values from 0 to 4294967295)",
+            "error: `-129` does not fit in `int8` (help: `int8` holds values from -128 to 127)",
+            "error: `16777217` cannot be stored exactly in `float32` \
+             (help: write it as a fraction, for example `16777216.0`)",
+            "error: expected `int32`, found `float32` (help: Flick has no implicit conversions between number types)",
+            "error: `99999999999999999999999999999999999999999` is too large for any integer type",
+        ]
+    );
+}
+
+#[test]
+fn a_literal_adapts_to_the_other_operand() {
+    let analysis = analyze_statements(
+        "int64 count",
+        &["let next = count + 1", "let previous = 1 + count"],
+    );
+    analysis.assert_type("count + 1", "int64");
+    analysis.assert_type("1 + count", "int64");
+}
+
+// ----- Операции -----
+
+#[test]
+fn there_are_no_implicit_conversions() {
+    assert_eq!(
+        analyze_statements(
+            "int32 small, int64 large, float32 ratio",
+            &[
+                "let sum = small + large",
+                "float32 scaled = small",
+                "let mixed = ratio * small",
+            ]
+        )
+        .messages_with_help(),
+        vec![
+            "error: `+` needs both sides of the same type, found `int32` and `int64` \
+             (help: Flick has no implicit conversions; convert one side explicitly)",
+            "error: expected `float32`, found `int32` (help: Flick has no implicit conversions between number types)",
+            "error: `*` needs both sides of the same type, found `float32` and `int32` \
+             (help: Flick has no implicit conversions; convert one side explicitly)",
+        ]
+    );
+}
+
+#[test]
+fn operators_need_suitable_types() {
+    assert_eq!(
+        analyze_statements(
+            "boolean flag, float32 ratio, uint32 mask, Text name",
+            &[
+                "let a = flag + flag",
+                "let b = ratio & ratio",
+                "let c = -mask",
+                "let d = name < name",
+                "let e = !mask",
+                "let f = mask && flag",
+                "let g = ratio..ratio",
+            ]
+        )
+        .messages(),
+        vec![
+            "error: `+` cannot be applied to `boolean`",
+            "error: `&` cannot be applied to `float32`",
+            "error: `-` cannot be applied to `uint32`",
+            "error: `<` cannot be applied to `Text`",
+            "error: expected `boolean`, found `uint32`",
+            "error: expected `boolean`, found `uint32`",
+            "error: `..` cannot be applied to `float32`",
+        ]
+    );
+}
+
+#[test]
+fn comparisons_give_a_boolean_and_conditions_need_one() {
+    let analysis = analyze_statements(
+        "uint32 buttons",
+        &[
+            "let pressed = buttons & 0xFF == 0",
+            "let shifted = buttons >> 8",
+            "if (buttons)",
+            "{",
+            "}",
+        ],
+    );
+    analysis.assert_type("buttons & 0xFF == 0", "boolean");
+    analysis.assert_type("buttons >> 8", "uint32");
+    assert_eq!(
+        analysis.messages(),
+        vec!["error: expected `boolean`, found `uint32`"]
+    );
+}
+
+#[test]
+fn distinct_types_keep_the_operations_of_their_base() {
+    let analysis = analyze_one(&[
+        "distinct type Nanoseconds = uint64",
+        "function Nanoseconds Twice(Nanoseconds duration, uint64 raw)",
+        "{",
+        "    let wrong = duration + raw",
+        "    let sum = duration + duration",
+        "    return sum * 2",
+        "}",
+    ]);
+    analysis.assert_type("sum * 2", "Nanoseconds");
+    assert_eq!(
+        analysis.messages(),
+        vec!["error: `+` needs both sides of the same type, found `Nanoseconds` and `uint64`"]
+    );
+}
+
+#[test]
+fn equality_works_for_simple_enums_but_not_for_structs() {
+    assert_eq!(
+        analyze_one(&[
+            "enum Mode",
+            "{",
+            "    Idle",
+            "    Running",
+            "}",
+            "struct Point",
+            "{",
+            "    int32 x",
+            "}",
+            "function boolean Same(Mode mode, Point first, Point second)",
+            "{",
+            "    let modeMatches = mode == Mode.Idle",
+            "    return first == second",
+            "}",
+        ])
+        .messages(),
+        vec!["error: `==` cannot be applied to `Point`"]
+    );
+}
+
+// ----- Литералы значений и поля -----
+
+const VECTOR: &str = "struct Vector3\n{\n    float32 x\n    float32 y\n    float32 z\n}\nstruct Meters\n{\n    float32 value\n}\ndistinct type Microseconds = uint32";
+
+fn analyze_with_vector(statements: &[&str]) -> Analysis {
+    let mut body = vec![
+        VECTOR,
+        "function void Test(Vector3 vector, Array<Vector3> all, vector3_float32 simd)",
+        "{",
+    ];
+    let indented: Vec<String> = statements
+        .iter()
+        .map(|statement| format!("    {statement}"))
+        .collect();
+    body.extend(indented.iter().map(String::as_str));
+    body.push("}");
+    analyze_one(&body)
+}
+
+#[test]
+fn value_literals_name_every_field() {
+    let analysis = analyze_with_vector(&[
+        "let good = Vector3{x: 1.0, y: 2.0, z: 3.0}",
+        "let single = Meters{2.5}",
+        "let timeout = Microseconds{500}",
+        "let missing = Vector3{x: 1.0, y: 2.0}",
+        "let unknown = Vector3{x: 1.0, y: 2.0, z: 3.0, w: 4.0}",
+        "let twice = Vector3{x: 1.0, x: 2.0, y: 2.0, z: 3.0}",
+        "let positional = Vector3{1.0, 2.0, 3.0}",
+        "let wrongType = Vector3{x: 1, y: 2.0, z: true}",
+    ]);
+    analysis.assert_type("Microseconds{500}", "Microseconds");
+    analysis.assert_type("500", "uint32");
+    assert_eq!(
+        analysis.messages_with_help(),
+        vec![
+            "error: missing field `z` in `Vector3` (help: Flick has no default values: every field is written)",
+            "error: `Vector3` has no field `w`",
+            "error: field `x` is given twice",
+            "error: values without field names are only for types with one field \
+             (help: `Vector3` has 3 fields; name each of them: `Vector3{x: ...}`)",
+            "error: expected `float32`, found `boolean`",
+        ]
+    );
+}
+
+#[test]
+fn fields_of_values() {
+    let analysis = analyze_with_vector(&[
+        "let length = vector.x * vector.x",
+        "let wrong = vector.lenght",
+        "let count = all.count",
+        "let first = simd.z + simd.w",
+    ]);
+    analysis.assert_type("vector.x * vector.x", "float32");
+    analysis.assert_type("all.count", "index");
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: `Vector3` has no field `lenght`",
+            "error: `vector3_float32` has no field `w`"
+        ]
+    );
+}
+
+#[test]
+fn a_method_is_not_a_field() {
+    assert_eq!(
+        analyze_with_vector(&["vector.Normalize()", "let wide = int64.Widen(1)"]).messages(),
+        vec![
+            "error: `Vector3` has no method `Normalize`",
+            "error: `int64` has no method `Widen`"
+        ]
+    );
+}
+
+// ----- Вызовы -----
+
+const FUNCTIONS: &str =
+    "function float32 Scale(float32 value, float32 factor)\n{\n    return value * factor\n}";
+
+#[test]
+fn call_arguments_match_parameters() {
+    let analysis = analyze_one(&[
+        FUNCTIONS,
+        "function void Test()",
+        "{",
+        "    let good = Scale(1.0, factor: 2.0)",
+        "    let tooMany = Scale(1.0, 2.0, 3.0)",
+        "    let missing = Scale(1.0)",
+        "    let wrongType = Scale(1.0, true)",
+        "    let unknownName = Scale(1.0, factr: 2.0)",
+        "    let twice = Scale(1.0, value: 2.0)",
+        "    let order = Scale(value: 1.0, 2.0)",
+        "}",
+    ]);
+    analysis.assert_type("Scale(1.0, factor: 2.0)", "float32");
+    assert_eq!(
+        analysis.messages_with_help(),
+        vec![
+            "error: `Scale` takes 2 arguments, but 3 were given",
+            "error: missing argument `factor`",
+            "error: expected `float32`, found `boolean`",
+            "error: missing argument `factor`",
+            "error: `Scale` has no parameter `factr` (help: did you mean `factor`?)",
+            "error: missing argument `factor`",
+            "error: `value` is given twice",
+            "error: missing argument `factor`",
+            "error: positional arguments must come before named ones",
+        ]
+    );
+}
+
+#[test]
+fn generic_type_arguments_are_inferred() {
+    let analysis = analyze_one(&[
+        "function T Choose<T>(boolean condition, T first, T second)",
+        "{",
+        "    if (condition)",
+        "    {",
+        "        return first",
+        "    }",
+        "    return second",
+        "}",
+        "function Option<int64> Find()",
+        "{",
+        "    let byArguments = Choose(true, 1.5, 2.5)",
+        "    let explicit = Choose<uint8>(false, 1, 2)",
+        "    let some = Option.Some(Text{})",
+        "    if (byArguments > 2.0)",
+        "    {",
+        "        return Option.None",
+        "    }",
+        "    return Option.Some(7)",
+        "}",
+    ]);
+    analysis.assert_type("Choose(true, 1.5, 2.5)", "float32");
+    analysis.assert_type("Choose<uint8>(false, 1, 2)", "uint8");
+    analysis.assert_type("Option.None", "Option<int64>");
+    analysis.assert_type("Option.Some(7)", "Option<int64>");
+    assert_eq!(
+        analysis.messages(),
+        vec!["error: values of `Text` cannot be created with braces"]
+    );
+}
+
+#[test]
+fn generic_type_arguments_that_cannot_be_inferred() {
+    assert_eq!(
+        analyze_one(&[
+            "function T Make<T>()",
+            "{",
+            "    return Make()",
+            "}",
+            "function void Test()",
+            "{",
+            "    let nothing = Option.None",
+            "    let unknown = Make()",
+            "    let mismatch = Choose(true, 1, 2.5)",
+            "}",
+            "function T Choose<T>(boolean condition, T first, T second)",
+            "{",
+            "    return first",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: the type arguments of `Option` cannot be inferred here",
+            "error: cannot infer the type of `T` for `Make`",
+            "error: expected `int32`, found `float32`",
+        ]
+    );
+}
+
+#[test]
+fn a_type_parameter_needs_a_contract_for_operators() {
+    assert_eq!(
+        analyze_one(&[
+            "function T Max<T>(T first, T second)",
+            "{",
+            "    if (first > second)",
+            "    {",
+            "        return first",
+            "    }",
+            "    return second",
+            "}",
+            "function boolean Same<T>(T first, T second)",
+            "{",
+            "    return first == second",
+            "}",
+            "function T Sum<Comparable T>(T first, T second)",
+            "{",
+            "    return first + second",
+            "}",
+        ])
+        .messages_with_help(),
+        vec![
+            "error: `>` cannot be applied to `T` (help: declare the type parameter as `<Comparable T>`)",
+            "error: `==` cannot be applied to `T` (help: declare the type parameter as `<Equatable T>`)",
+            "error: `+` cannot be applied to `T` (help: declare the type parameter as `<Number T>`)",
+        ]
+    );
+}
+
+// ----- Шаг 3: контракты -----
+
+const CONTRACT_FUNCTIONS: &str = "function T Max<Comparable T>(T first, T second)\n{\n    if (first > second)\n    {\n        return first\n    }\n    return second\n}\nfunction T Sum<Number T>(T first, T second)\n{\n    return first + second * second\n}\nfunction boolean Same<Equatable T>(T first, T second)\n{\n    return first == second\n}";
+
+#[test]
+fn contracts_allow_operators_and_include_each_other() {
+    let analysis = analyze_one(&[
+        CONTRACT_FUNCTIONS,
+        "function boolean Ordered<Number T>(T first, T second)",
+        "{",
+        "    return first < second && first != second",
+        "}",
+    ]);
+    analysis.assert_clean();
+    analysis.assert_type("first + second * second", "T");
+}
+
+#[test]
+fn type_arguments_must_satisfy_contracts() {
+    let analysis = analyze_one(&[
+        CONTRACT_FUNCTIONS,
+        "enum Mode",
+        "{",
+        "    Idle",
+        "    Busy",
+        "}",
+        "struct Point",
+        "{",
+        "    int32 x",
+        "}",
+        "distinct type Meters = float32",
+        "function void Test(Point a, Point b, Meters near, Meters far)",
+        "{",
+        "    let biggest = Max(near, far)",
+        "    let total = Sum<uint8>(1, 2)",
+        "    let same = Same(Mode.Idle, Mode.Busy)",
+        "    let words = Same(\"a\", \"b\")",
+        "    let wrong = Max(a, b)",
+        "    let notNumber = Sum(true, false)",
+        "    let notEquatable = Same(a, b)",
+        "}",
+    ]);
+    analysis.assert_type("Max(near, far)", "Meters");
+    assert_eq!(
+        analysis.messages_with_help(),
+        vec![
+            "error: `Point` is not `Comparable`, which `T` of `Max` requires \
+             (help: `Comparable` types are numbers and distinct types over numbers)",
+            "error: `boolean` is not `Number`, which `T` of `Sum` requires \
+             (help: `Number` types are numbers and distinct types over numbers)",
+            "error: `Point` is not `Equatable`, which `T` of `Same` requires \
+             (help: `Equatable` types are numbers, `boolean`, `Text`, enums without data and distinct types over them)",
+        ]
+    );
+}
+
+#[test]
+fn contracts_of_generic_types_are_checked_where_the_type_is_written() {
+    assert_eq!(
+        analyze_one(&[
+            "struct Sorted<Comparable T>",
+            "{",
+            "    T first",
+            "}",
+            "struct Point",
+            "{",
+            "    int32 x",
+            "}",
+            "function void Test(Point point)",
+            "{",
+            "    Sorted<Point> declared = Sorted{point}",
+            "    let inferred = Sorted{point}",
+            "    let fine = Sorted{5}",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `Point` is not `Comparable`, which `T` of `Sorted` requires",
+            "error: `Point` is not `Comparable`, which `T` of `Sorted` requires",
+        ]
+    );
+}
+
+#[test]
+fn a_generic_function_passes_its_contract_on() {
+    assert_eq!(
+        analyze_one(&[
+            CONTRACT_FUNCTIONS,
+            "function T Largest<Number T>(T first, T second)",
+            "{",
+            "    return Max(first, second)",
+            "}",
+            "function T Loose<T>(T first, T second)",
+            "{",
+            "    return Max(first, second)",
+            "}",
+        ])
+        .messages(),
+        vec!["error: `T` is not `Comparable`, which `T` of `Max` requires"]
+    );
+}
+
+#[test]
+fn extend_may_repeat_but_not_change_a_contract() {
+    assert_eq!(
+        analyze_one(&[
+            "struct Sorted<Comparable T>",
+            "{",
+            "    T first",
+            "}",
+            "extend Sorted<Comparable T>",
+            "{",
+            "    function boolean Below(this, T limit)",
+            "    {",
+            "        return this.first < limit",
+            "    }",
+            "}",
+            "struct Box<T>",
+            "{",
+            "    T value",
+            "}",
+            "extend Box<Number T>",
+            "{",
+            "}",
+        ])
+        .messages_with_help(),
+        vec![
+            "error: the contract of a type parameter is set where `Box` is declared (help: write just `T`)"
+        ]
+    );
+}
+
+// ----- Result, try, return -----
+
+const ERRORS: &str = "enum LoadError\n{\n    Missing\n}\nenum OtherError\n{\n    Broken\n}\nfunction Result<int32, LoadError> Load()\n{\n    return error(LoadError.Missing)\n}\nfunction Result<int32, OtherError> Other()\n{\n    return ok(1)\n}";
+
+#[test]
+fn try_passes_on_errors_of_the_same_type() {
+    let analysis = analyze_one(&[
+        ERRORS,
+        "function Result<int32, LoadError> Good()",
+        "{",
+        "    let value = try Load()",
+        "    return ok(value + 1)",
+        "}",
+        "function Result<int32, LoadError> WrongError()",
+        "{",
+        "    let value = try Other()",
+        "    return ok(value)",
+        "}",
+        "function int32 NoResult()",
+        "{",
+        "    return try Load()",
+        "}",
+        "function Result<void, LoadError> NotResult()",
+        "{",
+        "    let value = try NoResult()",
+        "    return ok()",
+        "}",
+    ]);
+    analysis.assert_type("try Load()", "int32");
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: `try` passes on an error of type `OtherError`, but the function returns errors of type `LoadError`",
+            "error: `try` can only be used in a function that returns a `Result`; this one returns `int32`",
+            "error: `try` needs a `Result`, found `int32`",
+        ]
+    );
+}
+
+#[test]
+fn ok_and_error_take_their_type_from_the_expected_result() {
+    assert_eq!(
+        analyze_one(&[
+            ERRORS,
+            "function Result<int32, LoadError> Test()",
+            "{",
+            "    let floating = ok(1)",
+            "    if (true)",
+            "    {",
+            "        return ok()",
+            "    }",
+            "    if (false)",
+            "    {",
+            "        return error(OtherError.Broken)",
+            "    }",
+            "    return ok(2)",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: the type of `ok(...)` is unknown here",
+            "error: `ok()` needs a value of type `int32`",
+            "error: expected `LoadError`, found `OtherError`",
+        ]
+    );
+}
+
+#[test]
+fn an_ignored_result_is_an_error_and_an_ignored_value_a_warning() {
+    assert_eq!(
+        analyze_one(&[
+            ERRORS,
+            "function void Test(int32 count)",
+            "{",
+            "    Load()",
+            "    count + 1",
+            "    try Load()",
+            "}",
+        ])
+        .messages_with_help(),
+        vec![
+            "error: the `Result` of this expression is ignored (help: handle the error with `try` or `match`)",
+            "warning: the value of this expression (`int32`) is not used",
+            "error: `try` can only be used in a function that returns a `Result`; this one returns `void`",
+        ]
+    );
+}
+
+#[test]
+fn return_values_match_the_function() {
+    assert_eq!(
+        analyze_one(&[
+            "function int32 NeedsValue()",
+            "{",
+            "    return",
+            "}",
+            "function void NoValue()",
+            "{",
+            "    return 5",
+            "}",
+            "function float32 WrongValue()",
+            "{",
+            "    return true",
+            "}",
+            "function void Tick()",
+            "{",
+            "    let nothing = Tick()",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: this function must return a value of type `int32`",
+            "error: a `void` function cannot return a value",
+            "error: expected `float32`, found `boolean`",
+            "error: this expression has no value: it is `void`",
+        ]
+    );
+}
+
+// ----- match -----
+
+const SHAPES: &str = "enum Shape\n{\n    Circle(float32 radius)\n    Rectangle(float32 width, float32 height)\n    Empty\n}";
+
+#[test]
+fn match_patterns_give_types_to_their_variables() {
+    let analysis = analyze_one(&[
+        SHAPES,
+        "function float32 Area(Shape shape)",
+        "{",
+        "    return match (shape)",
+        "    {",
+        "        Circle(radius) => radius * radius * 3.14",
+        "        Rectangle(width, height) => width * height",
+        "        Empty => 0.0",
+        "    }",
+        "}",
+    ]);
+    analysis.assert_clean();
+    analysis.assert_type("radius * radius * 3.14", "float32");
+    analysis.assert_type("width", "float32");
+}
+
+#[test]
+fn match_errors() {
+    assert_eq!(
+        analyze_one(&[
+            SHAPES,
+            "function float32 Area(Shape shape, int32 number)",
+            "{",
+            "    let wrongCount = match (shape)",
+            "    {",
+            "        Circle(radius, extra) => radius",
+            "        Empty(value) => 0.0",
+            "        Rectangle => 1.0",
+            "        Triangle => 2.0",
+            "    }",
+            "    let mixed = match (shape)",
+            "    {",
+            "        Circle(radius) => radius",
+            "        _ => true",
+            "    }",
+            "    let notEnum = match (number)",
+            "    {",
+            "        Circle(radius) => 1",
+            "        0 => 2",
+            "        _ =>",
+            "        {",
+            "            let ignored = number",
+            "        }",
+            "    }",
+            "    return wrongCount",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: variant `Circle` has 1 value, but the pattern has 2",
+            "error: variant `Empty` has 0 values, but the pattern has 1",
+            "error: variant `Rectangle` carries data",
+            "error: enum `Shape` has no variant `Triangle`",
+            "error: expected `float32`, found `boolean`",
+            "error: `Circle` is not a variant of `int32`: only enum values are matched by variants",
+            "error: a block in a `match` that gives a value must end with `return`, `break` or `continue`",
+        ]
+    );
+}
+
+#[test]
+fn numbers_come_out_of_distinct_types_with_from() {
+    let analysis = analyze_one(&[
+        "distinct type Nanoseconds = uint64",
+        "",
+        "function uint64 Raw(Nanoseconds duration)",
+        "{",
+        "    let small = uint32.From(duration)",
+        "    return uint64.From(duration)",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: `uint32.From` cannot take `uint64`: not every `uint64` value fits in `uint32`"
+        ]
+    );
+}
+
+#[test]
+fn constants_can_be_matched_by_name() {
+    assert_eq!(
+        analyze_one(&[
+            "constant int32 Limit = 10",
+            "constant boolean Enabled = true",
+            "",
+            "function int32 Classify(int32 value)",
+            "{",
+            "    let wrongType = match (value)",
+            "    {",
+            "        Enabled => 1",
+            "        _ => 2",
+            "    }",
+            "    return match (value)",
+            "    {",
+            "        Limit => wrongType",
+            "        _ => 0",
+            "    }",
+            "}",
+        ])
+        .messages(),
+        vec!["error: expected `int32`, found `boolean`"]
+    );
+}
+
+#[test]
+fn statement_match_arms_may_be_blocks_or_void_calls() {
+    analyze_one(&[
+        SHAPES,
+        "function void Draw(Shape shape)",
+        "{",
+        "    match (shape)",
+        "    {",
+        "        Circle(radius) => DrawCircle(radius)",
+        "        Empty =>",
+        "        {",
+        "        }",
+        "        _ => Draw(Shape.Empty)",
+        "    }",
+        "}",
+        "function void DrawCircle(float32 radius)",
+        "{",
+        "    DrawCircle(radius)",
+        "}",
+    ])
+    .assert_clean();
+}
+
+// ----- Циклы и индексы -----
+
+#[test]
+fn for_goes_over_arrays_and_ranges() {
+    let analysis = analyze_statements(
+        "Array<float32> values, int32 limit",
+        &[
+            "for (let value in values)",
+            "{",
+            "}",
+            "for (int32 step in 0..limit)",
+            "{",
+            "}",
+            "for (int64 wrong in values)",
+            "{",
+            "}",
+            "for (let character in limit)",
+            "{",
+            "}",
+        ],
+    );
+    analysis.assert_type("0..limit", "Range<int32>");
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: the loop variable is declared as `int64`, but the elements are `float32`",
+            "error: `for` goes over an `Array` or a range `first..last`, found `int32`",
+        ]
+    );
+}
+
+#[test]
+fn arrays_are_indexed_by_index() {
+    let analysis = analyze_statements(
+        "Array<float32> values, int32 position, index good",
+        &[
+            "let first = values[0]",
+            "let wrong = values[position]",
+            "let fine = values[good]",
+            "let bad = position[0]",
+        ],
+    );
+    analysis.assert_type("values[0]", "float32");
+    analysis.assert_type("0", "index");
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: expected `index`, found `int32`",
+            "error: `int32` cannot be indexed"
+        ]
+    );
+}
+
+// ----- Объявления типов -----
+
+#[test]
+fn type_arguments_are_counted() {
+    assert_eq!(
+        analyze_one(&[
+            "struct Holder",
+            "{",
+            "    Array items",
+            "    int32<float32> number",
+            "    Result<int32> outcome",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `Array` takes 1 type argument, but 0 were given",
+            "error: `int32` takes no type arguments",
+            "error: `Result` takes 2 type arguments, but 1 was given",
+        ]
+    );
+}
+
+#[test]
+fn aliases_are_replaced_by_their_target() {
+    let analysis = analyze_one(&[
+        "type Grid<T> = Array<Array<T>>",
+        "type Cells = Grid<uint8>",
+        "function uint8 First(Cells cells)",
+        "{",
+        "    return cells[0][0]",
+        "}",
+    ]);
+    analysis.assert_clean();
+    analysis.assert_type("cells", "Array<Array<uint8>>");
+}
+
+#[test]
+fn aliases_and_distinct_types_cannot_refer_to_themselves() {
+    assert_eq!(
+        analyze_one(&[
+            "type Loop = Other",
+            "type Other = Loop",
+            "distinct type Forever = Again",
+            "distinct type Again = Forever",
+        ])
+        .messages(),
+        vec![
+            "error: type alias `Loop` refers to itself",
+            "error: distinct type `Forever` is defined through itself",
+        ]
+    );
+}
+
+#[test]
+fn registers_are_unsigned_and_bits_fit_inside() {
+    assert_eq!(
+        analyze_one(&[
+            "registers Device",
+            "{",
+            "    int32 signed at 0x00",
+            "    uint8 narrow at 0x04",
+            "    {",
+            "        bit fine at 7",
+            "        bit outside at 8",
+            "        bits backwards at 5..2",
+            "    }",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: a register must have an unsigned integer type such as `uint32`, found `int32`",
+            "error: bit 8 does not exist in the 8-bit register `narrow`",
+            "error: bit range `5..2` goes backwards",
+        ]
+    );
+}
+
+// ----- Шаг 2: методы -----
+
+const POINT_METHODS: &str = "struct Point\n{\n    int32 x\n    int32 y\n}\nextend Point\n{\n    function int32 Sum(this)\n    {\n        return this.x + this.y\n    }\n    function void Shift(exclusive this, int32 delta)\n    {\n        this.x = this.x + delta\n    }\n    function Point Origin()\n    {\n        return Point{x: 0, y: 0}\n    }\n}";
+
+fn analyze_with_point(parameters: &str, statements: &[&str]) -> Analysis {
+    let header = format!("function void Test({parameters})");
+    let mut body = vec![POINT_METHODS, header.as_str(), "{"];
+    let indented: Vec<String> = statements
+        .iter()
+        .map(|statement| format!("    {statement}"))
+        .collect();
+    body.extend(indented.iter().map(String::as_str));
+    body.push("}");
+    analyze_one(&body)
+}
+
+#[test]
+fn methods_are_called_on_values_and_static_methods_on_types() {
+    let analysis = analyze_with_point(
+        "exclusive Point point",
+        &[
+            "let total = point.Sum()",
+            "let origin = Point.Origin()",
+            "point.Shift(2)",
+            "let wrongWay = Point.Sum()",
+            "let wrongStatic = point.Origin()",
+            "let notCalled = point.Sum",
+            "let typo = point.Summ()",
+            "let field = point.x()",
+        ],
+    );
+    analysis.assert_type("point.Sum()", "int32");
+    analysis.assert_type("Point.Origin()", "Point");
+    assert_eq!(
+        analysis.messages_with_help(),
+        vec![
+            "error: `Point.Sum` works on a value (help: call it on a value: `value.Sum(...)`)",
+            "error: `Origin` does not take `this` (help: call it through the type: `Point.Origin(...)`)",
+            "error: `Sum` is a method, not a field (help: call it: `Sum(...)`)",
+            "error: `Point` has no method `Summ` (help: did you mean `Sum`?)",
+            "error: `x` is a field of `Point`, not a method",
+        ]
+    );
+}
+
+#[test]
+fn methods_of_generic_types_know_their_type_arguments() {
+    let analysis = analyze_one(&[
+        "struct Box<T>",
+        "{",
+        "    T value",
+        "}",
+        "extend Box<Item>",
+        "{",
+        "    function Item Get(this)",
+        "    {",
+        "        return this.value",
+        "    }",
+        "    function Box<Item> Wrap(Item value)",
+        "    {",
+        "        return Box{value}",
+        "    }",
+        "}",
+        "function int32 Test(Box<int32> box)",
+        "{",
+        "    let wrapped = Box.Wrap(2.5)",
+        "    return box.Get()",
+        "}",
+    ]);
+    analysis.assert_clean();
+    analysis.assert_type("box.Get()", "int32");
+    analysis.assert_type("Box.Wrap(2.5)", "Box<float32>");
+}
+
+#[test]
+fn extend_names_every_type_parameter() {
+    assert_eq!(
+        analyze_one(&[
+            "struct Box<T>",
+            "{",
+            "    T value",
+            "}",
+            "extend Box",
+            "{",
+            "}",
+        ])
+        .messages_with_help(),
+        vec![
+            "error: `Box` has 1 type parameter, but this `extend` names 0 \
+             (help: name its type parameters: `extend Box<T>`)"
+        ]
+    );
+}
+
+#[test]
+fn numbers_are_converted_explicitly() {
+    let analysis = analyze_statements(
+        "int32 count, int64 large, float32 ratio, uint8 small",
+        &[
+            "let wide = int64.From(count)",
+            "let narrow = int32.From(large)",
+            "let maybe = int8.TryFrom(large)",
+            "let precise = float64.From(ratio)",
+            "let fraction = float32.From(small)",
+            "let inexact = float32.From(count)",
+            "let literal = float32.From(5)",
+            "let wrong = int32.From(true)",
+            "let wrapped = count.WrappingAdd(1)",
+            "let checked = small.CheckedAdd(small)",
+            "let noFloat = ratio.WrappingAdd(1.0)",
+        ],
+    );
+    analysis.assert_type("int64.From(count)", "int64");
+    analysis.assert_type("int8.TryFrom(large)", "Option<int8>");
+    analysis.assert_type("float32.From(5)", "float32");
+    analysis.assert_type("count.WrappingAdd(1)", "int32");
+    analysis.assert_type("small.CheckedAdd(small)", "Option<uint8>");
+    assert_eq!(
+        analysis.messages_with_help(),
+        vec![
+            "error: `int32.From` cannot take `int64`: not every `int64` value fits in `int32` \
+             (help: use `int32.TryFrom(value)`, which gives `Option<int32>`)",
+            "error: `float32.From` cannot take `int32`: not every `int32` value fits in `float32` \
+             (help: use `float32.TryFrom(value)`, which gives `Option<float32>`)",
+            "error: `int32.From` converts numbers, found `boolean`",
+            "error: `float32` has no method `WrappingAdd`",
+        ]
+    );
+}
+
+// ----- Шаг 2: изменяемость -----
+
+#[test]
+fn only_changeable_places_can_be_assigned() {
+    assert_eq!(
+        analyze_with_point(
+            "Point readOnly, exclusive Point writable, Array<int32> values",
+            &[
+                "let fixed = 1",
+                "fixed = 2",
+                "int32 typed = 1",
+                "typed = 2",
+                "var changing = 1",
+                "changing = 2",
+                "mutable int32 typedChanging = 1",
+                "typedChanging = 2",
+                "readOnly.x = 1",
+                "writable.x = 1",
+                "values[0] = 1",
+                "Point.Origin().x = 1",
+            ],
+        )
+        .messages_with_help(),
+        vec![
+            "error: cannot change `fixed`: it is declared with `let` (help: declare it with `var` to change it)",
+            "error: cannot change `typed`: it is declared without `mutable` \
+             (help: declare it as `mutable Type` to change it)",
+            "error: cannot change `readOnly`: it is a `shared` parameter \
+             (help: declare the parameter as `exclusive` to change it)",
+            "error: cannot change `values`: it is a `shared` parameter \
+             (help: declare the parameter as `exclusive` to change it)",
+            "error: cannot change a temporary value (help: store it in a `var` first)",
+        ]
+    );
+}
+
+#[test]
+fn exclusive_methods_and_parameters_need_a_changeable_value() {
+    assert_eq!(
+        analyze_one(&[
+            POINT_METHODS,
+            "function void Move(exclusive Point point)",
+            "{",
+            "    point.Shift(1)",
+            "}",
+            "function void Test(Point readOnly, exclusive Point writable)",
+            "{",
+            "    readOnly.Shift(1)",
+            "    writable.Shift(1)",
+            "    Move(readOnly)",
+            "    Move(writable)",
+            "    Move(Point.Origin())",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `Shift` changes its value, but `readOnly` is a `shared` parameter",
+            "error: `Move` may change `point` (it is `exclusive`), but `readOnly` is a `shared` parameter",
+        ]
+    );
+}
+
+#[test]
+fn this_and_loop_and_pattern_variables_follow_their_declaration() {
+    assert_eq!(
+        analyze_one(&[
+            "struct Counter",
+            "{",
+            "    int32 value",
+            "}",
+            "extend Counter",
+            "{",
+            "    function void Reset(this)",
+            "    {",
+            "        this.value = 0",
+            "    }",
+            "}",
+            "function void Test(Array<Counter> counters, exclusive Array<Counter> writable, Option<int32> maybe)",
+            "{",
+            "    for (let counter in writable)",
+            "    {",
+            "        counter.value = 1",
+            "    }",
+            "    for (var copy in writable)",
+            "    {",
+            "        copy.value = 1",
+            "    }",
+            "    for (exclusive Counter element in writable)",
+            "    {",
+            "        element.value = 1",
+            "    }",
+            "    for (exclusive Counter element in counters)",
+            "    {",
+            "        element.value = 1",
+            "    }",
+            "    match (maybe)",
+            "    {",
+            "        Some(number) =>",
+            "        {",
+            "            number = 2",
+            "        }",
+            "        None =>",
+            "        {",
+            "        }",
+            "    }",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: cannot change `this`: it is `shared` in this method",
+            "error: cannot change `counter`: it is a loop variable",
+            "error: `for (exclusive ...)` changes the elements, but `counters` is a `shared` parameter",
+            "error: cannot change `number`: it is a pattern variable",
+        ]
+    );
+}
+
+#[test]
+fn constants_cannot_be_changed() {
+    assert_eq!(
+        analyze_one(&[
+            "constant int32 Limit = 5",
+            "function void Test()",
+            "{",
+            "    Limit = 6",
+            "}"
+        ])
+        .messages(),
+        vec!["error: cannot change the constant `Limit`"]
+    );
+}
+
+// ----- Шаг 2: полнота match и пути выполнения -----
+
+const KEYS: &str = "enum Key\n{\n    Jump\n    Fire\n    Other(uint32 code)\n}";
+
+#[test]
+fn match_must_handle_every_value() {
+    let analysis = analyze_one(&[
+        KEYS,
+        "function int32 Test(Key key, int32 number, boolean flag, Option<int32> maybe)",
+        "{",
+        "    let missing = match (key)",
+        "    {",
+        "        Jump => 1",
+        "        Other(5) => 2",
+        "    }",
+        "    let complete = match (key)",
+        "    {",
+        "        Jump => 1",
+        "        Fire => 2",
+        "        Other(_) => 3",
+        "    }",
+        "    let numbers = match (number)",
+        "    {",
+        "        0 => 1",
+        "    }",
+        "    let flags = match (flag)",
+        "    {",
+        "        true => 1",
+        "        false => 0",
+        "    }",
+        "    let halfFlags = match (flag)",
+        "    {",
+        "        true => 1",
+        "    }",
+        "    let options = match (maybe)",
+        "    {",
+        "        Some(value) => value",
+        "        None => 0",
+        "    }",
+        "    return missing + complete + numbers + flags + halfFlags + options",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages_with_help(),
+        vec![
+            "error: `match` does not handle `Fire` and `Other` \
+             (help: add an arm for each of them, or `_ => ...` for all the rest)",
+            "error: `match` on `int32` must end with a `_ => ...` arm \
+             (help: values of this type cannot all be listed)",
+            "error: `match` does not handle `false`",
+        ]
+    );
+}
+
+#[test]
+fn unreachable_match_arms_are_warnings() {
+    assert_eq!(
+        analyze_one(&[
+            KEYS,
+            "function int32 Test(Key key)",
+            "{",
+            "    let first = match (key)",
+            "    {",
+            "        Jump => 1",
+            "        Jump => 2",
+            "        _ => 3",
+            "        Fire => 4",
+            "    }",
+            "    let second = match (key)",
+            "    {",
+            "        Jump => 1",
+            "        Fire => 2",
+            "        Other(code) => 3",
+            "        _ => 4",
+            "    }",
+            "    return first + second",
+            "}",
+        ])
+        .messages_with_help(),
+        vec![
+            "warning: this arm is never reached (help: `Jump` is already handled above)",
+            "warning: this arm is never reached (help: an earlier arm already matches every value)",
+            "warning: this arm is never reached (help: every value is already handled above)",
+        ]
+    );
+}
+
+#[test]
+fn a_function_returns_a_value_on_every_path() {
+    assert_eq!(
+        analyze_one(&[
+            KEYS,
+            "function int32 OnlyIf(boolean flag)",
+            "{",
+            "    if (flag)",
+            "    {",
+            "        return 1",
+            "    }",
+            "}",
+            "function int32 BothBranches(boolean flag)",
+            "{",
+            "    if (flag)",
+            "    {",
+            "        return 1",
+            "    }",
+            "    else",
+            "    {",
+            "        return 2",
+            "    }",
+            "}",
+            "function int32 EndlessLoop()",
+            "{",
+            "    loop",
+            "    {",
+            "    }",
+            "}",
+            "function int32 LoopWithBreak()",
+            "{",
+            "    loop",
+            "    {",
+            "        break",
+            "    }",
+            "}",
+            "function int32 EveryArm(Key key)",
+            "{",
+            "    match (key)",
+            "    {",
+            "        Jump =>",
+            "        {",
+            "            return 1",
+            "        }",
+            "        _ =>",
+            "        {",
+            "            return 2",
+            "        }",
+            "    }",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `OnlyIf` does not return a value on every path",
+            "error: `LoopWithBreak` does not return a value on every path",
+        ]
+    );
+}
+
+#[test]
+fn code_after_return_is_never_reached() {
+    assert_eq!(
+        analyze_one(&[
+            "function int32 Test(Option<int32> maybe)",
+            "{",
+            "    let value = match (maybe)",
+            "    {",
+            "        Some(number) => number",
+            "        None =>",
+            "        {",
+            "            if (true)",
+            "            {",
+            "                return 1",
+            "            }",
+            "            else",
+            "            {",
+            "                return 2",
+            "            }",
+            "        }",
+            "    }",
+            "    return value",
+            "    return 0",
+            "}",
+        ])
+        .messages(),
+        vec!["warning: this code is never reached"]
+    );
+}
+
+// ----- Устойчивость -----
+
+#[test]
+fn type_checker_survives_truncated_programs() {
+    for (name, text) in EXAMPLE_PROGRAM {
+        for (index, _) in text.char_indices().step_by(3) {
+            let truncated = &text[..index];
+            let result = std::panic::catch_unwind(|| {
+                let mut files: Vec<SourceFile> = EXAMPLE_PROGRAM
+                    .iter()
+                    .filter(|(other, _)| *other != name)
+                    .map(|(other, other_text)| SourceFile::new(*other, *other_text))
+                    .collect();
+                files.push(SourceFile::new(name, truncated));
+                let parsed: Vec<parser::ParsedFile> = files.iter().map(parser::parse).collect();
+                let program_files: Vec<ProgramFile> = files
+                    .iter()
+                    .zip(&parsed)
+                    .map(|(source_file, parsed_file)| ProgramFile {
+                        source_file,
+                        tree: &parsed_file.tree,
+                    })
+                    .collect();
+                let program = resolve_names(&program_files);
+                let typed = check_types(&program_files, &program);
+                render_types(&typed, &program, &program_files)
+            });
+            assert!(result.is_ok(), "panicked on {name} cut at byte {index}");
+        }
+    }
+}

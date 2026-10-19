@@ -1,0 +1,624 @@
+//! Обход тел функций и графа вызовов.
+
+use std::collections::HashMap;
+
+use diagnostics::Diagnostic;
+use name_resolution::{
+    Location, ModuleId, ProgramFile, Resolution, ResolvedProgram, SymbolId, SymbolKind,
+};
+use source_files::{FileId, Span};
+use syntax_tree::{
+    Block, EffectKind, ElseBranch, Expression, ExpressionKind, FunctionDeclaration, IfStatement,
+    ItemKind, MatchArmBody, Statement, StatementKind,
+};
+use type_checking::TypedProgram;
+
+use crate::effects::EffectSet;
+
+/// Функция, задача или метод программы.
+struct FunctionEntry<'a> {
+    file: FileId,
+    declaration: &'a FunctionDeclaration,
+    effects: EffectSet,
+    /// `Load` или `Vector3.Length` — для сообщений.
+    display_name: String,
+}
+
+/// Чей код сейчас проверяется.
+#[derive(Clone, Copy)]
+enum Context<'a> {
+    Function(usize),
+    Constant(&'a str),
+}
+
+pub(crate) struct EffectChecker<'a> {
+    files: &'a [ProgramFile<'a>],
+    program: &'a ResolvedProgram,
+    typed: &'a TypedProgram,
+    functions: Vec<FunctionEntry<'a>>,
+    function_by_symbol: HashMap<SymbolId, usize>,
+    /// Есть ли у модуля манифест `hardware_permissions`.
+    modules_with_permissions: Vec<ModuleId>,
+    diagnostics: Vec<Vec<Diagnostic>>,
+    current_file: FileId,
+    /// Вызовы между функциями с ограниченным временем: вызывающая, вызываемая.
+    bounded_calls: Vec<(usize, usize)>,
+}
+
+impl<'a> EffectChecker<'a> {
+    pub(crate) fn new(
+        files: &'a [ProgramFile<'a>],
+        program: &'a ResolvedProgram,
+        typed: &'a TypedProgram,
+    ) -> Self {
+        EffectChecker {
+            files,
+            program,
+            typed,
+            functions: Vec::new(),
+            function_by_symbol: HashMap::new(),
+            modules_with_permissions: Vec::new(),
+            diagnostics: files.iter().map(|_| Vec::new()).collect(),
+            current_file: FileId(0),
+            bounded_calls: Vec::new(),
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<Vec<Diagnostic>> {
+        for file_diagnostics in &mut self.diagnostics {
+            file_diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
+        }
+        self.diagnostics
+    }
+
+    fn error(&mut self, span: Span, message: String, help: Option<String>) {
+        let mut diagnostic = Diagnostic::error(message, span);
+        if let Some(help) = help {
+            diagnostic = diagnostic.with_help(help);
+        }
+        self.diagnostics[self.current_file.0].push(diagnostic);
+    }
+
+    fn declared_symbol(&self, file: FileId, span: Span) -> Option<SymbolId> {
+        match self.program.resolutions.get(&Location { file, span })? {
+            Resolution::Declaration(symbol) => Some(*symbol),
+            _ => None,
+        }
+    }
+
+    fn module_of_file(&self, file: FileId) -> Option<ModuleId> {
+        self.program
+            .modules
+            .iter()
+            .position(|module| module.files.contains(&file))
+            .map(ModuleId)
+    }
+
+    // ----- Сбор функций -----
+
+    pub(crate) fn collect_functions(&mut self) {
+        let files = self.files;
+        for (index, file) in files.iter().enumerate() {
+            let file_id = FileId(index);
+            if file.tree.module.is_none() {
+                continue;
+            }
+            for item in &file.tree.items {
+                match &item.kind {
+                    ItemKind::Function(declaration) => {
+                        let name = declaration.name.text.clone();
+                        self.add_function(file_id, declaration, name);
+                    }
+                    ItemKind::Extend(extend) => {
+                        for method in &extend.methods {
+                            if let ItemKind::Function(declaration) = &method.kind {
+                                let name =
+                                    format!("{}.{}", extend.type_name.text, declaration.name.text);
+                                self.add_function(file_id, declaration, name);
+                            }
+                        }
+                    }
+                    ItemKind::HardwarePermissions(_) => {
+                        if let Some(module) = self.module_of_file(file_id) {
+                            self.modules_with_permissions.push(module);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn add_function(
+        &mut self,
+        file: FileId,
+        declaration: &'a FunctionDeclaration,
+        display_name: String,
+    ) {
+        let index = self.functions.len();
+        if let Some(symbol) = self.declared_symbol(file, declaration.name.span) {
+            self.function_by_symbol.insert(symbol, index);
+        }
+        self.functions.push(FunctionEntry {
+            file,
+            declaration,
+            effects: EffectSet::from_declaration(&declaration.effects),
+            display_name,
+        });
+    }
+
+    // ----- Несовместимые эффекты -----
+
+    /// Эффекты, которые не могут стоять вместе: `realtime` не ждёт, `compile_time` не трогает мир.
+    pub(crate) fn check_declared_effects(&mut self) {
+        let conflicts = [
+            (
+                EffectKind::Realtime,
+                EffectKind::MayBlock,
+                "`realtime` code must never wait",
+            ),
+            (
+                EffectKind::InterruptHandler,
+                EffectKind::MayBlock,
+                "an interrupt handler must never wait",
+            ),
+            (
+                EffectKind::CompileTime,
+                EffectKind::MayBlock,
+                "the compiler cannot wait while it runs a function",
+            ),
+            (
+                EffectKind::CompileTime,
+                EffectKind::TouchesHardware,
+                "the compiler has no access to the hardware of the target machine",
+            ),
+            (
+                EffectKind::CompileTime,
+                EffectKind::InterruptHandler,
+                "an interrupt handler runs on the target machine, not in the compiler",
+            ),
+        ];
+        for index in 0..self.functions.len() {
+            let entry = &self.functions[index];
+            self.current_file = entry.file;
+            let effects = &entry.declaration.effects;
+            let mut found = Vec::new();
+            for (first, second, reason) in conflicts {
+                let first_effect = effects.iter().find(|effect| effect.kind == first);
+                let second_effect = effects.iter().find(|effect| effect.kind == second);
+                if let (Some(_), Some(second_effect)) = (first_effect, second_effect) {
+                    found.push((first, second, second_effect.span, reason));
+                }
+            }
+            for (first, second, span, reason) in found {
+                self.error(
+                    span,
+                    format!(
+                        "a function cannot be both `{}` and `{}`",
+                        first.keyword(),
+                        second.keyword()
+                    ),
+                    Some(reason.to_string()),
+                );
+            }
+        }
+    }
+
+    // ----- Тела функций -----
+
+    pub(crate) fn check_bodies(&mut self) {
+        for index in 0..self.functions.len() {
+            self.current_file = self.functions[index].file;
+            let body = &self.functions[index].declaration.body;
+            self.walk_block(body, Context::Function(index));
+        }
+    }
+
+    pub(crate) fn check_constants(&mut self) {
+        let files = self.files;
+        for (index, file) in files.iter().enumerate() {
+            if file.tree.module.is_none() {
+                continue;
+            }
+            self.current_file = FileId(index);
+            for item in &file.tree.items {
+                if let ItemKind::Constant(constant) = &item.kind {
+                    self.walk_expression(&constant.value, Context::Constant(&constant.name.text));
+                }
+            }
+        }
+    }
+
+    fn walk_block(&mut self, block: &Block, context: Context) {
+        for statement in &block.statements {
+            self.walk_statement(statement, context);
+        }
+    }
+
+    fn walk_statement(&mut self, statement: &Statement, context: Context) {
+        let effects = self.effects_of(context);
+        match &statement.kind {
+            StatementKind::VariableDeclaration(declaration) => {
+                self.walk_expression(&declaration.initializer, context);
+            }
+            StatementKind::Assignment { target, value } => {
+                self.walk_expression(target, context);
+                self.walk_expression(value, context);
+            }
+            StatementKind::Expression(expression) => self.walk_expression(expression, context),
+            StatementKind::If(if_statement) => self.walk_if(if_statement, context),
+            StatementKind::For(for_statement) => {
+                self.walk_expression(&for_statement.iterable, context);
+                self.walk_block(&for_statement.body, context);
+            }
+            StatementKind::While(while_statement) => {
+                if effects.is_bounded() && while_statement.maximum_iterations.is_none() {
+                    let word = self.bounded_word(context);
+                    self.error(
+                        statement.span,
+                        format!("`while` in `{word}` code needs `maximum_iterations`"),
+                        Some(
+                            "bound the loop: `while (condition) maximum_iterations 1000`"
+                                .to_string(),
+                        ),
+                    );
+                }
+                self.walk_expression(&while_statement.condition, context);
+                if let Some(maximum_iterations) = &while_statement.maximum_iterations {
+                    self.walk_expression(maximum_iterations, context);
+                }
+                self.walk_block(&while_statement.body, context);
+            }
+            StatementKind::Loop(body) => {
+                if effects.is_bounded() {
+                    let word = self.bounded_word(context);
+                    self.error(
+                        statement.span,
+                        format!("an endless `loop` is not allowed in `{word}` code"),
+                        Some("use `while (condition) maximum_iterations N`".to_string()),
+                    );
+                }
+                self.walk_block(body, context);
+            }
+            StatementKind::Return(value) => {
+                if let Some(value) = value {
+                    self.walk_expression(value, context);
+                }
+            }
+            StatementKind::Break | StatementKind::Continue => {}
+            StatementKind::Hardware(body) => {
+                self.check_hardware_block(statement.span, context);
+                self.walk_block(body, context);
+            }
+        }
+    }
+
+    fn walk_if(&mut self, if_statement: &IfStatement, context: Context) {
+        self.walk_expression(&if_statement.condition, context);
+        self.walk_block(&if_statement.then_block, context);
+        match &if_statement.else_branch {
+            Some(ElseBranch::If(else_if)) => self.walk_if(else_if, context),
+            Some(ElseBranch::Block(block)) => self.walk_block(block, context),
+            None => {}
+        }
+    }
+
+    fn walk_expression(&mut self, expression: &Expression, context: Context) {
+        match &expression.kind {
+            ExpressionKind::IntegerLiteral(_)
+            | ExpressionKind::FloatLiteral(_)
+            | ExpressionKind::StringLiteral(_)
+            | ExpressionKind::BooleanLiteral(_)
+            | ExpressionKind::Name(_)
+            | ExpressionKind::This => {}
+            ExpressionKind::Member { object, .. } => self.walk_expression(object, context),
+            ExpressionKind::Call {
+                callee, arguments, ..
+            } => {
+                let location = Location {
+                    file: self.current_file,
+                    span: expression.span,
+                };
+                if let Some(&target) = self.typed.call_targets.get(&location) {
+                    self.check_call(expression.span, target, context);
+                }
+                self.walk_expression(callee, context);
+                for argument in arguments {
+                    self.walk_expression(&argument.value, context);
+                }
+            }
+            ExpressionKind::Index { object, index } => {
+                self.walk_expression(object, context);
+                self.walk_expression(index, context);
+            }
+            ExpressionKind::Unary { operand, .. } => self.walk_expression(operand, context),
+            ExpressionKind::Binary { left, right, .. } => {
+                self.walk_expression(left, context);
+                self.walk_expression(right, context);
+            }
+            ExpressionKind::Try(inner) | ExpressionKind::Parenthesized(inner) => {
+                self.walk_expression(inner, context);
+            }
+            ExpressionKind::ValueLiteral { fields, .. } => {
+                for field in fields {
+                    self.walk_expression(&field.value, context);
+                }
+            }
+            ExpressionKind::Success(value) => {
+                if let Some(value) = value {
+                    self.walk_expression(value, context);
+                }
+            }
+            ExpressionKind::Failure(value) => self.walk_expression(value, context),
+            ExpressionKind::Match(match_expression) => {
+                self.walk_expression(&match_expression.scrutinee, context);
+                for arm in &match_expression.arms {
+                    match &arm.body {
+                        MatchArmBody::Expression(expression) => {
+                            self.walk_expression(expression, context);
+                        }
+                        MatchArmBody::Block(block) => self.walk_block(block, context),
+                    }
+                }
+            }
+        }
+    }
+
+    // ----- Правила -----
+
+    fn effects_of(&self, context: Context) -> EffectSet {
+        match context {
+            Context::Function(index) => self.functions[index].effects,
+            // Константу вычисляет компилятор: для неё действуют правила `compile_time`.
+            Context::Constant(_) => EffectSet {
+                compile_time: true,
+                ..EffectSet::default()
+            },
+        }
+    }
+
+    /// `realtime` или `interrupt_handler` — смотря что объявлено.
+    fn bounded_word(&self, context: Context) -> &'static str {
+        if self.effects_of(context).realtime {
+            "realtime"
+        } else {
+            "interrupt_handler"
+        }
+    }
+
+    fn callee_name(&self, target: SymbolId) -> String {
+        if let Some(&index) = self.function_by_symbol.get(&target) {
+            return self.functions[index].display_name.clone();
+        }
+        let symbol = self.program.symbol(target);
+        match symbol.kind {
+            SymbolKind::Method { owner } => {
+                format!("{}.{}", self.program.symbol(owner).name, symbol.name)
+            }
+            _ => symbol.name.clone(),
+        }
+    }
+
+    fn check_call(&mut self, span: Span, target: SymbolId, context: Context) {
+        let callee_index = self.function_by_symbol.get(&target).copied();
+        let callee =
+            callee_index.map_or(EffectSet::builtin(), |index| self.functions[index].effects);
+        let callee_name = self.callee_name(target);
+
+        let Context::Function(caller_index) = context else {
+            if let Context::Constant(constant_name) = context
+                && !callee.compile_time
+            {
+                self.error(
+                    span,
+                    format!(
+                        "constant `{constant_name}` can only call `compile_time` functions; `{callee_name}` is not one"
+                    ),
+                    Some(format!(
+                        "mark `{callee_name}` as `compile_time` if the compiler can run it"
+                    )),
+                );
+            }
+            return;
+        };
+        let caller = self.functions[caller_index].effects;
+        let caller_name = self.functions[caller_index].display_name.clone();
+
+        if caller.compile_time && !callee.compile_time {
+            self.error(
+                span,
+                format!(
+                    "`compile_time` function `{caller_name}` can only call `compile_time` functions; `{callee_name}` is not one"
+                ),
+                None,
+            );
+        }
+
+        if caller.is_bounded() {
+            let word = self.bounded_word(context);
+            if callee.may_block {
+                self.error(
+                    span,
+                    format!("`{word}` code cannot call `{callee_name}`: it may block"),
+                    Some("pass the work to non-realtime code through a queue".to_string()),
+                );
+            } else if !callee.is_bounded() {
+                self.error(
+                    span,
+                    format!(
+                        "`{caller_name}` is `{word}`, but it calls `{callee_name}`, which is not"
+                    ),
+                    Some(format!(
+                        "mark `{callee_name}` as `realtime` if it always finishes in bounded time"
+                    )),
+                );
+            } else if let Some(callee_index) = callee_index {
+                self.bounded_calls.push((caller_index, callee_index));
+            }
+        } else if callee.may_block && !caller.may_block {
+            self.error(
+                span,
+                format!("`{callee_name}` may block, so `{caller_name}` must be marked `may_block`"),
+                Some(
+                    "add `may_block` before `function`: waiting must be visible in the code"
+                        .to_string(),
+                ),
+            );
+        }
+
+        if callee.touches_hardware && !caller.touches_hardware {
+            self.error(
+                span,
+                format!(
+                    "`{callee_name}` touches hardware, so `{caller_name}` must be marked `touches_hardware`"
+                ),
+                Some("add `touches_hardware` before `function`".to_string()),
+            );
+        }
+    }
+
+    /// Блок `hardware` — только в функции `touches_hardware` и в модуле с манифестом разрешений.
+    fn check_hardware_block(&mut self, span: Span, context: Context) {
+        let Context::Function(index) = context else {
+            return;
+        };
+        let effects = self.functions[index].effects;
+        let file = self.functions[index].file;
+        let name = self.functions[index].display_name.clone();
+        if effects.compile_time {
+            self.error(
+                span,
+                format!("`compile_time` function `{name}` cannot use `hardware`"),
+                None,
+            );
+        } else if !effects.touches_hardware {
+            self.error(
+                span,
+                format!("`{name}` uses `hardware`, so it must be marked `touches_hardware`"),
+                Some("add `touches_hardware` before `function`".to_string()),
+            );
+        }
+        let module = self.module_of_file(file);
+        if let Some(module) = module
+            && !self.modules_with_permissions.contains(&module)
+        {
+            let module_path = self.program.modules[module.0].path.clone();
+            self.error(
+                span,
+                format!("module `{module_path}` uses `hardware` but has no `hardware_permissions`"),
+                Some(
+                    "list what the module may do: `hardware_permissions { map_device_registers }`"
+                        .to_string(),
+                ),
+            );
+        }
+    }
+
+    // ----- Рекурсия в realtime -----
+
+    /// У `realtime`-кода глубина вызовов ограничена, поэтому рекурсия (даже через другие
+    /// функции) запрещена. Ищем циклы в графе вызовов (алгоритм Тарьяна).
+    pub(crate) fn check_realtime_recursion(&mut self) {
+        let count = self.functions.len();
+        let mut successors: Vec<Vec<usize>> = vec![Vec::new(); count];
+        let mut calls_itself = vec![false; count];
+        for &(caller, callee) in &self.bounded_calls {
+            if caller == callee {
+                calls_itself[caller] = true;
+            }
+            if !successors[caller].contains(&callee) {
+                successors[caller].push(callee);
+            }
+        }
+
+        let components = strongly_connected_components(&successors);
+        for component in components {
+            let is_cycle = component.len() > 1 || calls_itself[component[0]];
+            if !is_cycle {
+                continue;
+            }
+            let first = *component.iter().min().expect("компонента не бывает пустой");
+            let entry = &self.functions[first];
+            self.current_file = entry.file;
+            let span = entry.declaration.name.span;
+            let message = if component.len() == 1 {
+                format!("`{}` is `realtime` and calls itself", entry.display_name)
+            } else {
+                let mut names: Vec<String> = component
+                    .iter()
+                    .map(|index| format!("`{}`", self.functions[*index].display_name))
+                    .collect();
+                names.sort();
+                format!(
+                    "`realtime` functions {} call each other in a cycle",
+                    names.join(", ")
+                )
+            };
+            self.error(
+                span,
+                message,
+                Some(
+                    "recursion depth is not bounded; rewrite it as a loop with `maximum_iterations`"
+                        .to_string(),
+                ),
+            );
+        }
+    }
+}
+
+/// Сильно связные компоненты графа (алгоритм Тарьяна, без рекурсии).
+fn strongly_connected_components(successors: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let count = successors.len();
+    let mut order = vec![usize::MAX; count];
+    let mut lowest = vec![0; count];
+    let mut on_stack = vec![false; count];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut components = Vec::new();
+    let mut next_order = 0;
+
+    for start in 0..count {
+        if order[start] != usize::MAX {
+            continue;
+        }
+        // Явный стек обхода: вершина и номер следующего соседа.
+        let mut work: Vec<(usize, usize)> = vec![(start, 0)];
+        order[start] = next_order;
+        lowest[start] = next_order;
+        next_order += 1;
+        stack.push(start);
+        on_stack[start] = true;
+
+        while let Some(&mut (vertex, ref mut next_successor)) = work.last_mut() {
+            if let Some(&successor) = successors[vertex].get(*next_successor) {
+                *next_successor += 1;
+                if order[successor] == usize::MAX {
+                    order[successor] = next_order;
+                    lowest[successor] = next_order;
+                    next_order += 1;
+                    stack.push(successor);
+                    on_stack[successor] = true;
+                    work.push((successor, 0));
+                } else if on_stack[successor] {
+                    lowest[vertex] = lowest[vertex].min(order[successor]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(parent, _)) = work.last() {
+                lowest[parent] = lowest[parent].min(lowest[vertex]);
+            }
+            if lowest[vertex] == order[vertex] {
+                let mut component = Vec::new();
+                while let Some(member) = stack.pop() {
+                    on_stack[member] = false;
+                    component.push(member);
+                    if member == vertex {
+                        break;
+                    }
+                }
+                components.push(component);
+            }
+        }
+    }
+    components
+}

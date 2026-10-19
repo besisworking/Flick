@@ -1,0 +1,550 @@
+//! Состояние проверки типов и общие части: сведения об объявлениях, сообщения,
+//! названия типов для людей и классификация типов по допустимым операциям.
+
+use std::collections::{BTreeMap, HashMap};
+
+use diagnostics::Diagnostic;
+use name_resolution::{ModuleId, ProgramFile, Resolution, ResolvedProgram, SymbolId, SymbolKind};
+use source_files::{FileId, Span};
+use syntax_tree::{Item, PassingMode};
+
+use crate::types::{Contract, Primitive, Type, TypeParameter};
+use crate::{Location, TypedProgram};
+
+/// Поле структуры или значение варианта: `int32 deltaX` или безымянное `KeyCode`.
+#[derive(Debug, Clone)]
+pub struct FieldInfo {
+    pub name: Option<String>,
+    pub field_type: Type,
+    /// Способ передачи — только у параметров функций (`exclusive Projectile projectile`).
+    pub passing: Option<PassingMode>,
+}
+
+impl FieldInfo {
+    pub(crate) fn new(name: Option<String>, field_type: Type) -> Self {
+        FieldInfo {
+            name,
+            field_type,
+            passing: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VariantInfo {
+    pub symbol: SymbolId,
+    pub name: String,
+    pub payload: Vec<FieldInfo>,
+}
+
+/// Сигнатура функции, задачи, метода или конструктора варианта.
+#[derive(Debug, Clone)]
+pub struct Signature {
+    /// Параметры типа, которые выводятся при вызове. У метода обобщённого типа это
+    /// и параметры типа (`T` в `extend Box<T>`), и собственные параметры метода.
+    pub inferred_parameters: Vec<TypeParameter>,
+    /// Параметры, которые можно указать явно: `Choose<uint8>(...)`.
+    pub explicit_parameters: Vec<TypeParameter>,
+    /// `this` метода: способ передачи и тип. У функций и статических методов — `None`.
+    pub receiver: Option<(Option<PassingMode>, Type)>,
+    pub parameters: Vec<FieldInfo>,
+    pub return_type: Type,
+}
+
+/// Можно ли менять значение, названное локальным именем.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Changeable,
+    ReadOnly(ReadOnlyReason),
+}
+
+/// Почему значение нельзя менять — для понятного сообщения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadOnlyReason {
+    SharedParameter,
+    SharedReceiver,
+    LetVariable,
+    TypedVariable,
+    LoopVariable,
+    PatternVariable,
+}
+
+impl ReadOnlyReason {
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            ReadOnlyReason::SharedParameter => "a `shared` parameter",
+            ReadOnlyReason::SharedReceiver => "`shared` in this method",
+            ReadOnlyReason::LetVariable => "declared with `let`",
+            ReadOnlyReason::TypedVariable => "declared without `mutable`",
+            ReadOnlyReason::LoopVariable => "a loop variable",
+            ReadOnlyReason::PatternVariable => "a pattern variable",
+        }
+    }
+
+    pub(crate) fn help(self) -> &'static str {
+        match self {
+            ReadOnlyReason::SharedParameter => "declare the parameter as `exclusive` to change it",
+            ReadOnlyReason::SharedReceiver => {
+                "declare the method with `exclusive this` to change it"
+            }
+            ReadOnlyReason::LetVariable => "declare it with `var` to change it",
+            ReadOnlyReason::TypedVariable => "declare it as `mutable Type` to change it",
+            ReadOnlyReason::LoopVariable => {
+                "write `for (var ...)` for a changeable copy or `for (exclusive ...)` to change the elements"
+            }
+            ReadOnlyReason::PatternVariable => "copy it into a `var` to change it",
+        }
+    }
+}
+
+/// Состояние вычисления цели псевдонима: нужно, чтобы найти псевдонимы, ссылающиеся на себя.
+#[derive(Debug, Clone)]
+pub(crate) enum AliasState {
+    InProgress,
+    Done(Type),
+}
+
+/// Библиотечные типы, встроенные в компилятор.
+#[derive(Debug, Default)]
+pub(crate) struct LibraryTypes {
+    pub(crate) array: Option<SymbolId>,
+    pub(crate) result: Option<SymbolId>,
+    pub(crate) text: Option<SymbolId>,
+    pub(crate) option: Option<SymbolId>,
+}
+
+pub(crate) struct Checker<'a> {
+    pub(crate) files: &'a [ProgramFile<'a>],
+    pub(crate) program: &'a ResolvedProgram,
+    /// Объявление верхнего уровня по его символу и файл, в котором оно лежит.
+    pub(crate) items: HashMap<SymbolId, (FileId, &'a Item)>,
+    pub(crate) struct_fields: HashMap<SymbolId, Vec<FieldInfo>>,
+    pub(crate) enum_variants: HashMap<SymbolId, Vec<VariantInfo>>,
+    pub(crate) functions: HashMap<SymbolId, Signature>,
+    pub(crate) distinct_bases: HashMap<SymbolId, Type>,
+    pub(crate) alias_targets: HashMap<SymbolId, AliasState>,
+    pub(crate) constant_types: HashMap<SymbolId, Type>,
+    /// Сколько параметров типа у каждого обобщённого объявления (и встроенного `Array`, `Option`...).
+    pub(crate) type_parameter_counts: HashMap<SymbolId, usize>,
+    /// Символ параметра типа (`T`) → его владелец и номер.
+    pub(crate) type_parameters: HashMap<SymbolId, TypeParameter>,
+    pub(crate) type_parameter_names: HashMap<TypeParameter, String>,
+    /// Контракты параметров типа: `Comparable` у `T` в `Max<Comparable T>`.
+    pub(crate) type_parameter_contracts: HashMap<TypeParameter, Contract>,
+    pub(crate) library: LibraryTypes,
+    /// Типы локальных имён: параметров, переменных, переменных циклов и шаблонов.
+    pub(crate) local_types: HashMap<SymbolId, Type>,
+    /// Можно ли менять значение локального имени.
+    pub(crate) local_access: HashMap<SymbolId, Access>,
+    /// Символ встроенного типа для каждого примитива: через него ищутся методы (`int64.From`).
+    pub(crate) primitive_symbols: HashMap<Primitive, SymbolId>,
+    /// Модуль каждого файла: нужен для проверки закрытых методов.
+    pub(crate) file_modules: Vec<Option<ModuleId>>,
+    pub(crate) expression_types: BTreeMap<Location, Type>,
+    pub(crate) call_targets: BTreeMap<Location, SymbolId>,
+    pub(crate) call_type_arguments: BTreeMap<Location, Vec<(TypeParameter, Type)>>,
+    diagnostics: Vec<Vec<Diagnostic>>,
+    pub(crate) current_file: FileId,
+    /// Тип результата функции, тело которой сейчас проверяется.
+    pub(crate) current_return_type: Type,
+}
+
+impl<'a> Checker<'a> {
+    pub(crate) fn new(files: &'a [ProgramFile<'a>], program: &'a ResolvedProgram) -> Self {
+        let mut checker = Checker {
+            files,
+            program,
+            items: HashMap::new(),
+            struct_fields: HashMap::new(),
+            enum_variants: HashMap::new(),
+            functions: HashMap::new(),
+            distinct_bases: HashMap::new(),
+            alias_targets: HashMap::new(),
+            constant_types: HashMap::new(),
+            type_parameter_counts: HashMap::new(),
+            type_parameters: HashMap::new(),
+            type_parameter_names: HashMap::new(),
+            type_parameter_contracts: HashMap::new(),
+            library: LibraryTypes::default(),
+            local_types: HashMap::new(),
+            local_access: HashMap::new(),
+            primitive_symbols: HashMap::new(),
+            file_modules: files
+                .iter()
+                .enumerate()
+                .map(|(index, _)| {
+                    program
+                        .modules
+                        .iter()
+                        .position(|module| module.files.contains(&FileId(index)))
+                        .map(ModuleId)
+                })
+                .collect(),
+            expression_types: BTreeMap::new(),
+            call_targets: BTreeMap::new(),
+            call_type_arguments: BTreeMap::new(),
+            diagnostics: files.iter().map(|_| Vec::new()).collect(),
+            current_file: FileId(0),
+            current_return_type: Type::void(),
+        };
+        checker.declare_library_types();
+        checker
+    }
+
+    /// Встроенные библиотечные типы: сколько у них параметров и какие варианты у `Option`.
+    fn declare_library_types(&mut self) {
+        for (index, symbol) in self.program.symbols.iter().enumerate() {
+            if symbol.location.is_some() {
+                continue;
+            }
+            let symbol_id = SymbolId(index);
+            if symbol.kind == SymbolKind::BuiltinType
+                && let Some(primitive) = Primitive::from_name(&symbol.name)
+            {
+                self.primitive_symbols.insert(primitive, symbol_id);
+            }
+            let parameter_count = match symbol.name.as_str() {
+                "Array" => {
+                    self.library.array = Some(symbol_id);
+                    1
+                }
+                "Result" => {
+                    self.library.result = Some(symbol_id);
+                    2
+                }
+                "Text" => {
+                    self.library.text = Some(symbol_id);
+                    0
+                }
+                "Option" => {
+                    self.library.option = Some(symbol_id);
+                    1
+                }
+                "DeviceRegisters" => 1,
+                _ => 0,
+            };
+            if symbol.kind == SymbolKind::BuiltinType || symbol.kind == SymbolKind::Enum {
+                self.type_parameter_counts
+                    .insert(symbol_id, parameter_count);
+            }
+        }
+
+        if let Some(option) = self.library.option {
+            let parameter = TypeParameter {
+                owner: option,
+                index: 0,
+            };
+            self.type_parameter_names.insert(parameter, "T".to_string());
+            let mut variants = Vec::new();
+            for (index, symbol) in self.program.symbols.iter().enumerate() {
+                if symbol.kind
+                    == (SymbolKind::EnumVariant {
+                        enumeration: option,
+                    })
+                {
+                    let payload = if symbol.name == "Some" {
+                        vec![FieldInfo::new(None, Type::Parameter(parameter))]
+                    } else {
+                        Vec::new()
+                    };
+                    variants.push(VariantInfo {
+                        symbol: SymbolId(index),
+                        name: symbol.name.clone(),
+                        payload,
+                    });
+                }
+            }
+            self.enum_variants.insert(option, variants);
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> TypedProgram {
+        for file_diagnostics in &mut self.diagnostics {
+            file_diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
+        }
+        TypedProgram {
+            expression_types: self.expression_types,
+            call_targets: self.call_targets,
+            call_type_arguments: self.call_type_arguments,
+            type_parameter_names: self.type_parameter_names,
+            struct_fields: self.struct_fields,
+            enum_variants: self.enum_variants,
+            functions: self.functions,
+            distinct_bases: self.distinct_bases,
+            constant_types: self.constant_types,
+            local_types: self.local_types,
+            type_parameters: self.type_parameters,
+            diagnostics: self.diagnostics,
+        }
+    }
+
+    // ----- Сообщения и места -----
+
+    pub(crate) fn error(&mut self, span: Span, message: String, help: Option<String>) {
+        let mut diagnostic = Diagnostic::error(message, span);
+        if let Some(help) = help {
+            diagnostic = diagnostic.with_help(help);
+        }
+        self.diagnostics[self.current_file.0].push(diagnostic);
+    }
+
+    pub(crate) fn warning(&mut self, span: Span, message: String, help: Option<String>) {
+        let mut diagnostic = Diagnostic::warning(message, span);
+        if let Some(help) = help {
+            diagnostic = diagnostic.with_help(help);
+        }
+        self.diagnostics[self.current_file.0].push(diagnostic);
+    }
+
+    /// Ошибка «ожидался один тип, а получен другой».
+    pub(crate) fn report_type_mismatch(&mut self, span: Span, expected: &Type, actual: &Type) {
+        let message = format!(
+            "expected `{}`, found `{}`",
+            self.describe(expected),
+            self.describe(actual)
+        );
+        let help = (self.is_numeric(expected) && self.is_numeric(actual))
+            .then(|| "Flick has no implicit conversions between number types".to_string());
+        self.error(span, message, help);
+    }
+
+    pub(crate) fn location(&self, span: Span) -> Location {
+        Location {
+            file: self.current_file,
+            span,
+        }
+    }
+
+    /// Что анализ имён узнал об имени в этом месте текущего файла.
+    pub(crate) fn resolution(&self, span: Span) -> Option<&'a Resolution> {
+        self.program.resolutions.get(&self.location(span))
+    }
+
+    /// Символ, на который ссылается имя в этом месте (или который в нём объявлен).
+    pub(crate) fn symbol_at(&self, span: Span) -> Option<SymbolId> {
+        match self.resolution(span)? {
+            Resolution::Declaration(symbol) | Resolution::Reference(symbol) => Some(*symbol),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn symbol_name(&self, symbol: SymbolId) -> &'a str {
+        &self.program.symbol(symbol).name
+    }
+
+    pub(crate) fn symbol_kind(&self, symbol: SymbolId) -> SymbolKind {
+        self.program.symbol(symbol).kind
+    }
+
+    // ----- Названия типов -----
+
+    pub(crate) fn describe(&self, value_type: &Type) -> String {
+        describe_type(self.program, &self.type_parameter_names, value_type)
+    }
+
+    pub(crate) fn text_type(&self) -> Type {
+        self.library.text.map_or(Type::Error, |symbol| Type::Named {
+            symbol,
+            arguments: Vec::new(),
+        })
+    }
+
+    /// `Result<value, error>`, если тип — встроенный `Result`.
+    pub(crate) fn result_parts(&self, value_type: &Type) -> Option<(Type, Type)> {
+        match value_type {
+            Type::Named { symbol, arguments }
+                if Some(*symbol) == self.library.result && arguments.len() == 2 =>
+            {
+                Some((arguments[0].clone(), arguments[1].clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Тип элемента массива `Array<T>`.
+    pub(crate) fn array_element(&self, value_type: &Type) -> Option<Type> {
+        match value_type {
+            Type::Named { symbol, arguments }
+                if Some(*symbol) == self.library.array && arguments.len() == 1 =>
+            {
+                Some(arguments[0].clone())
+            }
+            _ => None,
+        }
+    }
+
+    // ----- Классификация типов -----
+
+    /// Тип, который стоит за `distinct`-типом (через все уровни). Операции `distinct`-типа —
+    /// это операции его основы.
+    pub(crate) fn underlying(&self, value_type: &Type) -> Type {
+        let mut current = value_type.clone();
+        // Циклы `distinct`-типов отсекаются при сборе объявлений, ограничение — страховка.
+        for _ in 0..64 {
+            match &current {
+                Type::Named { symbol, arguments } if self.distinct_bases.contains_key(symbol) => {
+                    current = self.distinct_bases[symbol].substitute(*symbol, arguments);
+                }
+                _ => return current,
+            }
+        }
+        Type::Error
+    }
+
+    pub(crate) fn underlying_primitive(&self, value_type: &Type) -> Option<Primitive> {
+        match self.underlying(value_type) {
+            Type::Primitive(primitive) => Some(primitive),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_numeric(&self, value_type: &Type) -> bool {
+        self.underlying_primitive(value_type)
+            .is_some_and(|primitive| primitive.is_integer() || primitive.is_float())
+    }
+
+    /// Контракт параметра типа (если значение — параметр типа).
+    pub(crate) fn contract_of(&self, value_type: &Type) -> Option<Contract> {
+        match value_type {
+            Type::Parameter(parameter) => self.type_parameter_contracts.get(parameter).copied(),
+            _ => None,
+        }
+    }
+
+    fn parameter_has(&self, value_type: &Type, contract: Contract) -> bool {
+        self.contract_of(value_type)
+            .is_some_and(|own| own.includes(contract))
+    }
+
+    /// Подходит ли тип под контракт.
+    pub(crate) fn satisfies(&self, value_type: &Type, contract: Contract) -> bool {
+        match value_type {
+            Type::Error => true,
+            Type::Parameter(_) => self.parameter_has(value_type, contract),
+            _ => match contract {
+                Contract::Equatable => self.supports_equality(value_type),
+                Contract::Comparable => self.supports_ordering(value_type),
+                Contract::Number => self.is_numeric(value_type),
+            },
+        }
+    }
+
+    /// Проверяет контракты параметров типа после подстановки: `Max<Point>` при `<Comparable T>`.
+    pub(crate) fn check_contracts(
+        &mut self,
+        values: &[(TypeParameter, Type)],
+        span: Span,
+        owner_name: &str,
+    ) {
+        for (parameter, value) in values {
+            let Some(contract) = self.type_parameter_contracts.get(parameter).copied() else {
+                continue;
+            };
+            if self.satisfies(value, contract) {
+                continue;
+            }
+            let parameter_name = self
+                .type_parameter_names
+                .get(parameter)
+                .cloned()
+                .unwrap_or_else(|| "?".to_string());
+            let message = format!(
+                "`{}` is not `{}`, which `{parameter_name}` of `{owner_name}` requires",
+                self.describe(value),
+                contract.name()
+            );
+            let help = format!(
+                "`{}` types are {}",
+                contract.name(),
+                contract.suitable_types()
+            );
+            self.error(span, message, Some(help));
+        }
+    }
+
+    /// Можно ли применить `+ - * /` (и `%`, если `allow_remainder`).
+    pub(crate) fn supports_arithmetic(&self, value_type: &Type, allow_remainder: bool) -> bool {
+        if matches!(value_type, Type::Parameter(_)) {
+            return self.parameter_has(value_type, Contract::Number);
+        }
+        self.underlying_primitive(value_type)
+            .is_some_and(|primitive| {
+                primitive.is_integer()
+                    || primitive.is_float()
+                    || (primitive.is_vector() && !allow_remainder)
+            })
+    }
+
+    pub(crate) fn is_integer(&self, value_type: &Type) -> bool {
+        self.underlying_primitive(value_type)
+            .is_some_and(Primitive::is_integer)
+    }
+
+    pub(crate) fn supports_negation(&self, value_type: &Type) -> bool {
+        self.underlying_primitive(value_type)
+            .is_some_and(|primitive| {
+                (primitive.is_integer() && !primitive.is_unsigned_integer())
+                    || primitive.is_float()
+                    || primitive.is_vector()
+            })
+    }
+
+    pub(crate) fn supports_ordering(&self, value_type: &Type) -> bool {
+        if matches!(value_type, Type::Parameter(_)) {
+            return self.parameter_has(value_type, Contract::Comparable);
+        }
+        self.is_numeric(value_type)
+    }
+
+    /// Можно ли сравнивать на равенство: примитивы, текст, перечисления без данных.
+    pub(crate) fn supports_equality(&self, value_type: &Type) -> bool {
+        match self.underlying(value_type) {
+            Type::Error => true,
+            parameter @ Type::Parameter(_) => self.parameter_has(&parameter, Contract::Equatable),
+            Type::Primitive(primitive) => primitive != Primitive::Void,
+            Type::Named { symbol, .. } => {
+                Some(symbol) == self.library.text
+                    || self.enum_variants.get(&symbol).is_some_and(|variants| {
+                        variants.iter().all(|variant| variant.payload.is_empty())
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_type_parameter(&self, value_type: &Type) -> bool {
+        matches!(value_type, Type::Parameter(_))
+    }
+}
+
+/// Название типа для человека: `int32`, `Array<Projectile>`, `T`.
+pub(crate) fn describe_type(
+    program: &ResolvedProgram,
+    type_parameter_names: &HashMap<TypeParameter, String>,
+    value_type: &Type,
+) -> String {
+    match value_type {
+        Type::Primitive(primitive) => primitive.name().to_string(),
+        Type::Named { symbol, arguments } => {
+            let name = &program.symbol(*symbol).name;
+            if arguments.is_empty() {
+                name.clone()
+            } else {
+                let arguments: Vec<String> = arguments
+                    .iter()
+                    .map(|argument| describe_type(program, type_parameter_names, argument))
+                    .collect();
+                format!("{name}<{}>", arguments.join(", "))
+            }
+        }
+        Type::Parameter(parameter) => type_parameter_names
+            .get(parameter)
+            .cloned()
+            .unwrap_or_else(|| "?".to_string()),
+        Type::Range(bound) => format!(
+            "Range<{}>",
+            describe_type(program, type_parameter_names, bound)
+        ),
+        Type::Error => "{unknown}".to_string(),
+    }
+}

@@ -84,7 +84,8 @@ pub(crate) fn most_similar_name<'a>(
     name: &str,
     candidates: impl IntoIterator<Item = &'a str>,
 ) -> Option<&'a str> {
-    let allowed_distance = (name.chars().count() / 3).max(1);
+    // Для коротких имён (до трёх букв) подсказка по опечатке была бы угадыванием.
+    let allowed_distance = name.chars().count() / 3;
     candidates
         .into_iter()
         .filter(|candidate| *candidate != name)

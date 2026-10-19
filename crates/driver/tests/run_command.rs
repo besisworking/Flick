@@ -1,0 +1,109 @@
+//! `flick run` в отдельном процессе: так проверяются остановки машинного кода (они
+//! завершают процесс) и совпадение ответа с интерпретатором.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+/// Пишет программу во временную папку теста и запускает `flick run` с её функцией.
+fn run(
+    test_name: &str,
+    source_lines: &[&str],
+    options: &[&str],
+    function: &str,
+    arguments: &[&str],
+) -> Output {
+    let folder: PathBuf =
+        std::env::temp_dir().join(format!("flick-run-{test_name}-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("временная папка создаётся");
+    let file = folder.join("main.flick");
+    let text = format!("module game\n\n{}\n", source_lines.join("\n"));
+    std::fs::write(&file, text).expect("файл программы пишется");
+    let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .arg("run")
+        .args(options)
+        .arg(&file)
+        .arg(function)
+        .args(arguments)
+        .output()
+        .expect("flick запускается");
+    let _ = std::fs::remove_dir_all(&folder);
+    output
+}
+
+const PROGRAM: [&str; 24] = [
+    "function int8 Add(int8 first, int8 second)",
+    "{",
+    "    return first + second",
+    "}",
+    "",
+    "function int32 Pick(int32 position)",
+    "{",
+    "    return match (position)",
+    "    {",
+    "        0 => 10",
+    "        _ => 100 / position",
+    "    }",
+    "}",
+    "",
+    "function int32 Spin(int32 limit)",
+    "{",
+    "    mutable int32 count = 0",
+    "    while (count < limit) maximum_iterations 5",
+    "    {",
+    "        count = count + 1",
+    "    }",
+    "    return count",
+    "}",
+    "",
+];
+
+fn standard_output(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn standard_error(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+#[test]
+fn machine_code_and_interpreter_give_the_same_answer() {
+    for options in [&[][..], &["--interpreter"][..]] {
+        let output = run("same-answer", &PROGRAM, options, "game.Add", &["100", "27"]);
+        assert!(output.status.success(), "{}", standard_error(&output));
+        assert_eq!(standard_output(&output), "127");
+        let output = run("same-answer", &PROGRAM, options, "game.Pick", &["-7"]);
+        assert_eq!(standard_output(&output), "-14");
+    }
+}
+
+#[test]
+fn stops_have_their_own_exit_code_and_reason() {
+    let cases: [(&str, &[&str], &str); 3] = [
+        ("game.Add", &["100", "28"], "overflow"),
+        ("game.Pick", &["0"], ""),
+        ("game.Spin", &["6"], "maximum_iterations"),
+    ];
+    for options in [&[][..], &["--interpreter"][..]] {
+        for (function, arguments, reason) in cases {
+            let output = run("stops", &PROGRAM, options, function, arguments);
+            if reason.is_empty() {
+                // Не остановка: `0` выбирает первую ветку, деления на ноль нет.
+                assert_eq!(standard_output(&output), "10");
+                continue;
+            }
+            assert_eq!(output.status.code(), Some(101), "{function} {options:?}");
+            let message = standard_error(&output);
+            assert!(message.contains("the program stopped"), "{message}");
+            if options.is_empty() {
+                assert!(message.contains(reason), "{message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn time_is_reported_on_request() {
+    let output = run("time", &PROGRAM, &["--time"], "game.Spin", &["3"]);
+    assert_eq!(standard_output(&output), "3");
+    assert!(standard_error(&output).contains("machine code: compiled in"));
+}
