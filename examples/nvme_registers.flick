@@ -1,0 +1,34 @@
+module drivers.nvme
+
+hardware_permissions
+{
+    map_device_registers
+    dma_memory
+}
+
+registers NvmeControllerRegisters
+{
+    uint32 controllerConfiguration at 0x14
+    {
+        bit enable at 0
+        bits ioSubmissionEntrySize at 16..19
+        bits ioCompletionEntrySize at 20..23
+    }
+
+    read_only uint32 controllerStatus at 0x1C
+    {
+        bit ready at 0
+        bit fatalError at 1
+    }
+}
+
+function Result<void, DriverError> EnableController(exclusive DeviceRegisters<NvmeControllerRegisters> controller)
+{
+    hardware
+    {
+        controller.controllerConfiguration.Modify(enable: true)
+        try WaitUntil(controller.controllerStatus.Read().ready, timeout: Microseconds{500})
+    }
+
+    return ok()
+}

@@ -1,0 +1,100 @@
+//! Разбор ссылок на типы (`int32`, `Array<Projectile>`, `engine.math.Vector3`)
+//! и списков параметров типа у обобщённых объявлений (`struct Box<T>`).
+
+use lexer::{Keyword, TokenKind};
+use source_files::Span;
+use syntax_tree::{Name, PassingMode, Path, TypeReference};
+
+use crate::parser::{ParseResult, Parser};
+
+/// Способ передачи, если токен является одним из слов `shared`, `exclusive`, `owned`.
+pub(crate) fn passing_mode(kind: TokenKind) -> Option<PassingMode> {
+    match kind {
+        TokenKind::Keyword(Keyword::Shared) => Some(PassingMode::Shared),
+        TokenKind::Keyword(Keyword::Exclusive) => Some(PassingMode::Exclusive),
+        TokenKind::Keyword(Keyword::Owned) => Some(PassingMode::Owned),
+        _ => None,
+    }
+}
+
+impl Parser<'_> {
+    pub(crate) fn parse_type(&mut self) -> ParseResult<TypeReference> {
+        let token = self.current();
+        let mut segments = match token.kind {
+            TokenKind::Keyword(Keyword::Void) => {
+                self.advance();
+                return Ok(TypeReference {
+                    path: Path {
+                        segments: vec![self.name_from_token(token)],
+                        span: token.span,
+                    },
+                    arguments: Vec::new(),
+                    span: token.span,
+                });
+            }
+            TokenKind::Identifier => {
+                self.advance();
+                vec![self.name_from_token(token)]
+            }
+            _ => return Err(self.error_expected("a type")),
+        };
+
+        // Путь к типу из другого модуля: `engine.math.Vector3`.
+        while self.at(TokenKind::Dot) && self.nth(1).kind == TokenKind::Identifier {
+            self.advance(); // `.`
+            segments.push(self.expect_identifier()?);
+        }
+
+        let start = token.span.start;
+        let path = Path {
+            segments,
+            span: Span::new(start, self.previous_end()),
+        };
+        let arguments = if self.at(TokenKind::LessThan) {
+            self.parse_type_argument_list()?
+        } else {
+            Vec::new()
+        };
+
+        Ok(TypeReference {
+            path,
+            arguments,
+            span: Span::new(start, self.previous_end()),
+        })
+    }
+
+    /// Параметры типа после имени объявления: `<T>`, `<Key, Value>`.
+    /// Если `<` нет, объявление не обобщённое и список пуст.
+    pub(crate) fn parse_type_parameters(&mut self) -> ParseResult<Vec<Name>> {
+        if !self.at(TokenKind::LessThan) {
+            return Ok(Vec::new());
+        }
+        let (type_parameters, brackets) = self.parse_bracketed(
+            TokenKind::LessThan,
+            "`<`",
+            TokenKind::GreaterThan,
+            "`>`",
+            Self::expect_identifier,
+        )?;
+        if type_parameters.is_empty() {
+            self.report_error(
+                brackets,
+                "a list of type parameters cannot be empty",
+                Some("remove `<>` if the declaration is not generic"),
+            );
+        }
+        Ok(type_parameters)
+    }
+
+    /// `<int32, Array<float32>>`. Закрывающие `>` лексер выдаёт по одному,
+    /// поэтому вложенные списки `>>` разбираются без особых случаев.
+    pub(crate) fn parse_type_argument_list(&mut self) -> ParseResult<Vec<TypeReference>> {
+        self.expect(TokenKind::LessThan, "`<`")?;
+        let mut arguments = vec![self.parse_type()?];
+        while self.eat(TokenKind::Comma).is_some() {
+            arguments.push(self.parse_type()?);
+        }
+        self.expect(TokenKind::GreaterThan, "`>`")?;
+        Ok(arguments)
+    }
+}

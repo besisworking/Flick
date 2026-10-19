@@ -1,0 +1,36 @@
+module game.levels
+
+function Result<Level, LoadError> LoadLevel(exclusive Region levelRegion, Path path)
+{
+    let file = try OpenFile(path)
+    let header = try file.ReadValue<LevelHeader>()
+
+    if (header.formatVersion != SupportedFormatVersion)
+    {
+        return error(LoadError.UnsupportedVersion(header.formatVersion))
+    }
+
+    let level = try Level.BuildIn(levelRegion, file, header)
+    return ok(level)
+}
+
+function Text DescribeInput(InputEvent event)
+{
+    return match (event)
+    {
+        KeyPressed(keyCode)         => DescribeKey(keyCode)
+        MouseMoved(deltaX, deltaY)  => DescribeMouse(deltaX, deltaY)
+        WindowLostFocus             => "focus lost"
+    }
+}
+
+distinct type Nanoseconds = uint64
+
+function Result<Array<Level>, LoadError> LoadAllLevels(Path directory)
+{
+    let timeout = Microseconds{500}
+    let ratio = 1.5e-3
+    let mask = 0xFF_00 + 0b1010_0101
+    let message = "loaded \"all\" levels\n"
+    return ok(EmptyLevels())
+}

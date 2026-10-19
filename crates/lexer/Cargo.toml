@@ -1,0 +1,11 @@
+[package]
+name = "lexer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+source_files = { path = "../source_files" }
+diagnostics = { path = "../diagnostics" }
+
+[lints]
+workspace = true

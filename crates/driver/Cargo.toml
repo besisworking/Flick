@@ -1,0 +1,20 @@
+[package]
+name = "driver"
+version.workspace = true
+edition.workspace = true
+
+# Исполняемый файл называется `flick`: именно так будет вызываться компилятор.
+[[bin]]
+name = "flick"
+path = "src/main.rs"
+
+[dependencies]
+source_files = { path = "../source_files" }
+diagnostics = { path = "../diagnostics" }
+lexer = { path = "../lexer" }
+syntax_tree = { path = "../syntax_tree" }
+parser = { path = "../parser" }
+name_resolution = { path = "../name_resolution" }
+
+[lints]
+workspace = true

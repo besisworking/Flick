@@ -1,0 +1,31 @@
+module engine.math
+
+/// Точка или направление в пространстве игры.
+public struct Vector3
+{
+    float32 x
+    float32 y
+    float32 z
+}
+
+public constant float32 Epsilon = 0.0001
+
+public function Vector3 Add(Vector3 first, Vector3 second)
+{
+    return Vector3{x: first.x + second.x, y: first.y + second.y, z: first.z + second.z}
+}
+
+public function Vector3 Scale(Vector3 value, float32 factor)
+{
+    return Vector3{x: value.x * factor, y: value.y * factor, z: value.z * factor}
+}
+
+/// Большее из двух значений любого сравнимого типа.
+public function T Max<T>(T first, T second)
+{
+    if (first > second)
+    {
+        return first
+    }
+    return second
+}

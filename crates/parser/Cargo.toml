@@ -1,0 +1,13 @@
+[package]
+name = "parser"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+source_files = { path = "../source_files" }
+diagnostics = { path = "../diagnostics" }
+lexer = { path = "../lexer" }
+syntax_tree = { path = "../syntax_tree" }
+
+[lints]
+workspace = true

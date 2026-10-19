@@ -1,0 +1,10 @@
+[package]
+name = "syntax_tree"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+source_files = { path = "../source_files" }
+
+[lints]
+workspace = true

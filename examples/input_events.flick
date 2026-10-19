@@ -1,0 +1,56 @@
+module game.input
+
+import engine.collections.Array
+
+constant uint32 SupportedFormatVersion = 3
+
+distinct type Pixels = int32
+type FrameCounter = uint64
+
+/// Событие ввода от игрока.
+public enum InputEvent
+{
+    KeyPressed(KeyCode)
+    MouseMoved(int32 deltaX, int32 deltaY)
+    WindowLostFocus
+}
+
+public struct ControllerState
+{
+    uint32 buttons
+    Array<float32> axes
+}
+
+/// Применяет события ввода к состоянию контроллера.
+realtime task void UpdateInput(exclusive ControllerState state, shared Array<InputEvent> events)
+{
+    for (let event in events)
+    {
+        match (event)
+        {
+            KeyPressed(keyCode) => RegisterKey(state, keyCode)
+            MouseMoved(deltaX, deltaY) =>
+            {
+                state.buttons = state.buttons | 0b1
+                RegisterMouse(state, deltaX, deltaY)
+            }
+            _ => Ignore()
+        }
+    }
+
+    if (state.buttons & 0xFF == 0)
+    {
+        return
+    }
+    else if (state.buttons >> 8 != 0)
+    {
+        state.axes[0] = -1.0
+    }
+    else
+    {
+        loop
+        {
+            break
+        }
+    }
+}

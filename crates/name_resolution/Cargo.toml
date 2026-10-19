@@ -1,0 +1,15 @@
+[package]
+name = "name_resolution"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+source_files = { path = "../source_files" }
+diagnostics = { path = "../diagnostics" }
+syntax_tree = { path = "../syntax_tree" }
+
+[dev-dependencies]
+parser = { path = "../parser" }
+
+[lints]
+workspace = true

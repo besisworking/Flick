@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/source_files",
+    "crates/diagnostics",
+    "crates/lexer",
+    "crates/syntax_tree",
+    "crates/parser",
+    "crates/name_resolution",
+    "crates/driver",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+# Общие правила проверки кода для всех модулей компилятора.
+# Фронтенд компилятора не работает с железом, поэтому небезопасный код запрещён полностью.
+[workspace.lints.rust]
+unsafe_code = "forbid"

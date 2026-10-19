@@ -1,0 +1,599 @@
+//! Состояние анализа имён и общие части обоих проходов: сообщения, области видимости,
+//! поиск имён и разбор путей вида `engine.math.Vector3`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use diagnostics::Diagnostic;
+use source_files::{FileId, Span};
+use syntax_tree::Name;
+
+use crate::builtins::{LIBRARY_TYPES, OPTION_TYPE, OPTION_VARIANTS, PRIMITIVE_TYPES};
+use crate::naming::{NamingStyle, most_similar_name};
+use crate::symbols::{Module, ModuleId, Symbol, SymbolId, SymbolKind};
+use crate::{Location, ProgramFile, Resolution, ResolvedProgram};
+
+/// Где стоит путь: там, где ожидается значение (`count + 1`), или там, где ожидается тип.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathPosition {
+    Value,
+    Type,
+}
+
+/// Имя, подключённое через `import` в одном файле.
+pub(crate) struct Import {
+    pub(crate) symbol: SymbolId,
+    /// Полный путь как написан: `engine.collections.Array`.
+    pub(crate) path: String,
+    pub(crate) span: Span,
+    pub(crate) is_used: bool,
+}
+
+/// Область видимости внутри функции или объявления: блок, ветка `match`, список параметров.
+#[derive(Default)]
+struct Scope {
+    entries: Vec<LocalEntry>,
+}
+
+struct LocalEntry {
+    symbol: SymbolId,
+    is_used: bool,
+    warn_if_unused: bool,
+}
+
+pub(crate) struct Resolver<'a> {
+    pub(crate) files: &'a [ProgramFile<'a>],
+    pub(crate) symbols: Vec<Symbol>,
+    pub(crate) modules: Vec<Module>,
+    pub(crate) module_by_path: HashMap<String, ModuleId>,
+    /// Пути всех модулей и все их начала: для модуля `game.input` здесь `game` и `game.input`.
+    pub(crate) module_path_prefixes: HashSet<String>,
+    /// Модуль каждого файла. `None`, если в файле нет объявления `module` (ошибку уже показал парсер).
+    pub(crate) file_modules: Vec<Option<ModuleId>>,
+    /// Импорты каждого файла по коротким именам.
+    pub(crate) imports: Vec<BTreeMap<String, Import>>,
+    builtins: BTreeMap<String, SymbolId>,
+    /// Варианты каждого перечисления по именам.
+    pub(crate) enum_variants: HashMap<SymbolId, BTreeMap<String, SymbolId>>,
+    resolutions: BTreeMap<Location, Resolution>,
+    diagnostics: Vec<Vec<Diagnostic>>,
+    /// Файл, который сейчас обрабатывается.
+    pub(crate) current_file: FileId,
+    scopes: Vec<Scope>,
+    /// Глубина вложенности циклов в текущей функции: для проверки `break` и `continue`.
+    pub(crate) loop_depth: usize,
+}
+
+impl<'a> Resolver<'a> {
+    pub(crate) fn new(files: &'a [ProgramFile<'a>]) -> Self {
+        let mut resolver = Resolver {
+            files,
+            symbols: Vec::new(),
+            modules: Vec::new(),
+            module_by_path: HashMap::new(),
+            module_path_prefixes: HashSet::new(),
+            file_modules: vec![None; files.len()],
+            imports: files.iter().map(|_| BTreeMap::new()).collect(),
+            builtins: BTreeMap::new(),
+            enum_variants: HashMap::new(),
+            resolutions: BTreeMap::new(),
+            diagnostics: files.iter().map(|_| Vec::new()).collect(),
+            current_file: FileId(0),
+            scopes: Vec::new(),
+            loop_depth: 0,
+        };
+        resolver.declare_builtins();
+        resolver
+    }
+
+    fn declare_builtins(&mut self) {
+        for name in PRIMITIVE_TYPES.iter().chain(LIBRARY_TYPES.iter()) {
+            let symbol = self.add_builtin(name, SymbolKind::BuiltinType);
+            self.builtins.insert(name.to_string(), symbol);
+        }
+
+        let option = self.add_builtin(OPTION_TYPE, SymbolKind::Enum);
+        self.builtins.insert(OPTION_TYPE.to_string(), option);
+        let mut variants = BTreeMap::new();
+        for variant_name in OPTION_VARIANTS {
+            let variant = self.add_builtin(
+                variant_name,
+                SymbolKind::EnumVariant {
+                    enumeration: option,
+                },
+            );
+            variants.insert(variant_name.to_string(), variant);
+        }
+        self.enum_variants.insert(option, variants);
+    }
+
+    fn add_builtin(&mut self, name: &str, kind: SymbolKind) -> SymbolId {
+        self.add_symbol(Symbol {
+            name: name.to_string(),
+            kind,
+            location: None,
+            module: None,
+            is_public: true,
+        })
+    }
+
+    pub(crate) fn finish(mut self) -> ResolvedProgram {
+        for file_diagnostics in &mut self.diagnostics {
+            // Сортировка устойчивая: сообщения с одной позицией остаются в порядке появления.
+            file_diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
+        }
+        ResolvedProgram {
+            symbols: self.symbols,
+            modules: self.modules,
+            resolutions: self.resolutions,
+            diagnostics: self.diagnostics,
+        }
+    }
+
+    // ----- Символы, места и сообщения -----
+
+    pub(crate) fn add_symbol(&mut self, symbol: Symbol) -> SymbolId {
+        self.symbols.push(symbol);
+        SymbolId(self.symbols.len() - 1)
+    }
+
+    pub(crate) fn symbol(&self, symbol: SymbolId) -> &Symbol {
+        &self.symbols[symbol.0]
+    }
+
+    pub(crate) fn kind_of(&self, symbol: SymbolId) -> SymbolKind {
+        self.symbols[symbol.0].kind
+    }
+
+    pub(crate) fn location(&self, span: Span) -> Location {
+        Location {
+            file: self.current_file,
+            span,
+        }
+    }
+
+    pub(crate) fn current_module(&self) -> Option<ModuleId> {
+        self.file_modules[self.current_file.0]
+    }
+
+    pub(crate) fn record(&mut self, span: Span, resolution: Resolution) {
+        let location = self.location(span);
+        self.resolutions.insert(location, resolution);
+    }
+
+    pub(crate) fn error(&mut self, span: Span, message: String, help: Option<String>) {
+        let mut diagnostic = Diagnostic::error(message, span);
+        if let Some(help) = help {
+            diagnostic = diagnostic.with_help(help);
+        }
+        self.diagnostics[self.current_file.0].push(diagnostic);
+    }
+
+    pub(crate) fn warning(&mut self, span: Span, message: String, help: Option<String>) {
+        let mut diagnostic = Diagnostic::warning(message, span);
+        if let Some(help) = help {
+            diagnostic = diagnostic.with_help(help);
+        }
+        self.diagnostics[self.current_file.0].push(diagnostic);
+    }
+
+    /// `game/input.flick:12:5` — место для текста сообщения.
+    pub(crate) fn describe_location(&self, location: Location) -> String {
+        let source_file = self.files[location.file.0].source_file;
+        let position = source_file.locate(location.span.start);
+        format!(
+            "{}:{}:{}",
+            source_file.name(),
+            position.line,
+            position.column
+        )
+    }
+
+    pub(crate) fn describe_declaration_place(&self, symbol: SymbolId) -> String {
+        match self.symbol(symbol).location {
+            Some(location) => format!(
+                "the first declaration is at {}",
+                self.describe_location(location)
+            ),
+            None => "it is a built-in name".to_string(),
+        }
+    }
+
+    /// Ошибка, если имя нарушает правила именования. `what` — что именуется: «type name».
+    pub(crate) fn check_naming(&mut self, name: &Name, style: NamingStyle, what: &str) {
+        if style.is_followed_by(&name.text) {
+            return;
+        }
+        let help = style
+            .convert(&name.text)
+            .map(|converted| format!("rename it to `{converted}`"));
+        self.error(
+            name.span,
+            format!("{what} `{}` must be in {}", name.text, style.description()),
+            help,
+        );
+    }
+
+    // ----- Области видимости -----
+
+    pub(crate) fn push_scope(&mut self) {
+        self.scopes.push(Scope::default());
+    }
+
+    /// Закрывает область и предупреждает о переменных, которые в ней так и не понадобились.
+    pub(crate) fn pop_scope(&mut self) {
+        let scope = self
+            .scopes
+            .pop()
+            .expect("область видимости должна быть открыта");
+        for entry in scope.entries {
+            if !entry.warn_if_unused || entry.is_used {
+                continue;
+            }
+            let symbol = &self.symbols[entry.symbol.0];
+            let Some(location) = symbol.location else {
+                continue;
+            };
+            let message = format!(
+                "{} `{}` is never used",
+                symbol.kind.description(),
+                symbol.name
+            );
+            let help = match symbol.kind {
+                SymbolKind::PatternBinding => "write `_` instead to ignore this value",
+                SymbolKind::Parameter => "remove the parameter or use it",
+                _ => "remove it or use it",
+            };
+            self.warning(location.span, message, Some(help.to_string()));
+        }
+    }
+
+    /// Объявляет локальное имя в текущей области.
+    /// Одно локальное имя не может скрывать другое: так в функции у каждого имени один смысл.
+    pub(crate) fn declare_local(
+        &mut self,
+        name: &Name,
+        kind: SymbolKind,
+        warn_if_unused: bool,
+    ) -> SymbolId {
+        let (style, what) = match kind {
+            SymbolKind::TypeParameter => (NamingStyle::PascalCase, "type parameter name"),
+            SymbolKind::Parameter => (NamingStyle::CamelCase, "parameter name"),
+            SymbolKind::LoopVariable => (NamingStyle::CamelCase, "loop variable name"),
+            SymbolKind::PatternBinding => (NamingStyle::CamelCase, "pattern variable name"),
+            _ => (NamingStyle::CamelCase, "variable name"),
+        };
+        self.check_naming(name, style, what);
+
+        if let Some(existing) = self.find_local(&name.text) {
+            // Дальше имя будет означать новое объявление; старое не должно попасть в «не используется».
+            self.mark_local_used(existing);
+            let message = if kind == SymbolKind::TypeParameter
+                && self.kind_of(existing) == SymbolKind::TypeParameter
+            {
+                format!("type parameter `{}` is declared twice", name.text)
+            } else {
+                format!("`{}` is already declared", name.text)
+            };
+            let help = format!(
+                "{}; Flick does not let one name hide another, so choose a different name",
+                self.describe_declaration_place(existing)
+            );
+            self.error(name.span, message, Some(help));
+        } else if self.module_path_prefixes.contains(&name.text) {
+            self.error(
+                name.span,
+                format!("`{}` is already the name of a module", name.text),
+                Some(format!(
+                    "choose a different name, so that `{}.…` always means the module",
+                    name.text
+                )),
+            );
+        }
+
+        let symbol = self.add_symbol(Symbol {
+            name: name.text.clone(),
+            kind,
+            location: Some(self.location(name.span)),
+            module: None,
+            is_public: false,
+        });
+        self.record(name.span, Resolution::Declaration(symbol));
+        self.scopes
+            .last_mut()
+            .expect("локальное имя объявляется внутри области видимости")
+            .entries
+            .push(LocalEntry {
+                symbol,
+                is_used: false,
+                warn_if_unused,
+            });
+        symbol
+    }
+
+    fn mark_local_used(&mut self, symbol: SymbolId) {
+        for scope in &mut self.scopes {
+            for entry in &mut scope.entries {
+                if entry.symbol == symbol {
+                    entry.is_used = true;
+                }
+            }
+        }
+    }
+
+    fn find_local(&self, name: &str) -> Option<SymbolId> {
+        self.scopes
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.entries.iter().rev())
+            .map(|entry| entry.symbol)
+            .find(|symbol| self.symbols[symbol.0].name == name)
+    }
+
+    /// Ищет локальное имя подходящего вида и отмечает его как использованное.
+    fn use_local(&mut self, name: &str, position: PathPosition) -> Option<SymbolId> {
+        let symbols = &self.symbols;
+        let entry = self
+            .scopes
+            .iter_mut()
+            .rev()
+            .flat_map(|scope| scope.entries.iter_mut().rev())
+            .find(|entry| {
+                let symbol = &symbols[entry.symbol.0];
+                symbol.name == name
+                    && (position == PathPosition::Value || symbol.kind == SymbolKind::TypeParameter)
+            })?;
+        entry.is_used = true;
+        Some(entry.symbol)
+    }
+
+    // ----- Поиск имён -----
+
+    /// Первое имя пути: сначала локальные имена, затем модуль, импорты и встроенные имена.
+    fn lookup_root(&mut self, name: &str, position: PathPosition) -> Option<SymbolId> {
+        if let Some(symbol) = self.use_local(name, position) {
+            return Some(symbol);
+        }
+        if let Some(module) = self.current_module()
+            && let Some(&symbol) = self.modules[module.0].items.get(name)
+        {
+            return Some(symbol);
+        }
+        if let Some(import) = self.imports[self.current_file.0].get_mut(name) {
+            import.is_used = true;
+            return Some(import.symbol);
+        }
+        self.builtins.get(name).copied()
+    }
+
+    /// Разбирает путь из имён через точку: `count`, `InputEvent.MouseMoved`,
+    /// `engine.math.Vector3`. Возвращает символ, который назван началом пути, и сколько частей
+    /// пути он занял. Остальные части — поля и методы, их найдёт проверка типов.
+    /// `None` означает, что об ошибке уже сообщено.
+    pub(crate) fn resolve_path(
+        &mut self,
+        segments: &[&Name],
+        position: PathPosition,
+    ) -> Option<(SymbolId, usize)> {
+        let root = segments[0];
+        let (mut symbol, mut consumed) =
+            if let Some(symbol) = self.lookup_root(&root.text, position) {
+                self.record(root.span, Resolution::Reference(symbol));
+                (symbol, 1)
+            } else if self.module_path_prefixes.contains(&root.text) {
+                self.resolve_path_through_modules(segments, position)?
+            } else {
+                self.report_unknown_name(root, position);
+                return None;
+            };
+
+        // `InputEvent.MouseMoved`: после имени перечисления идёт имя варианта.
+        if consumed < segments.len() && self.kind_of(symbol) == SymbolKind::Enum {
+            let variant_name = segments[consumed];
+            let variant = self
+                .enum_variants
+                .get(&symbol)
+                .and_then(|variants| variants.get(&variant_name.text))
+                .copied();
+            match variant {
+                Some(variant) => {
+                    self.record(variant_name.span, Resolution::Reference(variant));
+                    symbol = variant;
+                    consumed += 1;
+                }
+                None => {
+                    let help = self.enum_variants.get(&symbol).and_then(|variants| {
+                        most_similar_name(&variant_name.text, variants.keys().map(String::as_str))
+                            .map(|similar| format!("did you mean `{similar}`?"))
+                    });
+                    let message = format!(
+                        "enum `{}` has no variant `{}`",
+                        self.symbol(symbol).name,
+                        variant_name.text
+                    );
+                    self.error(variant_name.span, message, help);
+                    return None;
+                }
+            }
+        }
+        Some((symbol, consumed))
+    }
+
+    /// `engine.math.Vector3`: ищет самый длинный путь модуля в начале и объявление в нём.
+    fn resolve_path_through_modules(
+        &mut self,
+        segments: &[&Name],
+        position: PathPosition,
+    ) -> Option<(SymbolId, usize)> {
+        let mut prefix = String::new();
+        let mut prefixes = Vec::new();
+        let mut longest_module: Option<(usize, ModuleId)> = None;
+        for (index, segment) in segments.iter().enumerate() {
+            if index > 0 {
+                prefix.push('.');
+            }
+            prefix.push_str(&segment.text);
+            if !self.module_path_prefixes.contains(&prefix) {
+                break;
+            }
+            prefixes.push(prefix.clone());
+            if let Some(&module) = self.module_by_path.get(&prefix) {
+                longest_module = Some((index, module));
+            }
+        }
+
+        let Some((module_index, module)) = longest_module else {
+            // Например, есть модуль `game.input`, а написано `game.Foo`.
+            let written = join_segments(&segments[..(prefixes.len() + 1).min(segments.len())]);
+            let known: Vec<&str> = self
+                .modules
+                .iter()
+                .map(|module| module.path.as_str())
+                .filter(|path| path.starts_with(&format!("{}.", prefixes[0])))
+                .take(5)
+                .collect();
+            self.error(
+                span_of(segments),
+                format!("unknown module `{written}`"),
+                Some(format!("known modules here: {}", known.join(", "))),
+            );
+            return None;
+        };
+
+        for (segment, path) in segments.iter().zip(&prefixes).take(module_index + 1) {
+            self.record(segment.span, Resolution::ModulePath(path.clone()));
+        }
+
+        let module_path = self.modules[module.0].path.clone();
+        let Some(item_name) = segments.get(module_index + 1) else {
+            let what = match position {
+                PathPosition::Value => "a value",
+                PathPosition::Type => "a type",
+            };
+            self.error(
+                span_of(segments),
+                format!("`{module_path}` is a module, not {what}"),
+                None,
+            );
+            return None;
+        };
+
+        let Some(&item) = self.modules[module.0].items.get(&item_name.text) else {
+            let is_same_module = Some(module) == self.current_module();
+            let help = most_similar_name(
+                &item_name.text,
+                self.modules[module.0]
+                    .items
+                    .iter()
+                    .filter(|(_, symbol)| is_same_module || self.symbols[symbol.0].is_public)
+                    .map(|(name, _)| name.as_str()),
+            )
+            .map(|similar| format!("did you mean `{similar}`?"));
+            self.error(
+                item_name.span,
+                format!(
+                    "module `{module_path}` has no declaration `{}`",
+                    item_name.text
+                ),
+                help,
+            );
+            return None;
+        };
+
+        self.record(item_name.span, Resolution::Reference(item));
+        self.check_visibility(item, item_name.span);
+        Some((item, module_index + 2))
+    }
+
+    /// Ошибка, если объявление закрыто (без `public`) и находится в другом модуле.
+    pub(crate) fn check_visibility(&mut self, item: SymbolId, span: Span) {
+        let symbol = self.symbol(item);
+        if symbol.is_public || symbol.module == self.current_module() {
+            return;
+        }
+        let module_path = symbol
+            .module
+            .map_or(String::new(), |module| self.modules[module.0].path.clone());
+        let message = format!("`{}` is not public", symbol.name);
+        let help = format!("add `public` to its declaration in module `{module_path}`");
+        self.error(span, message, Some(help));
+    }
+
+    fn report_unknown_name(&mut self, name: &Name, position: PathPosition) {
+        let message = match position {
+            PathPosition::Value => format!("unknown name `{}`", name.text),
+            PathPosition::Type => format!("unknown type `{}`", name.text),
+        };
+        let help = match position {
+            PathPosition::Value => self.variant_hint(&name.text),
+            PathPosition::Type => None,
+        }
+        .or_else(|| self.similar_name_hint(&name.text, position));
+        self.error(name.span, message, help);
+    }
+
+    /// `MouseMoved` без имени перечисления: подсказка, как написать полностью.
+    fn variant_hint(&self, name: &str) -> Option<String> {
+        let mut enumerations: Vec<SymbolId> = self
+            .enum_variants
+            .iter()
+            .filter(|(_, variants)| variants.contains_key(name))
+            .map(|(enumeration, _)| *enumeration)
+            .collect();
+        // Сначала перечисления своего модуля, затем остальные; внутри — по порядку объявления.
+        let current_module = self.current_module();
+        enumerations.sort_by_key(|enumeration| {
+            (
+                self.symbol(*enumeration).module != current_module,
+                *enumeration,
+            )
+        });
+        let enumeration = self.symbol(*enumerations.first()?);
+        Some(format!(
+            "`{name}` is a variant of `{}`; outside of `match` patterns write `{}.{name}`",
+            enumeration.name, enumeration.name
+        ))
+    }
+
+    fn similar_name_hint(&self, name: &str, position: PathPosition) -> Option<String> {
+        let is_suitable = |symbol: SymbolId| match position {
+            PathPosition::Value => true,
+            PathPosition::Type => self.kind_of(symbol).is_type(),
+        };
+        let mut candidates: Vec<&str> = Vec::new();
+        for scope in &self.scopes {
+            for entry in &scope.entries {
+                if is_suitable(entry.symbol) {
+                    candidates.push(&self.symbols[entry.symbol.0].name);
+                }
+            }
+        }
+        if let Some(module) = self.current_module() {
+            for (item_name, symbol) in &self.modules[module.0].items {
+                if is_suitable(*symbol) {
+                    candidates.push(item_name);
+                }
+            }
+        }
+        for (import_name, import) in &self.imports[self.current_file.0] {
+            if is_suitable(import.symbol) {
+                candidates.push(import_name);
+            }
+        }
+        candidates.extend(self.builtins.keys().map(String::as_str));
+        most_similar_name(name, candidates).map(|similar| format!("did you mean `{similar}`?"))
+    }
+}
+
+pub(crate) fn join_segments(segments: &[&Name]) -> String {
+    let texts: Vec<&str> = segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect();
+    texts.join(".")
+}
+
+pub(crate) fn span_of(segments: &[&Name]) -> Span {
+    let first = segments.first().expect("путь не бывает пустым").span;
+    let last = segments.last().expect("путь не бывает пустым").span;
+    first.join(last)
+}

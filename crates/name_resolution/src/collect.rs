@@ -1,0 +1,291 @@
+//! Первый проход: модули, объявления верхнего уровня и `import`.
+//!
+//! После него известны все имена всех модулей, поэтому второй проход может ссылаться
+//! на объявление, которое стоит ниже в файле или лежит в другом файле.
+
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
+use source_files::FileId;
+use syntax_tree::{FunctionKind, Item, ItemKind, Name, Path};
+
+use crate::Resolution;
+use crate::naming::{NamingStyle, most_similar_name};
+use crate::resolver::{Import, Resolver, join_segments, span_of};
+use crate::symbols::{Module, ModuleId, Symbol, SymbolKind};
+
+impl Resolver<'_> {
+    pub(crate) fn collect_declarations(&mut self) {
+        let files = self.files;
+
+        for (index, file) in files.iter().enumerate() {
+            self.current_file = FileId(index);
+            if let Some(module_declaration) = &file.tree.module {
+                let module = self.declare_module(&module_declaration.path);
+                self.file_modules[index] = Some(module);
+            }
+        }
+
+        for (index, file) in files.iter().enumerate() {
+            self.current_file = FileId(index);
+            let Some(module) = self.file_modules[index] else {
+                continue;
+            };
+            for item in &file.tree.items {
+                self.declare_item(item, module);
+            }
+        }
+
+        // Импорты разбираются последними: они ссылаются на объявления любых модулей.
+        for (index, file) in files.iter().enumerate() {
+            self.current_file = FileId(index);
+            if self.file_modules[index].is_none() {
+                continue;
+            }
+            for item in &file.tree.items {
+                if let ItemKind::Import(path) = &item.kind {
+                    self.declare_import(path);
+                }
+            }
+        }
+    }
+
+    /// Модуль может состоять из нескольких файлов с одинаковым `module`.
+    fn declare_module(&mut self, path: &Path) -> ModuleId {
+        let mut prefix = String::new();
+        for (index, segment) in path.segments.iter().enumerate() {
+            self.check_naming(segment, NamingStyle::ModuleSegment, "module name");
+            if index > 0 {
+                prefix.push('.');
+            }
+            prefix.push_str(&segment.text);
+            self.module_path_prefixes.insert(prefix.clone());
+            self.record(segment.span, Resolution::ModulePath(prefix.clone()));
+        }
+
+        let module = match self.module_by_path.get(&prefix) {
+            Some(&module) => module,
+            None => {
+                self.modules.push(Module {
+                    path: prefix.clone(),
+                    items: BTreeMap::new(),
+                    files: Vec::new(),
+                });
+                let module = ModuleId(self.modules.len() - 1);
+                self.module_by_path.insert(prefix, module);
+                module
+            }
+        };
+        self.modules[module.0].files.push(self.current_file);
+        module
+    }
+
+    fn declare_item(&mut self, item: &Item, module: ModuleId) {
+        let (name, kind, what) = match &item.kind {
+            ItemKind::Struct(declaration) => (&declaration.name, SymbolKind::Struct, "type name"),
+            ItemKind::Enum(declaration) => (&declaration.name, SymbolKind::Enum, "type name"),
+            ItemKind::TypeAlias(declaration) => {
+                let kind = if declaration.is_distinct {
+                    SymbolKind::DistinctType
+                } else {
+                    SymbolKind::TypeAlias
+                };
+                (&declaration.name, kind, "type name")
+            }
+            ItemKind::Constant(declaration) => {
+                (&declaration.name, SymbolKind::Constant, "constant name")
+            }
+            ItemKind::Function(declaration) => match declaration.kind {
+                FunctionKind::Function => {
+                    (&declaration.name, SymbolKind::Function, "function name")
+                }
+                FunctionKind::Task => (&declaration.name, SymbolKind::Task, "task name"),
+            },
+            ItemKind::Registers(declaration) => (
+                &declaration.name,
+                SymbolKind::Registers,
+                "register block name",
+            ),
+            ItemKind::Import(_) | ItemKind::HardwarePermissions(_) => return,
+        };
+
+        self.check_naming(name, NamingStyle::PascalCase, what);
+        let symbol = self.add_symbol(Symbol {
+            name: name.text.clone(),
+            kind,
+            location: Some(self.location(name.span)),
+            module: Some(module),
+            is_public: item.is_public,
+        });
+        self.record(name.span, Resolution::Declaration(symbol));
+
+        match self.modules[module.0].items.entry(name.text.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(symbol);
+            }
+            Entry::Occupied(entry) => {
+                let first = *entry.get();
+                let help = self.describe_declaration_place(first);
+                let message = format!(
+                    "`{}` is declared twice in module `{}`",
+                    name.text, self.modules[module.0].path
+                );
+                self.error(name.span, message, Some(help));
+            }
+        }
+
+        if let ItemKind::Enum(declaration) = &item.kind {
+            let mut variants = BTreeMap::new();
+            for variant in &declaration.variants {
+                self.check_naming(&variant.name, NamingStyle::PascalCase, "variant name");
+                let variant_symbol = self.add_symbol(Symbol {
+                    name: variant.name.text.clone(),
+                    kind: SymbolKind::EnumVariant {
+                        enumeration: symbol,
+                    },
+                    location: Some(self.location(variant.name.span)),
+                    module: Some(module),
+                    is_public: item.is_public,
+                });
+                self.record(variant.name.span, Resolution::Declaration(variant_symbol));
+                match variants.entry(variant.name.text.clone()) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(variant_symbol);
+                    }
+                    Entry::Occupied(entry) => {
+                        let help = self.describe_declaration_place(*entry.get());
+                        let message = format!(
+                            "variant `{}` is declared twice in `{}`",
+                            variant.name.text, name.text
+                        );
+                        self.error(variant.name.span, message, Some(help));
+                    }
+                }
+            }
+            self.enum_variants.insert(symbol, variants);
+        }
+    }
+
+    /// `import engine.collections.Array`: подключает одно открытое объявление другого модуля.
+    fn declare_import(&mut self, path: &Path) {
+        let segments: Vec<&Name> = path.segments.iter().collect();
+        let (item_name, module_segments) = segments
+            .split_last()
+            .expect("путь в import не бывает пустым");
+        if module_segments.is_empty() {
+            self.error(
+                path.span,
+                format!("`import {}` does not name a module", item_name.text),
+                Some(
+                    "an import names a declaration of a module: `import engine.collections.Array`"
+                        .to_string(),
+                ),
+            );
+            return;
+        }
+
+        let module_path = join_segments(module_segments);
+        let Some(&module) = self.module_by_path.get(&module_path) else {
+            let help = most_similar_name(
+                &module_path,
+                self.modules.iter().map(|module| module.path.as_str()),
+            )
+            .map(|similar| format!("did you mean `{similar}`?"));
+            self.error(
+                span_of(module_segments),
+                format!("unknown module `{module_path}`"),
+                help,
+            );
+            return;
+        };
+
+        let mut prefix = String::new();
+        for (index, segment) in module_segments.iter().enumerate() {
+            if index > 0 {
+                prefix.push('.');
+            }
+            prefix.push_str(&segment.text);
+            self.record(segment.span, Resolution::ModulePath(prefix.clone()));
+        }
+
+        let Some(&item) = self.modules[module.0].items.get(&item_name.text) else {
+            let help = most_similar_name(
+                &item_name.text,
+                self.modules[module.0]
+                    .items
+                    .iter()
+                    .filter(|(_, symbol)| self.symbols[symbol.0].is_public)
+                    .map(|(name, _)| name.as_str()),
+            )
+            .map(|similar| format!("did you mean `{similar}`?"));
+            self.error(
+                item_name.span,
+                format!(
+                    "module `{module_path}` has no declaration `{}`",
+                    item_name.text
+                ),
+                help,
+            );
+            return;
+        };
+        self.record(item_name.span, Resolution::Reference(item));
+
+        let current_module = self
+            .current_module()
+            .expect("импорт разбирается только в файле с модулем");
+        if module == current_module {
+            self.warning(
+                path.span,
+                format!(
+                    "unnecessary import: `{}` is declared in this module",
+                    item_name.text
+                ),
+                Some("remove the import".to_string()),
+            );
+            return;
+        }
+        self.check_visibility(item, item_name.span);
+
+        if let Some(&own) = self.modules[current_module.0].items.get(&item_name.text) {
+            let help = self.describe_declaration_place(own);
+            self.error(
+                item_name.span,
+                format!("`{}` is already declared in this module", item_name.text),
+                Some(format!(
+                    "{help}; use the full path `{}` instead of importing",
+                    path.to_dotted_string()
+                )),
+            );
+            return;
+        }
+
+        if let Some(existing) = self.imports[self.current_file.0].get(&item_name.text) {
+            let message = if existing.symbol == item {
+                format!("`{}` is imported twice", item_name.text)
+            } else {
+                format!(
+                    "`{}` is already imported from `{}`",
+                    item_name.text, existing.path
+                )
+            };
+            self.error(
+                item_name.span,
+                message,
+                Some(format!(
+                    "use the full path `{}` instead of importing",
+                    path.to_dotted_string()
+                )),
+            );
+            return;
+        }
+        self.imports[self.current_file.0].insert(
+            item_name.text.clone(),
+            Import {
+                symbol: item,
+                path: path.to_dotted_string(),
+                span: path.span,
+                is_used: false,
+            },
+        );
+    }
+}

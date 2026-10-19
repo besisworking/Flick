@@ -1,0 +1,49 @@
+module game.simulation
+
+import engine.collections.Array
+
+struct Projectile
+{
+    vector3_float32 position
+    vector3_float32 velocity
+    float32 remainingLifetimeSeconds
+}
+
+/// Двигает все снаряды и уменьшает их оставшееся время жизни.
+realtime function void AdvanceProjectiles(exclusive Array<Projectile> projectiles, float32 elapsedSeconds)
+{
+    for (exclusive Projectile projectile in projectiles)
+    {
+        projectile.position = projectile.position + projectile.velocity * elapsedSeconds
+        projectile.remainingLifetimeSeconds = projectile.remainingLifetimeSeconds - elapsedSeconds
+    }
+}
+
+// Ищем расстояние до ближайшего снаряда
+function float32 DistanceToNearestProjectile(shared Array<Projectile> projectiles, vector3_float32 origin)
+{
+    var nearestDistance = MaximumSearchDistance
+
+    for (let projectile in projectiles)
+    {
+        float32 distance = Length(projectile.position - origin)
+
+        if (distance < nearestDistance)
+        {
+            nearestDistance = distance
+        }
+    }
+
+    return nearestDistance
+}
+
+realtime function void DrainQueue(exclusive Queue<Projectile> queue)
+{
+    // Перебираем не более 4096 элементов за вызов
+    while (queue.count > 0) maximum_iterations 4096
+    {
+        let next = queue.Pop()
+        mutable int32 spent = 0
+        spent = spent + 1
+    }
+}

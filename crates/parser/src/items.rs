@@ -1,0 +1,345 @@
+//! Разбор объявлений верхнего уровня: функции, структуры, перечисления, регистры и так далее.
+
+use lexer::{Keyword, TokenKind};
+use source_files::Span;
+use syntax_tree::{
+    BitField, BitPosition, ConstantDeclaration, Effect, EffectKind, EnumDeclaration, EnumVariant,
+    FieldDeclaration, FunctionDeclaration, FunctionKind, Item, ItemKind, Name, NumberLiteral,
+    Parameter, RegisterAccess, RegisterDeclaration, RegistersDeclaration, StructDeclaration,
+    TypeAliasDeclaration, VariantField,
+};
+
+use crate::parser::{Abort, ParseResult, Parser};
+use crate::types::passing_mode;
+
+impl Parser<'_> {
+    pub(crate) fn parse_item(&mut self) -> ParseResult<Item> {
+        let documentation = self.documentation_before(self.current_index());
+        let start = self.current().span.start;
+        let public_token = self.eat_keyword(Keyword::Public);
+        let token = self.current();
+
+        let kind = match token.kind {
+            TokenKind::Keyword(Keyword::Import) => {
+                self.advance();
+                ItemKind::Import(self.parse_path()?)
+            }
+            TokenKind::Keyword(Keyword::Struct) => ItemKind::Struct(self.parse_struct()?),
+            TokenKind::Keyword(Keyword::Enum) => ItemKind::Enum(self.parse_enum()?),
+            TokenKind::Keyword(Keyword::Type | Keyword::Distinct) => {
+                ItemKind::TypeAlias(self.parse_type_alias()?)
+            }
+            TokenKind::Keyword(Keyword::Constant) => ItemKind::Constant(self.parse_constant()?),
+            TokenKind::Keyword(Keyword::Registers) => ItemKind::Registers(self.parse_registers()?),
+            TokenKind::Keyword(Keyword::HardwarePermissions) => {
+                ItemKind::HardwarePermissions(self.parse_hardware_permissions()?)
+            }
+            TokenKind::Keyword(Keyword::Module) => {
+                self.report_error(
+                    token.span,
+                    "a file can only have one `module` declaration",
+                    Some("the `module` declaration must be the first line of the file"),
+                );
+                return Err(Abort);
+            }
+            TokenKind::Keyword(Keyword::Function | Keyword::Task) => {
+                ItemKind::Function(self.parse_function()?)
+            }
+            kind if effect_kind(kind).is_some() => ItemKind::Function(self.parse_function()?),
+            _ => return Err(self.error_expected("a declaration")),
+        };
+
+        if let Some(public_token) = public_token
+            && matches!(kind, ItemKind::Import(_) | ItemKind::HardwarePermissions(_))
+        {
+            self.report_error(
+                public_token.span,
+                "`public` cannot be applied to this declaration",
+                None,
+            );
+        }
+
+        let end = self.previous_end();
+        self.expect_end_of_line()?;
+        Ok(Item {
+            documentation,
+            is_public: public_token.is_some(),
+            kind,
+            span: Span::new(start, end),
+        })
+    }
+
+    // ----- Структуры и перечисления -----
+
+    fn parse_struct(&mut self) -> ParseResult<StructDeclaration> {
+        self.advance(); // `struct`
+        let name = self.expect_identifier()?;
+        let type_parameters = self.parse_type_parameters()?;
+        let (fields, _) = self.parse_braced_lines(Self::parse_field)?;
+        Ok(StructDeclaration {
+            name,
+            type_parameters,
+            fields,
+        })
+    }
+
+    fn parse_field(&mut self) -> ParseResult<FieldDeclaration> {
+        let start = self.current().span.start;
+        let type_reference = self.parse_type()?;
+        let name = self.expect_identifier()?;
+        Ok(FieldDeclaration {
+            type_reference,
+            name,
+            span: Span::new(start, self.previous_end()),
+        })
+    }
+
+    fn parse_enum(&mut self) -> ParseResult<EnumDeclaration> {
+        self.advance(); // `enum`
+        let name = self.expect_identifier()?;
+        let type_parameters = self.parse_type_parameters()?;
+        let (variants, _) = self.parse_braced_lines(Self::parse_enum_variant)?;
+        Ok(EnumDeclaration {
+            name,
+            type_parameters,
+            variants,
+        })
+    }
+
+    fn parse_enum_variant(&mut self) -> ParseResult<EnumVariant> {
+        let name = self.expect_identifier()?;
+        let start = name.span.start;
+        let payload = if self.at(TokenKind::LeftParenthesis) {
+            self.parse_bracketed(
+                TokenKind::LeftParenthesis,
+                "`(`",
+                TokenKind::RightParenthesis,
+                "`)`",
+                Self::parse_variant_field,
+            )?
+            .0
+        } else {
+            Vec::new()
+        };
+        Ok(EnumVariant {
+            name,
+            payload,
+            span: Span::new(start, self.previous_end()),
+        })
+    }
+
+    /// Данные варианта: тип с именем (`int32 deltaX`) или только тип (`KeyCode`).
+    fn parse_variant_field(&mut self) -> ParseResult<VariantField> {
+        let type_reference = self.parse_type()?;
+        let name = if self.at(TokenKind::Identifier) {
+            Some(self.expect_identifier()?)
+        } else {
+            None
+        };
+        Ok(VariantField {
+            type_reference,
+            name,
+        })
+    }
+
+    // ----- Типы и константы -----
+
+    fn parse_type_alias(&mut self) -> ParseResult<TypeAliasDeclaration> {
+        let is_distinct = self.eat_keyword(Keyword::Distinct).is_some();
+        self.expect_keyword(Keyword::Type, "`type`")?;
+        let name = self.expect_identifier()?;
+        let type_parameters = self.parse_type_parameters()?;
+        self.expect(TokenKind::Assign, "`=`")?;
+        self.skip_line_breaks();
+        let aliased_type = self.parse_type()?;
+        Ok(TypeAliasDeclaration {
+            is_distinct,
+            name,
+            type_parameters,
+            aliased_type,
+        })
+    }
+
+    fn parse_constant(&mut self) -> ParseResult<ConstantDeclaration> {
+        self.advance(); // `constant`
+        let type_reference = self.parse_type()?;
+        let name = self.expect_identifier()?;
+        self.expect(TokenKind::Assign, "`=`")?;
+        self.skip_line_breaks();
+        let value = self.parse_expression()?;
+        Ok(ConstantDeclaration {
+            type_reference,
+            name,
+            value,
+        })
+    }
+
+    // ----- Функции -----
+
+    fn parse_function(&mut self) -> ParseResult<FunctionDeclaration> {
+        let mut effects: Vec<Effect> = Vec::new();
+        while let Some(kind) = effect_kind(self.current().kind) {
+            let token = self.advance();
+            if effects.iter().any(|effect| effect.kind == kind) {
+                self.report_error(token.span, format!("duplicate `{}`", kind.keyword()), None);
+            } else {
+                effects.push(Effect {
+                    kind,
+                    span: token.span,
+                });
+            }
+        }
+
+        let kind = if self.eat_keyword(Keyword::Function).is_some() {
+            FunctionKind::Function
+        } else if self.eat_keyword(Keyword::Task).is_some() {
+            FunctionKind::Task
+        } else {
+            return Err(self.error_expected("`function` or `task`"));
+        };
+
+        let return_type = self.parse_type()?;
+        let name = self.expect_identifier()?;
+        let type_parameters = self.parse_type_parameters()?;
+        let (parameters, _) = self.parse_bracketed(
+            TokenKind::LeftParenthesis,
+            "`(`",
+            TokenKind::RightParenthesis,
+            "`)`",
+            Self::parse_parameter,
+        )?;
+        let body = self.parse_block()?;
+
+        Ok(FunctionDeclaration {
+            effects,
+            kind,
+            return_type,
+            name,
+            type_parameters,
+            parameters,
+            body,
+        })
+    }
+
+    fn parse_parameter(&mut self) -> ParseResult<Parameter> {
+        let start = self.current().span.start;
+        let passing = passing_mode(self.current().kind);
+        if passing.is_some() {
+            self.advance();
+        }
+        let type_reference = self.parse_type()?;
+        let name = self.expect_identifier()?;
+        Ok(Parameter {
+            passing,
+            type_reference,
+            name,
+            span: Span::new(start, self.previous_end()),
+        })
+    }
+
+    // ----- Железо -----
+
+    fn parse_hardware_permissions(&mut self) -> ParseResult<Vec<Name>> {
+        self.advance(); // `hardware_permissions`
+        let (permissions, _) = self.parse_braced_lines(Self::expect_identifier)?;
+        Ok(permissions)
+    }
+
+    fn parse_registers(&mut self) -> ParseResult<RegistersDeclaration> {
+        self.advance(); // `registers`
+        let name = self.expect_identifier()?;
+        let (registers, _) = self.parse_braced_lines(Self::parse_register)?;
+        Ok(RegistersDeclaration { name, registers })
+    }
+
+    fn parse_register(&mut self) -> ParseResult<RegisterDeclaration> {
+        let start = self.current().span.start;
+        let access = match self.current().kind {
+            TokenKind::Keyword(Keyword::ReadOnly) => Some(RegisterAccess::ReadOnly),
+            TokenKind::Keyword(Keyword::WriteOnly) => Some(RegisterAccess::WriteOnly),
+            TokenKind::Keyword(Keyword::WriteOneToClear) => Some(RegisterAccess::WriteOneToClear),
+            _ => None,
+        };
+        if access.is_some() {
+            self.advance();
+        }
+
+        let type_reference = self.parse_type()?;
+        let name = self.expect_identifier()?;
+        self.expect_keyword(Keyword::At, "`at` and the register offset")?;
+        let offset = self.parse_number_literal()?;
+        let header_end = self.previous_end();
+
+        // Поля регистра необязательны. Если на следующей строке нет `{`,
+        // регистр объявлен без полей, а перевод строки остаётся на месте как конец объявления.
+        let checkpoint = self.checkpoint();
+        self.skip_line_breaks();
+        let (fields, end) = if self.at(TokenKind::LeftBrace) {
+            let (fields, span) = self.parse_braced_lines(Self::parse_bit_field)?;
+            (fields, span.end)
+        } else {
+            self.restore(checkpoint);
+            (Vec::new(), header_end)
+        };
+
+        Ok(RegisterDeclaration {
+            access,
+            type_reference,
+            name,
+            offset,
+            fields,
+            span: Span::new(start, end),
+        })
+    }
+
+    fn parse_bit_field(&mut self) -> ParseResult<BitField> {
+        let keyword = self.current();
+        let is_range = match keyword.kind {
+            TokenKind::Keyword(Keyword::Bit) => false,
+            TokenKind::Keyword(Keyword::Bits) => true,
+            _ => return Err(self.error_expected("`bit` or `bits`")),
+        };
+        self.advance();
+
+        let name = self.expect_identifier()?;
+        self.expect_keyword(Keyword::At, "`at` and the bit position")?;
+        let first = self.parse_number_literal()?;
+        let position = if is_range {
+            self.expect(TokenKind::DotDot, "`..` between the first and the last bit")?;
+            let last = self.parse_number_literal()?;
+            BitPosition::Range { first, last }
+        } else {
+            BitPosition::Single(first)
+        };
+
+        Ok(BitField {
+            name,
+            position,
+            span: Span::new(keyword.span.start, self.previous_end()),
+        })
+    }
+
+    fn parse_number_literal(&mut self) -> ParseResult<NumberLiteral> {
+        let token = self.current();
+        if token.kind == TokenKind::IntegerLiteral {
+            self.advance();
+            Ok(NumberLiteral {
+                text: self.text_of(token).to_string(),
+                span: token.span,
+            })
+        } else {
+            Err(self.error_expected("an integer"))
+        }
+    }
+}
+
+fn effect_kind(kind: TokenKind) -> Option<EffectKind> {
+    match kind {
+        TokenKind::Keyword(Keyword::Realtime) => Some(EffectKind::Realtime),
+        TokenKind::Keyword(Keyword::MayBlock) => Some(EffectKind::MayBlock),
+        TokenKind::Keyword(Keyword::TouchesHardware) => Some(EffectKind::TouchesHardware),
+        TokenKind::Keyword(Keyword::CompileTime) => Some(EffectKind::CompileTime),
+        TokenKind::Keyword(Keyword::InterruptHandler) => Some(EffectKind::InterruptHandler),
+        _ => None,
+    }
+}

@@ -1,0 +1,51 @@
+module game.simulation
+
+import engine.math.Vector3
+import game.input.ControllerState
+import game.input.InputEvent
+
+/// Снаряд в полёте.
+public struct Projectile
+{
+    Vector3 position
+    Vector3 velocity
+    float32 remainingLifetimeSeconds
+}
+
+constant uint32 MaximumProjectiles = 4096
+
+public realtime task void AdvanceProjectiles(exclusive Array<Projectile> projectiles, float32 elapsedSeconds)
+{
+    for (exclusive Projectile projectile in projectiles)
+    {
+        let step = engine.math.Scale(projectile.velocity, elapsedSeconds)
+        projectile.position = engine.math.Add(projectile.position, step)
+        projectile.remainingLifetimeSeconds = projectile.remainingLifetimeSeconds - elapsedSeconds
+    }
+}
+
+public function Option<Projectile> SpawnProjectile(shared Array<Projectile> projectiles, Vector3 origin, Vector3 direction)
+{
+    if (projectiles.count >= MaximumProjectiles)
+    {
+        return Option.None
+    }
+
+    let speed = engine.math.Max<float32>(direction.x, 1.0)
+    let projectile = Projectile{
+        position: origin,
+        velocity: engine.math.Scale(direction, speed),
+        remainingLifetimeSeconds: 2.0
+    }
+    return Option.Some(projectile)
+}
+
+public realtime task void ProcessInput(exclusive ControllerState state, shared Array<InputEvent> events)
+{
+    var processed = 0
+    while (processed < events.count) maximum_iterations 256
+    {
+        game.input.ApplyEvent(state, events[processed])
+        processed = processed + 1
+    }
+}
