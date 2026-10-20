@@ -885,6 +885,20 @@ impl Lowerer<'_> {
         if name == "NewArray" {
             return self.lower_new_array(state, callee, arguments, expression, result_type);
         }
+        if name == "Print" || name == "PrintLine" {
+            let value = match arguments.first() {
+                Some(argument) => Some(self.lower_expression(state, &argument.value)?),
+                None => None,
+            };
+            return Ok(self.append(
+                state,
+                Operation::Print {
+                    value,
+                    newline: name == "PrintLine",
+                },
+                IrType::Unit,
+            ));
+        }
         if name == "WaitUntil" {
             return self.lower_wait_until(state, arguments, expression, result_type);
         }

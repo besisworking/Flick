@@ -96,6 +96,7 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::ReadTimestampCounter
         | Operation::PauseProcessor
         | Operation::Parallel { .. }
+        | Operation::Print { .. }
         | Operation::DeviceRead { .. }
         | Operation::DeviceWrite { .. } => false,
     }

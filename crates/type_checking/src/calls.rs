@@ -201,6 +201,9 @@ impl Checker<'_> {
         {
             return self.conversion_call(primitive, method_name, arguments, span);
         }
+        if Some(owner) == self.library.console {
+            return self.console_call(method_name, arguments, span);
+        }
         let Some(signature) = self.method_signature(method, owner) else {
             self.check_loose_arguments(arguments);
             return Type::Error;
@@ -546,6 +549,55 @@ impl Checker<'_> {
                 "add `public` to the method in module `{module_path}`"
             )),
         );
+    }
+
+    // ----- Вывод -----
+
+    /// `Console.Print(value)` и `Console.PrintLine(value)`: одно значение, которое можно
+    /// показать человеку — число, `boolean`, текст, вектор (и `distinct`-тип над ними).
+    /// `Console.PrintLine()` — только перевод строки.
+    fn console_call(&mut self, method_name: &str, arguments: &[Argument], span: Span) -> Type {
+        let callee = format!("Console.{method_name}");
+        match arguments {
+            [] if method_name == "PrintLine" => {}
+            [argument] => {
+                if let Some(name) = &argument.name {
+                    self.error(
+                        name.span,
+                        format!("`{callee}` takes one value without a name"),
+                        None,
+                    );
+                }
+                let value_type = self.check_expression(&argument.value, None);
+                let is_printable = value_type.is_error()
+                    || Some(&self.underlying(&value_type)).is_some_and(|underlying| {
+                        matches!(underlying, Type::Primitive(primitive) if *primitive != Primitive::Void)
+                            || matches!(underlying, Type::Named { symbol, .. }
+                                if Some(*symbol) == self.library.text)
+                    });
+                if !is_printable {
+                    let message = format!(
+                        "`{callee}` shows numbers, `boolean`, `Text` and vectors, found `{}`",
+                        self.describe(&value_type)
+                    );
+                    self.error(
+                        argument.value.span,
+                        message,
+                        Some("print the fields one by one".to_string()),
+                    );
+                }
+            }
+            _ => {
+                let expected = if method_name == "PrintLine" {
+                    "one value or none"
+                } else {
+                    "one value"
+                };
+                self.error(span, format!("`{callee}` takes {expected}"), None);
+                self.check_loose_arguments(arguments);
+            }
+        }
+        Type::void()
     }
 
     // ----- Преобразования чисел -----

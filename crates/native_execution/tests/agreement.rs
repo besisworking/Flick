@@ -1338,3 +1338,59 @@ fn parallel_tasks_share_nothing_and_agree() {
         4
     );
 }
+
+/// Сравнивает вывод (`Console.Print`) интерпретатора и машинного кода.
+fn assert_same_output(module: &Module, function: &str, arguments: &[Value]) -> String {
+    let id = module
+        .function_by_name(function)
+        .unwrap_or_else(|| panic!("there is no function `{function}`"));
+    let mut machine = Machine::new(module);
+    machine
+        .call(id, arguments.to_vec())
+        .unwrap_or_else(|trap| panic!("`{function}` stopped: {trap}"));
+    let expected = machine.output().to_string();
+    let program = CompiledProgram::compile(module, id)
+        .unwrap_or_else(|error| panic!("`{function}` does not compile: {error}"));
+    let native_arguments: Vec<NativeValue> = arguments.iter().map(native).collect();
+    let (_, actual) = program
+        .run_capturing_output(&native_arguments)
+        .unwrap_or_else(|error| panic!("`{function}` failed: {error}"));
+    assert_eq!(expected, actual, "`{function}` prints differently");
+    actual
+}
+
+#[test]
+fn printing_matches_character_for_character() {
+    let module = compile_one(&[
+        "may_block function void Show(int64 number, float64 real)",
+        "{",
+        "    Console.PrintLine(\"Привет, Flick!\")",
+        "    Console.Print(\"number = \")",
+        "    Console.PrintLine(number)",
+        "    uint64 big = 18446744073709551615",
+        "    Console.PrintLine(big)",
+        "    int8 small = -128",
+        "    Console.PrintLine(small)",
+        "    Console.PrintLine(real)",
+        "    float32 tenth = 0.1",
+        "    Console.PrintLine(tenth)",
+        "    Console.PrintLine(1.0)",
+        "    Console.PrintLine(number > 0)",
+        "    Console.PrintLine(vector3_float32{x: 1.0, y: -2.5, z: 0.1})",
+        "    Console.PrintLine(vector2_float32.Filled(3.0))",
+        "    Console.PrintLine()",
+        "    Console.Print(1.0 / 0.0)",
+        "    Console.Print(\" \")",
+        "    Console.PrintLine(-1.0 / 0.0)",
+        "}",
+    ]);
+    let output = assert_same_output(
+        &module,
+        "game.Show",
+        &[Value::Integer(-42), Value::Float(2.5e-7)],
+    );
+    assert_eq!(
+        output,
+        "Привет, Flick!\nnumber = -42\n18446744073709551615\n-128\n2.5e-7\n0.1\n1.0\nfalse\n<1.0, -2.5, 0.1>\n<3.0, 3.0>\n\ninf -inf\n"
+    );
+}

@@ -60,6 +60,16 @@ pub const TIMESTAMP_COUNTER_FREQUENCY_NAME: &str = "flick_runtime_timestamp_coun
 /// аргументов. Функция возвращается, когда закончены все задачи.
 pub const RUN_PARALLEL_NAME: &str = "flick_runtime_run_parallel";
 
+/// Вывод (`Console.Print`): по функции среды выполнения на каждый вид значения.
+/// Целое — 64 бита и признак «со знаком»; дробное — `float64` и признак «это `float32`»;
+/// текст — адрес байтов и их число; вектор — число мест и четыре числа `float64`.
+pub const PRINT_INTEGER_NAME: &str = "flick_runtime_print_integer";
+pub const PRINT_FLOAT_NAME: &str = "flick_runtime_print_float";
+pub const PRINT_BOOLEAN_NAME: &str = "flick_runtime_print_boolean";
+pub const PRINT_TEXT_NAME: &str = "flick_runtime_print_text";
+pub const PRINT_VECTOR_NAME: &str = "flick_runtime_print_vector";
+pub const PRINT_NEWLINE_NAME: &str = "flick_runtime_print_newline";
+
 /// Причина остановки программы в машинном коде; коды совпадают с аргументом
 /// `flick_runtime_trap`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

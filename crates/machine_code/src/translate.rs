@@ -32,6 +32,8 @@ struct ExternalFunctions {
     region_create: Option<FuncRef>,
     region_release: Option<FuncRef>,
     read_timestamp_counter: Option<FuncRef>,
+    /// Функции вывода: целое, дробное, `boolean`, текст, вектор, перевод строки.
+    print: Option<[FuncRef; 6]>,
     /// Переходники задач `parallel` и функция среды выполнения, которая их запускает.
     task_thunks: HashMap<FunctionId, FuncRef>,
     run_parallel: Option<FuncRef>,
@@ -185,6 +187,34 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let print = if uses(|operation| matches!(operation, Operation::Print { .. })) {
+        let pointer = target.target_config().pointer_type();
+        let signatures: [(&str, Vec<types::Type>); 6] = [
+            (crate::PRINT_INTEGER_NAME, vec![types::I64, types::I8]),
+            (crate::PRINT_FLOAT_NAME, vec![types::F64, types::I8]),
+            (crate::PRINT_BOOLEAN_NAME, vec![types::I8]),
+            (crate::PRINT_TEXT_NAME, vec![pointer, types::I64]),
+            (
+                crate::PRINT_VECTOR_NAME,
+                vec![types::I64, types::F64, types::F64, types::F64, types::F64],
+            ),
+            (crate::PRINT_NEWLINE_NAME, Vec::new()),
+        ];
+        let mut references = Vec::new();
+        for (name, parameters) in signatures {
+            let mut signature = target.make_signature();
+            for parameter in parameters {
+                signature.params.push(AbiParam::new(parameter));
+            }
+            let id = target
+                .declare_function(name, Linkage::Import, &signature)
+                .map_err(|error| error.to_string())?;
+            references.push(target.declare_func_in_func(id, &mut context.func));
+        }
+        references.try_into().ok()
+    } else {
+        None
+    };
     let mut declare_runtime =
         |name: &str, returns: Option<types::Type>| -> TranslationResult<FuncRef> {
             let mut signature = target.make_signature();
@@ -266,6 +296,7 @@ fn declare_external_functions<M: CodeModule>(
         read_timestamp_counter,
         task_thunks,
         run_parallel,
+        print,
         timestamp_counter_frequency,
         pause_processor,
         texts,
@@ -743,6 +774,10 @@ impl Translator<'_, '_> {
                 self.translate_parallel(calls)?;
                 None
             }
+            Operation::Print { value, newline } => {
+                self.translate_print(*value, *newline)?;
+                None
+            }
             // Регистры устройств: атомарные обращения. Cranelift не склеивает, не убирает и
             // не переставляет их (обычные загрузки он вправе объединить), а на x86-64 чтение —
             // обычная команда `mov`.
@@ -1110,6 +1145,71 @@ impl Translator<'_, '_> {
             .builder
             .ins()
             .select(is_present, some_value, none_value))
+    }
+
+    /// `Console.Print`: вызов функции среды выполнения для вида значения.
+    fn translate_print(&mut self, value: Option<ValueId>, newline: bool) -> TranslationResult<()> {
+        let [integer, float, boolean, text, vector, line] = self
+            .external
+            .print
+            .ok_or("the print functions are not declared")?;
+        if let Some(value) = value {
+            let value_type = self.ir_type(value).clone();
+            let machine_value = self.value(value)?;
+            match &value_type {
+                IrType::Integer(integer_type) => {
+                    let wide = if integer_type.bits == 64 {
+                        machine_value
+                    } else if integer_type.is_signed {
+                        self.builder.ins().sextend(types::I64, machine_value)
+                    } else {
+                        self.builder.ins().uextend(types::I64, machine_value)
+                    };
+                    let is_signed = self
+                        .builder
+                        .ins()
+                        .iconst(types::I8, i64::from(integer_type.is_signed));
+                    self.builder.ins().call(integer, &[wide, is_signed]);
+                }
+                IrType::Float32 | IrType::Float64 => {
+                    let is_float32 = value_type == IrType::Float32;
+                    let wide = if is_float32 {
+                        self.builder.ins().fpromote(types::F64, machine_value)
+                    } else {
+                        machine_value
+                    };
+                    let flag = self.builder.ins().iconst(types::I8, i64::from(is_float32));
+                    self.builder.ins().call(float, &[wide, flag]);
+                }
+                IrType::Boolean => {
+                    self.builder.ins().call(boolean, &[machine_value]);
+                }
+                IrType::Text => {
+                    let address =
+                        self.builder
+                            .ins()
+                            .load(self.pointer, memory_flags(), machine_value, 0);
+                    let count =
+                        self.builder
+                            .ins()
+                            .load(types::I64, memory_flags(), machine_value, 8);
+                    self.builder.ins().call(text, &[address, count]);
+                }
+                IrType::Vector(lanes) => {
+                    let mut arguments = vec![self.integer_constant(types::I64, i128::from(*lanes))];
+                    for lane in 0..4u8 {
+                        let number = self.builder.ins().extractlane(machine_value, lane);
+                        arguments.push(self.builder.ins().fpromote(types::F64, number));
+                    }
+                    self.builder.ins().call(vector, &arguments);
+                }
+                other => return Err(format!("printing `{other:?}`")),
+            }
+        }
+        if newline {
+            self.builder.ins().call(line, &[]);
+        }
+        Ok(())
     }
 
     /// Аргументы вызова в машинном виде: маленькие структуры — полями.

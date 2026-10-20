@@ -359,7 +359,12 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
         for _ in 0..options.repeat {
             let mut machine = Machine::new(module);
             let started = Instant::now();
-            match machine.call(function_id, arguments.clone()) {
+            let outcome = machine.call(function_id, arguments.clone());
+            // Вывод программы (`Console.Print`) — и при остановке тоже: он уже случился.
+            if let Some(exit_code) = print_to_standard_output(machine.output()) {
+                return exit_code;
+            }
+            match outcome {
                 Ok(value) => result = value,
                 Err(trap) => {
                     eprintln!("the program stopped: {trap}");

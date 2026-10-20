@@ -339,3 +339,29 @@ fn methods_have_effects_too() {
         vec!["error: `Counter.Fast` is `realtime`, but it calls `Counter.Slow`, which is not"]
     );
 }
+
+#[test]
+fn printing_may_block() {
+    assert_eq!(
+        short(messages_of(&[
+            "may_block function void Report(int32 score)",
+            "{",
+            "    Console.PrintLine(score)",
+            "}",
+            "",
+            "function void Quiet(int32 score)",
+            "{",
+            "    Console.PrintLine(score)",
+            "}",
+            "",
+            "realtime function void Frame(int32 score)",
+            "{",
+            "    Console.Print(score)",
+            "}",
+        ])),
+        vec![
+            "error: `Console.PrintLine` may block, so `Quiet` must be marked `may_block`",
+            "error: `realtime` code cannot call `Console.Print`: it may block",
+        ]
+    );
+}

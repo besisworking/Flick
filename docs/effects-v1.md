@@ -37,6 +37,8 @@ interrupt_handler touches_hardware function void OnDevice()
 3. **В `realtime` нет рекурсии**, даже через другие функции (`Ping` → `Pong` → `Ping`):
    глубина стека была бы не ограничена. Компилятор ищет циклы в графе вызовов.
 4. **Ожидание видно в тексте.** Вызов `may_block`-функции требует `may_block` у вызывающей.
+   Встроенные методы `may_block`: вывод `Console.Print` и `Console.PrintLine`. Остальные
+   встроенные методы (математика, регистры, `Processor`) короткие и разрешены везде.
    Из `realtime` такой вызов невозможен — работу передают через очередь.
 5. **Доступ к железу виден в тексте.** Блок `hardware` и вызов `touches_hardware`-функции
    требуют `touches_hardware`. Блок `hardware` требует ещё и манифеста `hardware_permissions`

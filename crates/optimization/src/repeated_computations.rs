@@ -112,6 +112,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::ReadTimestampCounter
         | Operation::PauseProcessor
         | Operation::Parallel { .. }
+        | Operation::Print { .. }
         | Operation::DeviceRead { .. }
         | Operation::DeviceWrite { .. } => false,
     }

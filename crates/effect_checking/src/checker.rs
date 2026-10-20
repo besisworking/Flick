@@ -420,10 +420,28 @@ impl<'a> EffectChecker<'a> {
         }
     }
 
+    /// Эффекты встроенного метода. Вывод (`Console`) может ждать — терминал или файл, —
+    /// поэтому он `may_block`; остальные встроенные методы короткие.
+    fn builtin_effects(&self, target: SymbolId) -> EffectSet {
+        let symbol = self.program.symbol(target);
+        if let SymbolKind::Method { owner } = symbol.kind {
+            let owner = self.program.symbol(owner);
+            if owner.location.is_none() && owner.name == "Console" {
+                return EffectSet {
+                    may_block: true,
+                    ..EffectSet::default()
+                };
+            }
+        }
+        EffectSet::builtin()
+    }
+
     fn check_call(&mut self, span: Span, target: SymbolId, context: Context) {
         let callee_index = self.function_by_symbol.get(&target).copied();
-        let callee =
-            callee_index.map_or(EffectSet::builtin(), |index| self.functions[index].effects);
+        let callee = callee_index.map_or_else(
+            || self.builtin_effects(target),
+            |index| self.functions[index].effects,
+        );
         let callee_name = self.callee_name(target);
 
         let Context::Function(caller_index) = context else {

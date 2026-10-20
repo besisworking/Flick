@@ -1782,3 +1782,31 @@ fn parallel_blocks_only_call_tasks() {
         ]
     );
 }
+
+#[test]
+fn console_prints_simple_values() {
+    let analysis = analyze_one(&[
+        "struct Point",
+        "{",
+        "    int32 x",
+        "}",
+        "",
+        "may_block function void Test(Point point, Text name)",
+        "{",
+        "    Console.PrintLine(name)",
+        "    Console.Print(point.x)",
+        "    Console.PrintLine()",
+        "    Console.PrintLine(point)",
+        "    Console.Print()",
+        "    Console.PrintLine(1, 2)",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: `Console.PrintLine` shows numbers, `boolean`, `Text` and vectors, found `Point`",
+            "error: `Console.Print` takes one value",
+            "error: `Console.PrintLine` takes one value or none",
+        ]
+    );
+}

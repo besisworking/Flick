@@ -1,0 +1,16 @@
+module hello
+
+/// Первая программа: `flick run examples/hello hello.Main`.
+public may_block function void Main()
+{
+    Console.PrintLine("Привет, Flick!")
+    mutable int32 total = 0
+    for (let number in 1..6)
+    {
+        total = total + number
+        Console.Print("сумма до ")
+        Console.Print(number)
+        Console.Print(" = ")
+        Console.PrintLine(total)
+    }
+}

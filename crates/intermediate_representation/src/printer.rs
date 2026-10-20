@@ -253,6 +253,13 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
                 .map_or("?", |function| function.name.as_str()),
             values(arguments)
         ),
+        Operation::Print { value, newline } => {
+            let name = if *newline { "print_line" } else { "print" };
+            match value {
+                Some(value) => format!("{name} v{}", value.0),
+                None => name.to_string(),
+            }
+        }
         Operation::Parallel { calls } => {
             let calls: Vec<String> = calls
                 .iter()

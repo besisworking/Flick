@@ -120,6 +120,7 @@ pub(crate) struct LibraryTypes {
     pub(crate) device_registers: Option<SymbolId>,
     pub(crate) processor: Option<SymbolId>,
     pub(crate) wait_error: Option<SymbolId>,
+    pub(crate) console: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -241,6 +242,10 @@ impl<'a> Checker<'a> {
                 }
                 "MemoryError" => {
                     self.library.memory_error = Some(symbol_id);
+                    0
+                }
+                "Console" => {
+                    self.library.console = Some(symbol_id);
                     0
                 }
                 "WaitError" => {

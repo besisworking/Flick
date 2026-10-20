@@ -17,6 +17,7 @@ mod builder;
 mod cleanup;
 mod layout;
 mod printer;
+pub mod text_format;
 mod types;
 mod verifier;
 
@@ -351,6 +352,11 @@ pub enum Operation {
         offset: u64,
         value: ValueId,
     },
+    /// Вывод на экран: значение (число, `boolean`, текст, вектор) и/или перевод строки.
+    Print {
+        value: Option<ValueId>,
+        newline: bool,
+    },
     /// Вызовы задач, которые не мешают друг другу (`parallel`): выполняются одновременно
     /// на разных ядрах, команда заканчивается, когда закончены все. Задачи ничего не
     /// возвращают; проверка памяти гарантирует, что ни одна не меняет данные другой.
@@ -418,6 +424,7 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         }
         | Operation::MakeVector { lanes: values } => values.iter_mut().for_each(visit),
         Operation::VectorLane { vector, .. } => visit(vector),
+        Operation::Print { value, .. } => value.iter_mut().for_each(visit),
         Operation::Parallel { calls } => calls
             .iter_mut()
             .flat_map(|call| call.arguments.iter_mut())

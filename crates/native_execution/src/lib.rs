@@ -16,12 +16,13 @@
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::default_libcall_names;
-use intermediate_representation::{FunctionId, IrType, Module};
+use intermediate_representation::{FunctionId, IrType, Module, text_format};
 use machine_code::{
     CodeGenerationError, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, PAUSE_PROCESSOR_NAME,
-    READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME,
-    RuntimeTrap, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
-    define_entry_trampoline, reachable_functions,
+    PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME,
+    PRINT_VECTOR_NAME, READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_RELEASE_NAME,
+    RUN_PARALLEL_NAME, RuntimeTrap, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME,
+    compile_functions, define_entry_trampoline, reachable_functions,
 };
 
 use std::collections::VecDeque;
@@ -153,6 +154,61 @@ extern "C" fn flick_runtime_region_release(header: *mut u64) {
             }
         });
     }
+}
+
+// ----- Вывод -----
+
+thread_local! {
+    /// Если задано — вывод программы собирается сюда, а не на экран (для тестов сверки).
+    static CAPTURED_OUTPUT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn write_output(text: &str) {
+    let captured = CAPTURED_OUTPUT.with(|captured| {
+        if let Some(buffer) = captured.borrow_mut().as_mut() {
+            buffer.push_str(text);
+            true
+        } else {
+            false
+        }
+    });
+    if !captured {
+        use std::io::Write;
+        // Ошибку вывода (закрытый канал) программе не сообщить; продолжаем.
+        let _ = std::io::stdout().lock().write_all(text.as_bytes());
+    }
+}
+
+extern "C" fn flick_runtime_print_integer(value: i64, is_signed: i8) {
+    let number = if is_signed != 0 {
+        i128::from(value)
+    } else {
+        i128::from(value as u64)
+    };
+    write_output(&text_format::format_integer(number));
+}
+
+extern "C" fn flick_runtime_print_float(value: f64, is_float32: i8) {
+    write_output(&text_format::format_float(value, is_float32 != 0));
+}
+
+extern "C" fn flick_runtime_print_boolean(value: i8) {
+    write_output(&text_format::format_boolean(value != 0));
+}
+
+extern "C" fn flick_runtime_print_text(address: *const u8, count: u64) {
+    write_output(&read_returned_text(address as u64, count));
+}
+
+extern "C" fn flick_runtime_print_vector(lanes: u64, x: f64, y: f64, z: f64, w: f64) {
+    let all = [x, y, z, w];
+    let count = usize::try_from(lanes).unwrap_or(4).min(4);
+    write_output(&text_format::format_vector(&all[..count]));
+}
+
+extern "C" fn flick_runtime_print_newline() {
+    write_output("\n");
 }
 
 // ----- Задачи `parallel` -----
@@ -374,6 +430,20 @@ impl CompiledProgram {
         })
     }
 
+    /// Выполняет функцию и возвращает её результат вместе со всем, что она вывела
+    /// (`Console.Print`), вместо вывода на экран.
+    pub fn run_capturing_output(
+        &self,
+        arguments: &[NativeValue],
+    ) -> Result<(NativeValue, String), ExecutionError> {
+        CAPTURED_OUTPUT.with(|captured| *captured.borrow_mut() = Some(String::new()));
+        let result = self.run(arguments);
+        let output = CAPTURED_OUTPUT
+            .with(|captured| captured.borrow_mut().take())
+            .unwrap_or_default();
+        result.map(|value| (value, output))
+    }
+
     /// Выполняет функцию. Остановка программы завершает процесс (см. описание модуля).
     pub fn run(&self, arguments: &[NativeValue]) -> Result<NativeValue, ExecutionError> {
         if arguments.len() != self.parameter_types.len() {
@@ -441,6 +511,12 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
         flick_runtime_read_timestamp_counter as *const u8,
     );
     builder.symbol(RUN_PARALLEL_NAME, flick_runtime_run_parallel as *const u8);
+    builder.symbol(PRINT_INTEGER_NAME, flick_runtime_print_integer as *const u8);
+    builder.symbol(PRINT_FLOAT_NAME, flick_runtime_print_float as *const u8);
+    builder.symbol(PRINT_BOOLEAN_NAME, flick_runtime_print_boolean as *const u8);
+    builder.symbol(PRINT_TEXT_NAME, flick_runtime_print_text as *const u8);
+    builder.symbol(PRINT_VECTOR_NAME, flick_runtime_print_vector as *const u8);
+    builder.symbol(PRINT_NEWLINE_NAME, flick_runtime_print_newline as *const u8);
     builder.symbol(
         TIMESTAMP_COUNTER_FREQUENCY_NAME,
         flick_runtime_timestamp_counter_frequency as *const u8,
@@ -509,7 +585,7 @@ fn read_returned_text(address: u64, count: u64) -> String {
     // SAFETY: во Flick текст создаётся только из констант (данные модуля JIT, который живёт
     // в `CompiledProgram`) или приходит параметром (строки аргументов, живые до конца `run`),
     // поэтому `address` указывает на `count` байтов, которые ещё не освобождены. Байты
-    // копируются в `String` сразу, до возврата из `run`.
+    // копируются в `String` сразу: до возврата из `run` или из функции вывода.
     let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, count as usize) };
     String::from_utf8_lossy(bytes).into_owned()
 }

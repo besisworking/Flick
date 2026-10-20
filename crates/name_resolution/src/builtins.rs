@@ -27,7 +27,8 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 7] = [
+pub(crate) const LIBRARY_TYPES: [&str; 8] = [
+    "Console",
     "Processor",
     "Array",
     "Result",
@@ -51,6 +52,9 @@ pub(crate) const REGION_METHODS: [&str; 1] = ["NewArray"];
 /// Встроенные функции процессора: `Processor.ReadTimestampCounter()` — счётчик тактов,
 /// `Processor.Pause()` — подсказка процессору внутри цикла ожидания.
 pub(crate) const PROCESSOR_METHODS: [&str; 3] = ["ReadTimestampCounter", "Pause", "WaitUntil"];
+
+/// Вывод на экран: `Console.Print(value)`, `Console.PrintLine(value)`, `Console.PrintLine()`.
+pub(crate) const CONSOLE_METHODS: [&str; 2] = ["Print", "PrintLine"];
 
 /// Встроенное перечисление ошибок ожидания: `Processor.WaitUntil` не дождался условия.
 pub(crate) const WAIT_ERROR_TYPE: &str = "WaitError";

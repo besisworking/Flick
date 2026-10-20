@@ -678,6 +678,27 @@ impl FunctionVerifier<'_> {
                 self.expect_type(*value, &IrType::Float32, "the new number");
                 self.expect_result(&result_type, &vector_type);
             }
+            Operation::Print { value, newline } => {
+                match value {
+                    Some(value) => {
+                        let printable = matches!(
+                            self.value_type(*value),
+                            IrType::Boolean
+                                | IrType::Integer(_)
+                                | IrType::Float32
+                                | IrType::Float64
+                                | IrType::Text
+                                | IrType::Vector(_)
+                        );
+                        if !printable {
+                            self.error(format!("v{} cannot be printed", value.0));
+                        }
+                    }
+                    None if !newline => self.error("`print` without a value".to_string()),
+                    None => {}
+                }
+                self.expect_result(&result_type, &IrType::Unit);
+            }
             Operation::Parallel { calls } => {
                 for call in calls {
                     let Some(callee) = self.module.functions.get(call.function.0) else {

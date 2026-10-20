@@ -6,6 +6,7 @@ use std::rc::Rc;
 use intermediate_representation::arithmetic::{
     self, ArithmeticFailure, Number, convert_number, round_float,
 };
+use intermediate_representation::text_format;
 use intermediate_representation::{
     ArithmeticMode, BinaryOperator, BlockId, Comparison, Constant, ConversionMode, DataLayout,
     EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation, Terminator,
@@ -94,6 +95,8 @@ pub struct Machine<'module> {
     /// регистры (`DeviceRead`, `DeviceWrite`). Нетронутые байты — нули, как в памяти,
     /// которую тесты отдают машинному коду.
     device_memory: std::collections::HashMap<u64, u8>,
+    /// Всё, что программа вывела (`Console.Print`).
+    output: String,
     steps: u64,
     call_depth: usize,
 }
@@ -105,9 +108,15 @@ impl<'module> Machine<'module> {
             layout: DataLayout::new(module),
             memory: Vec::new(),
             device_memory: std::collections::HashMap::new(),
+            output: String::new(),
             steps: 0,
             call_depth: 0,
         }
+    }
+
+    /// Всё, что программа вывела к этому моменту.
+    pub fn output(&self) -> &str {
+        &self.output
     }
 
     /// Кладёт значение в новую ячейку памяти и возвращает указатель на него.
@@ -503,6 +512,28 @@ impl<'module> Machine<'module> {
                     // Байты числа по порядку x86-64: младший — по меньшему адресу.
                     let part = ((written as u64) >> (8 * byte)) as u8;
                     self.device_memory.insert(address.wrapping_add(byte), part);
+                }
+                Ok(Value::Unit)
+            }
+            Operation::Print { value, newline } => {
+                if let Some(value) = value {
+                    let value_type = function.value_type(*value).clone();
+                    let shown = match get(values, *value)? {
+                        Value::Integer(number) => text_format::format_integer(number),
+                        Value::Float(number) => {
+                            text_format::format_float(number, value_type == IrType::Float32)
+                        }
+                        Value::Boolean(flag) => text_format::format_boolean(flag),
+                        Value::Text(text) => text.to_string(),
+                        Value::Vector(lanes) => text_format::format_vector(&lanes),
+                        other => {
+                            return Err(Trap::MalformedProgram(format!("cannot print {other}")));
+                        }
+                    };
+                    self.output.push_str(&shown);
+                }
+                if *newline {
+                    self.output.push('\n');
                 }
                 Ok(Value::Unit)
             }
