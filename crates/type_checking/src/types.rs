@@ -472,7 +472,7 @@ impl Contract {
     pub(crate) fn suitable_types(self) -> &'static str {
         match self {
             Contract::Equatable => {
-                "numbers, `boolean`, `Text`, enums without data and distinct types over them"
+                "numbers, `boolean`, `Text`, distinct types over them, and structs and enums made of such parts"
             }
             Contract::Comparable | Contract::Number => "numbers and distinct types over numbers",
         }

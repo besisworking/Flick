@@ -317,7 +317,7 @@ fn distinct_types_keep_the_operations_of_their_base() {
 }
 
 #[test]
-fn equality_works_for_simple_enums_but_not_for_structs() {
+fn equality_works_for_enums_and_structs_without_arrays() {
     assert_eq!(
         analyze_one(&[
             "enum Mode",
@@ -327,7 +327,7 @@ fn equality_works_for_simple_enums_but_not_for_structs() {
             "}",
             "struct Point",
             "{",
-            "    int32 x",
+            "    Array<int32> x",
             "}",
             "function boolean Same(Mode mode, Point first, Point second)",
             "{",
@@ -572,7 +572,7 @@ fn type_arguments_must_satisfy_contracts() {
         "}",
         "struct Point",
         "{",
-        "    int32 x",
+        "    Array<int32> x",
         "}",
         "distinct type Meters = float32",
         "function void Test(Point a, Point b, Meters near, Meters far)",
@@ -595,7 +595,7 @@ fn type_arguments_must_satisfy_contracts() {
             "error: `boolean` is not `Number`, which `T` of `Sum` requires \
              (help: `Number` types are numbers and distinct types over numbers)",
             "error: `Point` is not `Equatable`, which `T` of `Same` requires \
-             (help: `Equatable` types are numbers, `boolean`, `Text`, enums without data and distinct types over them)",
+             (help: `Equatable` types are numbers, `boolean`, `Text`, distinct types over them, and structs and enums made of such parts)",
         ]
     );
 }
