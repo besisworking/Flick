@@ -1058,7 +1058,7 @@ fn contracts_are_names_of_their_own_kind() {
         vec![
             "error: unknown contract `Comparabel` (help: did you mean `Comparable`?)",
             "error: `Point` is a struct, not a contract \
-             (help: the built-in contracts are Equatable, Comparable, Number)",
+             (help: the built-in contracts are Equatable, Comparable, Number, Hashable)",
             "error: `Comparable` is a contract, not a type",
         ]
     );
