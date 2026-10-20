@@ -1,0 +1,111 @@
+module game.particles
+
+/// Частица на векторах SIMD: позиция и скорость занимают по одному регистру процессора,
+/// и `position + velocity.Scaled(step)` — две команды вместо шести.
+public struct Particle
+{
+    vector3_float32 position
+    vector3_float32 velocity
+    float32 remainingLifetimeSeconds
+}
+
+public realtime task void AdvanceParticles(exclusive Array<Particle> particles, float32 elapsedSeconds)
+{
+    for (exclusive Particle particle in particles)
+    {
+        particle.position = particle.position + particle.velocity.Scaled(elapsedSeconds)
+        particle.remainingLifetimeSeconds = particle.remainingLifetimeSeconds - elapsedSeconds
+    }
+}
+
+/// То же, что `game.simulation.SimulateFrames`, но на векторах SIMD.
+public function Result<float32, MemoryError> SimulateFrames(index frames, index particleCount)
+{
+    mutable float32 travelled = 0.0
+    mutable index remaining = frames
+    while (remaining > 0) maximum_iterations 100000
+    {
+        region frameMemory capacity 1048576
+        {
+            let start = Particle{
+                position: vector3_float32.Filled(0.0),
+                velocity: vector3_float32{x: 1.0, y: 0.0, z: 2.0},
+                remainingLifetimeSeconds: 1.0
+            }
+            var particles = try frameMemory.NewArray(particleCount, start)
+            AdvanceParticles(particles, 0.016)
+            for (let particle in particles)
+            {
+                travelled = travelled + particle.position.x
+            }
+        }
+        remaining = remaining - 1
+    }
+    return ok(travelled)
+}
+
+/// Запуск из командной строки: `flick run examples/program game.particles.TravelledDistance 60 1000`.
+public function float32 TravelledDistance(index frames, index particleCount)
+{
+    return match (SimulateFrames(frames, particleCount))
+    {
+        Ok(distance) => distance
+        Error(_) => -1.0
+    }
+}
+
+/// Тяжёлая работа над одной группой частиц: много шагов подряд.
+public realtime task void SimulateGroup(exclusive Array<Particle> particles, index steps)
+{
+    mutable index step = 0
+    while (step < steps) maximum_iterations 1000000
+    {
+        AdvanceParticles(particles, 0.001)
+        step = step + 1
+    }
+}
+
+/// Четыре группы частиц по очереди или одновременно (`parallel`): ответ одинаковый,
+/// время — разное. `flick run --time examples/program game.particles.FourGroups 2000 1 true`.
+public function Result<float32, MemoryError> SimulateFourGroups(index steps, index particleCount, boolean together)
+{
+    region groups capacity 16777216
+    {
+        let start = Particle{
+            position: vector3_float32.Filled(0.0),
+            velocity: vector3_float32{x: 1.0, y: 0.5, z: 2.0},
+            remainingLifetimeSeconds: 1.0
+        }
+        var first = try groups.NewArray(particleCount, start)
+        var second = try groups.NewArray(particleCount, start)
+        var third = try groups.NewArray(particleCount, start)
+        var fourth = try groups.NewArray(particleCount, start)
+        if (together)
+        {
+            parallel
+            {
+                SimulateGroup(first, steps)
+                SimulateGroup(second, steps)
+                SimulateGroup(third, steps)
+                SimulateGroup(fourth, steps)
+            }
+        }
+        else
+        {
+            SimulateGroup(first, steps)
+            SimulateGroup(second, steps)
+            SimulateGroup(third, steps)
+            SimulateGroup(fourth, steps)
+        }
+        return ok(first[0].position.x + second[0].position.y + third[0].position.z + fourth[0].position.x)
+    }
+}
+
+public function float32 FourGroups(index steps, index particleCount, boolean together)
+{
+    return match (SimulateFourGroups(steps, particleCount, together))
+    {
+        Ok(result) => result
+        Error(_) => -1.0
+    }
+}

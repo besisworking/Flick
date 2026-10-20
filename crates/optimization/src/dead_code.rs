@@ -53,7 +53,12 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::StackSlot { .. }
         | Operation::Load { .. }
         | Operation::FieldAddress { .. }
-        | Operation::ArrayCount { .. } => true,
+        | Operation::ArrayCount { .. }
+        | Operation::TimestampCounterFrequency
+        | Operation::Math { .. }
+        | Operation::MakeVector { .. }
+        | Operation::VectorLane { .. }
+        | Operation::ReplaceVectorLane { .. } => true,
         // Смена знака целого может переполниться (`-(-128)` в `int8`).
         Operation::Unary { operator, operand } => {
             !(*operator == UnaryOperator::Negate && is_integer(operand))
@@ -84,6 +89,14 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         // Выход за границы, запись и вызов — действия.
         Operation::ArrayElementAddress { .. }
         | Operation::Store { .. }
-        | Operation::Call { .. } => false,
+        | Operation::Call { .. }
+        | Operation::RegionCreate { .. }
+        | Operation::RegionRelease { .. }
+        | Operation::RegionAllocateArray { .. }
+        | Operation::ReadTimestampCounter
+        | Operation::PauseProcessor
+        | Operation::Parallel { .. }
+        | Operation::DeviceRead { .. }
+        | Operation::DeviceWrite { .. } => false,
     }
 }

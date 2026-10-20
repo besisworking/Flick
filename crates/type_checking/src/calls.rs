@@ -205,6 +205,9 @@ impl Checker<'_> {
             self.check_loose_arguments(arguments);
             return Type::Error;
         };
+        if self.symbol_kind(owner) == SymbolKind::Registers {
+            self.require_hardware_block(span);
+        }
         let display_name = format!("{}.{method_name}", self.symbol_name(owner));
         if signature.receiver.is_some() {
             self.error(
@@ -237,7 +240,26 @@ impl Checker<'_> {
         expected: Option<&Type>,
         span: Span,
     ) -> Type {
-        let object_type = self.check_expression(object, None);
+        let object_type = match &object.kind {
+            // `controller.controllerStatus.Read()`: у регистра устройства свои методы.
+            // Тип `object` считается так же, как в `member`, но регистр сначала узнаётся.
+            ExpressionKind::Member {
+                object: inner,
+                member: register_name,
+            } if self.resolution(register_name.span).is_none()
+                && self.referenced_type(inner).is_none() =>
+            {
+                let inner_type = self.check_expression(inner, None);
+                if let Some(block) = self.device_registers_block(&self.underlying(&inner_type)) {
+                    return self.register_call(block, register_name, member, arguments, span);
+                }
+                let object_type = self.field_type(&inner_type, register_name);
+                let location = self.location(object.span);
+                self.expression_types.insert(location, object_type.clone());
+                object_type
+            }
+            _ => self.check_expression(object, None),
+        };
         if object_type.is_error() {
             self.check_loose_arguments(arguments);
             return Type::Error;
@@ -335,21 +357,141 @@ impl Checker<'_> {
         if let Some(signature) = self.functions.get(&method) {
             return Some(signature.clone());
         }
+        if Some(owner) == self.library.region {
+            return self.region_method_signature(method);
+        }
+        if Some(owner) == self.library.processor {
+            let (parameters, return_type) = match self.symbol_name(method) {
+                "ReadTimestampCounter" => (Vec::new(), Type::Primitive(Primitive::UInt64)),
+                "Pause" => (Vec::new(), Type::void()),
+                // `Processor.WaitUntil(status.Read().ready, timeoutMicroseconds: 500)`:
+                // условие вычисляется заново на каждом шаге ожидания.
+                "WaitUntil" => (
+                    vec![
+                        FieldInfo::new(Some("condition".to_string()), Type::boolean()),
+                        FieldInfo::new(
+                            Some("timeoutMicroseconds".to_string()),
+                            Type::Primitive(Primitive::UInt64),
+                        ),
+                    ],
+                    Type::Named {
+                        symbol: self.library.result?,
+                        arguments: vec![
+                            Type::void(),
+                            Type::Named {
+                                symbol: self.library.wait_error?,
+                                arguments: Vec::new(),
+                            },
+                        ],
+                    },
+                ),
+                _ => return None,
+            };
+            return Some(Signature {
+                inferred_parameters: Vec::new(),
+                explicit_parameters: Vec::new(),
+                receiver: None,
+                parameters,
+                return_type,
+            });
+        }
+        if self.symbol_kind(owner) == SymbolKind::Registers {
+            return self.registers_at_signature(owner);
+        }
         let primitive = self.primitive_of_symbol(owner)?;
         let value = Type::Primitive(primitive);
-        let return_type = match self.symbol_name(method) {
-            "WrappingAdd" | "WrappingSubtract" | "WrappingMultiply" | "SaturatingAdd"
-            | "SaturatingSubtract" => value.clone(),
-            "CheckedAdd" | "CheckedSubtract" | "CheckedMultiply" => self.option_of(value.clone()),
-            _ => return None,
+        let float32 = Type::Primitive(Primitive::Float32);
+        let name = self.symbol_name(method);
+        let other = || vec![FieldInfo::new(Some("other".to_string()), value.clone())];
+        // (есть ли `this`, параметры, результат)
+        let (takes_this, parameters, return_type) = if primitive.is_integer() {
+            match name {
+                "WrappingAdd" | "WrappingSubtract" | "WrappingMultiply" | "SaturatingAdd"
+                | "SaturatingSubtract" => (true, other(), value.clone()),
+                "CheckedAdd" | "CheckedSubtract" | "CheckedMultiply" => {
+                    (true, other(), self.option_of(value.clone()))
+                }
+                _ => return None,
+            }
+        } else if primitive.is_float() {
+            match name {
+                "SquareRoot" | "Absolute" | "Floor" | "Ceiling" | "Round" | "Truncate" => {
+                    (true, Vec::new(), value.clone())
+                }
+                "Minimum" | "Maximum" => (true, other(), value.clone()),
+                _ => return None,
+            }
+        } else if primitive.is_vector() {
+            match name {
+                "Filled" => (
+                    false,
+                    vec![FieldInfo::new(Some("value".to_string()), float32)],
+                    value.clone(),
+                ),
+                "Dot" => (true, other(), float32),
+                "Length" => (true, Vec::new(), float32),
+                "Scaled" => (
+                    true,
+                    vec![FieldInfo::new(Some("factor".to_string()), float32)],
+                    value.clone(),
+                ),
+                "Minimum" | "Maximum" => (true, other(), value.clone()),
+                "Absolute" | "SquareRoot" => (true, Vec::new(), value.clone()),
+                _ => return None,
+            }
+        } else {
+            return None;
         };
         Some(Signature {
             inferred_parameters: Vec::new(),
             explicit_parameters: Vec::new(),
-            receiver: Some((None, value.clone())),
-            parameters: vec![FieldInfo::new(Some("other".to_string()), value)],
+            receiver: takes_this.then(|| (None, value.clone())),
+            parameters,
             return_type,
         })
+    }
+
+    /// `frame.NewArray(count, initial)`: массив из `count` копий `initial` в регионе.
+    /// Результат — `Result<Array<T>, MemoryError>`: регион может быть заполнен (правило B).
+    fn region_method_signature(&self, method: SymbolId) -> Option<Signature> {
+        if self.symbol_name(method) != "NewArray" {
+            return None;
+        }
+        let element_parameter = TypeParameter {
+            owner: method,
+            index: 0,
+        };
+        let element = Type::Parameter(element_parameter);
+        let array = Type::Named {
+            symbol: self.library.array?,
+            arguments: vec![element.clone()],
+        };
+        let memory_error = Type::Named {
+            symbol: self.library.memory_error?,
+            arguments: Vec::new(),
+        };
+        Some(Signature {
+            inferred_parameters: vec![element_parameter],
+            explicit_parameters: Vec::new(),
+            receiver: Some((None, self.region_type())),
+            parameters: vec![
+                FieldInfo::new(Some("count".to_string()), Type::index()),
+                FieldInfo::new(Some("initial".to_string()), element),
+            ],
+            return_type: Type::Named {
+                symbol: self.library.result?,
+                arguments: vec![array, memory_error],
+            },
+        })
+    }
+
+    pub(crate) fn region_type(&self) -> Type {
+        self.library
+            .region
+            .map_or(Type::Error, |region| Type::Named {
+                symbol: region,
+                arguments: Vec::new(),
+            })
     }
 
     pub(crate) fn option_of(&self, value_type: Type) -> Type {

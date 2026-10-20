@@ -27,7 +27,8 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 6] = [
+pub(crate) const LIBRARY_TYPES: [&str; 7] = [
+    "Processor",
     "Array",
     "Result",
     "Text",
@@ -39,6 +40,24 @@ pub(crate) const LIBRARY_TYPES: [&str; 6] = [
 /// Встроенное перечисление `Option<T>` и его варианты.
 pub(crate) const OPTION_TYPE: &str = "Option";
 pub(crate) const OPTION_VARIANTS: [&str; 2] = ["Some", "None"];
+
+/// Встроенное перечисление ошибок памяти: регион заполнен (правило B модели памяти).
+pub(crate) const MEMORY_ERROR_TYPE: &str = "MemoryError";
+pub(crate) const MEMORY_ERROR_VARIANTS: [&str; 1] = ["RegionFull"];
+
+/// Методы региона: `frame.NewArray(count, initial)` — массив в регионе.
+pub(crate) const REGION_METHODS: [&str; 1] = ["NewArray"];
+
+/// Встроенные функции процессора: `Processor.ReadTimestampCounter()` — счётчик тактов,
+/// `Processor.Pause()` — подсказка процессору внутри цикла ожидания.
+pub(crate) const PROCESSOR_METHODS: [&str; 3] = ["ReadTimestampCounter", "Pause", "WaitUntil"];
+
+/// Встроенное перечисление ошибок ожидания: `Processor.WaitUntil` не дождался условия.
+pub(crate) const WAIT_ERROR_TYPE: &str = "WaitError";
+pub(crate) const WAIT_ERROR_VARIANTS: [&str; 1] = ["TimedOut"];
+
+/// Встроенный метод блока регистров: `NvmeControllerRegisters.At(address)`.
+pub(crate) const REGISTERS_AT_METHOD: &str = "At";
 
 /// Разрешения для `hardware_permissions` (документ `hardware-access-v1.md`).
 pub(crate) const HARDWARE_PERMISSIONS: [&str; 6] = [
@@ -70,6 +89,34 @@ pub(crate) const INTEGER_METHODS: [&str; 8] = [
     "CheckedAdd",
     "CheckedSubtract",
     "CheckedMultiply",
+];
+
+/// Дробные примитивы и их математические функции (`value.SquareRoot()`, `a.Minimum(b)`).
+pub(crate) const FLOAT_TYPES: [&str; 2] = ["float32", "float64"];
+pub(crate) const FLOAT_METHODS: [&str; 8] = [
+    "SquareRoot",
+    "Absolute",
+    "Floor",
+    "Ceiling",
+    "Round",
+    "Truncate",
+    "Minimum",
+    "Maximum",
+];
+
+/// Векторы SIMD и их функции: `a.Dot(b)`, `direction.Scaled(speed)`,
+/// `vector3_float32.Filled(0.0)`.
+pub(crate) const VECTOR_TYPES: [&str; 3] =
+    ["vector2_float32", "vector3_float32", "vector4_float32"];
+pub(crate) const VECTOR_METHODS: [&str; 8] = [
+    "Filled",
+    "Dot",
+    "Length",
+    "Scaled",
+    "Minimum",
+    "Maximum",
+    "Absolute",
+    "SquareRoot",
 ];
 
 /// Встроенные контракты для параметров типа (`<Comparable T>`). Каждый следующий включает

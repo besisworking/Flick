@@ -9,15 +9,25 @@
 //! 2. **Лишние параметры блоков** — те, в которые всегда приходит одно и то же значение.
 //! 3. **Свёртка констант**: `2 + 3` → `5`, `branch true` → `jump`.
 //! 4. **Повторные вычисления**: второе такое же вычисление берёт ответ первого.
-//! 5. **Удаление неиспользуемых значений.**
+//! 5. **Удаление неиспользуемых значений.** Перед ним — поля составных значений без
+//!    лишних копий (`aggregate_fields`): `field (make S {a, b}).1` → `b`.
 //! 6. **Упрощение графа блоков.**
+//! 7. **Поворот циклов**: условие цикла проверяется в конце, а не в начале
+//!    (один переход на шаг цикла вместо двух); затем снова шаги 2–6.
 //!
 //! Шаги 2–6 повторяются, пока что-то меняется (каждый открывает работу другим).
+//!
+//! На уровне модуля: сначала оптимизируется каждая функция, затем маленькие функции
+//! без вызовов встраиваются в места вызова (`inlining`), и изменённые функции
+//! оптимизируются снова — уже вместе со встроенным телом.
 //! В конце значения перенумеровываются подряд.
 
+mod aggregate_fields;
 mod block_parameters;
 mod constant_folding;
 mod dead_code;
+mod inlining;
+mod loop_rotation;
 mod memory_to_registers;
 mod repeated_computations;
 #[cfg(test)]
@@ -25,19 +35,35 @@ mod tests;
 
 use intermediate_representation::{Function, Module, simplify_control_flow};
 
+pub use aggregate_fields::simplify_aggregate_fields;
 pub use block_parameters::remove_redundant_block_parameters;
 pub use constant_folding::fold_constants;
 pub use dead_code::remove_dead_code;
+pub use inlining::inline_small_functions;
+pub use loop_rotation::rotate_loops;
 pub use memory_to_registers::promote_memory_to_registers;
 pub use repeated_computations::remove_repeated_computations;
 
 /// Наибольшее число повторов шагов 2–6: обычно хватает двух-трёх.
 const MAXIMUM_ROUNDS: usize = 8;
 
+/// Сколько кругов встраивания: функция, в которую всё встроили, на следующем круге сама
+/// может встроиться в своих вызывающих.
+const INLINING_ROUNDS: usize = 3;
+
 /// Оптимизирует все функции модуля.
 pub fn optimize_module(module: &mut Module) {
     for function in &mut module.functions {
         optimize_function(function);
+    }
+    for _ in 0..INLINING_ROUNDS {
+        let changed = inline_small_functions(module);
+        if changed.is_empty() {
+            break;
+        }
+        for function in changed {
+            optimize_function(&mut module.functions[function.0]);
+        }
     }
 }
 
@@ -47,9 +73,21 @@ pub fn optimize_function(function: &mut Function) {
     }
     simplify_control_flow(function);
     promote_memory_to_registers(function);
+    simplify_repeatedly(function);
+    // Поворот циклов — после остальных оптимизаций: так начала циклов уже короткие.
+    if rotate_loops(function) {
+        simplify_control_flow(function);
+        simplify_repeatedly(function);
+    }
+    function.renumber_values();
+}
+
+/// Шаги 2–6, пока что-то меняется.
+fn simplify_repeatedly(function: &mut Function) {
     for _ in 0..MAXIMUM_ROUNDS {
         let mut is_changed = remove_redundant_block_parameters(function);
         is_changed |= fold_constants(function);
+        is_changed |= simplify_aggregate_fields(function);
         is_changed |= remove_repeated_computations(function);
         is_changed |= remove_dead_code(function);
         let block_count = function.blocks.len();
@@ -59,5 +97,4 @@ pub fn optimize_function(function: &mut Function) {
             break;
         }
     }
-    function.renumber_values();
 }

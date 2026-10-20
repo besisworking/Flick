@@ -17,6 +17,7 @@ parser = { path = "../parser" }
 name_resolution = { path = "../name_resolution" }
 type_checking = { path = "../type_checking" }
 effect_checking = { path = "../effect_checking" }
+memory_checking = { path = "../memory_checking" }
 intermediate_representation = { path = "../intermediate_representation" }
 lowering = { path = "../lowering" }
 optimization = { path = "../optimization" }

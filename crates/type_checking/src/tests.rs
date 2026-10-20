@@ -1529,3 +1529,256 @@ fn type_checker_survives_truncated_programs() {
         }
     }
 }
+
+#[test]
+fn types_cannot_contain_themselves() {
+    let analysis = analyze_one(&[
+        "struct Node",
+        "{",
+        "    int32 value",
+        "    Option<Node> next",
+        "}",
+        "",
+        "enum Shape",
+        "{",
+        "    Point",
+        "    Pair(Shape first, Shape second)",
+        "}",
+        "",
+        "struct Tree",
+        "{",
+        "    Array<Tree> children",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: `Node` contains itself, so its size would be infinite",
+            "error: `Shape` contains itself, so its size would be infinite",
+        ]
+    );
+}
+
+#[test]
+fn simd_vectors_and_float_math() {
+    let analysis = analyze_one(&[
+        "function void Swap(exclusive float32 value)",
+        "{",
+        "    value = 1.0",
+        "}",
+        "",
+        "function float32 Test(vector3_float32 direction, float64 distance)",
+        "{",
+        "    var position = vector3_float32{x: 1.0, y: 2.0, z: 3.0}",
+        "    position.y = 5.0",
+        "    let moved = position + direction.Scaled(0.5)",
+        "    let length = moved.Length()",
+        "    let dot = moved.Dot(direction)",
+        "    let filled = vector3_float32.Filled(2.0)",
+        "    let rounded = distance.Round().Minimum(10.0)",
+        "    let missing = vector3_float32{x: 1.0, y: 2.0}",
+        "    let flat = vector2_float32{x: 1.0, y: 2.0}",
+        "    let mixed = moved + flat",
+        "    let wrong = moved.Dot(1.0)",
+        "    let wrongFill = moved.Filled(1.0)",
+        "    let remainder = moved % moved",
+        "    Swap(position.x)",
+        "    direction.x = 1.0",
+        "    return length + dot + filled.x",
+        "}",
+    ]);
+    analysis.assert_type("direction.Scaled(0.5)", "vector3_float32");
+    analysis.assert_type("moved.Length()", "float32");
+    analysis.assert_type("moved.Dot(direction)", "float32");
+    analysis.assert_type("distance.Round().Minimum(10.0)", "float64");
+    analysis.assert_type("vector3_float32.Filled(2.0)", "vector3_float32");
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: missing field `z` in `vector3_float32`",
+            "error: `+` needs both sides of the same type, found `vector3_float32` and `vector2_float32`",
+            "error: expected `vector3_float32`, found `float32`",
+            "error: `Filled` does not take `this`",
+            "error: `%` cannot be applied to `vector3_float32`",
+            "error: a component of a SIMD vector cannot be passed to be changed",
+            "error: cannot change `direction`: it is a `shared` parameter",
+        ]
+    );
+}
+
+#[test]
+fn device_registers_are_read_and_written_by_bit_fields() {
+    let analysis = analyze_one(&[
+        "registers Controller",
+        "{",
+        "    uint32 configuration at 0x14",
+        "    {",
+        "        bit enable at 0",
+        "        bits queueSize at 16..19",
+        "    }",
+        "    read_only uint32 status at 0x1C",
+        "    {",
+        "        bit ready at 0",
+        "    }",
+        "    write_only uint32 doorbell at 0x1000",
+        "    write_one_to_clear uint32 interrupts at 0x20",
+        "    {",
+        "        bit completed at 0",
+        "        bits value at 1..2",
+        "    }",
+        "}",
+        "",
+        "function boolean Test(uint64 address, uint32 size)",
+        "{",
+        "    hardware",
+        "    {",
+        "        let controller = Controller.At(address)",
+        "        controller.configuration.Modify(enable: true, queueSize: 15)",
+        "        controller.configuration.Write(queueSize: size)",
+        "        controller.doorbell.WriteValue(7)",
+        "        controller.interrupts.Write(completed: true)",
+        "        let status = controller.status.Read()",
+        "        let whole = controller.configuration.Read().value",
+        "        controller.configuration.Modify(queueSize: 16)",
+        "        controller.status.Write(ready: true)",
+        "        let unreadable = controller.doorbell.Read()",
+        "        controller.interrupts.Modify(completed: true)",
+        "        controller.configuration.Write(enabel: true)",
+        "        controller.configuration.Write(true)",
+        "        let stored = controller.status",
+        "        let missing = controller.stauts.Read()",
+        "        return status.ready && status.reddy",
+        "    }",
+        "}",
+        "",
+        "function void Outside(uint64 address)",
+        "{",
+        "    let controller = Controller.At(address)",
+        "}",
+    ]);
+    analysis.assert_type("controller.configuration.Read().value", "uint32");
+    analysis.assert_type("status.ready", "boolean");
+    analysis.assert_type("Controller.At(address)", "DeviceRegisters<Controller>");
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: a bit field cannot be named `value`: it means the whole register",
+            "error: 16 does not fit the 4-bit field `queueSize`",
+            "error: cannot `Write` the register `status`: it is `read_only`",
+            "error: cannot `Read` the register `doorbell`: it is `write_only`",
+            "error: cannot `Modify` the register `interrupts`: it is `write_one_to_clear`: reading and writing back would clear every set bit",
+            "error: register `configuration` has no bit field `enabel`",
+            "error: bit fields are written by name: `.Write(enable: true)`",
+            "error: `status` is a device register, not a value",
+            "error: `Controller` has no register `stauts`",
+            "error: register `status` has no bit field `reddy`",
+            "error: device registers can only be used inside `hardware`",
+        ]
+    );
+}
+
+#[test]
+fn nested_patterns_count_toward_exhaustiveness() {
+    let analysis = analyze_one(&[
+        "enum Part",
+        "{",
+        "    Dot",
+        "    Ring(int32 radius)",
+        "}",
+        "",
+        "function int32 Test(Result<void, WaitError> waited, Option<boolean> flag, Option<Part> part)",
+        "{",
+        "    let first = match (waited)",
+        "    {",
+        "        Ok(_) => 1",
+        "        Error(TimedOut) => 2",
+        "    }",
+        "    let second = match (flag)",
+        "    {",
+        "        Some(true) => 1",
+        "        Some(false) => 2",
+        "        None => 3",
+        "    }",
+        "    let third = match (flag)",
+        "    {",
+        "        Some(true) => 1",
+        "        None => 3",
+        "    }",
+        "    let fourth = match (part)",
+        "    {",
+        "        Some(Dot) => 1",
+        "        Some(Ring(0)) => 2",
+        "        None => 3",
+        "    }",
+        "    let fifth = match (part)",
+        "    {",
+        "        Some(Dot) => 1",
+        "        Some(Ring(0)) => 2",
+        "        Some(Ring(radius)) => radius",
+        "        None => 3",
+        "    }",
+        "    return first + second + third + fourth + fifth",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: `match` does not handle `Some`",
+            "error: `match` does not handle `Some`",
+        ]
+    );
+}
+
+#[test]
+fn parallel_blocks_only_call_tasks() {
+    let analysis = analyze_one(&[
+        "task void Work(exclusive int32 value)",
+        "{",
+        "    value = value + 1",
+        "}",
+        "",
+        "function int32 Helper()",
+        "{",
+        "    return 1",
+        "}",
+        "",
+        "task int32 Compute()",
+        "{",
+        "    return 1",
+        "}",
+        "",
+        "function void Test()",
+        "{",
+        "    var first = 0",
+        "    var second = 0",
+        "    parallel",
+        "    {",
+        "        Work(first)",
+        "        Work(second)",
+        "    }",
+        "    parallel",
+        "    {",
+        "        Compute()",
+        "    }",
+        "    parallel",
+        "    {",
+        "        first = 2",
+        "        Helper()",
+        "    }",
+        "    parallel",
+        "    {",
+        "    }",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "warning: the value of this expression (`int32`) is not used",
+            "error: the task `Compute` returns a value, so it cannot run in `parallel`",
+            "error: a `parallel` block may only call tasks",
+            "warning: the value of this expression (`int32`) is not used",
+            "error: a `parallel` block may only call tasks",
+            "error: a `parallel` block needs at least one task call",
+        ]
+    );
+}

@@ -15,6 +15,7 @@
 mod expressions;
 mod lowerer;
 mod patterns;
+mod registers;
 mod statements;
 #[cfg(test)]
 mod tests;

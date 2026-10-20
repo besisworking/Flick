@@ -56,6 +56,8 @@ pub enum SymbolKind {
     PatternBinding,
     /// `this` внутри метода.
     Receiver,
+    /// Регион памяти из команды `region frame capacity ...`: живёт до конца её блока.
+    Region,
     /// Контракт — требование к параметру типа: `Comparable` в `<Comparable T>`.
     Contract,
 }
@@ -81,6 +83,7 @@ impl SymbolKind {
             SymbolKind::LoopVariable => "loop variable",
             SymbolKind::PatternBinding => "pattern variable",
             SymbolKind::Receiver => "receiver",
+            SymbolKind::Region => "region",
             SymbolKind::Contract => "contract",
         }
     }
@@ -109,6 +112,7 @@ impl SymbolKind {
                 | SymbolKind::LoopVariable
                 | SymbolKind::PatternBinding
                 | SymbolKind::Receiver
+                | SymbolKind::Region
         )
     }
 }

@@ -54,3 +54,41 @@ public realtime task void ProcessInput(exclusive ControllerState state, shared A
         processed = processed + 1
     }
 }
+
+/// Несколько кадров игры. Снаряды кадра живут в регионе кадра: память берётся сдвигом
+/// указателя и возвращается вся разом, когда кадр заканчивается.
+public function Result<float32, MemoryError> SimulateFrames(index frames, index projectileCount)
+{
+    mutable float32 travelled = 0.0
+    mutable index remaining = frames
+    while (remaining > 0) maximum_iterations 100000
+    {
+        region frameMemory capacity 1048576
+        {
+            let start = Projectile{
+                position: Vector3.Zero(),
+                velocity: Vector3{x: 1.0, y: 0.0, z: 2.0},
+                remainingLifetimeSeconds: 1.0
+            }
+            var projectiles = try frameMemory.NewArray(projectileCount, start)
+            AdvanceProjectiles(projectiles, 0.016)
+            for (let projectile in projectiles)
+            {
+                travelled = travelled + projectile.position.x
+            }
+        }
+        remaining = remaining - 1
+    }
+    return ok(travelled)
+}
+
+/// То же для запуска из командной строки: `flick run examples/program
+/// game.simulation.TravelledDistance 60 1000`. Если снаряды не помещаются в регион — `-1`.
+public function float32 TravelledDistance(index frames, index projectileCount)
+{
+    return match (SimulateFrames(frames, projectileCount))
+    {
+        Ok(distance) => distance
+        Error(_) => -1.0
+    }
+}

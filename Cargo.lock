@@ -221,6 +221,7 @@ dependencies = [
  "interpreter",
  "lexer",
  "lowering",
+ "memory_checking",
  "name_resolution",
  "native_execution",
  "optimization",
@@ -383,6 +384,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1219ed1b7f229ee7104d281dd01d6802fe28bb6e95d292942c4daacdeb798c0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "memory_checking"
+version = "0.1.0"
+dependencies = [
+ "diagnostics",
+ "name_resolution",
+ "parser",
+ "source_files",
+ "syntax_tree",
+ "type_checking",
 ]
 
 [[package]]

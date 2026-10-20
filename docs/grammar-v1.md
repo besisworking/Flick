@@ -156,7 +156,11 @@ extend Box<T>                                          // параметры т�
 `let`/`var`/`mutable` и `Type name = выражение` (начальное значение обязательно),
 присваивание, вызов, `if (…)` / `else if (…)` / `else`, `for (… in …)`, `while (…)` с
 необязательным `maximum_iterations N`, `loop`, `break`, `continue`, `return [выражение]`,
-`hardware { … }`, `match (…) { … }`.
+`hardware { … }`, `match (…) { … }`, `region имя capacity выражение { … }`,
+`parallel { вызовы задач }`.
+
+- `region`: `capacity` — не ключевое слово, а слово на своём месте (его можно использовать
+  как имя в другом месте). Ёмкость — выражение типа `index`.
 
 - `for`: `let x in`, `var x in`, `Type x in`, а также `exclusive|shared|owned Type x in`.
 - Ветка `match`: `шаблон => выражение` или `шаблон =>` и блок на следующей строке.

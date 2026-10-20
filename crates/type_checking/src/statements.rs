@@ -92,6 +92,57 @@ impl Checker<'_> {
     }
 
     /// Команды блока. После `return`, `break` или `continue` следующие команды не выполнятся.
+    /// В `parallel` только вызовы задач (`task`): у задачи способы передачи — `shared` или
+    /// `exclusive` — объявлены в подписи, и по ним видно, что задачи не мешают друг другу
+    /// (это проверяет проверка памяти).
+    fn check_parallel_block(&mut self, block: &Block) {
+        if block.statements.is_empty() {
+            self.error(
+                block.span,
+                "a `parallel` block needs at least one task call".to_string(),
+                None,
+            );
+        }
+        for statement in &block.statements {
+            let task = match &statement.kind {
+                StatementKind::Expression(expression)
+                    if matches!(expression.kind, ExpressionKind::Call { .. }) =>
+                {
+                    let location = self.location(expression.span);
+                    self.call_targets
+                        .get(&location)
+                        .copied()
+                        .filter(|target| self.symbol_kind(*target) == SymbolKind::Task)
+                }
+                _ => None,
+            };
+            let is_task_call = task.is_some();
+            // Задача в `parallel` ничего не возвращает: результат некому было бы взять.
+            if let Some(task) = task
+                && let Some(signature) = self.functions.get(&task)
+                && !signature.return_type.is_void()
+                && !signature.return_type.is_error()
+            {
+                let name = self.symbol_name(task).to_string();
+                self.error(
+                    statement.span,
+                    format!("the task `{name}` returns a value, so it cannot run in `parallel`"),
+                    Some(
+                        "tasks in `parallel` return `void`; pass `exclusive` data to fill instead"
+                            .to_string(),
+                    ),
+                );
+            }
+            if !is_task_call {
+                self.error(
+                    statement.span,
+                    "a `parallel` block may only call tasks".to_string(),
+                    Some("declare the work as `task void Name(...)` and call it here".to_string()),
+                );
+            }
+        }
+    }
+
     pub(crate) fn check_block(&mut self, block: &Block) {
         let mut has_exited = false;
         let mut reported_unreachable = false;
@@ -202,7 +253,26 @@ impl Checker<'_> {
                 }
                 self.check_block(&while_statement.body);
             }
-            StatementKind::Loop(body) | StatementKind::Hardware(body) => self.check_block(body),
+            StatementKind::Loop(body) => self.check_block(body),
+            StatementKind::Parallel(body) => {
+                self.check_block(body);
+                self.check_parallel_block(body);
+            }
+            StatementKind::Hardware(body) => {
+                self.hardware_depth += 1;
+                self.check_block(body);
+                self.hardware_depth -= 1;
+            }
+            StatementKind::Region(region) => {
+                self.check_expression_against(&region.capacity, &Type::index());
+                let region_type = self.region_type();
+                self.remember_local(
+                    &region.name,
+                    region_type,
+                    Access::ReadOnly(ReadOnlyReason::Region),
+                );
+                self.check_block(&region.body);
+            }
             StatementKind::Return(value) => self.check_return(value.as_ref(), statement.span),
             StatementKind::Break | StatementKind::Continue => {}
         }

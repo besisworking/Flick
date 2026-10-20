@@ -5,19 +5,19 @@ use std::collections::{HashMap, HashSet};
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, Block as MachineBlock, BlockArg, FuncRef, InstBuilder, MemFlagsData, StackSlotData,
-    StackSlotKind, TrapCode, Value, types,
+    AbiParam, Block as MachineBlock, BlockArg, Endianness, FuncRef, GlobalValue, InstBuilder,
+    MemFlagsData, StackSlotData, StackSlotKind, TrapCode, Value, types,
 };
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module as CodeModule};
 use intermediate_representation::{
     ArithmeticMode, BinaryOperator, BlockId, Comparison, Constant, ConversionMode, DataLayout,
-    EnumId, Function, FunctionId, IntegerType, IrType, Module, Operation, Terminator,
+    EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation, Terminator,
     TrapCode as IrTrapCode, UnaryOperator, ValueId,
 };
 
-use crate::{CompiledFunctions, RuntimeTrap, is_aggregate, machine_type};
+use crate::{CompiledFunctions, RuntimeTrap, is_aggregate, machine_type, register_fields};
 
 type TranslationResult<T> = Result<T, String>;
 
@@ -28,6 +28,17 @@ struct ExternalFunctions {
     /// Остаток от деления дробных: в процессоре такой команды нет, его считает среда выполнения.
     float32_remainder: Option<FuncRef>,
     float64_remainder: Option<FuncRef>,
+    /// Создание и освобождение регионов — работа среды выполнения (память у системы).
+    region_create: Option<FuncRef>,
+    region_release: Option<FuncRef>,
+    read_timestamp_counter: Option<FuncRef>,
+    /// Переходники задач `parallel` и функция среды выполнения, которая их запускает.
+    task_thunks: HashMap<FunctionId, FuncRef>,
+    run_parallel: Option<FuncRef>,
+    timestamp_counter_frequency: Option<FuncRef>,
+    pause_processor: Option<FuncRef>,
+    /// Адреса байтов текстовых констант этой функции.
+    texts: HashMap<String, GlobalValue>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -57,6 +68,7 @@ pub(crate) fn translate_function<M: CodeModule>(
         aggregate_parameter_slots: HashMap::new(),
         external,
         return_pointer: None,
+        array_parts: HashMap::new(),
     };
     translator.translate()?;
     translator.builder.seal_all_blocks();
@@ -72,6 +84,8 @@ fn declare_external_functions<M: CodeModule>(
     context: &mut Context,
 ) -> TranslationResult<ExternalFunctions> {
     let mut callees = HashMap::new();
+    let mut task_thunks = HashMap::new();
+    let mut texts = HashMap::new();
     let mut remainder_types = HashSet::new();
     for block in &function.blocks {
         for instruction in &block.instructions {
@@ -85,6 +99,29 @@ fn declare_external_functions<M: CodeModule>(
                     if let std::collections::hash_map::Entry::Vacant(entry) = callees.entry(*callee)
                     {
                         entry.insert(target.declare_func_in_func(*id, &mut context.func));
+                    }
+                }
+                Operation::Parallel { calls } => {
+                    for call in calls {
+                        let Some(thunk) = compiled.task_thunks.get(&call.function) else {
+                            return Err(format!("the task {} has no thunk", call.function.0));
+                        };
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            task_thunks.entry(call.function)
+                        {
+                            entry.insert(target.declare_func_in_func(*thunk, &mut context.func));
+                        }
+                    }
+                }
+                Operation::Constant(Constant::Text(text)) => {
+                    if !texts.contains_key(text) {
+                        let Some(id) = compiled.texts.get(text) else {
+                            return Err("a text constant was not placed in data".to_string());
+                        };
+                        texts.insert(
+                            text.clone(),
+                            target.declare_data_in_func(*id, &mut context.func),
+                        );
                     }
                 }
                 Operation::Binary {
@@ -128,12 +165,110 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let uses = |wanted: fn(&Operation) -> bool| {
+        function.blocks.iter().any(|block| {
+            block
+                .instructions
+                .iter()
+                .any(|instruction| wanted(&instruction.operation))
+        })
+    };
+    let run_parallel = if uses(|operation| matches!(operation, Operation::Parallel { .. })) {
+        let pointer = target.target_config().pointer_type();
+        let mut signature = target.make_signature();
+        signature.params.push(AbiParam::new(pointer));
+        signature.params.push(AbiParam::new(types::I64));
+        let id = target
+            .declare_function(crate::RUN_PARALLEL_NAME, Linkage::Import, &signature)
+            .map_err(|error| error.to_string())?;
+        Some(target.declare_func_in_func(id, &mut context.func))
+    } else {
+        None
+    };
+    let mut declare_runtime =
+        |name: &str, returns: Option<types::Type>| -> TranslationResult<FuncRef> {
+            let mut signature = target.make_signature();
+            if let Some(returned) = returns {
+                signature.returns.push(AbiParam::new(returned));
+            }
+            let id = target
+                .declare_function(name, Linkage::Import, &signature)
+                .map_err(|error| error.to_string())?;
+            Ok(target.declare_func_in_func(id, &mut context.func))
+        };
+    let read_timestamp_counter =
+        if uses(|operation| matches!(operation, Operation::ReadTimestampCounter)) {
+            Some(declare_runtime(
+                crate::READ_TIMESTAMP_COUNTER_NAME,
+                Some(types::I64),
+            )?)
+        } else {
+            None
+        };
+    let timestamp_counter_frequency =
+        if uses(|operation| matches!(operation, Operation::TimestampCounterFrequency)) {
+            Some(declare_runtime(
+                crate::TIMESTAMP_COUNTER_FREQUENCY_NAME,
+                Some(types::I64),
+            )?)
+        } else {
+            None
+        };
+    let pause_processor = if uses(|operation| matches!(operation, Operation::PauseProcessor)) {
+        Some(declare_runtime(crate::PAUSE_PROCESSOR_NAME, None)?)
+    } else {
+        None
+    };
+    let uses_regions = function.blocks.iter().any(|block| {
+        block.instructions.iter().any(|instruction| {
+            matches!(
+                instruction.operation,
+                Operation::RegionCreate { .. } | Operation::RegionRelease { .. }
+            )
+        })
+    });
+    let (region_create, region_release) = if uses_regions {
+        let pointer = target.target_config().pointer_type();
+        let mut create_signature = target.make_signature();
+        create_signature.params.push(AbiParam::new(types::I64));
+        create_signature.returns.push(AbiParam::new(pointer));
+        let mut release_signature = target.make_signature();
+        release_signature.params.push(AbiParam::new(pointer));
+        let create = target
+            .declare_function(
+                crate::REGION_CREATE_NAME,
+                Linkage::Import,
+                &create_signature,
+            )
+            .map_err(|error| error.to_string())?;
+        let release = target
+            .declare_function(
+                crate::REGION_RELEASE_NAME,
+                Linkage::Import,
+                &release_signature,
+            )
+            .map_err(|error| error.to_string())?;
+        (
+            Some(target.declare_func_in_func(create, &mut context.func)),
+            Some(target.declare_func_in_func(release, &mut context.func)),
+        )
+    } else {
+        (None, None)
+    };
     let trap_handler = target.declare_func_in_func(trap_handler, &mut context.func);
     Ok(ExternalFunctions {
         callees,
         trap_handler,
         float32_remainder,
         float64_remainder,
+        region_create,
+        region_release,
+        read_timestamp_counter,
+        task_thunks,
+        run_parallel,
+        timestamp_counter_frequency,
+        pause_processor,
+        texts,
     })
 }
 
@@ -152,6 +287,16 @@ struct Translator<'a, 'b> {
     external: ExternalFunctions,
     /// Куда писать составной результат функции.
     return_pointer: Option<Value>,
+    /// Адрес элементов и их число для каждой ручки массива, прочитанные сразу, где ручка
+    /// появилась. Значение SSA не меняется, поэтому прочитанное верно везде, где оно видно;
+    /// так цикл по массиву не перечитывает ручку на каждом шаге (а генератор кода не может
+    /// убрать эти чтения сам: запись в элемент, по его мнению, могла изменить ручку).
+    array_parts: HashMap<ValueId, (Value, Value)>,
+}
+
+/// Порядок мест при смене вида вектора (`f32x4` ↔ `i64x2`): как в памяти x86-64.
+fn lane_order() -> MemFlagsData {
+    MemFlagsData::new().with_endianness(Endianness::Little)
 }
 
 fn memory_flags() -> MemFlagsData {
@@ -221,6 +366,18 @@ impl Translator<'_, '_> {
 
     /// Пишет значение типа `value_type` по адресу `address + offset`.
     fn store_value(&mut self, address: Value, offset: u64, value: Value, value_type: &IrType) {
+        if *value_type == IrType::Vector(2) {
+            // `vector2` занимает в памяти 8 байт: пишутся два младших числа регистра.
+            let wide = self
+                .builder
+                .ins()
+                .bitcast(types::I64X2, lane_order(), value);
+            let low = self.builder.ins().extractlane(wide, 0);
+            self.builder
+                .ins()
+                .store(memory_flags(), low, address, offset as i32);
+            return;
+        }
         if is_aggregate(value_type) {
             let destination = self.offset_address(address, offset);
             self.copy_memory(destination, value, value_type);
@@ -240,6 +397,14 @@ impl Translator<'_, '_> {
     ) -> TranslationResult<Value> {
         if is_aggregate(value_type) {
             return Ok(self.offset_address(address, offset));
+        }
+        if *value_type == IrType::Vector(2) {
+            let low = self
+                .builder
+                .ins()
+                .load(types::I64, memory_flags(), address, offset as i32);
+            let wide = self.builder.ins().scalar_to_vector(types::I64X2, low);
+            return Ok(self.builder.ins().bitcast(types::F32X4, lane_order(), wide));
         }
         let machine = self.machine_type_of(value_type)?;
         Ok(self
@@ -288,10 +453,27 @@ impl Translator<'_, '_> {
         let entry = self.blocks[0];
         self.builder.append_block_params_for_function_params(entry);
         let mut parameters = self.builder.block_params(entry).to_vec().into_iter();
-        if is_aggregate(&function.return_type) {
+        let returns_in_registers =
+            register_fields(self.module, self.layout, &function.return_type).is_some();
+        if is_aggregate(&function.return_type) && !returns_in_registers {
             self.return_pointer = parameters.next();
         }
+        // Маленькая структура пришла полями в регистрах: внутри функции она снова лежит в
+        // своём месте памяти, как любое составное значение (запись полей — в начале входа).
+        self.builder.switch_to_block(entry);
         for parameter in &function.parameters {
+            let parameter_type = function.value_type(*parameter).clone();
+            if let Some(fields) = register_fields(self.module, self.layout, &parameter_type) {
+                let address = self.new_slot(&parameter_type);
+                for (offset, field_type) in fields {
+                    let field = parameters
+                        .next()
+                        .ok_or_else(|| "the signature has too few parameters".to_string())?;
+                    self.store_value(address, offset, field, &field_type);
+                }
+                self.values.insert(*parameter, address);
+                continue;
+            }
             if machine_type(function.value_type(*parameter), self.pointer).is_some() {
                 let value = parameters
                     .next()
@@ -314,11 +496,17 @@ impl Translator<'_, '_> {
         }
 
         for (index, block) in function.blocks.iter().enumerate() {
-            self.builder.switch_to_block(self.blocks[index]);
+            // Во вход уже перешли выше (там записаны поля параметров-структур).
+            if index != 0 {
+                self.builder.switch_to_block(self.blocks[index]);
+            }
             for parameter in &block.parameters {
                 if let Some(slot) = self.aggregate_parameter_slots.get(parameter).copied() {
                     let address = self.builder.ins().stack_addr(self.pointer, slot, 0);
                     self.values.insert(*parameter, address);
+                }
+                if let Some(handle) = self.values.get(parameter).copied() {
+                    self.remember_array_parts(*parameter, handle);
                 }
             }
             for instruction in &block.instructions {
@@ -347,6 +535,20 @@ impl Translator<'_, '_> {
                 let returned = match value {
                     Some(value) if self.values.contains_key(value) => {
                         let machine_value = self.value(*value)?;
+                        let value_type = self.ir_type(*value).clone();
+                        if let Some(fields) = register_fields(self.module, self.layout, &value_type)
+                        {
+                            let mut returned = Vec::new();
+                            for (offset, field_type) in fields {
+                                returned.push(self.read_value(
+                                    machine_value,
+                                    offset,
+                                    &field_type,
+                                )?);
+                            }
+                            self.builder.ins().return_(&returned);
+                            return Ok(());
+                        }
                         match self.return_pointer {
                             Some(destination) => {
                                 let value_type = self.ir_type(*value).clone();
@@ -363,6 +565,9 @@ impl Translator<'_, '_> {
             Terminator::Unreachable => self.emit_trap(RuntimeTrap::UnreachableReached),
             Terminator::Trap(IrTrapCode::IterationLimitExceeded) => {
                 self.emit_trap(RuntimeTrap::IterationLimitExceeded);
+            }
+            Terminator::Trap(IrTrapCode::BitFieldOverflow) => {
+                self.emit_trap(RuntimeTrap::BitFieldOverflow);
             }
         }
         Ok(())
@@ -509,33 +714,18 @@ impl Translator<'_, '_> {
                 let address = self.value(*pointer)?;
                 Some(self.offset_address(address, offset))
             }
-            Operation::ArrayCount { array } => {
-                let handle = self.value(*array)?;
-                Some(
-                    self.builder
-                        .ins()
-                        .load(types::I64, memory_flags(), handle, 8),
-                )
-            }
+            Operation::ArrayCount { array } => Some(self.array_parts_of(*array)?.1),
             Operation::ArrayElementAddress { array, index } => {
                 let IrType::Array(element_type) = self.ir_type(*array).clone() else {
                     return Err("`element_address` of a value that is not an array".to_string());
                 };
-                let handle = self.value(*array)?;
+                let (data, count) = self.array_parts_of(*array)?;
                 let index = self.value(*index)?;
-                let count = self
-                    .builder
-                    .ins()
-                    .load(types::I64, memory_flags(), handle, 8);
                 let is_outside =
                     self.builder
                         .ins()
                         .icmp(IntCC::UnsignedGreaterThanOrEqual, index, count);
                 self.trap_if(is_outside, RuntimeTrap::IndexOutOfBounds);
-                let data = self
-                    .builder
-                    .ins()
-                    .load(self.pointer, memory_flags(), handle, 0);
                 let (element_size, _) = self.size_and_alignment(&element_type);
                 let element_size = self.integer_constant(self.pointer, i128::from(element_size));
                 let offset = self.builder.ins().imul(index, element_size);
@@ -545,11 +735,285 @@ impl Translator<'_, '_> {
                 function,
                 arguments,
             } => self.translate_call(*function, arguments, &result_type)?,
+            Operation::Math {
+                function,
+                arguments,
+            } => Some(self.translate_math(*function, arguments)?),
+            Operation::Parallel { calls } => {
+                self.translate_parallel(calls)?;
+                None
+            }
+            // Регистры устройств: атомарные обращения. Cranelift не склеивает, не убирает и
+            // не переставляет их (обычные загрузки он вправе объединить), а на x86-64 чтение —
+            // обычная команда `mov`.
+            Operation::ReadTimestampCounter => {
+                let function = self
+                    .external
+                    .read_timestamp_counter
+                    .ok_or("the timestamp counter is not declared")?;
+                let call = self.builder.ins().call(function, &[]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Operation::TimestampCounterFrequency => {
+                let function = self
+                    .external
+                    .timestamp_counter_frequency
+                    .ok_or("the counter frequency is not declared")?;
+                let call = self.builder.ins().call(function, &[]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Operation::PauseProcessor => {
+                let function = self
+                    .external
+                    .pause_processor
+                    .ok_or("the processor pause is not declared")?;
+                self.builder.ins().call(function, &[]);
+                None
+            }
+            Operation::DeviceRead { address, offset } => {
+                let address = self.value(*address)?;
+                let address = self.offset_address(address, *offset);
+                let machine = self.machine_type_of(&result_type)?;
+                Some(
+                    self.builder
+                        .ins()
+                        .atomic_load(machine, MemFlagsData::new(), address),
+                )
+            }
+            Operation::DeviceWrite {
+                address,
+                offset,
+                value,
+            } => {
+                let address = self.value(*address)?;
+                let address = self.offset_address(address, *offset);
+                let value = self.value(*value)?;
+                self.builder
+                    .ins()
+                    .atomic_store(MemFlagsData::new(), value, address);
+                None
+            }
+            Operation::MakeVector { lanes } => {
+                let mut vector = None;
+                for (index, lane) in lanes.iter().enumerate() {
+                    let lane_value = self.value(*lane)?;
+                    vector = Some(match vector {
+                        // Остальные места нового вектора — нули.
+                        None => self
+                            .builder
+                            .ins()
+                            .scalar_to_vector(types::F32X4, lane_value),
+                        Some(vector) => {
+                            self.builder
+                                .ins()
+                                .insertlane(vector, lane_value, index as u8)
+                        }
+                    });
+                }
+                Some(vector.ok_or("a vector without numbers")?)
+            }
+            Operation::VectorLane { vector, lane } => {
+                let vector = self.value(*vector)?;
+                Some(self.builder.ins().extractlane(vector, *lane as u8))
+            }
+            Operation::ReplaceVectorLane {
+                vector,
+                lane,
+                value,
+            } => {
+                let vector = self.value(*vector)?;
+                let value = self.value(*value)?;
+                Some(self.builder.ins().insertlane(vector, value, *lane as u8))
+            }
+            Operation::RegionCreate { capacity } => {
+                let capacity = self.value(*capacity)?;
+                let create = self
+                    .external
+                    .region_create
+                    .ok_or("regions are not declared")?;
+                let call = self.builder.ins().call(create, &[capacity]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Operation::RegionRelease { region } => {
+                let region = self.value(*region)?;
+                let release = self
+                    .external
+                    .region_release
+                    .ok_or("regions are not declared")?;
+                self.builder.ins().call(release, &[region]);
+                None
+            }
+            Operation::RegionAllocateArray {
+                region,
+                count,
+                initial,
+                result,
+            } => {
+                let element_type = self.ir_type(*initial).clone();
+                let region = self.value(*region)?;
+                let count = self.value(*count)?;
+                let initial = self.value(*initial)?;
+                Some(self.allocate_array_in_region(
+                    region,
+                    count,
+                    initial,
+                    &element_type,
+                    *result,
+                )?)
+            }
         };
         if let Some(value) = value {
             self.values.insert(result, value);
+            self.remember_array_parts(result, value);
         }
         Ok(())
+    }
+
+    /// Для ручки массива — сразу читает адрес элементов и их число (см. `array_parts`).
+    fn remember_array_parts(&mut self, value: ValueId, handle: Value) {
+        if !matches!(self.ir_type(value), IrType::Array(_)) {
+            return;
+        }
+        let data = self
+            .builder
+            .ins()
+            .load(self.pointer, memory_flags(), handle, 0);
+        let count = self
+            .builder
+            .ins()
+            .load(types::I64, memory_flags(), handle, 8);
+        self.array_parts.insert(value, (data, count));
+    }
+
+    /// Адрес элементов и число элементов массива.
+    fn array_parts_of(&mut self, array: ValueId) -> TranslationResult<(Value, Value)> {
+        if let Some(parts) = self.array_parts.get(&array).copied() {
+            return Ok(parts);
+        }
+        let handle = self.value(array)?;
+        let data = self
+            .builder
+            .ins()
+            .load(self.pointer, memory_flags(), handle, 0);
+        let count = self
+            .builder
+            .ins()
+            .load(types::I64, memory_flags(), handle, 8);
+        Ok((data, count))
+    }
+
+    /// Выделение в регионе — сдвиг указателя прямо в коде функции (правило G: это быстро
+    /// и разрешено в `realtime`). Заголовок региона: адрес памяти, занято, ёмкость (по 8 байт).
+    /// Правила те же, что у интерпретатора: смещение выравнивается под элемент, массив
+    /// помещается целиком или не выделяется (`Error(RegionFull)`).
+    fn allocate_array_in_region(
+        &mut self,
+        region: Value,
+        count: Value,
+        initial: Value,
+        element_type: &IrType,
+        result: EnumId,
+    ) -> TranslationResult<Value> {
+        let (element_size, element_alignment) = self.size_and_alignment(element_type);
+        let element_alignment = element_alignment.max(1);
+        let pointer = self.pointer;
+        let base = self.builder.ins().load(pointer, memory_flags(), region, 0);
+        let used = self
+            .builder
+            .ins()
+            .load(types::I64, memory_flags(), region, 8);
+        let capacity = self
+            .builder
+            .ins()
+            .load(types::I64, memory_flags(), region, 16);
+
+        // Смещение, выровненное под элемент (выравнивание — степень двойки).
+        let alignment_minus_one =
+            self.integer_constant(types::I64, i128::from(element_alignment - 1));
+        let mask = self.integer_constant(types::I64, !i128::from(element_alignment - 1));
+        let rounded = self.builder.ins().iadd(used, alignment_minus_one);
+        let offset = self.builder.ins().band(rounded, mask);
+        // Конец массива; переполнение при подсчёте тоже значит «не помещается».
+        let size = self.integer_constant(types::I64, i128::from(element_size));
+        let (bytes, bytes_overflow) = self.builder.ins().umul_overflow(count, size);
+        let (end, end_overflow) = self.builder.ins().uadd_overflow(offset, bytes);
+        let too_big = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, end, capacity);
+        let overflow = self.builder.ins().bor(bytes_overflow, end_overflow);
+        let is_full = self.builder.ins().bor(overflow, too_big);
+
+        let full_block = self.builder.create_block();
+        let fits_block = self.builder.create_block();
+        let fill_header = self.builder.create_block();
+        let fill_body = self.builder.create_block();
+        let done_block = self.builder.create_block();
+        let join_block = self.builder.create_block();
+        let result_value = self.builder.append_block_param(join_block, pointer);
+        let fill_index = self.builder.append_block_param(fill_header, types::I64);
+        self.builder.set_cold_block(full_block);
+        self.builder
+            .ins()
+            .brif(is_full, full_block, &[], fits_block, &[]);
+
+        // Не помещается: `Error(MemoryError.RegionFull)`.
+        self.builder.switch_to_block(full_block);
+        let error_index = self.variant_index(result, "Error")?;
+        let IrType::Enum(memory_error) =
+            self.module.enums[result.0].variants[error_index].payload[0]
+        else {
+            return Err("`MemoryError` is missing".to_string());
+        };
+        let region_full_index = self.variant_index(memory_error, "RegionFull")?;
+        let region_full = self.make_variant(memory_error, region_full_index, &[]);
+        let error_value = self.make_variant(result, error_index, &[region_full]);
+        self.builder
+            .ins()
+            .jump(join_block, &[BlockArg::Value(error_value)]);
+
+        // Помещается: занять место и заполнить элементы копиями `initial`.
+        self.builder.switch_to_block(fits_block);
+        self.builder.ins().store(memory_flags(), end, region, 8);
+        let data = self.builder.ins().iadd(base, offset);
+        let zero = self.integer_constant(types::I64, 0);
+        self.builder
+            .ins()
+            .jump(fill_header, &[BlockArg::Value(zero)]);
+
+        self.builder.switch_to_block(fill_header);
+        let has_more = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, fill_index, count);
+        self.builder
+            .ins()
+            .brif(has_more, fill_body, &[], done_block, &[]);
+
+        self.builder.switch_to_block(fill_body);
+        let element_offset = self.builder.ins().imul(fill_index, size);
+        let element_address = self.builder.ins().iadd(data, element_offset);
+        self.store_value(element_address, 0, initial, element_type);
+        let one = self.integer_constant(types::I64, 1);
+        let next_index = self.builder.ins().iadd(fill_index, one);
+        self.builder
+            .ins()
+            .jump(fill_header, &[BlockArg::Value(next_index)]);
+
+        // Ручка массива (адрес и число элементов) в варианте `Ok`.
+        self.builder.switch_to_block(done_block);
+        let array_type = IrType::Array(Box::new(element_type.clone()));
+        let handle = self.new_slot(&array_type);
+        self.builder.ins().store(memory_flags(), data, handle, 0);
+        self.builder.ins().store(memory_flags(), count, handle, 8);
+        let ok_index = self.variant_index(result, "Ok")?;
+        let ok_value = self.make_variant(result, ok_index, &[handle]);
+        self.builder
+            .ins()
+            .jump(join_block, &[BlockArg::Value(ok_value)]);
+
+        self.builder.switch_to_block(join_block);
+        Ok(result_value)
     }
 
     fn translate_constant(
@@ -568,8 +1032,18 @@ impl Translator<'_, '_> {
             }
             (Constant::Float(value), IrType::Float32) => self.builder.ins().f32const(*value as f32),
             (Constant::Float(value), _) => self.builder.ins().f64const(*value),
-            (Constant::Text(_), _) => {
-                return Err("text values are not supported in machine code yet".to_string());
+            (Constant::Text(text), _) => {
+                let bytes = *self
+                    .external
+                    .texts
+                    .get(text)
+                    .ok_or("a text constant was not declared")?;
+                let address = self.builder.ins().symbol_value(self.pointer, bytes);
+                let count = self.integer_constant(types::I64, text.len() as i128);
+                let handle = self.new_slot(&IrType::Text);
+                self.builder.ins().store(memory_flags(), address, handle, 0);
+                self.builder.ins().store(memory_flags(), count, handle, 8);
+                handle
             }
         }))
     }
@@ -638,6 +1112,83 @@ impl Translator<'_, '_> {
             .select(is_present, some_value, none_value))
     }
 
+    /// Аргументы вызова в машинном виде: маленькие структуры — полями.
+    fn machine_arguments(&mut self, arguments: &[ValueId]) -> TranslationResult<Vec<Value>> {
+        let mut machine_arguments = Vec::new();
+        for argument in arguments {
+            let argument_type = self.ir_type(*argument).clone();
+            let Some(value) = self.values.get(argument).copied() else {
+                continue;
+            };
+            match register_fields(self.module, self.layout, &argument_type) {
+                Some(fields) => {
+                    for (offset, field_type) in fields {
+                        machine_arguments.push(self.read_value(value, offset, &field_type)?);
+                    }
+                }
+                None => machine_arguments.push(value),
+            }
+        }
+        Ok(machine_arguments)
+    }
+
+    /// `parallel`: аргументы каждой задачи — в свой буфер в памяти функции, список
+    /// «переходник + буфер» — среде выполнения, которая раздаёт задачи по ядрам и ждёт
+    /// окончания всех. Буферы живы, пока идёт вызов: функция ждёт задачи.
+    fn translate_parallel(
+        &mut self,
+        calls: &[intermediate_representation::ParallelCall],
+    ) -> TranslationResult<()> {
+        let slot = crate::TASK_ARGUMENT_SLOT;
+        let entries = self.builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            (calls.len() as u32 * 16).max(16),
+            4,
+        ));
+        for (index, call) in calls.iter().enumerate() {
+            let arguments = self.machine_arguments(&call.arguments)?;
+            let buffer = self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (arguments.len() as u32 * slot).max(slot),
+                4,
+            ));
+            let buffer_address = self.builder.ins().stack_addr(self.pointer, buffer, 0);
+            for (position, argument) in arguments.into_iter().enumerate() {
+                self.builder.ins().store(
+                    memory_flags(),
+                    argument,
+                    buffer_address,
+                    (position as u32 * slot) as i32,
+                );
+            }
+            let thunk = *self
+                .external
+                .task_thunks
+                .get(&call.function)
+                .ok_or("a task thunk is not declared")?;
+            let thunk_address = self.builder.ins().func_addr(self.pointer, thunk);
+            let entries_address = self.builder.ins().stack_addr(self.pointer, entries, 0);
+            let entry_offset = (index * 16) as i32;
+            self.builder
+                .ins()
+                .store(memory_flags(), thunk_address, entries_address, entry_offset);
+            self.builder.ins().store(
+                memory_flags(),
+                buffer_address,
+                entries_address,
+                entry_offset + 8,
+            );
+        }
+        let entries_address = self.builder.ins().stack_addr(self.pointer, entries, 0);
+        let count = self.integer_constant(types::I64, calls.len() as i128);
+        let run = self
+            .external
+            .run_parallel
+            .ok_or("the parallel runtime is not declared")?;
+        self.builder.ins().call(run, &[entries_address, count]);
+        Ok(())
+    }
+
     fn translate_call(
         &mut self,
         function: FunctionId,
@@ -646,21 +1197,27 @@ impl Translator<'_, '_> {
     ) -> TranslationResult<Option<Value>> {
         let callee = self.external.callees[&function];
         let mut machine_arguments = Vec::new();
-        let result_slot = if is_aggregate(result_type) {
+        let result_fields = register_fields(self.module, self.layout, result_type);
+        let result_slot = if is_aggregate(result_type) && result_fields.is_none() {
             let address = self.new_slot(result_type);
             machine_arguments.push(address);
             Some(address)
         } else {
             None
         };
-        for argument in arguments {
-            if let Some(value) = self.values.get(argument).copied() {
-                machine_arguments.push(value);
-            }
-        }
+        machine_arguments.extend(self.machine_arguments(arguments)?);
         let call = self.builder.ins().call(callee, &machine_arguments);
         if result_slot.is_some() {
             return Ok(result_slot);
+        }
+        if let Some(fields) = result_fields {
+            // Поля результата пришли в регистрах: собираем структуру в своём месте.
+            let results = self.builder.inst_results(call).to_vec();
+            let address = self.new_slot(result_type);
+            for ((offset, field_type), field) in fields.into_iter().zip(results) {
+                self.store_value(address, offset, field, &field_type);
+            }
+            return Ok(Some(address));
         }
         Ok(self.builder.inst_results(call).first().copied())
     }
@@ -719,11 +1276,50 @@ impl Translator<'_, '_> {
                 integer,
                 result_type,
             ),
-            IrType::Float32 | IrType::Float64 => {
+            IrType::Float32 | IrType::Float64 | IrType::Vector(_) => {
                 self.float_binary(operator, left_value, right_value, &operand_type)
             }
             other => Err(format!("arithmetic on `{other:?}`")),
         }
+    }
+
+    /// Математическая функция: одна команда процессора для числа или для всех мест вектора.
+    fn translate_math(
+        &mut self,
+        function: MathFunction,
+        arguments: &[ValueId],
+    ) -> TranslationResult<Value> {
+        let first = self.value(arguments[0])?;
+        let second = match arguments.get(1) {
+            Some(argument) => Some(self.value(*argument)?),
+            None => None,
+        };
+        let other = || second.ok_or_else(|| format!("`{}` needs two values", function.name()));
+        let instructions = self.builder.ins();
+        Ok(match function {
+            MathFunction::SquareRoot => instructions.sqrt(first),
+            MathFunction::Absolute => instructions.fabs(first),
+            MathFunction::Floor => instructions.floor(first),
+            MathFunction::Ceiling => instructions.ceil(first),
+            MathFunction::Round => instructions.nearest(first),
+            MathFunction::Truncate => instructions.trunc(first),
+            MathFunction::Minimum => instructions.fmin(first, other()?),
+            MathFunction::Maximum => instructions.fmax(first, other()?),
+            MathFunction::Dot => {
+                let IrType::Vector(lanes) = *self.ir_type(arguments[0]) else {
+                    return Err("`dot` of values that are not vectors".to_string());
+                };
+                // Произведения — одной командой; сумма — по порядку мест, как в
+                // `arithmetic::vector_dot`: ответ не зависит от процессора.
+                let products = self.builder.ins().fmul(first, other()?);
+                let mut sum = self.builder.ins().extractlane(products, 0);
+                for lane in 1..lanes {
+                    let product = self.builder.ins().extractlane(products, lane);
+                    sum = self.builder.ins().fadd(sum, product);
+                }
+                sum
+            }
+        })
     }
 
     fn float_binary(
@@ -934,6 +1530,14 @@ impl Translator<'_, '_> {
                 left_value = self.load_tag(layout, left_value);
                 right_value = self.load_tag(layout, right_value);
             }
+            IrType::Text => {
+                let equal = self.texts_equal(left_value, right_value);
+                return Ok(match comparison {
+                    Comparison::Equal => equal,
+                    Comparison::NotEqual => self.builder.ins().bxor_imm_u(equal, 1),
+                    _ => return Err("only `==` and `!=` compare texts".to_string()),
+                });
+            }
             IrType::Integer(_) | IrType::Boolean | IrType::Pointer(_) => {}
             other => {
                 return Err(format!(
@@ -958,6 +1562,109 @@ impl Translator<'_, '_> {
     }
 
     // ----- Преобразования чисел (правила — `arithmetic::convert_number`) -----
+
+    /// Равны ли два текста: одинаковое количество байтов и одинаковые байты. Сравнение
+    /// идёт по 8 байт, остаток — по одному. Результат — `boolean` (байт 0 или 1).
+    fn texts_equal(&mut self, left: Value, right: Value) -> Value {
+        let left_count = self.builder.ins().load(types::I64, memory_flags(), left, 8);
+        let right_count = self
+            .builder
+            .ins()
+            .load(types::I64, memory_flags(), right, 8);
+        let left_bytes = self
+            .builder
+            .ins()
+            .load(self.pointer, memory_flags(), left, 0);
+        let right_bytes = self
+            .builder
+            .ins()
+            .load(self.pointer, memory_flags(), right, 0);
+
+        let words_loop = self.builder.create_block();
+        let words_body = self.builder.create_block();
+        let bytes_loop = self.builder.create_block();
+        let bytes_body = self.builder.create_block();
+        let finished = self.builder.create_block();
+        self.builder.append_block_param(words_loop, types::I64);
+        self.builder.append_block_param(bytes_loop, types::I64);
+        self.builder.append_block_param(finished, types::I8);
+
+        let same_count = self
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, left_count, right_count);
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let not_equal = self.builder.ins().iconst(types::I8, 0);
+        self.builder.ins().brif(
+            same_count,
+            words_loop,
+            &[BlockArg::Value(zero)],
+            finished,
+            &[BlockArg::Value(not_equal)],
+        );
+
+        // Слова по 8 байт, пока целое слово помещается.
+        self.builder.switch_to_block(words_loop);
+        let position = self.builder.block_params(words_loop)[0];
+        let next = self.builder.ins().iadd_imm_u(position, 8);
+        let word_fits = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, next, left_count);
+        self.builder.ins().brif(
+            word_fits,
+            words_body,
+            &[],
+            bytes_loop,
+            &[BlockArg::Value(position)],
+        );
+        self.builder.switch_to_block(words_body);
+        let left_word = self.load_text_part(left_bytes, position, types::I64);
+        let right_word = self.load_text_part(right_bytes, position, types::I64);
+        let same_word = self.builder.ins().icmp(IntCC::Equal, left_word, right_word);
+        let not_equal = self.builder.ins().iconst(types::I8, 0);
+        self.builder.ins().brif(
+            same_word,
+            words_loop,
+            &[BlockArg::Value(next)],
+            finished,
+            &[BlockArg::Value(not_equal)],
+        );
+
+        // Оставшиеся байты по одному.
+        self.builder.switch_to_block(bytes_loop);
+        let position = self.builder.block_params(bytes_loop)[0];
+        let inside = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, position, left_count);
+        let equal = self.builder.ins().iconst(types::I8, 1);
+        self.builder
+            .ins()
+            .brif(inside, bytes_body, &[], finished, &[BlockArg::Value(equal)]);
+        self.builder.switch_to_block(bytes_body);
+        let left_byte = self.load_text_part(left_bytes, position, types::I8);
+        let right_byte = self.load_text_part(right_bytes, position, types::I8);
+        let same_byte = self.builder.ins().icmp(IntCC::Equal, left_byte, right_byte);
+        let next = self.builder.ins().iadd_imm_u(position, 1);
+        let not_equal = self.builder.ins().iconst(types::I8, 0);
+        self.builder.ins().brif(
+            same_byte,
+            bytes_loop,
+            &[BlockArg::Value(next)],
+            finished,
+            &[BlockArg::Value(not_equal)],
+        );
+
+        self.builder.switch_to_block(finished);
+        self.builder.block_params(finished)[0]
+    }
+
+    /// Часть байтов текста по смещению `position` (байты текста могут быть не выровнены).
+    fn load_text_part(&mut self, bytes: Value, position: Value, part: types::Type) -> Value {
+        let address = self.builder.ins().iadd(bytes, position);
+        self.builder.ins().load(part, memory_flags(), address, 0)
+    }
 
     fn translate_conversion(
         &mut self,
@@ -1008,8 +1715,29 @@ impl Translator<'_, '_> {
                     self.builder.ins().fcvt_from_uint(target_machine, source)
                 };
                 if from.bits == 64 {
-                    // Обратная проверка для 64-битных чисел требует 128-битной арифметики.
-                    return Err("`TryFrom` from a 64-bit integer to a float is not supported in machine code yet".to_string());
+                    // Точно, если результат меньше 2⁶³ (2⁶⁴ без знака) и обратное
+                    // преобразование даёт исходное число. Большее значение — исходное
+                    // число округлилось вверх за границу типа, то есть неточно.
+                    let float_machine = target_machine;
+                    let limit_value = if from.is_signed {
+                        2f64.powi(63)
+                    } else {
+                        2f64.powi(64)
+                    };
+                    let limit = if float_machine == types::F32 {
+                        self.builder.ins().f32const(limit_value as f32)
+                    } else {
+                        self.builder.ins().f64const(limit_value)
+                    };
+                    let below_limit = self.builder.ins().fcmp(FloatCC::LessThan, converted, limit);
+                    let back = if from.is_signed {
+                        self.builder.ins().fcvt_to_sint_sat(types::I64, converted)
+                    } else {
+                        self.builder.ins().fcvt_to_uint_sat(types::I64, converted)
+                    };
+                    let same = self.builder.ins().icmp(IntCC::Equal, back, source);
+                    let fits = self.builder.ins().band(below_limit, same);
+                    return Ok((converted, Some(fits)));
                 }
                 // Точность проверяется обратным преобразованием в 64-битное целое.
                 let back = self.builder.ins().fcvt_to_sint_sat(types::I64, converted);
@@ -1024,15 +1752,17 @@ impl Translator<'_, '_> {
             (IrType::Float32 | IrType::Float64, IrType::Integer(to)) => {
                 let truncated = self.builder.ins().trunc(source);
                 let float_machine = self.machine_type_of(source_type)?;
-                let (minimum, maximum) = if float_machine == types::F32 {
+                // Верхняя граница — «максимум + 1», степень двойки: она записывается дробным
+                // числом точно (сам максимум округлился бы вверх).
+                let (minimum, limit) = if float_machine == types::F32 {
                     (
                         self.builder.ins().f32const(to.minimum() as f32),
-                        self.builder.ins().f32const(to.maximum() as f32),
+                        self.builder.ins().f32const((to.maximum() + 1) as f32),
                     )
                 } else {
                     (
                         self.builder.ins().f64const(to.minimum() as f64),
-                        self.builder.ins().f64const(to.maximum() as f64),
+                        self.builder.ins().f64const((to.maximum() + 1) as f64),
                     )
                 };
                 // Сравнения с NaN ложны, поэтому NaN «не помещается»; бесконечность — тоже.
@@ -1040,11 +1770,8 @@ impl Translator<'_, '_> {
                     self.builder
                         .ins()
                         .fcmp(FloatCC::GreaterThanOrEqual, truncated, minimum);
-                let below_maximum =
-                    self.builder
-                        .ins()
-                        .fcmp(FloatCC::LessThanOrEqual, truncated, maximum);
-                let fits = self.builder.ins().band(above_minimum, below_maximum);
+                let below_limit = self.builder.ins().fcmp(FloatCC::LessThan, truncated, limit);
+                let fits = self.builder.ins().band(above_minimum, below_limit);
                 let converted = if to.is_signed {
                     self.builder
                         .ins()
@@ -1172,46 +1899,60 @@ pub(crate) fn build_trampoline<M: CodeModule>(
     let result_address = builder.block_params(entry)[1];
 
     let mut arguments = Vec::new();
-    for (index, parameter) in function.parameters.iter().enumerate() {
-        let offset = (index * 8) as i32;
+    // Текстовый результат пишется прямо в буфер результата: его два слова (адрес байтов и
+    // количество) — это и есть раскладка ручки текста.
+    if function.return_type == IrType::Text {
+        arguments.push(result_address);
+    }
+    let mut offset: i32 = 0;
+    for parameter in &function.parameters {
         let parameter_type = function.value_type(*parameter);
-        let value =
-            match parameter_type {
-                IrType::Boolean | IrType::Integer(_) => {
-                    let wide =
-                        builder
-                            .ins()
-                            .load(types::I64, memory_flags(), arguments_address, offset);
-                    let machine = machine_type(parameter_type, pointer).expect("простой тип");
-                    if machine == types::I64 {
-                        wide
-                    } else {
-                        builder.ins().ireduce(machine, wide)
-                    }
-                }
-                IrType::Float64 => {
+        let value = match parameter_type {
+            IrType::Text => {
+                // Ручка текста — два слова буфера аргументов подряд; передаётся их адрес.
+                let address = builder
+                    .ins()
+                    .iadd_imm_s(arguments_address, i64::from(offset));
+                offset += 16;
+                arguments.push(address);
+                continue;
+            }
+            IrType::Boolean | IrType::Integer(_) => {
+                let wide =
                     builder
                         .ins()
-                        .load(types::F64, memory_flags(), arguments_address, offset)
+                        .load(types::I64, memory_flags(), arguments_address, offset);
+                let machine = machine_type(parameter_type, pointer).expect("простой тип");
+                if machine == types::I64 {
+                    wide
+                } else {
+                    builder.ins().ireduce(machine, wide)
                 }
-                IrType::Float32 => {
-                    let wide =
-                        builder
-                            .ins()
-                            .load(types::F64, memory_flags(), arguments_address, offset);
-                    builder.ins().fdemote(types::F32, wide)
-                }
-                _ => return Err(
-                    "only numbers and booleans can be passed to a function started from outside"
-                        .to_string(),
-                ),
-            };
+            }
+            IrType::Float64 => {
+                builder
+                    .ins()
+                    .load(types::F64, memory_flags(), arguments_address, offset)
+            }
+            IrType::Float32 => {
+                let wide =
+                    builder
+                        .ins()
+                        .load(types::F64, memory_flags(), arguments_address, offset);
+                builder.ins().fdemote(types::F32, wide)
+            }
+            _ => return Err(
+                "only numbers, booleans and texts can be passed to a function started from outside"
+                    .to_string(),
+            ),
+        };
+        offset += 8;
         arguments.push(value);
     }
     let call = builder.ins().call(callee, &arguments);
     let result = builder.inst_results(call).first().copied();
     match (&function.return_type, result) {
-        (IrType::Unit, _) => {}
+        (IrType::Unit | IrType::Text, _) => {}
         (IrType::Float32, Some(value)) => {
             let wide = builder.ins().fpromote(types::F64, value);
             builder.ins().store(memory_flags(), wide, result_address, 0);
@@ -1235,7 +1976,11 @@ pub(crate) fn build_trampoline<M: CodeModule>(
             let wide = builder.ins().uextend(types::I64, value);
             builder.ins().store(memory_flags(), wide, result_address, 0);
         }
-        _ => return Err("only numbers and booleans can be returned to the outside".to_string()),
+        _ => {
+            return Err(
+                "only numbers, booleans and texts can be returned to the outside".to_string(),
+            );
+        }
     }
     builder.ins().return_(&[]);
     builder.seal_all_blocks();

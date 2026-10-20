@@ -13,9 +13,13 @@
 //! - **Параметр блока составного типа** получает своё место; при переходе значение
 //!   копируется туда (через промежуточное место, чтобы переходы вида `jump b(y, x)` не
 //!   портили друг друга).
-//! - **Вызовы.** Составные аргументы передаются адресом. Составной результат вызывающий
-//!   принимает в своё место, адрес которого передаёт первым скрытым аргументом.
-//!   Передача маленьких структур в регистрах (решение 24) — следующий шаг.
+//! - **Вызовы.** Маленькая структура (до 4 полей-чисел, `register_fields`) передаётся и
+//!   возвращается полями в регистрах (решение 24). Остальные составные аргументы — адресом;
+//!   такой составной результат вызывающий принимает в своё место, адрес которого передаёт
+//!   первым скрытым аргументом.
+//! - **Текст.** Каждая текстовая константа — неизменяемые данные модуля (байты UTF-8);
+//!   значение `Text` — ручка «адрес байтов + количество байтов», как у массива.
+//!   Одинаковые константы хранятся один раз.
 //! - **Остановки.** Переполнение, деление на ноль, выход за границы и другие остановки —
 //!   вызов функции среды выполнения `flick_runtime_trap(код)`, которая не возвращается.
 
@@ -23,10 +27,10 @@ mod translate;
 
 use std::collections::{HashMap, HashSet};
 
-use cranelift_codegen::ir::{AbiParam, Signature, UserFuncName, types};
+use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, UserFuncName, types};
 use cranelift_frontend::FunctionBuilderContext;
-use cranelift_module::{FuncId, Linkage, Module as CodeModule};
-use intermediate_representation::{DataLayout, FunctionId, IrType, Module, Operation};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module as CodeModule};
+use intermediate_representation::{Constant, DataLayout, FunctionId, IrType, Module, Operation};
 
 /// Имя функции среды выполнения, которую вызывает остановленная программа.
 /// Аргумент — `RuntimeTrap as i32`. Функция не возвращается.
@@ -37,6 +41,24 @@ pub const TRAP_HANDLER_NAME: &str = "flick_runtime_trap";
 /// Clutch OS работает без libc.
 pub const FLOAT32_REMAINDER_NAME: &str = "flick_runtime_float32_remainder";
 pub const FLOAT64_REMAINDER_NAME: &str = "flick_runtime_float64_remainder";
+
+/// Регионы памяти. `create(capacity: u64) -> *mut Header` берёт память у системы, заранее
+/// «прогревает» её и возвращает заголовок `[адрес памяти, занято, ёмкость]` (по 8 байт);
+/// при нехватке памяти у системы программа останавливается (`OutOfMemory`).
+/// `release(*mut Header)` возвращает память системе.
+pub const REGION_CREATE_NAME: &str = "flick_runtime_region_create";
+pub const REGION_RELEASE_NAME: &str = "flick_runtime_region_release";
+
+/// Функции среды выполнения для `Processor`: счётчик тактов (`u64`) и пауза в цикле
+/// ожидания. В ядре Clutch OS это будут команды `rdtsc` и `pause` прямо в коде.
+pub const READ_TIMESTAMP_COUNTER_NAME: &str = "flick_runtime_read_timestamp_counter";
+pub const PAUSE_PROCESSOR_NAME: &str = "flick_runtime_pause_processor";
+pub const TIMESTAMP_COUNTER_FREQUENCY_NAME: &str = "flick_runtime_timestamp_counter_frequency";
+
+/// Запуск задач `parallel`: `flick_runtime_run_parallel(записи, число)`. Каждая запись —
+/// два слова: адрес «переходника» задачи (`extern "C" fn(*const u8)`) и адрес буфера её
+/// аргументов. Функция возвращается, когда закончены все задачи.
+pub const RUN_PARALLEL_NAME: &str = "flick_runtime_run_parallel";
 
 /// Причина остановки программы в машинном коде; коды совпадают с аргументом
 /// `flick_runtime_trap`.
@@ -49,6 +71,8 @@ pub enum RuntimeTrap {
     IndexOutOfBounds = 4,
     IterationLimitExceeded = 5,
     UnreachableReached = 6,
+    OutOfMemory = 7,
+    BitFieldOverflow = 8,
 }
 
 impl RuntimeTrap {
@@ -60,6 +84,8 @@ impl RuntimeTrap {
             4 => RuntimeTrap::IndexOutOfBounds,
             5 => RuntimeTrap::IterationLimitExceeded,
             6 => RuntimeTrap::UnreachableReached,
+            7 => RuntimeTrap::OutOfMemory,
+            8 => RuntimeTrap::BitFieldOverflow,
             _ => return None,
         })
     }
@@ -74,6 +100,10 @@ impl RuntimeTrap {
                 "a loop ran more times than its `maximum_iterations`"
             }
             RuntimeTrap::UnreachableReached => "unreachable code was reached (a compiler bug)",
+            RuntimeTrap::OutOfMemory => "the system has no memory for a new region",
+            RuntimeTrap::BitFieldOverflow => {
+                "a number does not fit a bit field of a device register"
+            }
         }
     }
 }
@@ -95,6 +125,11 @@ impl std::fmt::Display for CodeGenerationError {
 #[derive(Debug, Clone)]
 pub struct CompiledFunctions {
     pub functions: HashMap<FunctionId, FuncId>,
+    /// Переходник для каждой задачи, которую запускает `parallel`: принимает адрес буфера
+    /// аргументов, достаёт их и вызывает задачу.
+    pub task_thunks: HashMap<FunctionId, FuncId>,
+    /// Данные модуля для каждой текстовой константы (по её содержимому).
+    pub texts: HashMap<String, DataId>,
 }
 
 /// Функции, до которых можно дойти вызовами из `entry` (включая её саму).
@@ -107,18 +142,28 @@ pub fn reachable_functions(module: &Module, entry: FunctionId) -> Vec<FunctionId
         index += 1;
         for block in &function.blocks {
             for instruction in &block.instructions {
-                if let Operation::Call {
-                    function: callee, ..
-                } = &instruction.operation
-                    && seen.insert(*callee)
-                {
-                    order.push(*callee);
+                for callee in called_functions(&instruction.operation) {
+                    if seen.insert(callee) {
+                        order.push(callee);
+                    }
                 }
             }
         }
     }
     order
 }
+
+/// Функции, которые вызывает команда: `call` или задачи `parallel`.
+pub(crate) fn called_functions(operation: &Operation) -> Vec<FunctionId> {
+    match operation {
+        Operation::Call { function, .. } => vec![*function],
+        Operation::Parallel { calls } => calls.iter().map(|call| call.function).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Размер места одного аргумента в буфере задачи: хватает и для вектора SIMD.
+pub(crate) const TASK_ARGUMENT_SLOT: u32 = 16;
 
 /// Составной тип: в машинном коде значение лежит в памяти, в регистре — его адрес.
 pub(crate) fn is_aggregate(value_type: &IrType) -> bool {
@@ -141,7 +186,11 @@ pub(crate) fn machine_type(value_type: &IrType, pointer: types::Type) -> Option<
         },
         IrType::Float32 => types::F32,
         IrType::Float64 => types::F64,
+        // Все векторы — один регистр SIMD на 4 числа (у `vector2` и `vector3` лишние места
+        // не используются).
+        IrType::Vector(_) => types::F32X4,
         IrType::Pointer(_)
+        | IrType::Region
         | IrType::Struct(_)
         | IrType::Enum(_)
         | IrType::Array(_)
@@ -149,24 +198,72 @@ pub(crate) fn machine_type(value_type: &IrType, pointer: types::Type) -> Option<
     })
 }
 
-/// Подпись функции IR в машинном коде (см. описание модуля: составной результат —
-/// через скрытый первый аргумент).
+/// Наибольшее число полей структуры, которая передаётся в регистрах.
+const MAXIMUM_REGISTER_FIELDS: usize = 4;
+
+/// Поля маленькой структуры, которая при вызове передаётся и возвращается в регистрах
+/// процессора, а не через память: не больше `MAXIMUM_REGISTER_FIELDS` полей, каждое —
+/// число, `boolean` или вектор SIMD. Возвращает `(смещение, тип)` каждого поля.
+/// Так `Vector3` уходит в функцию тремя регистрами, без записи в память и чтения обратно.
+pub(crate) fn register_fields(
+    module: &Module,
+    layout: &DataLayout,
+    value_type: &IrType,
+) -> Option<Vec<(u64, IrType)>> {
+    let IrType::Struct(id) = value_type else {
+        return None;
+    };
+    let fields = &module.structs[id.0].fields;
+    let is_small = !fields.is_empty()
+        && fields.len() <= MAXIMUM_REGISTER_FIELDS
+        && fields.iter().all(|(_, field_type)| {
+            matches!(
+                field_type,
+                IrType::Boolean
+                    | IrType::Integer(_)
+                    | IrType::Float32
+                    | IrType::Float64
+                    | IrType::Vector(_)
+            )
+        });
+    is_small.then(|| {
+        fields
+            .iter()
+            .zip(&layout.structs[id.0].field_offsets)
+            .map(|((_, field_type), offset)| (*offset, field_type.clone()))
+            .collect()
+    })
+}
+
+/// Подпись функции IR в машинном коде (см. описание модуля: маленькая структура — полями
+/// в регистрах; другой составной результат — через скрытый первый аргумент).
 pub(crate) fn function_signature<M: CodeModule>(
     target: &M,
     module: &Module,
+    layout: &DataLayout,
     function: FunctionId,
 ) -> Signature {
     let pointer = target.target_config().pointer_type();
     let function = &module.functions[function.0];
     let mut signature = target.make_signature();
-    if is_aggregate(&function.return_type) {
+    let machine = |value_type: &IrType| machine_type(value_type, pointer).expect("простой тип");
+    if let Some(fields) = register_fields(module, layout, &function.return_type) {
+        for (_, field_type) in fields {
+            signature.returns.push(AbiParam::new(machine(&field_type)));
+        }
+    } else if is_aggregate(&function.return_type) {
         signature.params.push(AbiParam::new(pointer));
     } else if let Some(return_type) = machine_type(&function.return_type, pointer) {
         signature.returns.push(AbiParam::new(return_type));
     }
     for parameter in &function.parameters {
-        if let Some(parameter_type) = machine_type(function.value_type(*parameter), pointer) {
-            signature.params.push(AbiParam::new(parameter_type));
+        let parameter_type = function.value_type(*parameter);
+        if let Some(fields) = register_fields(module, layout, parameter_type) {
+            for (_, field_type) in fields {
+                signature.params.push(AbiParam::new(machine(&field_type)));
+            }
+        } else if let Some(machine_parameter) = machine_type(parameter_type, pointer) {
+            signature.params.push(AbiParam::new(machine_parameter));
         }
     }
     signature
@@ -192,9 +289,13 @@ pub fn compile_functions<M: CodeModule>(
 
     let mut compiled = CompiledFunctions {
         functions: HashMap::new(),
+        task_thunks: HashMap::new(),
+        texts: HashMap::new(),
     };
+    define_text_constants(target, module, functions, &mut compiled)
+        .map_err(|error| vec![module_error("text constants", *error)])?;
     for function in functions {
-        let signature = function_signature(target, module, *function);
+        let signature = function_signature(target, module, &layout, *function);
         // Имена IR (`engine.math.Max<float32>`) не годятся для компоновщика: функции
         // получают простые имена, а имя IR остаётся для сообщений.
         let name = format!("flick_function_{}", function.0);
@@ -206,10 +307,19 @@ pub fn compile_functions<M: CodeModule>(
 
     let mut errors = Vec::new();
     let mut context = target.make_context();
+    define_task_thunks(
+        target,
+        module,
+        &layout,
+        functions,
+        &mut compiled,
+        &mut context,
+    )
+    .map_err(|error| vec![error])?;
     for function in functions {
         let id = compiled.functions[function];
         let ir_function = &module.functions[function.0];
-        context.func.signature = function_signature(target, module, *function);
+        context.func.signature = function_signature(target, module, &layout, *function);
         context.func.name = UserFuncName::user(0, id.as_u32());
         // Новый контекст построителя для каждой функции: после ошибки перевода старый мог
         // остаться в середине функции.
@@ -244,10 +354,126 @@ pub fn compile_functions<M: CodeModule>(
     }
 }
 
+/// Переходники задач `parallel`. Буфер аргументов — места по `TASK_ARGUMENT_SLOT` байт с
+/// аргументами в том виде, в каком их принимает задача (после раскладки маленьких
+/// структур по полям). Переходник читает их и вызывает задачу.
+fn define_task_thunks<M: CodeModule>(
+    target: &mut M,
+    module: &Module,
+    layout: &DataLayout,
+    functions: &[FunctionId],
+    compiled: &mut CompiledFunctions,
+    context: &mut cranelift_codegen::Context,
+) -> Result<(), CodeGenerationError> {
+    let mut tasks: Vec<FunctionId> = Vec::new();
+    for function in functions {
+        for block in &module.functions[function.0].blocks {
+            for instruction in &block.instructions {
+                if let Operation::Parallel { calls } = &instruction.operation {
+                    for call in calls {
+                        if !tasks.contains(&call.function) {
+                            tasks.push(call.function);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let pointer = target.target_config().pointer_type();
+    for task in tasks {
+        let name = &module.functions[task.0].name;
+        let error = |message: String| CodeGenerationError {
+            function: name.clone(),
+            message,
+        };
+        let task_signature = function_signature(target, module, layout, task);
+        let mut thunk_signature = target.make_signature();
+        thunk_signature.params.push(AbiParam::new(pointer));
+        let thunk = target
+            .declare_function(
+                &format!("flick_task_thunk_{}", task.0),
+                Linkage::Local,
+                &thunk_signature,
+            )
+            .map_err(|module_error| error(module_error.to_string()))?;
+        let callee_id = *compiled
+            .functions
+            .get(&task)
+            .ok_or_else(|| error("the task was not compiled".to_string()))?;
+        context.func.signature = thunk_signature;
+        context.func.name = UserFuncName::user(0, thunk.as_u32());
+        let callee = target.declare_func_in_func(callee_id, &mut context.func);
+        let frontend = target.target_config();
+        let mut builder_context = FunctionBuilderContext::new();
+        let mut builder =
+            cranelift_frontend::FunctionBuilder::new(&mut context.func, &mut builder_context);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let buffer = builder.block_params(entry)[0];
+        let mut arguments = Vec::new();
+        for (index, parameter) in task_signature.params.iter().enumerate() {
+            let offset = i32::try_from(index as u32 * TASK_ARGUMENT_SLOT)
+                .map_err(|_| error("too many arguments".to_string()))?;
+            arguments.push(builder.ins().load(
+                parameter.value_type,
+                cranelift_codegen::ir::MemFlagsData::new().with_notrap(),
+                buffer,
+                offset,
+            ));
+        }
+        builder.ins().call(callee, &arguments);
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize(frontend);
+        target
+            .define_function(thunk, context)
+            .map_err(|module_error| error(module_error.to_string()))?;
+        target.clear_context(context);
+        compiled.task_thunks.insert(task, thunk);
+    }
+    Ok(())
+}
+
+/// Кладёт байты всех текстовых констант функций `functions` в данные модуля.
+fn define_text_constants<M: CodeModule>(
+    target: &mut M,
+    module: &Module,
+    functions: &[FunctionId],
+    compiled: &mut CompiledFunctions,
+) -> Result<(), Box<cranelift_module::ModuleError>> {
+    for function in functions {
+        for block in &module.functions[function.0].blocks {
+            for instruction in &block.instructions {
+                let Operation::Constant(Constant::Text(text)) = &instruction.operation else {
+                    continue;
+                };
+                if compiled.texts.contains_key(text) {
+                    continue;
+                }
+                let id = target
+                    .declare_anonymous_data(false, false)
+                    .map_err(Box::new)?;
+                let mut description = DataDescription::new();
+                // У пустого текста нет байтов, но у данных модуля должен быть хотя бы один.
+                let bytes: Box<[u8]> = if text.is_empty() {
+                    Box::new([0])
+                } else {
+                    text.as_bytes().into()
+                };
+                description.define(bytes);
+                target.define_data(id, &description).map_err(Box::new)?;
+                compiled.texts.insert(text.clone(), id);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Создаёт «переходник» для запуска функции из Rust: `extern "C" fn(аргументы: *const u64,
 /// результат: *mut u64)`. Каждый аргумент — 64 бита (целые расширены, `float32` хранится
-/// как `float64`), результат записывается так же. Только для функций с простыми
-/// параметрами и результатом.
+/// как `float64`), результат записывается так же. Текст занимает два слова: адрес байтов
+/// и их количество. Только для функций с числами, `boolean` и текстом.
 pub fn define_entry_trampoline<M: CodeModule>(
     target: &mut M,
     module: &Module,

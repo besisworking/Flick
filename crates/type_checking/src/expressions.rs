@@ -232,7 +232,8 @@ impl Checker<'_> {
             SymbolKind::Parameter
             | SymbolKind::Variable { .. }
             | SymbolKind::LoopVariable
-            | SymbolKind::PatternBinding => self
+            | SymbolKind::PatternBinding
+            | SymbolKind::Region => self
                 .local_types
                 .get(&symbol)
                 .cloned()
@@ -385,8 +386,14 @@ impl Checker<'_> {
     /// Тип поля `member` значения типа `object_type`.
     pub(crate) fn field_type(&mut self, object_type: &Type, member: &Name) -> Type {
         let underlying = self.underlying(object_type);
+        if let Some(block) = self.device_registers_block(&underlying) {
+            return self.register_used_as_value(block, member);
+        }
         match &underlying {
             Type::Error => return Type::Error,
+            Type::RegisterValue { block, register } => {
+                return self.register_value_field(*block, *register, member);
+            }
             Type::Named { symbol, arguments } => {
                 if let Some(fields) = self.struct_fields.get(symbol) {
                     if let Some(field) = fields
@@ -847,11 +854,26 @@ impl Checker<'_> {
         }
 
         let type_name = self.symbol_name(target_symbol);
+        // Вектор SIMD создаётся как структура из компонентов: `vector3_float32{x: 1.0, y: 0.0, z: 0.0}`.
+        let vector = self
+            .primitive_of_symbol(target_symbol)
+            .filter(|primitive| primitive.is_vector());
         let field_list: Vec<FieldInfo> =
             if let Some(fields) = self.struct_fields.get(&target_symbol) {
                 fields.clone()
             } else if let Some(base) = self.distinct_bases.get(&target_symbol) {
                 vec![FieldInfo::new(None, base.clone())]
+            } else if let Some(vector) = vector {
+                vector
+                    .vector_components()
+                    .iter()
+                    .map(|component| {
+                        FieldInfo::new(
+                            Some((*component).to_string()),
+                            Type::Primitive(Primitive::Float32),
+                        )
+                    })
+                    .collect()
             } else {
                 let help = self
                     .enum_variants
@@ -974,6 +996,9 @@ impl Checker<'_> {
             );
         }
 
+        if let Some(vector) = vector {
+            return Type::Primitive(vector);
+        }
         let arguments: Vec<Type> = inferred
             .into_iter()
             .map(|argument| argument.unwrap_or(Type::Error))

@@ -4,7 +4,9 @@
 //! позже генератор кода будет сверяться с ними же. Если правила записаны в одном месте,
 //! заранее вычисленный ответ не может разойтись с ответом во время работы.
 
-use crate::{ArithmeticMode, BinaryOperator, Comparison, IntegerType, IrType, UnaryOperator};
+use crate::{
+    ArithmeticMode, BinaryOperator, Comparison, IntegerType, IrType, MathFunction, UnaryOperator,
+};
 
 /// Почему операция останавливает программу.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +111,74 @@ pub fn float_binary(
     Some(round_float(float_type, result))
 }
 
+/// Математическая функция одного числа (или пары чисел) типа `float_type`. Для векторов
+/// применяется к каждому числу отдельно; `Dot` считается через сложения и умножения.
+/// Возвращает `None` для `Dot` — у неё нет смысла для одного числа.
+pub fn float_math(
+    function: MathFunction,
+    value: f64,
+    other: f64,
+    float_type: &IrType,
+) -> Option<f64> {
+    let is_float32 = *float_type == IrType::Float32;
+    let result = match function {
+        MathFunction::SquareRoot if is_float32 => f64::from((value as f32).sqrt()),
+        MathFunction::SquareRoot => value.sqrt(),
+        MathFunction::Absolute => value.abs(),
+        MathFunction::Floor => value.floor(),
+        MathFunction::Ceiling => value.ceil(),
+        MathFunction::Round => value.round_ties_even(),
+        MathFunction::Truncate => value.trunc(),
+        MathFunction::Minimum => float_minimum(value, other),
+        MathFunction::Maximum => float_maximum(value, other),
+        MathFunction::Dot => return None,
+    };
+    Some(round_float(float_type, result))
+}
+
+/// Меньшее из двух: NaN, если одно из чисел NaN; `-0.0` меньше `0.0` (как `minss` с
+/// доработкой Cranelift и `fmin` WebAssembly).
+fn float_minimum(first: f64, second: f64) -> f64 {
+    if first.is_nan() || second.is_nan() {
+        return f64::NAN;
+    }
+    if first == 0.0 && second == 0.0 {
+        return if first.is_sign_negative() {
+            first
+        } else {
+            second
+        };
+    }
+    first.min(second)
+}
+
+/// Большее из двух: NaN, если одно из чисел NaN; `0.0` больше `-0.0`.
+fn float_maximum(first: f64, second: f64) -> f64 {
+    if first.is_nan() || second.is_nan() {
+        return f64::NAN;
+    }
+    if first == 0.0 && second == 0.0 {
+        return if first.is_sign_positive() {
+            first
+        } else {
+            second
+        };
+    }
+    first.max(second)
+}
+
+/// Скалярное произведение: `((x·x′ + y·y′) + z·z′) + w·w′`, каждое действие округляется
+/// до `float32`. Порядок сложений задан: так ответ одинаков на любом процессоре.
+pub fn vector_dot(left: &[f64], right: &[f64]) -> f64 {
+    let products = left
+        .iter()
+        .zip(right)
+        .map(|(first, second)| round_float(&IrType::Float32, first * second));
+    products
+        .reduce(|sum, product| round_float(&IrType::Float32, sum + product))
+        .unwrap_or(0.0)
+}
+
 /// `float32` хранит меньше знаков: после каждой операции значение округляется.
 pub fn round_float(value_type: &IrType, value: f64) -> f64 {
     if *value_type == IrType::Float32 {
@@ -173,10 +243,13 @@ pub fn convert_number(value: Number, source_type: &IrType, target: &IrType) -> O
             (converted as i128 == value).then_some(Number::Float(converted))
         }
         (Number::Float(value), IrType::Integer(target)) => {
+            // Верхняя граница — «максимум + 1»: это степень двойки, она точно записывается
+            // дробным числом. Сам максимум (например, 2⁶³ − 1) округлился бы вверх и
+            // пропустил бы число, которое уже не помещается.
             let truncated = value.trunc();
             (value.is_finite()
                 && truncated >= target.minimum() as f64
-                && truncated <= target.maximum() as f64)
+                && truncated < (target.maximum() + 1) as f64)
                 .then_some(Number::Integer(truncated as i128))
         }
         (Number::Float(value), IrType::Float32) if *source_type == IrType::Float64 => {

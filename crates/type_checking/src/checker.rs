@@ -8,6 +8,7 @@ use name_resolution::{ModuleId, ProgramFile, Resolution, ResolvedProgram, Symbol
 use source_files::{FileId, Span};
 use syntax_tree::{Item, PassingMode};
 
+use crate::registers::RegisterInfo;
 use crate::types::{Contract, Primitive, Type, TypeParameter};
 use crate::{Location, TypedProgram};
 
@@ -21,7 +22,7 @@ pub struct FieldInfo {
 }
 
 impl FieldInfo {
-    pub(crate) fn new(name: Option<String>, field_type: Type) -> Self {
+    pub fn new(name: Option<String>, field_type: Type) -> Self {
         FieldInfo {
             name,
             field_type,
@@ -67,6 +68,7 @@ pub(crate) enum ReadOnlyReason {
     TypedVariable,
     LoopVariable,
     PatternVariable,
+    Region,
 }
 
 impl ReadOnlyReason {
@@ -78,6 +80,7 @@ impl ReadOnlyReason {
             ReadOnlyReason::TypedVariable => "declared without `mutable`",
             ReadOnlyReason::LoopVariable => "a loop variable",
             ReadOnlyReason::PatternVariable => "a pattern variable",
+            ReadOnlyReason::Region => "a region",
         }
     }
 
@@ -93,6 +96,7 @@ impl ReadOnlyReason {
                 "write `for (var ...)` for a changeable copy or `for (exclusive ...)` to change the elements"
             }
             ReadOnlyReason::PatternVariable => "copy it into a `var` to change it",
+            ReadOnlyReason::Region => "a region is changed only by allocating in it",
         }
     }
 }
@@ -111,6 +115,11 @@ pub(crate) struct LibraryTypes {
     pub(crate) result: Option<SymbolId>,
     pub(crate) text: Option<SymbolId>,
     pub(crate) option: Option<SymbolId>,
+    pub(crate) region: Option<SymbolId>,
+    pub(crate) memory_error: Option<SymbolId>,
+    pub(crate) device_registers: Option<SymbolId>,
+    pub(crate) processor: Option<SymbolId>,
+    pub(crate) wait_error: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -147,6 +156,10 @@ pub(crate) struct Checker<'a> {
     pub(crate) current_file: FileId,
     /// Тип результата функции, тело которой сейчас проверяется.
     pub(crate) current_return_type: Type,
+    /// Регистры каждого блока `registers`.
+    pub(crate) registers: HashMap<SymbolId, Vec<RegisterInfo>>,
+    /// Сколько блоков `hardware` окружают проверяемый код.
+    pub(crate) hardware_depth: usize,
 }
 
 impl<'a> Checker<'a> {
@@ -186,6 +199,8 @@ impl<'a> Checker<'a> {
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
             current_file: FileId(0),
             current_return_type: Type::void(),
+            registers: HashMap::new(),
+            hardware_depth: 0,
         };
         checker.declare_library_types();
         checker
@@ -220,7 +235,26 @@ impl<'a> Checker<'a> {
                     self.library.option = Some(symbol_id);
                     1
                 }
-                "DeviceRegisters" => 1,
+                "Region" => {
+                    self.library.region = Some(symbol_id);
+                    0
+                }
+                "MemoryError" => {
+                    self.library.memory_error = Some(symbol_id);
+                    0
+                }
+                "WaitError" => {
+                    self.library.wait_error = Some(symbol_id);
+                    0
+                }
+                "Processor" => {
+                    self.library.processor = Some(symbol_id);
+                    0
+                }
+                "DeviceRegisters" => {
+                    self.library.device_registers = Some(symbol_id);
+                    1
+                }
                 _ => 0,
             };
             if symbol.kind == SymbolKind::BuiltinType || symbol.kind == SymbolKind::Enum {
@@ -256,6 +290,77 @@ impl<'a> Checker<'a> {
             }
             self.enum_variants.insert(option, variants);
         }
+
+        // `Result<T, E>` разбирается в `match` как перечисление: `Ok(T)` и `Error(E)`.
+        if let Some(result) = self.library.result {
+            let mut variants = Vec::new();
+            for (index, symbol) in self.program.symbols.iter().enumerate() {
+                if symbol.kind
+                    == (SymbolKind::EnumVariant {
+                        enumeration: result,
+                    })
+                {
+                    let parameter = TypeParameter {
+                        owner: result,
+                        index: usize::from(symbol.name == "Error"),
+                    };
+                    variants.push(VariantInfo {
+                        symbol: SymbolId(index),
+                        name: symbol.name.clone(),
+                        payload: vec![FieldInfo::new(None, Type::Parameter(parameter))],
+                    });
+                }
+            }
+            // Порядок как в раскладке IR: сначала `Ok`, затем `Error`.
+            variants.sort_by_key(|variant| variant.name != "Ok");
+            for (index, name) in ["T", "E"].iter().enumerate() {
+                self.type_parameter_names.insert(
+                    TypeParameter {
+                        owner: result,
+                        index,
+                    },
+                    (*name).to_string(),
+                );
+            }
+            self.enum_variants.insert(result, variants);
+        }
+
+        // Варианты `MemoryError` и `WaitError` без данных; у `NewArray` один параметр
+        // типа — тип элемента.
+        for memory_error in [self.library.memory_error, self.library.wait_error]
+            .into_iter()
+            .flatten()
+        {
+            let variants = self
+                .program
+                .symbols
+                .iter()
+                .enumerate()
+                .filter(|(_, symbol)| {
+                    symbol.kind
+                        == (SymbolKind::EnumVariant {
+                            enumeration: memory_error,
+                        })
+                })
+                .map(|(index, symbol)| VariantInfo {
+                    symbol: SymbolId(index),
+                    name: symbol.name.clone(),
+                    payload: Vec::new(),
+                })
+                .collect();
+            self.enum_variants.insert(memory_error, variants);
+        }
+        if let Some(region) = self.library.region
+            && let Some(methods) = self.program.methods.get(&region)
+        {
+            for method in methods.values() {
+                let parameter = TypeParameter {
+                    owner: *method,
+                    index: 0,
+                };
+                self.type_parameter_names.insert(parameter, "T".to_string());
+            }
+        }
     }
 
     pub(crate) fn finish(mut self) -> TypedProgram {
@@ -274,6 +379,7 @@ impl<'a> Checker<'a> {
             constant_types: self.constant_types,
             local_types: self.local_types,
             type_parameters: self.type_parameters,
+            registers: self.registers,
             diagnostics: self.diagnostics,
         }
     }
@@ -545,6 +651,9 @@ pub(crate) fn describe_type(
             "Range<{}>",
             describe_type(program, type_parameter_names, bound)
         ),
+        Type::RegisterValue { block, .. } => {
+            format!("value of a `{}` register", program.symbol(*block).name)
+        }
         Type::Error => "{unknown}".to_string(),
     }
 }

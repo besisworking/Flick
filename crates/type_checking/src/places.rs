@@ -49,6 +49,22 @@ impl Checker<'_> {
     /// Сообщает, если место нельзя менять. `action` описывает, что именно его меняет
     /// (`None` — обычное присваивание).
     pub(crate) fn require_changeable(&mut self, place: &Expression, action: Option<String>) {
+        // Компонент вектора SIMD живёт внутри регистра: его можно присвоить (`position.x = 1.0`),
+        // но нельзя отдать `exclusive`-параметру как отдельное место в памяти.
+        if action.is_some()
+            && let ExpressionKind::Member { object, .. } = &place.kind
+            && self.is_vector_value(object)
+        {
+            self.error(
+                place.span,
+                "a component of a SIMD vector cannot be passed to be changed".to_string(),
+                Some(
+                    "change the whole vector, or assign the component: `vector.x = ...`"
+                        .to_string(),
+                ),
+            );
+            return;
+        }
         match self.place_root(place) {
             PlaceRoot::Local(symbol) => {
                 let Some(Access::ReadOnly(reason)) = self.local_access.get(&symbol).copied() else {
@@ -79,5 +95,13 @@ impl Checker<'_> {
             }
             PlaceRoot::Temporary | PlaceRoot::Unknown => {}
         }
+    }
+
+    fn is_vector_value(&self, expression: &Expression) -> bool {
+        let location = self.location(expression.span);
+        self.expression_types
+            .get(&location)
+            .and_then(|value_type| self.underlying_primitive(value_type))
+            .is_some_and(crate::types::Primitive::is_vector)
     }
 }

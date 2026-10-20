@@ -2,7 +2,7 @@
 
 use intermediate_representation::{
     ArithmeticMode, BinaryOperator, Comparison, Constant, IntegerType, IrType, Operation,
-    Terminator, TrapCode,
+    Terminator, TrapCode, ValueId,
 };
 use name_resolution::SymbolKind;
 use syntax_tree::{
@@ -47,6 +47,40 @@ impl Lowerer<'_> {
                 state.locals.insert(symbol, local);
             }
             StatementKind::Assignment { target, value } => {
+                // `position.x = 1.0`: компонент вектора живёт внутри регистра, поэтому
+                // вектор читается, в нём заменяется одно число, и он записывается обратно.
+                if let ExpressionKind::Member { object, member } = &target.kind {
+                    let object_type = self.expression_type(state, object);
+                    if let Some(lane) = self.vector_lane(&object_type, &member.text) {
+                        let pointer = self.lower_place(state, object)?;
+                        let value = self.lower_expression(state, value)?;
+                        let vector_type = state
+                            .builder
+                            .value_type(pointer)
+                            .pointee()
+                            .cloned()
+                            .unwrap_or(IrType::Unit);
+                        let vector = state
+                            .builder
+                            .append(Operation::Load { pointer }, vector_type.clone());
+                        let replaced = state.builder.append(
+                            Operation::ReplaceVectorLane {
+                                vector,
+                                lane,
+                                value,
+                            },
+                            vector_type,
+                        );
+                        state.builder.append(
+                            Operation::Store {
+                                pointer,
+                                value: replaced,
+                            },
+                            IrType::Unit,
+                        );
+                        return Ok(());
+                    }
+                }
                 let pointer = self.lower_place(state, target)?;
                 let value = self.lower_expression(state, value)?;
                 state
@@ -68,7 +102,7 @@ impl Lowerer<'_> {
                 let exit = state.builder.create_block();
                 state.builder.jump(body_block, Vec::new());
                 state.builder.switch_to(body_block);
-                state.loops.push((body_block, exit));
+                state.loops.push((body_block, exit, state.regions.len()));
                 self.lower_block(state, body)?;
                 state.loops.pop();
                 state.builder.jump(body_block, Vec::new());
@@ -86,23 +120,92 @@ impl Lowerer<'_> {
                     }
                     None => None,
                 };
+                self.release_regions(state, 0);
                 state.builder.terminate(Terminator::Return(value));
             }
             StatementKind::Break => {
-                let Some(&(_, exit)) = state.loops.last() else {
+                let Some(&(_, exit, regions_before)) = state.loops.last() else {
                     return unsupported(statement.span, "`break` outside of a loop");
                 };
+                self.release_regions(state, regions_before);
                 state.builder.jump(exit, Vec::new());
             }
             StatementKind::Continue => {
-                let Some(&(next, _)) = state.loops.last() else {
+                let Some(&(next, _, regions_before)) = state.loops.last() else {
                     return unsupported(statement.span, "`continue` outside of a loop");
                 };
+                self.release_regions(state, regions_before);
                 state.builder.jump(next, Vec::new());
             }
             StatementKind::Hardware(body) => self.lower_block(state, body)?,
+            // Аргументы всех задач вычисляются по порядку записи, затем одна команда
+            // `parallel` запускает задачи одновременно (проверка памяти гарантирует, что
+            // они не мешают друг другу).
+            StatementKind::Parallel(body) => {
+                let mut calls = Vec::new();
+                for task_statement in &body.statements {
+                    let StatementKind::Expression(expression) = &task_statement.kind else {
+                        return unsupported(task_statement.span, "a `parallel` statement");
+                    };
+                    let ExpressionKind::Call {
+                        callee, arguments, ..
+                    } = &expression.kind
+                    else {
+                        return unsupported(expression.span, "a `parallel` statement");
+                    };
+                    let location = name_resolution::Location {
+                        file: state.file,
+                        span: expression.span,
+                    };
+                    let Some(&target) = self.typed.call_targets.get(&location) else {
+                        return unsupported(expression.span, "a call of an unknown task");
+                    };
+                    let (function, arguments) =
+                        self.lower_call_parts(state, target, callee, arguments, expression)?;
+                    calls.push(intermediate_representation::ParallelCall {
+                        function,
+                        arguments,
+                    });
+                }
+                state
+                    .builder
+                    .append(Operation::Parallel { calls }, IrType::Unit);
+            }
+            StatementKind::Region(region) => {
+                let capacity = self.lower_expression(state, &region.capacity)?;
+                let handle = state
+                    .builder
+                    .append(Operation::RegionCreate { capacity }, IrType::Region);
+                if let Some(symbol) = self.symbol_at(state.file, region.name.span) {
+                    state.locals.insert(symbol, Local::Value(handle));
+                }
+                state.regions.push(handle);
+                self.lower_block(state, &region.body)?;
+                state.regions.pop();
+                // Обычный выход из блока; выходы через `return`, `break` и `try` освобождают
+                // регион сами.
+                if !state.builder.is_current_terminated() {
+                    state
+                        .builder
+                        .append(Operation::RegionRelease { region: handle }, IrType::Unit);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Освобождает регионы, открытые после первых `keep` (от внутреннего к внешнему):
+    /// так выход из блока региона любым путём возвращает его память.
+    pub(crate) fn release_regions(&mut self, state: &mut FunctionState, keep: usize) {
+        if state.builder.is_current_terminated() {
+            return;
+        }
+        let to_release: Vec<ValueId> = state.regions[keep..].iter().rev().copied().collect();
+        for region in to_release {
+            state
+                .builder
+                .append(Operation::RegionRelease { region }, IrType::Unit);
+        }
     }
 
     /// Кладёт значение в новое место памяти: так живут изменяемые переменные.
@@ -238,7 +341,7 @@ impl Lowerer<'_> {
                 .terminate(Terminator::Trap(TrapCode::IterationLimitExceeded));
             state.builder.switch_to(work);
         }
-        state.loops.push((header, exit));
+        state.loops.push((header, exit, state.regions.len()));
         self.lower_block(state, &while_statement.body)?;
         state.loops.pop();
         state.builder.jump(header, Vec::new());
@@ -338,12 +441,13 @@ impl Lowerer<'_> {
         if let Some(symbol) = self.symbol_at(state.file, variable.name.span) {
             state.locals.insert(symbol, local);
         }
-        state.loops.push((step, exit));
+        state.loops.push((step, exit, state.regions.len()));
         self.lower_block(state, &for_statement.body)?;
         state.loops.pop();
         state.builder.jump(step, Vec::new());
 
-        // Шаг: счётчик меньше конца, поэтому `+ 1` не переполняется.
+        // Шаг: счётчик меньше конца, поэтому `+ 1` не переполняется, и проверка не нужна
+        // (сам счётчик — скрытое место, переменная цикла его не меняет).
         state.builder.switch_to(step);
         let current = state
             .builder
@@ -355,7 +459,7 @@ impl Lowerer<'_> {
         let next = state.builder.append(
             Operation::Binary {
                 operator: BinaryOperator::Add,
-                mode: ArithmeticMode::Checked,
+                mode: ArithmeticMode::Wrapping,
                 left: current,
                 right: one,
             },

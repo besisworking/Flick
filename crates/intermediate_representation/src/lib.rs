@@ -174,6 +174,60 @@ pub enum Comparison {
     GreaterOrEqual,
 }
 
+/// Один вызов задачи внутри `parallel`.
+#[derive(Debug, Clone)]
+pub struct ParallelCall {
+    pub function: FunctionId,
+    pub arguments: Vec<ValueId>,
+}
+
+/// Математическая функция дробных чисел. Для векторов (`f32xN`) — по каждому числу,
+/// кроме `Dot`, которая даёт одно число.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MathFunction {
+    SquareRoot,
+    Absolute,
+    /// Вниз до целого.
+    Floor,
+    /// Вверх до целого.
+    Ceiling,
+    /// До ближайшего целого; ровно посередине — до чётного (как команда процессора).
+    Round,
+    /// Отбросить дробную часть.
+    Truncate,
+    /// Меньшее из двух; если одно из чисел NaN — NaN; `-0.0` меньше `0.0`.
+    Minimum,
+    /// Большее из двух; если одно из чисел NaN — NaN; `0.0` больше `-0.0`.
+    Maximum,
+    /// Скалярное произведение векторов: `((x·x′ + y·y′) + z·z′) + w·w′` — именно в этом
+    /// порядке, чтобы результат не зависел от процессора.
+    Dot,
+}
+
+impl MathFunction {
+    pub fn name(self) -> &'static str {
+        match self {
+            MathFunction::SquareRoot => "square_root",
+            MathFunction::Absolute => "absolute",
+            MathFunction::Floor => "floor",
+            MathFunction::Ceiling => "ceiling",
+            MathFunction::Round => "round",
+            MathFunction::Truncate => "truncate",
+            MathFunction::Minimum => "minimum",
+            MathFunction::Maximum => "maximum",
+            MathFunction::Dot => "dot",
+        }
+    }
+
+    /// Сколько значений принимает функция.
+    pub fn argument_count(self) -> usize {
+        match self {
+            MathFunction::Minimum | MathFunction::Maximum | MathFunction::Dot => 2,
+            _ => 1,
+        }
+    }
+}
+
 /// Преобразование числа.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConversionMode {
@@ -257,6 +311,72 @@ pub enum Operation {
         function: FunctionId,
         arguments: Vec<ValueId>,
     },
+    /// Новый регион ёмкостью `capacity` байт (`index`). Память берётся у системы сразу
+    /// и «прогревается»; если система не дала память — остановка программы.
+    RegionCreate {
+        capacity: ValueId,
+    },
+    /// Освобождает регион целиком. Данные региона после этого недоступны: проверка регионов
+    /// гарантирует, что ссылок на них не осталось.
+    RegionRelease {
+        region: ValueId,
+    },
+    /// Массив из `count` копий `initial` в регионе: `Result<Array<T>, MemoryError>` с
+    /// раскладкой `result` (`Error(RegionFull)`, если в регионе не хватает места).
+    RegionAllocateArray {
+        region: ValueId,
+        count: ValueId,
+        initial: ValueId,
+        result: EnumId,
+    },
+    /// Счётчик тактов процессора (`u64`): растёт с постоянной частотой, читается за
+    /// несколько тактов. Каждое чтение — отдельное: оптимизатор их не склеивает.
+    ReadTimestampCounter,
+    /// Частота счётчика тактов: сколько тактов в секунде (`u64`). Не меняется.
+    TimestampCounterFrequency,
+    /// Подсказка процессору, что код ждёт в цикле (`pause` на x86-64): меньше энергии и
+    /// помех соседнему потоку ядра. Ничего не вычисляет.
+    PauseProcessor,
+    /// Чтение регистра устройства по адресу `address + offset` (`address` — `u64`): ровно
+    /// одно обращение к памяти шириной результата. Оптимизатор его не убирает, не повторяет
+    /// и не переставляет относительно других обращений к памяти.
+    DeviceRead {
+        address: ValueId,
+        offset: u64,
+    },
+    /// Запись регистра устройства: `value` — целое шириной регистра. Тоже ровно одно
+    /// обращение, в порядке программы.
+    DeviceWrite {
+        address: ValueId,
+        offset: u64,
+        value: ValueId,
+    },
+    /// Вызовы задач, которые не мешают друг другу (`parallel`): выполняются одновременно
+    /// на разных ядрах, команда заканчивается, когда закончены все. Задачи ничего не
+    /// возвращают; проверка памяти гарантирует, что ни одна не меняет данные другой.
+    Parallel {
+        calls: Vec<ParallelCall>,
+    },
+    /// Математическая функция (`SquareRoot`, `Minimum`, `Dot`...).
+    Math {
+        function: MathFunction,
+        arguments: Vec<ValueId>,
+    },
+    /// Вектор из чисел `float32`, по одному на каждое место.
+    MakeVector {
+        lanes: Vec<ValueId>,
+    },
+    /// Число вектора на месте `lane` (`position.y` — место 1).
+    VectorLane {
+        vector: ValueId,
+        lane: usize,
+    },
+    /// Тот же вектор, но с числом `value` на месте `lane`.
+    ReplaceVectorLane {
+        vector: ValueId,
+        lane: usize,
+        value: ValueId,
+    },
 }
 
 impl Operation {
@@ -272,7 +392,11 @@ impl Operation {
 /// Обходит все значения, которые читает команда, с возможностью их заменить.
 pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut ValueId)) {
     match operation {
-        Operation::Constant(_) | Operation::StackSlot { .. } => {}
+        Operation::Constant(_)
+        | Operation::StackSlot { .. }
+        | Operation::ReadTimestampCounter
+        | Operation::TimestampCounterFrequency
+        | Operation::PauseProcessor => {}
         Operation::Unary { operand, .. } => visit(operand),
         Operation::Binary { left, right, .. } | Operation::Compare { left, right, .. } => {
             visit(left);
@@ -288,13 +412,43 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         }
         | Operation::Call {
             arguments: values, ..
-        } => values.iter_mut().for_each(visit),
+        }
+        | Operation::Math {
+            arguments: values, ..
+        }
+        | Operation::MakeVector { lanes: values } => values.iter_mut().for_each(visit),
+        Operation::VectorLane { vector, .. } => visit(vector),
+        Operation::Parallel { calls } => calls
+            .iter_mut()
+            .flat_map(|call| call.arguments.iter_mut())
+            .for_each(visit),
+        Operation::DeviceRead { address, .. } => visit(address),
+        Operation::DeviceWrite { address, value, .. } => {
+            visit(address);
+            visit(value);
+        }
+        Operation::ReplaceVectorLane { vector, value, .. } => {
+            visit(vector);
+            visit(value);
+        }
         Operation::Load { pointer } | Operation::FieldAddress { pointer, .. } => visit(pointer),
         Operation::Store { pointer, value } => {
             visit(pointer);
             visit(value);
         }
         Operation::ArrayCount { array } => visit(array),
+        Operation::RegionCreate { capacity } => visit(capacity),
+        Operation::RegionRelease { region } => visit(region),
+        Operation::RegionAllocateArray {
+            region,
+            count,
+            initial,
+            ..
+        } => {
+            visit(region);
+            visit(count);
+            visit(initial);
+        }
         Operation::ArrayElementAddress { array, index } => {
             visit(array);
             visit(index);
@@ -531,4 +685,6 @@ impl Function {
 pub enum TrapCode {
     /// Цикл `while` прошёл больше раз, чем обещал `maximum_iterations`.
     IterationLimitExceeded,
+    /// Число не помещается в битовое поле регистра устройства.
+    BitFieldOverflow,
 }

@@ -19,6 +19,9 @@ pub enum Type {
     Parameter(TypeParameter),
     /// Диапазон `first..last` для цикла `for`. Хранит тип границ.
     Range(Box<Type>),
+    /// Прочитанное значение регистра устройства (`controller.controllerStatus.Read()`):
+    /// его поля — битовые поля регистра (`status.ready`), всё число — `status.value`.
+    RegisterValue { block: SymbolId, register: usize },
     /// Тип выражения, в котором уже найдена ошибка. Совместим с чем угодно,
     /// чтобы одна ошибка не порождала цепочку следующих.
     Error,
@@ -421,7 +424,7 @@ impl Primitive {
     }
 
     /// Компоненты вектора: `x`, `y`, `z`, `w`.
-    pub(crate) fn vector_components(self) -> &'static [&'static str] {
+    pub fn vector_components(self) -> &'static [&'static str] {
         match self {
             Primitive::Vector2Float32 => &["x", "y"],
             Primitive::Vector3Float32 => &["x", "y", "z"],
@@ -430,7 +433,7 @@ impl Primitive {
         }
     }
 
-    pub(crate) fn is_vector(self) -> bool {
+    pub fn is_vector(self) -> bool {
         !self.vector_components().is_empty()
     }
 }

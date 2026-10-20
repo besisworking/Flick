@@ -107,3 +107,24 @@ fn time_is_reported_on_request() {
     assert_eq!(standard_output(&output), "3");
     assert!(standard_error(&output).contains("machine code: compiled in"));
 }
+
+#[test]
+fn texts_pass_in_and_out_unquoted() {
+    let program = [
+        "function Text Answer(Text question)",
+        "{",
+        "    return match (question)",
+        "    {",
+        "        \"ping\" => \"pong\"",
+        "        _ => \"неизвестно\"",
+        "    }",
+        "}",
+    ];
+    for options in [&[][..], &["--interpreter"][..]] {
+        let output = run("texts", &program, options, "game.Answer", &["ping"]);
+        assert!(output.status.success(), "{}", standard_error(&output));
+        assert_eq!(standard_output(&output), "pong");
+        let output = run("texts", &program, options, "game.Answer", &["pong"]);
+        assert_eq!(standard_output(&output), "неизвестно");
+    }
+}

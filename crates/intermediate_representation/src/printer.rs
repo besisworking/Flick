@@ -54,6 +54,8 @@ pub fn render_type(module: &Module, value_type: &IrType) -> String {
         IrType::Float32 => "f32".to_string(),
         IrType::Float64 => "f64".to_string(),
         IrType::Text => "text".to_string(),
+        IrType::Region => "region".to_string(),
+        IrType::Vector(lanes) => format!("f32x{lanes}"),
         IrType::Struct(id) => module
             .structs
             .get(id.0)
@@ -250,6 +252,52 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
                 .get(function.0)
                 .map_or("?", |function| function.name.as_str()),
             values(arguments)
+        ),
+        Operation::Parallel { calls } => {
+            let calls: Vec<String> = calls
+                .iter()
+                .map(|call| {
+                    let name = module
+                        .functions
+                        .get(call.function.0)
+                        .map_or("?", |function| function.name.as_str());
+                    format!("{name}({})", values(&call.arguments))
+                })
+                .collect();
+            format!("parallel {{ {} }}", calls.join("; "))
+        }
+        Operation::RegionCreate { capacity } => format!("region_create v{}", capacity.0),
+        Operation::Math {
+            function,
+            arguments,
+        } => format!("{} {}", function.name(), values(arguments)),
+        Operation::MakeVector { lanes } => format!("vector {}", values(lanes)),
+        Operation::ReadTimestampCounter => "read_timestamp_counter".to_string(),
+        Operation::TimestampCounterFrequency => "timestamp_counter_frequency".to_string(),
+        Operation::PauseProcessor => "pause_processor".to_string(),
+        Operation::DeviceRead { address, offset } => {
+            format!("device_read v{} + {offset:#x}", address.0)
+        }
+        Operation::DeviceWrite {
+            address,
+            offset,
+            value,
+        } => format!("device_write v{} + {offset:#x}, v{}", address.0, value.0),
+        Operation::VectorLane { vector, lane } => format!("lane v{}.{lane}", vector.0),
+        Operation::ReplaceVectorLane {
+            vector,
+            lane,
+            value,
+        } => format!("replace_lane v{}.{lane}, v{}", vector.0, value.0),
+        Operation::RegionRelease { region } => format!("region_release v{}", region.0),
+        Operation::RegionAllocateArray {
+            region,
+            count,
+            initial,
+            ..
+        } => format!(
+            "region_allocate_array v{}, count v{}, initial v{}",
+            region.0, count.0, initial.0
         ),
     }
 }

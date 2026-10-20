@@ -34,7 +34,10 @@ pub(crate) fn statement_always_exits(statement: &Statement, exit: Exit) -> bool 
         StatementKind::If(if_statement) => if_always_exits(if_statement, exit),
         // Бесконечный цикл без `break` никогда не заканчивается обычным путём.
         StatementKind::Loop(body) => !contains_break(body),
-        StatementKind::Hardware(body) => block_always_exits(body, exit),
+        StatementKind::Hardware(body) | StatementKind::Parallel(body) => {
+            block_always_exits(body, exit)
+        }
+        StatementKind::Region(region) => block_always_exits(&region.body, exit),
         StatementKind::Expression(expression) => match &expression.kind {
             ExpressionKind::Match(match_expression) => {
                 !match_expression.arms.is_empty()
@@ -66,7 +69,8 @@ fn contains_break(block: &Block) -> bool {
         .any(|statement| match &statement.kind {
             StatementKind::Break => true,
             StatementKind::If(if_statement) => if_contains_break(if_statement),
-            StatementKind::Hardware(body) => contains_break(body),
+            StatementKind::Hardware(body) | StatementKind::Parallel(body) => contains_break(body),
+            StatementKind::Region(region) => contains_break(&region.body),
             StatementKind::Expression(expression) => match &expression.kind {
                 ExpressionKind::Match(match_expression) => {
                     match_expression.arms.iter().any(|arm| match &arm.body {
@@ -165,9 +169,23 @@ impl Checker<'_> {
 
         let span = match_expression.scrutinee.span;
         if let Some(variants) = variants {
+            // Вариант обработан, если ветки покрывают все его значения — с учётом вложенных
+            // шаблонов: `Error(TimedOut)` покрывает `Error`, если у `WaitError` один вариант.
+            let rows: Vec<Vec<Option<&Pattern>>> = match_expression
+                .arms
+                .iter()
+                .map(|arm| vec![Some(&arm.pattern)])
+                .collect();
+            let Type::Named { symbol, arguments } = &underlying else {
+                return;
+            };
             let missing: Vec<String> = variants
                 .iter()
-                .filter(|variant| !covered_variants.contains(&variant.symbol))
+                .filter(|variant| {
+                    let (specialized, field_types) =
+                        self.specialize_for_variant(&rows, *symbol, arguments, variant, &variants);
+                    !self.rows_cover(specialized, &field_types, 0)
+                })
                 .map(|variant| variant.name.clone())
                 .collect();
             if !missing.is_empty() {
@@ -196,6 +214,133 @@ impl Checker<'_> {
                 message,
                 Some("values of this type cannot all be listed".to_string()),
             );
+        }
+    }
+
+    /// Покрывают ли строки шаблонов все значения кортежа типов `types`. `None` в строке —
+    /// место, где подходит любое значение. Разбор идёт по первому столбцу: для перечисления —
+    /// по каждому варианту, для `boolean` — по `true` и `false`, для остальных типов значения
+    /// перечислить нельзя, и учитываются только строки с «любым значением» в этом столбце.
+    fn rows_cover(&self, rows: Vec<Vec<Option<&Pattern>>>, types: &[Type], depth: usize) -> bool {
+        if rows.is_empty() {
+            return false;
+        }
+        let Some((first_type, rest)) = types.split_first() else {
+            return true;
+        };
+        // Типы не содержат сами себя (проверено), так что глубина конечна; это лишь страховка.
+        if depth > 64 {
+            return true;
+        }
+        let underlying = self.underlying(first_type);
+        if let Type::Named { symbol, arguments } = &underlying
+            && let Some(variants) = self.enum_variants.get(symbol).cloned()
+        {
+            for variant in &variants {
+                let (specialized, mut field_types) =
+                    self.specialize_for_variant(&rows, *symbol, arguments, variant, &variants);
+                field_types.extend(rest.iter().cloned());
+                if !self.rows_cover(specialized, &field_types, depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if underlying == Type::Primitive(Primitive::Boolean) {
+            for value in [true, false] {
+                let specialized: Vec<Vec<Option<&Pattern>>> = rows
+                    .iter()
+                    .filter(|row| match row[0] {
+                        None => true,
+                        Some(pattern) if self.is_irrefutable(pattern) => true,
+                        Some(pattern) => matches!(
+                            &pattern.kind,
+                            PatternKind::Literal(literal)
+                                if literal.kind == ExpressionKind::BooleanLiteral(value)
+                        ),
+                    })
+                    .map(|row| row[1..].to_vec())
+                    .collect();
+                if !self.rows_cover(specialized, rest, depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let specialized: Vec<Vec<Option<&Pattern>>> = rows
+            .iter()
+            .filter(|row| row[0].is_none_or(|pattern| self.is_irrefutable(pattern)))
+            .map(|row| row[1..].to_vec())
+            .collect();
+        self.rows_cover(specialized, rest, depth + 1)
+    }
+
+    /// Строки, подходящие варианту `variant` (по первому столбцу): поля варианта вместо
+    /// первого столбца, затем остальные столбцы. Второе — типы полей варианта.
+    fn specialize_for_variant<'p>(
+        &self,
+        rows: &[Vec<Option<&'p Pattern>>],
+        enumeration: SymbolId,
+        arguments: &[Type],
+        variant: &VariantInfo,
+        variants: &[VariantInfo],
+    ) -> (Vec<Vec<Option<&'p Pattern>>>, Vec<Type>) {
+        let field_types: Vec<Type> = variant
+            .payload
+            .iter()
+            .map(|field| field.field_type.substitute(enumeration, arguments))
+            .collect();
+        let count = field_types.len();
+        let specialized = rows
+            .iter()
+            .filter_map(|row| {
+                let mut fields = self.variant_fields(row[0], variant, variants, count)?;
+                fields.extend(row[1..].iter().copied());
+                Some(fields)
+            })
+            .collect();
+        (specialized, field_types)
+    }
+
+    /// Поля варианта, которые разбирает шаблон, если он подходит варианту; иначе `None`.
+    /// «Любое значение» подходит всем вариантам и даёт «любое значение» в каждом поле.
+    fn variant_fields<'p>(
+        &self,
+        pattern: Option<&'p Pattern>,
+        variant: &VariantInfo,
+        variants: &[VariantInfo],
+        count: usize,
+    ) -> Option<Vec<Option<&'p Pattern>>> {
+        let Some(pattern) = pattern else {
+            return Some(vec![None; count]);
+        };
+        if self.is_irrefutable(pattern) {
+            return Some(vec![None; count]);
+        }
+        let (path, arguments) = match &pattern.kind {
+            PatternKind::Name(path) => (path, [].as_slice()),
+            PatternKind::Constructor { path, arguments } => (path, arguments.as_slice()),
+            _ => return None,
+        };
+        let last = path.segments.last()?;
+        let symbol = match self.resolution(last.span) {
+            Some(Resolution::Reference(symbol)) => *symbol,
+            // Имя константы в шаблоне — сравнение с её значением, а не вариант.
+            Some(Resolution::VariantOfMatchedValue { constant: None }) => {
+                variants
+                    .iter()
+                    .find(|candidate| candidate.name == last.text)?
+                    .symbol
+            }
+            _ => return None,
+        };
+        if symbol != variant.symbol {
+            return None;
+        }
+        if arguments.len() == count {
+            Some(arguments.iter().map(Some).collect())
+        } else {
+            Some(vec![None; count])
         }
     }
 

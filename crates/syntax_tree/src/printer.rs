@@ -399,6 +399,18 @@ impl Printer {
                 self.line("hardware");
                 self.indented(|printer| printer.block(body));
             }
+            StatementKind::Parallel(body) => {
+                self.line("parallel");
+                self.indented(|printer| printer.block(body));
+            }
+            StatementKind::Region(region) => {
+                self.line(&format!(
+                    "region {} capacity {}",
+                    region.name.text,
+                    render_top_level(&region.capacity)
+                ));
+                self.indented(|printer| printer.block(&region.body));
+            }
         }
     }
 

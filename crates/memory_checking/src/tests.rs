@@ -1,0 +1,297 @@
+//! Проверка памяти на маленьких программах.
+
+use name_resolution::{ProgramFile, resolve_names};
+use source_files::SourceFile;
+use type_checking::check_types;
+
+use crate::check_memory;
+
+/// Сообщения проверки памяти для одного файла модуля `game` (строки с 3-й).
+fn messages(lines: &[&str]) -> Vec<String> {
+    let text = format!("module game\n\n{}\n", lines.join("\n"));
+    let source_file = SourceFile::new("main.flick", text);
+    let parsed = parser::parse(&source_file);
+    assert!(
+        parsed.diagnostics.is_empty(),
+        "syntax errors: {:?}",
+        parsed.diagnostics
+    );
+    let files = [ProgramFile {
+        source_file: &source_file,
+        tree: &parsed.tree,
+    }];
+    let program = resolve_names(&files);
+    let typed = check_types(&files, &program);
+    let errors: Vec<String> = program
+        .diagnostics
+        .iter()
+        .chain(&typed.diagnostics)
+        .flatten()
+        .filter(|diagnostic| diagnostic.severity == diagnostics::Severity::Error)
+        .map(|diagnostic| diagnostic.message.clone())
+        .collect();
+    assert!(errors.is_empty(), "the test program has errors: {errors:?}");
+    check_memory(&files, &program, &typed)
+        .into_iter()
+        .flatten()
+        .map(|diagnostic| {
+            let line = source_file.locate(diagnostic.span.start).line;
+            format!("{line}: {}", diagnostic.message)
+        })
+        .collect()
+}
+
+const PARTICLE: &str = "struct Holder\n{\n    Array<uint32> values\n}\n";
+
+#[test]
+fn correct_programs_pass() {
+    assert_eq!(
+        messages(&[
+            PARTICLE,
+            "function Result<uint32, MemoryError> Run(shared Region level)",
+            "{",
+            "    uint32 zero = 0",
+            "    let longLived = try level.NewArray(4, zero)",
+            "    region frame capacity 4096",
+            "    {",
+            "        var scratch = try frame.NewArray(8, zero)",
+            "        let holder = Holder{values: longLived}",
+            "        scratch[0] = holder.values[1]",
+            "        Fill(scratch, longLived)",
+            "        return ok(scratch[0])",
+            "    }",
+            "}",
+            "",
+            "function void Fill(exclusive Array<uint32> target, shared Array<uint32> source)",
+            "{",
+            "    target[0] = source[0]",
+            "}",
+            "",
+            "function Result<Array<uint32>, MemoryError> Make(shared Region level)",
+            "{",
+            "    uint32 one = 1",
+            "    return level.NewArray(2, one)",
+            "}",
+        ]),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn region_data_cannot_escape() {
+    assert_eq!(
+        messages(&[
+            PARTICLE,
+            "function Result<uint32, MemoryError> Escapes(shared Region level, exclusive Holder holder)",
+            "{",
+            "    uint32 zero = 0",
+            "    var outer = try level.NewArray(1, zero)",
+            "    region frame capacity 4096",
+            "    {",
+            "        let inner = try frame.NewArray(1, zero)",
+            "        outer = inner",
+            "        holder.values = inner",
+            "        let wrapped = Holder{values: inner}",
+            "        region nested capacity 64",
+            "        {",
+            "            let deeper = try nested.NewArray(1, zero)",
+            "            let keeps = try frame.NewArray(1, Holder{values: deeper})",
+            "        }",
+            "        return ok(inner[0])",
+            "    }",
+            "}",
+            "",
+            "function Result<Array<uint32>, MemoryError> Leaks()",
+            "{",
+            "    uint32 zero = 0",
+            "    region frame capacity 64",
+            "    {",
+            "        let values = try frame.NewArray(1, zero)",
+            "        return ok(values)",
+            "    }",
+            "}",
+        ]),
+        vec![
+            "15: data of region `frame` cannot be stored in `outer`: `outer` lives longer than the region",
+            "16: data of region `frame` cannot be stored in data of `holder`: it would outlive its region",
+            "21: data of region `nested` cannot be stored in data of region `frame`: it would outlive its region",
+            "33: data of region `frame` cannot be returned: the region ends with its block",
+        ]
+    );
+}
+
+#[test]
+fn one_changing_name_at_a_time() {
+    assert_eq!(
+        messages(&[
+            PARTICLE,
+            "function void Copy(exclusive Array<uint32> target, shared Array<uint32> source)",
+            "{",
+            "    target[0] = source[0]",
+            "}",
+            "",
+            "function Result<void, MemoryError> Use(exclusive Holder holder)",
+            "{",
+            "    region frame capacity 4096",
+            "    {",
+            "        uint32 zero = 0",
+            "        var first = try frame.NewArray(4, zero)",
+            "        var second = try frame.NewArray(4, zero)",
+            "        let alias = first",
+            "        Copy(first, second)",
+            "        Copy(first, first)",
+            "        Copy(first, alias)",
+            "        Copy(holder.values, holder.values)",
+            "        for (exclusive uint32 value in first)",
+            "        {",
+            "            value = first[0]",
+            "        }",
+            "    }",
+            "    return ok()",
+            "}",
+        ]),
+        vec![
+            "22: `first` is passed as `exclusive` and also as another argument of the same call",
+            "23: `first` is passed as `exclusive` and also as another argument of the same call",
+            "24: `holder` is passed as `exclusive` and also as another argument of the same call",
+            "27: `first` cannot be used while `for (exclusive ...)` changes its elements",
+        ]
+    );
+}
+
+#[test]
+fn regions_only_allocate() {
+    assert_eq!(
+        messages(&[
+            "function void Run()",
+            "{",
+            "    region frame capacity 64",
+            "    {",
+            "        let copy = frame",
+            "        Take(frame)",
+            "    }",
+            "}",
+            "",
+            "function void Take(shared Region memory)",
+            "{",
+            "}",
+        ]),
+        vec![
+            "7: a region can only allocate or be passed to a `Region` parameter",
+            "7: a region cannot be copied, stored or returned",
+        ]
+    );
+}
+
+#[test]
+fn allocations_in_a_callers_region_are_separate_data() {
+    assert_eq!(
+        messages(&[
+            "function void Copy(exclusive Array<uint32> target, shared Array<uint32> source)",
+            "{",
+            "    target[0] = source[0]",
+            "}",
+            "",
+            "function Result<Array<uint32>, MemoryError> Build(shared Region frame)",
+            "{",
+            "    uint32 zero = 0",
+            "    var first = try frame.NewArray(4, zero)",
+            "    let second = try frame.NewArray(4, zero)",
+            "    Copy(first, second)",
+            "    Fill(first, frame)",
+            "    return ok(first)",
+            "}",
+            "",
+            "function void Fill(exclusive Array<uint32> values, shared Region frame)",
+            "{",
+            "}",
+        ]),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn parallel_tasks_must_not_share_changed_data() {
+    let lines = [
+        "struct World",
+        "{",
+        "    Array<float32> positions",
+        "    Array<float32> sounds",
+        "}",
+        "",
+        "task void Move(exclusive Array<float32> positions, shared Array<float32> sounds)",
+        "{",
+        "}",
+        "",
+        "task void Mix(exclusive Array<float32> sounds)",
+        "{",
+        "}",
+        "",
+        "task void Draw(shared Array<float32> positions)",
+        "{",
+        "}",
+        "",
+        "function void Frame(exclusive World world, exclusive Array<float32> other)",
+        "{",
+        "    parallel",
+        "    {",
+        "        Mix(other)",
+        "        Draw(world.positions)",
+        "    }",
+        "    parallel",
+        "    {",
+        "        Move(world.positions, world.sounds)",
+        "        Draw(world.positions)",
+        "    }",
+        "    parallel",
+        "    {",
+        "        Move(world.positions, other)",
+        "        Mix(world.sounds)",
+        "        Mix(world.sounds)",
+        "    }",
+        "}",
+    ];
+    assert_eq!(
+        messages(&lines),
+        vec![
+            "30: `world` is changed by `Move` and also used by `Draw` in the same `parallel` block",
+            "36: `world` is changed by `Mix` and also used by `Mix` in the same `parallel` block",
+            "37: `world` is changed by `Mix` and also used by `Mix` in the same `parallel` block",
+        ]
+    );
+}
+
+#[test]
+fn parallel_tasks_get_their_own_regions() {
+    let lines = [
+        "task void Fill(shared Region frame, exclusive int32 total)",
+        "{",
+        "}",
+        "",
+        "function void Frame()",
+        "{",
+        "    var first = 0",
+        "    var second = 0",
+        "    region frame capacity 1024",
+        "    {",
+        "        region other capacity 1024",
+        "        {",
+        "            parallel",
+        "            {",
+        "                Fill(frame, first)",
+        "                Fill(other, second)",
+        "            }",
+        "            parallel",
+        "            {",
+        "                Fill(frame, first)",
+        "                Fill(frame, second)",
+        "            }",
+        "        }",
+        "    }",
+        "}",
+    ];
+    assert_eq!(
+        messages(&lines),
+        vec!["22: the same region is passed to `Fill` and `Fill` in one `parallel` block"]
+    );
+}

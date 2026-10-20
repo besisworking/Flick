@@ -13,13 +13,14 @@
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use diagnostics::{Diagnostic, Severity, has_errors};
 use effect_checking::check_effects;
 use intermediate_representation::{IrType, Module, render_module, verify_module};
 use interpreter::{Machine, Value};
 use lowering::lower_program;
+use memory_checking::check_memory;
 use name_resolution::{ProgramFile, render_resolutions, resolve_names};
 use native_execution::{CompiledProgram, NativeValue, TRAP_EXIT_CODE};
 use source_files::SourceFile;
@@ -37,11 +38,12 @@ Usage:
   flick ir [--unoptimized] <path>
                          print the program in the intermediate representation (IR),
                          after optimizations unless --unoptimized is given
-  flick run [--interpreter] [--time] <path> <function> [arguments...]
+  flick run [--interpreter] [--time] [--repeat N] <path> <function> [arguments...]
                          compile a function to machine code and run it, for example:
                          flick run examples/program engine.math.SumOfSquares 10
                          --interpreter runs the IR interpreter instead of machine code,
-                         --time prints how long compiling and running took";
+                         --time prints how long compiling and running took,
+                         --repeat N runs it N times and reports the best time";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -184,6 +186,17 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     let program = resolve_names(&program_files);
     let typed_program = check_types(&program_files, &program);
     let effect_diagnostics = check_effects(&program_files, &program, &typed_program);
+    // Проверка памяти опирается на типы: при ошибках типов её сообщения были бы ложными.
+    let has_type_errors = typed_program
+        .diagnostics
+        .iter()
+        .chain(&program.diagnostics)
+        .any(|file_diagnostics| has_errors(file_diagnostics));
+    let memory_diagnostics = if has_type_errors {
+        program_files.iter().map(|_| Vec::new()).collect()
+    } else {
+        check_memory(&program_files, &program, &typed_program)
+    };
 
     let output = match output_kind {
         ProgramOutput::DiagnosticsOnly | ProgramOutput::Ir { .. } | ProgramOutput::Run(_) => {
@@ -210,6 +223,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
                     .iter()
                     .chain(&typed_program.diagnostics[index])
                     .chain(&effect_diagnostics[index])
+                    .chain(&memory_diagnostics[index])
                     .filter(|diagnostic| {
                         !has_syntax_errors || diagnostic.severity == Severity::Error
                     }),
@@ -337,17 +351,26 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
         }
     }
 
-    let started = Instant::now();
+    // Программа выполняется `repeat` раз; печатается лучшее время — так замер не зависит от
+    // случайных задержек системы и честно сравнивается с другими языками.
+    let mut best_run_time = Duration::MAX;
     let (result, compile_time) = if options.use_interpreter {
-        let mut machine = Machine::new(module);
-        match machine.call(function_id, arguments) {
-            Ok(value) => (value, None),
-            Err(trap) => {
-                eprintln!("the program stopped: {trap}");
-                return ExitCode::from(TRAP_EXIT_CODE as u8);
+        let mut result = Value::Unit;
+        for _ in 0..options.repeat {
+            let mut machine = Machine::new(module);
+            let started = Instant::now();
+            match machine.call(function_id, arguments.clone()) {
+                Ok(value) => result = value,
+                Err(trap) => {
+                    eprintln!("the program stopped: {trap}");
+                    return ExitCode::from(TRAP_EXIT_CODE as u8);
+                }
             }
+            best_run_time = best_run_time.min(started.elapsed());
         }
+        (result, None)
     } else {
+        let started = Instant::now();
         let program = match CompiledProgram::compile(module, function_id) {
             Ok(program) => program,
             Err(error) => {
@@ -358,54 +381,71 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
         };
         let compile_time = started.elapsed();
         let native_arguments: Vec<NativeValue> = arguments.iter().map(native_value).collect();
-        // Остановка программы в машинном коде завершает процесс сама (код 101).
-        match program.run(&native_arguments) {
-            Ok(value) => (interpreter_value(value), Some(compile_time)),
-            Err(error) => {
-                eprintln!("error: {error}");
-                return ExitCode::FAILURE;
+        let mut result = NativeValue::Unit;
+        for _ in 0..options.repeat {
+            let started = Instant::now();
+            // Остановка программы в машинном коде завершает процесс сама (код 101).
+            match program.run(&native_arguments) {
+                Ok(value) => result = value,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::FAILURE;
+                }
             }
+            best_run_time = best_run_time.min(started.elapsed());
         }
+        (interpreter_value(result), Some(compile_time))
     };
-    let total_time = started.elapsed();
     let text = match result {
         Value::Unit => String::new(),
+        // Текст печатается как есть, без кавычек: так результат можно передать дальше.
+        Value::Text(text) => format!("{text}\n"),
         value => format!("{value}\n"),
     };
     let exit_code = print_to_standard_output(&text).unwrap_or(ExitCode::SUCCESS);
     if options.show_time {
+        let runs = if options.repeat > 1 {
+            format!(" (best of {} runs)", options.repeat)
+        } else {
+            String::new()
+        };
+        let run_time = best_run_time.as_secs_f64() * 1000.0;
         match compile_time {
             Some(compile_time) => eprintln!(
-                "machine code: compiled in {:.3} ms, ran in {:.3} ms",
-                compile_time.as_secs_f64() * 1000.0,
-                (total_time - compile_time).as_secs_f64() * 1000.0
+                "machine code: compiled in {:.3} ms, ran in {run_time:.3} ms{runs}",
+                compile_time.as_secs_f64() * 1000.0
             ),
-            None => eprintln!(
-                "interpreter: ran in {:.3} ms",
-                total_time.as_secs_f64() * 1000.0
-            ),
+            None => eprintln!("interpreter: ran in {run_time:.3} ms{runs}"),
         }
     }
     exit_code
 }
 
-/// `flick run [--interpreter] [--time] <путь> <функция> [аргументы]`.
+/// `flick run [--interpreter] [--time] [--repeat N] <путь> <функция> [аргументы]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunOptions {
     function: String,
     arguments: Vec<String>,
     use_interpreter: bool,
     show_time: bool,
+    repeat: u32,
 }
 
 fn parse_run_options(written: &[String]) -> Option<(&str, RunOptions)> {
     let mut use_interpreter = false;
     let mut show_time = false;
+    let mut repeat = 1;
     let mut rest = written;
     while let Some((first, remaining)) = rest.split_first() {
         match first.as_str() {
             "--interpreter" => use_interpreter = true,
             "--time" => show_time = true,
+            "--repeat" => {
+                let (count, after_count) = remaining.split_first()?;
+                repeat = count.parse().ok().filter(|count| *count > 0)?;
+                rest = after_count;
+                continue;
+            }
             _ => break,
         }
         rest = remaining;
@@ -420,6 +460,7 @@ fn parse_run_options(written: &[String]) -> Option<(&str, RunOptions)> {
             arguments: arguments.to_vec(),
             use_interpreter,
             show_time,
+            repeat,
         },
     ))
 }
@@ -429,6 +470,7 @@ fn native_value(value: &Value) -> NativeValue {
         Value::Boolean(value) => NativeValue::Boolean(*value),
         Value::Integer(value) => NativeValue::Integer(*value),
         Value::Float(value) => NativeValue::Float(*value),
+        Value::Text(value) => NativeValue::Text(value.to_string()),
         _ => NativeValue::Unit,
     }
 }
@@ -439,6 +481,7 @@ fn interpreter_value(value: NativeValue) -> Value {
         NativeValue::Boolean(value) => Value::Boolean(value),
         NativeValue::Integer(value) => Value::Integer(value),
         NativeValue::Float(value) => Value::Float(value),
+        NativeValue::Text(value) => Value::Text(value.into()),
     }
 }
 
@@ -459,6 +502,7 @@ fn parse_argument(written: &str, parameter_type: &IrType) -> Option<Value> {
             let value: f64 = written.replace('_', "").parse().ok()?;
             Some(Value::Float(value))
         }
+        IrType::Text => Some(Value::Text(written.into())),
         _ => None,
     }
 }

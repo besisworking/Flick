@@ -3,8 +3,8 @@
 use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
-    Block, ElseBranch, ExpressionKind, ForStatement, IfStatement, LoopVariable, Statement,
-    StatementKind, VariableDeclaration, WhileStatement,
+    Block, ElseBranch, ExpressionKind, ForStatement, IfStatement, LoopVariable, RegionStatement,
+    Statement, StatementKind, VariableDeclaration, WhileStatement,
 };
 
 use crate::parser::{Abort, ParseResult, Parser};
@@ -71,6 +71,13 @@ impl Parser<'_> {
             TokenKind::Keyword(Keyword::Hardware) => {
                 self.advance();
                 StatementKind::Hardware(self.parse_block()?)
+            }
+            TokenKind::Keyword(Keyword::Parallel) => {
+                self.advance();
+                StatementKind::Parallel(self.parse_block()?)
+            }
+            TokenKind::Keyword(Keyword::Region) => {
+                StatementKind::Region(self.parse_region_statement()?)
             }
             TokenKind::Keyword(Keyword::Return) => {
                 self.advance();
@@ -258,6 +265,26 @@ impl Parser<'_> {
         Ok(ForStatement {
             variable,
             iterable,
+            body,
+        })
+    }
+
+    /// `region frame capacity 16 * Megabyte` и блок. Слово `capacity` — не ключевое:
+    /// оно особое только здесь, а в остальном коде остаётся обычным именем.
+    fn parse_region_statement(&mut self) -> ParseResult<RegionStatement> {
+        self.advance(); // `region`
+        let name = self.expect_identifier()?;
+        let capacity_word = self.current();
+        if capacity_word.kind != TokenKind::Identifier || self.text_of(capacity_word) != "capacity"
+        {
+            return Err(self.error_expected("`capacity` and the size of the region in bytes"));
+        }
+        self.advance();
+        let capacity = self.parse_expression()?;
+        let body = self.parse_block()?;
+        Ok(RegionStatement {
+            name,
+            capacity,
             body,
         })
     }

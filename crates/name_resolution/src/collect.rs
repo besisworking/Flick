@@ -10,6 +10,7 @@ use source_files::FileId;
 use syntax_tree::{ExtendDeclaration, FunctionKind, Item, ItemKind, Name, Path};
 
 use crate::Resolution;
+use crate::builtins::REGISTERS_AT_METHOD;
 use crate::naming::{NamingStyle, most_similar_name};
 use crate::resolver::{Import, Resolver, join_segments, span_of};
 use crate::symbols::{Module, ModuleId, Symbol, SymbolKind};
@@ -145,6 +146,22 @@ impl Resolver<'_> {
                 );
                 self.error(name.span, message, Some(help));
             }
+        }
+
+        // `NvmeControllerRegisters.At(address)`: регистры устройства по адресу, где они
+        // отображены в память. Встроенный метод каждого блока регистров.
+        if let ItemKind::Registers(_) = &item.kind {
+            let at = self.add_symbol(Symbol {
+                name: REGISTERS_AT_METHOD.to_string(),
+                kind: SymbolKind::Method { owner: symbol },
+                location: None,
+                module: None,
+                is_public: true,
+            });
+            self.methods
+                .entry(symbol)
+                .or_default()
+                .insert(REGISTERS_AT_METHOD.to_string(), at);
         }
 
         if let ItemKind::Enum(declaration) = &item.kind {

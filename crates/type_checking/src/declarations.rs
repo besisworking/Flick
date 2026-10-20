@@ -1,5 +1,7 @@
 //! Сбор сигнатур объявлений и перевод записей типов (`Array<Projectile>`) в типы компилятора.
 
+use std::collections::HashSet;
+
 use name_resolution::{Resolution, SymbolId, SymbolKind};
 use source_files::{FileId, Span};
 use syntax_tree::{
@@ -61,6 +63,7 @@ impl<'a> Checker<'a> {
         }
 
         self.reject_distinct_cycles();
+        self.reject_infinite_types();
     }
 
     /// Запоминает параметры типа объявления и их контракты. В `extend Box<T>` параметры
@@ -247,6 +250,7 @@ impl<'a> Checker<'a> {
             return;
         };
         match &item.kind {
+            ItemKind::Registers(declaration) => self.collect_registers(symbol, declaration),
             ItemKind::Struct(declaration) => {
                 let fields = declaration
                     .fields
@@ -337,6 +341,77 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+    }
+
+    /// Структура или перечисление не может содержать само себя по значению: размер был бы
+    /// бесконечным (`enum Shape { Pair(Shape first, Shape second) }`). Массив — ручка, через
+    /// него можно: связи между значениями хранятся номерами элементов в массиве региона.
+    fn reject_infinite_types(&mut self) {
+        let mut types: Vec<SymbolId> = self
+            .struct_fields
+            .keys()
+            .chain(self.enum_variants.keys())
+            .copied()
+            .filter(|symbol| self.items.contains_key(symbol))
+            .collect();
+        types.sort();
+        for start in types {
+            let mut visited: HashSet<SymbolId> = HashSet::new();
+            let mut pending: Vec<Type> = self.contained_types(start);
+            let mut contains_itself = false;
+            while let Some(value_type) = pending.pop() {
+                let Type::Named { symbol, arguments } = value_type else {
+                    continue;
+                };
+                if self.library.array == Some(symbol) {
+                    continue;
+                }
+                pending.extend(arguments);
+                if symbol == start {
+                    contains_itself = true;
+                    break;
+                }
+                if visited.insert(symbol) {
+                    pending.extend(self.contained_types(symbol));
+                }
+            }
+            if !contains_itself {
+                continue;
+            }
+            let (file, item) = self.items[&start];
+            let span = name_and_type_parameters(item).map_or(item.span, |(name, _)| name.span);
+            let saved_file = self.current_file;
+            self.current_file = file;
+            let name = self.symbol_name(start).to_string();
+            self.error(
+                span,
+                format!("`{name}` contains itself, so its size would be infinite"),
+                Some(
+                    "keep such values in an array in a region and link them by element numbers"
+                        .to_string(),
+                ),
+            );
+            self.current_file = saved_file;
+        }
+    }
+
+    /// Типы, которые значение типа `symbol` хранит внутри себя (поля, данные вариантов, основа).
+    fn contained_types(&self, symbol: SymbolId) -> Vec<Type> {
+        let mut types: Vec<Type> = Vec::new();
+        if let Some(fields) = self.struct_fields.get(&symbol) {
+            types.extend(fields.iter().map(|field| field.field_type.clone()));
+        }
+        if let Some(variants) = self.enum_variants.get(&symbol) {
+            types.extend(
+                variants.iter().flat_map(|variant| {
+                    variant.payload.iter().map(|field| field.field_type.clone())
+                }),
+            );
+        }
+        if let Some(base) = self.distinct_bases.get(&symbol) {
+            types.push(base.clone());
+        }
+        types
     }
 
     // ----- Перевод записи типа в тип -----
@@ -507,6 +582,16 @@ impl<'a> Checker<'a> {
             };
 
             for field in &register.fields {
+                if field.name.text == crate::registers::WHOLE_REGISTER_FIELD {
+                    self.error(
+                        field.name.span,
+                        format!(
+                            "a bit field cannot be named `{}`: it means the whole register",
+                            field.name.text
+                        ),
+                        Some("read the whole number as `register.Read().value`".to_string()),
+                    );
+                }
                 let (first, last) = match &field.position {
                     BitPosition::Single(bit) => (bit, bit),
                     BitPosition::Range { first, last } => (first, last),

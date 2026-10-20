@@ -22,12 +22,12 @@ registers NvmeControllerRegisters
     }
 }
 
-touches_hardware function Result<void, DriverError> EnableController(exclusive DeviceRegisters<NvmeControllerRegisters> controller)
+touches_hardware function Result<void, WaitError> EnableController(exclusive DeviceRegisters<NvmeControllerRegisters> controller)
 {
     hardware
     {
         controller.controllerConfiguration.Modify(enable: true)
-        try WaitUntil(controller.controllerStatus.Read().ready, timeout: Microseconds{500})
+        try Processor.WaitUntil(controller.controllerStatus.Read().ready, timeoutMicroseconds: 500)
     }
 
     return ok()

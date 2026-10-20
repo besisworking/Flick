@@ -10,8 +10,8 @@
 use std::collections::HashSet;
 
 use crate::{
-    ArithmeticMode, BinaryOperator, BlockId, Constant, ConversionMode, Function, IrType, Module,
-    Operation, Terminator, UnaryOperator, ValueId, render_type,
+    ArithmeticMode, BinaryOperator, BlockId, Constant, ConversionMode, Function, IrType,
+    MathFunction, Module, Operation, Terminator, UnaryOperator, ValueId, render_type,
 };
 
 /// Ошибка в IR: функция и описание.
@@ -321,7 +321,7 @@ impl FunctionVerifier<'_> {
                 let is_valid = match operator {
                     UnaryOperator::Negate => matches!(
                         result_type,
-                        IrType::Integer(_) | IrType::Float32 | IrType::Float64
+                        IrType::Integer(_) | IrType::Float32 | IrType::Float64 | IrType::Vector(_)
                     ),
                     UnaryOperator::BitwiseNot => matches!(result_type, IrType::Integer(_)),
                     UnaryOperator::LogicalNot => result_type == IrType::Boolean,
@@ -384,7 +384,19 @@ impl FunctionVerifier<'_> {
                         | BinaryOperator::ShiftLeft
                         | BinaryOperator::ShiftRight
                 );
-                if !is_numeric || (needs_integer && !matches!(operand_type, IrType::Integer(_))) {
+                // Векторы: только `+ - * /` по каждому числу, без особых режимов.
+                let is_vector_arithmetic = matches!(operand_type, IrType::Vector(_))
+                    && *mode == ArithmeticMode::Checked
+                    && matches!(
+                        operator,
+                        BinaryOperator::Add
+                            | BinaryOperator::Subtract
+                            | BinaryOperator::Multiply
+                            | BinaryOperator::Divide
+                    );
+                if !(is_numeric || is_vector_arithmetic)
+                    || (needs_integer && !matches!(operand_type, IrType::Integer(_)))
+                {
                     self.error(format!(
                         "{operator:?} does not apply to `{}`",
                         self.type_name(&operand_type)
@@ -531,6 +543,165 @@ impl FunctionVerifier<'_> {
                     }
                     _ => self.error(format!("v{} is not an array", array.0)),
                 }
+            }
+            Operation::RegionCreate { capacity } => {
+                self.expect_type(
+                    *capacity,
+                    &IrType::Integer(crate::IntegerType::INDEX),
+                    "the capacity",
+                );
+                self.expect_result(&result_type, &IrType::Region);
+            }
+            Operation::RegionRelease { region } => {
+                self.expect_type(*region, &IrType::Region, "the region");
+                self.expect_result(&result_type, &IrType::Unit);
+            }
+            Operation::RegionAllocateArray {
+                region,
+                count,
+                initial,
+                result,
+            } => {
+                self.expect_type(*region, &IrType::Region, "the region");
+                self.expect_type(
+                    *count,
+                    &IrType::Integer(crate::IntegerType::INDEX),
+                    "the count",
+                );
+                self.expect_result(&result_type, &IrType::Enum(*result));
+                // `Result<Array<T>, MemoryError>`: в варианте `Ok` — массив элементов типа `initial`.
+                let element = self.function.value_type(*initial).clone();
+                let ok_payload = self.module.enums.get(result.0).and_then(|layout| {
+                    layout
+                        .variants
+                        .iter()
+                        .find(|variant| variant.name == "Ok")
+                        .and_then(|variant| variant.payload.first().cloned())
+                });
+                if ok_payload != Some(IrType::Array(Box::new(element))) {
+                    self.error("`region_allocate_array` must give `Result<Array<T>, MemoryError>` for its initial value".to_string());
+                }
+            }
+            Operation::Math {
+                function,
+                arguments,
+            } => {
+                if arguments.len() != function.argument_count() {
+                    self.error(format!(
+                        "`{}` takes {} value(s), got {}",
+                        function.name(),
+                        function.argument_count(),
+                        arguments.len()
+                    ));
+                    return;
+                }
+                let operand_type = self.value_type(arguments[0]).clone();
+                for argument in &arguments[1..] {
+                    self.expect_type(*argument, &operand_type, "the argument");
+                }
+                if *function == MathFunction::Dot {
+                    if !matches!(operand_type, IrType::Vector(_)) {
+                        self.error("`dot` needs vectors".to_string());
+                    }
+                    self.expect_result(&result_type, &IrType::Float32);
+                } else {
+                    if !matches!(
+                        operand_type,
+                        IrType::Float32 | IrType::Float64 | IrType::Vector(_)
+                    ) {
+                        self.error(format!(
+                            "`{}` needs floats or vectors, found `{}`",
+                            function.name(),
+                            self.type_name(&operand_type)
+                        ));
+                    }
+                    self.expect_result(&result_type, &operand_type);
+                }
+            }
+            Operation::DeviceRead { address, .. } => {
+                self.expect_type(
+                    *address,
+                    &IrType::Integer(crate::IntegerType::INDEX),
+                    "the device address",
+                );
+                if !matches!(result_type, IrType::Integer(integer) if !integer.is_signed) {
+                    self.error("a device register is an unsigned integer".to_string());
+                }
+            }
+            Operation::DeviceWrite { address, value, .. } => {
+                self.expect_type(
+                    *address,
+                    &IrType::Integer(crate::IntegerType::INDEX),
+                    "the device address",
+                );
+                if !matches!(self.value_type(*value), IrType::Integer(integer) if !integer.is_signed)
+                {
+                    self.error("a device register is an unsigned integer".to_string());
+                }
+                self.expect_result(&result_type, &IrType::Unit);
+            }
+            Operation::ReadTimestampCounter | Operation::TimestampCounterFrequency => {
+                self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
+            }
+            Operation::PauseProcessor => self.expect_result(&result_type, &IrType::Unit),
+            Operation::MakeVector { lanes } => {
+                let is_valid_shape = matches!(result_type, IrType::Vector(count)
+                    if (2..=4).contains(&count) && usize::from(count) == lanes.len());
+                if !is_valid_shape {
+                    self.error(format!(
+                        "a vector of {} number(s) cannot be `{}`",
+                        lanes.len(),
+                        self.type_name(&result_type)
+                    ));
+                }
+                for lane in lanes {
+                    self.expect_type(*lane, &IrType::Float32, "a vector number");
+                }
+            }
+            Operation::VectorLane { vector, lane } => {
+                match self.value_type(*vector) {
+                    IrType::Vector(count) if *lane < usize::from(*count) => {}
+                    _ => self.error(format!("v{} has no number {lane}", vector.0)),
+                }
+                self.expect_result(&result_type, &IrType::Float32);
+            }
+            Operation::ReplaceVectorLane {
+                vector,
+                lane,
+                value,
+            } => {
+                let vector_type = self.value_type(*vector).clone();
+                match vector_type {
+                    IrType::Vector(count) if *lane < usize::from(count) => {}
+                    _ => self.error(format!("v{} has no number {lane}", vector.0)),
+                }
+                self.expect_type(*value, &IrType::Float32, "the new number");
+                self.expect_result(&result_type, &vector_type);
+            }
+            Operation::Parallel { calls } => {
+                for call in calls {
+                    let Some(callee) = self.module.functions.get(call.function.0) else {
+                        self.error(format!("function {} does not exist", call.function.0));
+                        continue;
+                    };
+                    let parameter_types: Vec<IrType> = callee
+                        .parameters
+                        .iter()
+                        .map(|parameter| callee.value_type(*parameter).clone())
+                        .collect();
+                    let name = callee.name.clone();
+                    if callee.return_type != IrType::Unit {
+                        self.error(format!("the task `{name}` in `parallel` returns a value"));
+                    }
+                    if parameter_types.len() != call.arguments.len() {
+                        self.error(format!("`{name}` gets a wrong number of arguments"));
+                        continue;
+                    }
+                    for (argument, parameter_type) in call.arguments.iter().zip(&parameter_types) {
+                        self.expect_type(*argument, parameter_type, "the argument");
+                    }
+                }
+                self.expect_result(&result_type, &IrType::Unit);
             }
             Operation::Call {
                 function,

@@ -506,11 +506,17 @@ fn match_tests_patterns_in_order() {
     let compiled = lower_one(&[
         "constant int32 Special = 42",
         "",
+        "enum Part",
+        "{",
+        "    Dot",
+        "    Ring(int32 radius)",
+        "}",
+        "",
         "enum Shape",
         "{",
         "    Point",
         "    Circle(int32 radius)",
-        "    Pair(Shape first, Shape second)",
+        "    Pair(Part first, Part second)",
         "}",
         "",
         "function int32 Describe(int32 value)",
@@ -531,7 +537,7 @@ fn match_tests_patterns_in_order() {
         "        Point                 => 0",
         "        Circle(0)             => -1",
         "        Circle(radius)        => radius",
-        "        Pair(Circle(left), _) => left + 1000",
+        "        Pair(Ring(left), _)   => left + 1000",
         "        Pair(_, _)            => 2000",
         "    }",
         "}",
@@ -554,12 +560,20 @@ fn match_tests_patterns_in_order() {
         tag: 2,
         payload: vec![first, second],
     };
+    let dot = Value::Variant {
+        tag: 0,
+        payload: Vec::new(),
+    };
+    let ring = |radius| Value::Variant {
+        tag: 1,
+        payload: vec![integer(radius)],
+    };
     let size = |shape| run(&compiled, "game.Size", vec![shape]);
-    assert_eq!(size(point.clone()), Ok(integer(0)));
+    assert_eq!(size(point), Ok(integer(0)));
     assert_eq!(size(circle(0)), Ok(integer(-1)));
     assert_eq!(size(circle(7)), Ok(integer(7)));
-    assert_eq!(size(pair(circle(3), point.clone())), Ok(integer(1003)));
-    assert_eq!(size(pair(point.clone(), point)), Ok(integer(2000)));
+    assert_eq!(size(pair(ring(3), dot.clone())), Ok(integer(1003)));
+    assert_eq!(size(pair(dot.clone(), dot)), Ok(integer(2000)));
 }
 
 #[test]
@@ -616,5 +630,176 @@ fn shifts_check_only_the_amount() {
     assert_eq!(
         run(&compiled, "game.Shift", vec![integer(1), integer(8)]),
         Err(Trap::ShiftTooLarge { amount: 8, bits: 8 })
+    );
+}
+
+// ----- Регионы -----
+
+#[test]
+fn arrays_live_in_regions() {
+    let compiled = lower_one(&[
+        "function Result<uint64, MemoryError> SumOfDoubled(index count)",
+        "{",
+        "    region scratch capacity 1024",
+        "    {",
+        "        uint64 zero = 0",
+        "        var numbers = try scratch.NewArray(count, zero)",
+        "        mutable uint64 next = 1",
+        "        for (exclusive uint64 number in numbers)",
+        "        {",
+        "            number = next * 2",
+        "            next = next + 1",
+        "        }",
+        "        mutable uint64 total = 0",
+        "        for (let number in numbers)",
+        "        {",
+        "            total = total + number",
+        "        }",
+        "        return ok(total)",
+        "    }",
+        "}",
+        "",
+        "function uint64 EveryRound(index rounds)",
+        "{",
+        "    mutable uint64 total = 0",
+        "    for (let round in 0..rounds)",
+        "    {",
+        "        region frame capacity 64",
+        "        {",
+        "            if (round == 3)",
+        "            {",
+        "                break",
+        "            }",
+        "            uint64 seven = 7",
+        "            let values = frame.NewArray(8, seven)",
+        "            total = total + match (values)",
+        "            {",
+        "                Ok(array) => array[7]",
+        "                Error(_) => 1000",
+        "            }",
+        "        }",
+        "    }",
+        "    return total",
+        "}",
+    ]);
+    // Result: Ok = 0, Error = 1; MemoryError: RegionFull = 0.
+    let sum = |count| run(&compiled, "game.SumOfDoubled", vec![integer(count)]);
+    assert_eq!(
+        sum(4),
+        Ok(Value::Variant {
+            tag: 0,
+            payload: vec![integer(20)]
+        })
+    );
+    // 128 чисел по 8 байт ровно заполняют 1024 байта, 129 уже не помещаются.
+    assert_eq!(
+        sum(128),
+        Ok(Value::Variant {
+            tag: 0,
+            payload: vec![integer(128 * 129)]
+        })
+    );
+    assert_eq!(
+        sum(129),
+        Ok(Value::Variant {
+            tag: 1,
+            payload: vec![Value::Variant {
+                tag: 0,
+                payload: Vec::new()
+            }]
+        })
+    );
+    // Каждый шаг цикла получает новый регион; `break` выходит, освободив его.
+    assert_eq!(
+        run(&compiled, "game.EveryRound", vec![integer(2)]),
+        Ok(integer(14))
+    );
+    assert_eq!(
+        run(&compiled, "game.EveryRound", vec![integer(10)]),
+        Ok(integer(21))
+    );
+}
+
+#[test]
+fn small_functions_are_inlined_without_changing_results() {
+    let compiled = lower_one(&[
+        "function int32 Double(int32 value)",
+        "{",
+        "    return value * 2",
+        "}",
+        "",
+        "function void Bump(exclusive int32 counter)",
+        "{",
+        "    counter = counter + 1",
+        "}",
+        "",
+        "function int32 SumTo(int32 limit)",
+        "{",
+        "    mutable int32 total = 0",
+        "    for (let number in 0..limit)",
+        "    {",
+        "        total = total + number",
+        "    }",
+        "    return total",
+        "}",
+        "",
+        "function int32 Use(int32 start)",
+        "{",
+        "    var counter = start",
+        "    Bump(counter)",
+        "    Bump(counter)",
+        "    return Double(counter) + SumTo(counter)",
+        "}",
+    ]);
+    // `Use` больше никого не вызывает: все три функции встроены.
+    let rendered = render_module(&compiled.optimized);
+    let use_function = rendered
+        .split("function ")
+        .find(|text| text.starts_with("game.Use"))
+        .expect("`Use` is in the module");
+    assert!(!use_function.contains("call "), "{use_function}");
+    for (start, expected) in [(0, 5), (3, 20), (8, 65)] {
+        assert_eq!(
+            run(&compiled, "game.Use", vec![integer(start)]),
+            Ok(integer(expected))
+        );
+    }
+    // Переполнение внутри встроенной функции по-прежнему останавливает программу.
+    assert!(run(&compiled, "game.Use", vec![integer(2_147_483_647)]).is_err());
+}
+
+#[test]
+fn temporary_structs_dissolve_into_numbers() {
+    let compiled = lower_one(&[
+        "struct Pair",
+        "{",
+        "    float32 first",
+        "    float32 second",
+        "}",
+        "",
+        "function Pair Swapped(Pair pair)",
+        "{",
+        "    return Pair{first: pair.second, second: pair.first}",
+        "}",
+        "",
+        "function float32 Mix(float32 first, float32 second)",
+        "{",
+        "    let swapped = Swapped(Pair{first: first, second: second})",
+        "    return swapped.first * 10.0 + swapped.second",
+        "}",
+    ]);
+    let rendered = render_module(&compiled.optimized);
+    let mix = rendered
+        .split("function ")
+        .find(|text| text.starts_with("game.Mix"))
+        .expect("`Mix` is in the module");
+    assert!(!mix.contains("make ") && !mix.contains("call "), "{mix}");
+    assert_eq!(
+        run(
+            &compiled,
+            "game.Mix",
+            vec![Value::Float(1.0), Value::Float(2.0)]
+        ),
+        Ok(Value::Float(21.0))
     );
 }

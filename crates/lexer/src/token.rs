@@ -80,6 +80,8 @@ define_keywords! {
 
     // Железо
     Hardware => "hardware",
+    Region => "region",
+    Parallel => "parallel",
     HardwarePermissions => "hardware_permissions",
     Bit => "bit",
     Bits => "bits",

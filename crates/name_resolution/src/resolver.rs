@@ -8,8 +8,10 @@ use source_files::{FileId, Span};
 use syntax_tree::Name;
 
 use crate::builtins::{
-    CONTRACTS, CONVERSION_METHODS, INTEGER_METHODS, INTEGER_TYPES, LIBRARY_TYPES, NUMERIC_TYPES,
-    OPTION_TYPE, OPTION_VARIANTS, PRIMITIVE_TYPES,
+    CONTRACTS, CONVERSION_METHODS, FLOAT_METHODS, FLOAT_TYPES, INTEGER_METHODS, INTEGER_TYPES,
+    LIBRARY_TYPES, MEMORY_ERROR_TYPE, MEMORY_ERROR_VARIANTS, NUMERIC_TYPES, OPTION_TYPE,
+    OPTION_VARIANTS, PRIMITIVE_TYPES, PROCESSOR_METHODS, REGION_METHODS, VECTOR_METHODS,
+    VECTOR_TYPES, WAIT_ERROR_TYPE, WAIT_ERROR_VARIANTS,
 };
 use crate::naming::{NamingStyle, most_similar_name};
 use crate::symbols::{Module, ModuleId, Symbol, SymbolId, SymbolKind};
@@ -116,9 +118,46 @@ impl<'a> Resolver<'a> {
         }
         self.enum_variants.insert(option, variants);
 
+        // Варианты `Result` для шаблонов `match`: `Ok(value)` и `Error(reason)`. В выражениях
+        // результат по-прежнему создаётся словами `ok(...)` и `error(...)`.
+        let result = self.builtins["Result"];
+        let mut variants = BTreeMap::new();
+        for variant_name in ["Ok", "Error"] {
+            let variant = self.add_builtin(
+                variant_name,
+                SymbolKind::EnumVariant {
+                    enumeration: result,
+                },
+            );
+            variants.insert(variant_name.to_string(), variant);
+        }
+        self.enum_variants.insert(result, variants);
+
+        // `MemoryError`: почему не удалось выделить память в регионе (правило B).
+        // `WaitError`: ожидание `Processor.WaitUntil` кончилось по дедлайну.
+        let error_enums: [(&str, &[&str]); 2] = [
+            (MEMORY_ERROR_TYPE, MEMORY_ERROR_VARIANTS.as_slice()),
+            (WAIT_ERROR_TYPE, WAIT_ERROR_VARIANTS.as_slice()),
+        ];
+        for (type_name, variant_names) in error_enums {
+            let enumeration = self.add_builtin(type_name, SymbolKind::Enum);
+            self.builtins.insert(type_name.to_string(), enumeration);
+            let mut variants = BTreeMap::new();
+            for variant_name in variant_names {
+                let variant =
+                    self.add_builtin(variant_name, SymbolKind::EnumVariant { enumeration });
+                variants.insert((*variant_name).to_string(), variant);
+            }
+            self.enum_variants.insert(enumeration, variants);
+        }
+
         let method_groups = [
             (NUMERIC_TYPES.as_slice(), CONVERSION_METHODS.as_slice()),
             (INTEGER_TYPES.as_slice(), INTEGER_METHODS.as_slice()),
+            (FLOAT_TYPES.as_slice(), FLOAT_METHODS.as_slice()),
+            (VECTOR_TYPES.as_slice(), VECTOR_METHODS.as_slice()),
+            (["Region"].as_slice(), REGION_METHODS.as_slice()),
+            (["Processor"].as_slice(), PROCESSOR_METHODS.as_slice()),
         ];
         for (type_names, method_names) in method_groups {
             for type_name in type_names {
@@ -288,6 +327,7 @@ impl<'a> Resolver<'a> {
             SymbolKind::TypeParameter => (NamingStyle::PascalCase, "type parameter name"),
             SymbolKind::Parameter => (NamingStyle::CamelCase, "parameter name"),
             SymbolKind::LoopVariable => (NamingStyle::CamelCase, "loop variable name"),
+            SymbolKind::Region => (NamingStyle::CamelCase, "region name"),
             SymbolKind::PatternBinding => (NamingStyle::CamelCase, "pattern variable name"),
             _ => (NamingStyle::CamelCase, "variable name"),
         };

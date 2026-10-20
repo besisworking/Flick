@@ -46,11 +46,16 @@ pub(crate) struct FunctionState {
     pub(crate) file: FileId,
     pub(crate) substitution: Substitution,
     pub(crate) locals: HashMap<SymbolId, Local>,
-    /// Для `break` и `continue`: куда идти дальше и куда выйти.
+    /// Для `break` и `continue`: куда идти дальше, куда выйти и сколько регионов было
+    /// открыто до цикла (открытые внутри освобождаются при выходе).
     pub(crate) loops: Vec<(
         intermediate_representation::BlockId,
         intermediate_representation::BlockId,
+        usize,
     )>,
+    /// Открытые сейчас регионы, от внешнего к внутреннему. При любом выходе из блока
+    /// региона (`return`, `break`, `try`) регион освобождается.
+    pub(crate) regions: Vec<ValueId>,
     /// Тип результата функции (уже с подставленными параметрами типа).
     pub(crate) return_type: Type,
 }
@@ -73,6 +78,8 @@ pub(crate) struct Lowerer<'a> {
     struct_instances: HashMap<(SymbolId, Vec<Type>), StructId>,
     enum_instances: HashMap<(SymbolId, Vec<Type>), EnumId>,
     result_symbol: Option<SymbolId>,
+    region_symbol: Option<SymbolId>,
+    pub(crate) device_registers_symbol: Option<SymbolId>,
     array_symbol: Option<SymbolId>,
     text_symbol: Option<SymbolId>,
     diagnostics: Vec<Vec<Diagnostic>>,
@@ -103,6 +110,8 @@ impl<'a> Lowerer<'a> {
             struct_instances: HashMap::new(),
             enum_instances: HashMap::new(),
             result_symbol: builtin("Result"),
+            region_symbol: builtin("Region"),
+            device_registers_symbol: builtin("DeviceRegisters"),
             array_symbol: builtin("Array"),
             text_symbol: builtin("Text"),
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
@@ -319,6 +328,7 @@ impl<'a> Lowerer<'a> {
             substitution,
             locals: HashMap::new(),
             loops: Vec::new(),
+            regions: Vec::new(),
             return_type,
         };
 
@@ -403,15 +413,24 @@ impl<'a> Lowerer<'a> {
                 Primitive::Index => Ok(IrType::Integer(IntegerType::INDEX)),
                 Primitive::Float32 => Ok(IrType::Float32),
                 Primitive::Float64 => Ok(IrType::Float64),
-                Primitive::Vector2Float32
-                | Primitive::Vector3Float32
-                | Primitive::Vector4Float32 => {
-                    unsupported(span, format!("vector type `{}`", primitive.name()))
-                }
+                Primitive::Vector2Float32 => Ok(IrType::Vector(2)),
+                Primitive::Vector3Float32 => Ok(IrType::Vector(3)),
+                Primitive::Vector4Float32 => Ok(IrType::Vector(4)),
             },
             Type::Named { symbol, arguments } => self.lower_named_type(*symbol, arguments, span),
             Type::Parameter(_) => unsupported(span, "a type parameter without a concrete type"),
             Type::Range(_) => unsupported(span, "a range used as a value"),
+            Type::RegisterValue { block, register } => {
+                match self
+                    .typed
+                    .registers
+                    .get(block)
+                    .and_then(|registers| registers.get(*register))
+                {
+                    Some(info) => self.lower_type(&Type::Primitive(info.value_type), span),
+                    None => unsupported(span, "a value of an unknown register"),
+                }
+            }
             Type::Error => unsupported(span, "a value of unknown type"),
         }
     }
@@ -428,6 +447,13 @@ impl<'a> Lowerer<'a> {
         }
         if Some(symbol) == self.text_symbol {
             return Ok(IrType::Text);
+        }
+        if Some(symbol) == self.region_symbol {
+            return Ok(IrType::Region);
+        }
+        // Регистры устройства — адрес начала их блока.
+        if Some(symbol) == self.device_registers_symbol {
+            return Ok(IrType::Integer(IntegerType::INDEX));
         }
         if Some(symbol) == self.array_symbol {
             let element = self.lower_type(&arguments[0], span)?;

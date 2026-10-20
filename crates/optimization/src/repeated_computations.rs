@@ -92,7 +92,12 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::MakeVariant { .. }
         | Operation::VariantTag { .. }
         | Operation::ExtractVariantField { .. }
-        | Operation::FieldAddress { .. } => true,
+        | Operation::FieldAddress { .. }
+        | Operation::TimestampCounterFrequency
+        | Operation::Math { .. }
+        | Operation::MakeVector { .. }
+        | Operation::VectorLane { .. }
+        | Operation::ReplaceVectorLane { .. } => true,
         // Память, вызовы и новые места памяти — не только значения. Число элементов и адрес
         // элемента пока тоже не повторяются: размер массива может стать изменяемым.
         Operation::StackSlot { .. }
@@ -100,6 +105,14 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::Store { .. }
         | Operation::Call { .. }
         | Operation::ArrayCount { .. }
-        | Operation::ArrayElementAddress { .. } => false,
+        | Operation::ArrayElementAddress { .. }
+        | Operation::RegionCreate { .. }
+        | Operation::RegionRelease { .. }
+        | Operation::RegionAllocateArray { .. }
+        | Operation::ReadTimestampCounter
+        | Operation::PauseProcessor
+        | Operation::Parallel { .. }
+        | Operation::DeviceRead { .. }
+        | Operation::DeviceWrite { .. } => false,
     }
 }

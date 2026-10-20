@@ -89,7 +89,7 @@ fn assert_agreement(module: &Module, function: &str, inputs: &[Vec<Value>]) -> u
             .run(&native_arguments)
             .unwrap_or_else(|error| panic!("`{function}` failed: {error}"));
         assert!(
-            is_same(native(&expected), actual),
+            is_same(&native(&expected), &actual),
             "`{function}` with {arguments:?}: the interpreter gives {expected:?}, machine code {actual:?}"
         );
         compared += 1;
@@ -98,7 +98,7 @@ fn assert_agreement(module: &Module, function: &str, inputs: &[Vec<Value>]) -> u
 }
 
 /// Равенство ответов; два NaN считаются одинаковыми ответами.
-fn is_same(expected: NativeValue, actual: NativeValue) -> bool {
+fn is_same(expected: &NativeValue, actual: &NativeValue) -> bool {
     match (expected, actual) {
         (NativeValue::Float(expected), NativeValue::Float(actual)) => {
             expected.to_bits() == actual.to_bits() || (expected.is_nan() && actual.is_nan())
@@ -113,6 +113,7 @@ fn native(value: &Value) -> NativeValue {
         Value::Boolean(value) => NativeValue::Boolean(*value),
         Value::Integer(value) => NativeValue::Integer(*value),
         Value::Float(value) => NativeValue::Float(*value),
+        Value::Text(value) => NativeValue::Text(value.to_string()),
         other => panic!("{other} cannot be passed to machine code"),
     }
 }
@@ -330,6 +331,54 @@ fn conversions() {
         "}",
         "function float64 ToFloat(int32 value) { return float64.From(value) }",
         "function float64 Promote(float32 value) { return float64.From(value) }",
+        "function int64 TruncateSmall(float32 value)",
+        "{",
+        "    return match (int32.TryFrom(value))",
+        "    {",
+        "        Some(whole) => int64.From(whole)",
+        "        None => -999",
+        "    }",
+        "}",
+        "function int64 TruncateWide(float64 value)",
+        "{",
+        "    return match (int64.TryFrom(value))",
+        "    {",
+        "        Some(whole) => whole",
+        "        None => -999",
+        "    }",
+        "}",
+        "function uint64 TruncateUnsigned(float64 value)",
+        "{",
+        "    return match (uint64.TryFrom(value))",
+        "    {",
+        "        Some(whole) => whole",
+        "        None => 7",
+        "    }",
+        "}",
+        "function float64 WideToFloat(int64 value)",
+        "{",
+        "    return match (float64.TryFrom(value))",
+        "    {",
+        "        Some(real) => real",
+        "        None => -0.5",
+        "    }",
+        "}",
+        "function float32 WideToSmallFloat(int64 value)",
+        "{",
+        "    return match (float32.TryFrom(value))",
+        "    {",
+        "        Some(real) => real",
+        "        None => -0.5",
+        "    }",
+        "}",
+        "function float64 UnsignedToFloat(uint64 value)",
+        "{",
+        "    return match (float64.TryFrom(value))",
+        "    {",
+        "        Some(real) => real",
+        "        None => -0.5",
+        "    }",
+        "}",
     ]);
     assert_eq!(
         assert_agreement(&module, "game.Widen", &integers(&INT8_EDGES)),
@@ -383,6 +432,64 @@ fn conversions() {
     assert_eq!(
         assert_agreement(&module, "game.Promote", &floats(&[-1.5, 0.1, 3.25, 1e30])),
         4
+    );
+    // Границы, где максимум типа не записывается дробным числом точно.
+    let edges = [
+        -2_147_483_648.0,
+        2_147_483_520.0,
+        2_147_483_648.0,
+        -9_223_372_036_854_775_808.0,
+        9_223_372_036_854_774_784.0,
+        9_223_372_036_854_775_808.0,
+        18_446_744_073_709_549_568.0,
+        18_446_744_073_709_551_616.0,
+        -1.0,
+    ];
+    assert_eq!(
+        assert_agreement(&module, "game.TruncateSmall", &floats(&edges)),
+        9
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.TruncateWide", &floats(&edges)),
+        9
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.TruncateUnsigned", &floats(&edges)),
+        9
+    );
+    let wide_integers = [
+        i128::from(i64::MIN),
+        i128::from(i64::MIN) + 1,
+        -(1 << 53) - 1,
+        -(1 << 24) - 1,
+        -1,
+        0,
+        1 << 24,
+        (1 << 24) + 1,
+        1 << 53,
+        (1 << 53) + 1,
+        i128::from(i64::MAX) - 511,
+        i128::from(i64::MAX),
+    ];
+    assert_eq!(
+        assert_agreement(&module, "game.WideToFloat", &integers(&wide_integers)),
+        12
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.WideToSmallFloat", &integers(&wide_integers)),
+        12
+    );
+    let unsigned = [
+        0,
+        1,
+        1 << 53,
+        (1 << 53) + 1,
+        i128::from(u64::MAX) - 2047,
+        i128::from(u64::MAX),
+    ];
+    assert_eq!(
+        assert_agreement(&module, "game.UnsignedToFloat", &integers(&unsigned)),
+        6
     );
 }
 
@@ -533,5 +640,701 @@ fn generic_copies_and_mutable_structs() {
     assert_eq!(
         assert_agreement(&module, "game.Run", &integers(&[0, 1, 5, 100, 1000])),
         5
+    );
+}
+
+#[test]
+fn regions_allocate_and_release() {
+    let module = compile_one(&[
+        "struct Particle",
+        "{",
+        "    float32 x",
+        "    float32 speed",
+        "    uint8 kind",
+        "}",
+        "",
+        "function Result<uint64, MemoryError> SumOfDoubled(index count)",
+        "{",
+        "    region scratch capacity 1024",
+        "    {",
+        "        uint64 zero = 0",
+        "        var numbers = try scratch.NewArray(count, zero)",
+        "        mutable uint64 next = 1",
+        "        for (exclusive uint64 number in numbers)",
+        "        {",
+        "            number = next * 2",
+        "            next = next + 1",
+        "        }",
+        "        mutable uint64 total = 0",
+        "        for (let number in numbers)",
+        "        {",
+        "            total = total + number",
+        "        }",
+        "        return ok(total)",
+        "    }",
+        "}",
+        "",
+        "function uint64 Sum(index count)",
+        "{",
+        "    return match (SumOfDoubled(count))",
+        "    {",
+        "        Ok(total) => total",
+        "        Error(_) => 999999",
+        "    }",
+        "}",
+        "",
+        "/// Новый регион на каждом шаге, массивы структур, выход через `break`.",
+        "function float32 Simulate(index rounds, index count)",
+        "{",
+        "    mutable float32 total = 0.0",
+        "    for (let round in 0..rounds)",
+        "    {",
+        "        region frame capacity 4096",
+        "        {",
+        "            if (round == 50)",
+        "            {",
+        "                break",
+        "            }",
+        "            let start = Particle{x: 1.0, speed: 0.5, kind: 3}",
+        "            match (frame.NewArray(count, start))",
+        "            {",
+        "                Ok(particles) =>",
+        "                {",
+        "                    var moving = particles",
+        "                    for (exclusive Particle particle in moving)",
+        "                    {",
+        "                        particle.x = particle.x + particle.speed",
+        "                    }",
+        "                    for (let particle in moving)",
+        "                    {",
+        "                        total = total + particle.x",
+        "                    }",
+        "                }",
+        "                Error(_) =>",
+        "                {",
+        "                    total = total - 1.0",
+        "                }",
+        "            }",
+        "        }",
+        "    }",
+        "    return total",
+        "}",
+    ]);
+    // 128 чисел по 8 байт ровно заполняют 1024 байта, 129 уже не помещаются.
+    assert_eq!(
+        assert_agreement(
+            &module,
+            "game.Sum",
+            &integers(&[0, 1, 4, 127, 128, 129, 1_000_000])
+        ),
+        7
+    );
+    let pairs: Vec<Vec<Value>> = [(0, 5), (3, 10), (10, 1000), (100, 100), (2, 400)]
+        .iter()
+        .map(|(rounds, count)| vec![Value::Integer(*rounds), Value::Integer(*count)])
+        .collect();
+    assert_eq!(assert_agreement(&module, "game.Simulate", &pairs), 5);
+}
+
+#[test]
+fn texts_are_constants_compared_by_bytes() {
+    let module = compile_one(&[
+        "constant Text Greeting = \"Hello, world\"",
+        "",
+        "function Text Describe(int32 code)",
+        "{",
+        "    return match (code)",
+        "    {",
+        "        0 => \"\"",
+        "        1 => Greeting",
+        "        2 => \"Привет\"",
+        "        _ => \"unknown\"",
+        "    }",
+        "}",
+        "",
+        "function int32 Classify(Text command)",
+        "{",
+        "    return match (command)",
+        "    {",
+        "        \"\" => 0",
+        "        \"jump\" => 1",
+        "        \"crouch-and-reload\" => 2",
+        "        _ => 3",
+        "    }",
+        "}",
+        "",
+        "function boolean Same(Text first, Text second)",
+        "{",
+        "    return first == second",
+        "}",
+        "",
+        "function boolean Different(Text first, Text second)",
+        "{",
+        "    return first != second",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(&module, "game.Describe", &integers(&[0, 1, 2, 3])),
+        4
+    );
+    let texts = |values: &[&str]| -> Vec<Vec<Value>> {
+        values
+            .iter()
+            .map(|value| vec![Value::Text((*value).into())])
+            .collect()
+    };
+    assert_eq!(
+        assert_agreement(
+            &module,
+            "game.Classify",
+            &texts(&[
+                "",
+                "jump",
+                "jum",
+                "jumps",
+                "crouch-and-reload",
+                "crouch-and-reloaD",
+                "Ж"
+            ])
+        ),
+        7
+    );
+    let pairs: Vec<Vec<Value>> = [
+        ("", ""),
+        ("a", ""),
+        ("abcdefgh", "abcdefgh"),
+        ("abcdefgh", "abcdefgx"),
+        ("abcdefghi", "abcdefghi"),
+        ("abcdefghi", "abcdefghj"),
+        ("xbcdefghijklmnopq", "abcdefghijklmnopq"),
+        ("Привет", "Привет"),
+    ]
+    .iter()
+    .map(|(first, second)| vec![Value::Text((*first).into()), Value::Text((*second).into())])
+    .collect();
+    assert_eq!(assert_agreement(&module, "game.Same", &pairs), 8);
+    assert_eq!(assert_agreement(&module, "game.Different", &pairs), 8);
+}
+
+#[test]
+fn float_math_matches_the_interpreter() {
+    let module = compile_one(&[
+        "function float32 Root32(float32 value) { return value.SquareRoot() }",
+        "function float64 Root64(float64 value) { return value.SquareRoot() }",
+        "function float64 Absolute(float64 value) { return value.Absolute() }",
+        "function float32 Floor(float32 value) { return value.Floor() }",
+        "function float64 Ceiling(float64 value) { return value.Ceiling() }",
+        "function float64 Round(float64 value) { return value.Round() }",
+        "function float32 Truncate(float32 value) { return value.Truncate() }",
+        "function float64 Smaller(float64 first, float64 second) { return first.Minimum(second) }",
+        "function float32 Larger(float32 first, float32 second) { return first.Maximum(second) }",
+    ]);
+    let values = [
+        -2.5,
+        -1.5,
+        -0.5,
+        -0.0,
+        0.0,
+        0.49999997,
+        0.5,
+        1.5,
+        2.5,
+        2.0,
+        1e10,
+        -7.3,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    for function in [
+        "game.Root32",
+        "game.Root64",
+        "game.Absolute",
+        "game.Floor",
+        "game.Ceiling",
+        "game.Round",
+        "game.Truncate",
+    ] {
+        assert_eq!(
+            assert_agreement(&module, function, &floats(&values)),
+            values.len(),
+            "{function}"
+        );
+    }
+    let pairs: Vec<Vec<Value>> = [
+        (1.0, 2.0),
+        (2.0, 1.0),
+        (-0.0, 0.0),
+        (0.0, -0.0),
+        (f64::NAN, 1.0),
+        (1.0, f64::NAN),
+        (-3.5, f64::NEG_INFINITY),
+    ]
+    .iter()
+    .map(|(first, second)| vec![Value::Float(*first), Value::Float(*second)])
+    .collect();
+    assert_eq!(assert_agreement(&module, "game.Smaller", &pairs), 7);
+    assert_eq!(assert_agreement(&module, "game.Larger", &pairs), 7);
+}
+
+#[test]
+fn simd_vectors_match_the_interpreter() {
+    let module = compile_one(&[
+        "struct Particle",
+        "{",
+        "    vector3_float32 position",
+        "    vector3_float32 velocity",
+        "    vector2_float32 size",
+        "}",
+        "",
+        "function vector3_float32 Make(float32 x, float32 y, float32 z)",
+        "{",
+        "    return vector3_float32{x: x, y: y, z: z}",
+        "}",
+        "",
+        "function float32 Dot(float32 x, float32 y, float32 z)",
+        "{",
+        "    let first = Make(x, y, z)",
+        "    let second = vector3_float32{x: 0.5, y: -2.0, z: 3.0}",
+        "    return first.Dot(second)",
+        "}",
+        "",
+        "function float32 Arithmetic(float32 x, float32 y, float32 z)",
+        "{",
+        "    let first = Make(x, y, z)",
+        "    let second = vector3_float32.Filled(3.0)",
+        "    let mixed = -(first + second) * first - second / first",
+        "    return mixed.x + mixed.y * 10.0 + mixed.z * 100.0",
+        "}",
+        "",
+        "function float32 Length(float32 x, float32 y, float32 z)",
+        "{",
+        "    return Make(x, y, z).Length()",
+        "}",
+        "",
+        "function float32 Components(float32 x, float32 y, float32 z)",
+        "{",
+        "    var vector = vector4_float32{w: 4.0, z: z, y: y, x: x}",
+        "    vector.y = vector.x * 2.0",
+        "    vector.w = vector.w + vector.z",
+        "    let limited = vector.Minimum(vector4_float32.Filled(5.0)).Maximum(vector4_float32.Filled(-5.0))",
+        "    let positive = limited.Absolute().SquareRoot()",
+        "    return positive.x + positive.y + positive.z + positive.w",
+        "}",
+        "",
+        "/// Векторы в структурах и в массиве региона: память, выравнивание, `vector2` в 8 байтах.",
+        "function float32 Simulate(index count, float32 step)",
+        "{",
+        "    region frame capacity 65536",
+        "    {",
+        "        let start = Particle{",
+        "            position: vector3_float32.Filled(0.0),",
+        "            velocity: vector3_float32{x: 1.0, y: 2.0, z: -1.0},",
+        "            size: vector2_float32{x: 0.25, y: 0.5}",
+        "        }",
+        "        return match (frame.NewArray(count, start))",
+        "        {",
+        "            Ok(particles) => Advance(particles, step)",
+        "            Error(_) => -1.0",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "function float32 Advance(Array<Particle> particles, float32 step)",
+        "{",
+        "    var moving = particles",
+        "    mutable float32 total = 0.0",
+        "    for (exclusive Particle particle in moving)",
+        "    {",
+        "        particle.position = particle.position + particle.velocity.Scaled(step)",
+        "        particle.velocity.y = particle.velocity.y - 9.8 * step",
+        "        particle.size.x = particle.size.x + step",
+        "    }",
+        "    for (let particle in moving)",
+        "    {",
+        "        total = total + particle.position.Dot(particle.velocity) + particle.size.x * particle.size.y",
+        "    }",
+        "    return total",
+        "}",
+    ]);
+    let triples: Vec<Vec<Value>> = [
+        (1.0, 2.0, 3.0),
+        (-1.5, 0.25, 8.0),
+        (0.0, 0.0, 0.0),
+        (1e20, -1e20, 3.0),
+        (0.1, 0.2, 0.3),
+        (f64::NAN, 1.0, -1.0),
+    ]
+    .iter()
+    .map(|(x, y, z)| vec![Value::Float(*x), Value::Float(*y), Value::Float(*z)])
+    .collect();
+    for function in [
+        "game.Dot",
+        "game.Arithmetic",
+        "game.Length",
+        "game.Components",
+    ] {
+        assert_eq!(
+            assert_agreement(&module, function, &triples),
+            triples.len(),
+            "{function}"
+        );
+    }
+    let runs: Vec<Vec<Value>> = [(0, 0.5), (1, 0.016), (7, 0.25), (100, 0.01), (5000, 0.1)]
+        .iter()
+        .map(|(count, step)| vec![Value::Integer(*count), Value::Float(*step)])
+        .collect();
+    assert_eq!(assert_agreement(&module, "game.Simulate", &runs), 5);
+}
+
+#[test]
+fn device_registers_are_read_and_written_in_place() {
+    let module = compile_one(&[
+        "hardware_permissions",
+        "{",
+        "    map_device_registers",
+        "}",
+        "",
+        "registers Device",
+        "{",
+        "    uint32 control at 0x0",
+        "    {",
+        "        bit enable at 0",
+        "        bits mode at 4..7",
+        "        bit interrupts at 31",
+        "    }",
+        "    read_only uint32 status at 0x4",
+        "    {",
+        "        bit ready at 0",
+        "        bits count at 8..15",
+        "    }",
+        "    uint8 small at 0x8",
+        "    {",
+        "        bits low at 0..3",
+        "        bits high at 4..7",
+        "    }",
+        "    uint64 wide at 0x10",
+        "    {",
+        "        bits top at 48..63",
+        "    }",
+        "    write_only uint16 doorbell at 0x18",
+        "}",
+        "",
+        "touches_hardware function uint64 Exercise(uint64 address, uint32 mode, boolean enable)",
+        "{",
+        "    hardware",
+        "    {",
+        "        let device = Device.At(address)",
+        "        device.control.Write(enable: enable, mode: mode)",
+        "        device.control.Modify(interrupts: true)",
+        "        device.small.Write(low: 3, high: 12)",
+        "        device.small.Modify(low: 9)",
+        "        device.wide.Write(top: 65535)",
+        "        device.doorbell.WriteValue(513)",
+        "        let control = device.control.Read()",
+        "        let small = device.small.Read()",
+        "        let status = device.status.Read()",
+        "        mutable uint64 result = uint64.From(control.value)",
+        "        if (control.enable && control.interrupts && !status.ready)",
+        "        {",
+        "            result = result + 1000000",
+        "        }",
+        "        result = result + uint64.From(control.mode) * 100",
+        "        result = result + uint64.From(small.value) * 10000000000 + uint64.From(small.high)",
+        "        return result + uint64.From(status.count) + device.wide.Read().value",
+        "    }",
+        "}",
+    ]);
+    // Каждый запуск получает свою обнулённую «память устройства»: интерпретатор тоже
+    // начинает с нулей.
+    let cases: [(i128, bool); 5] = [(0, false), (5, true), (15, true), (16, true), (7, false)];
+    let mut devices: Vec<Vec<u64>> = cases.iter().map(|_| vec![0u64; 8]).collect();
+    // Адрес берётся у изменяемой памяти: в неё пишет машинный код.
+    let inputs: Vec<Vec<Value>> = cases
+        .iter()
+        .zip(devices.iter_mut())
+        .map(|((mode, enable), device)| {
+            vec![
+                Value::Integer(device.as_mut_ptr() as i128),
+                Value::Integer(*mode),
+                Value::Boolean(*enable),
+            ]
+        })
+        .collect();
+    // Режим 16 не помещается в 4 бита: интерпретатор останавливается, этот случай пропущен.
+    assert_eq!(assert_agreement(&module, "game.Exercise", &inputs), 4);
+    // Машинный код писал в настоящую память: проверяем байты.
+    let control = devices[1][0] as u32;
+    assert_eq!(control, 1 | (5 << 4) | (1 << 31));
+    let small = (devices[1][1] & 0xFF) as u8;
+    assert_eq!(small, 9 | (12 << 4));
+    assert_eq!(devices[1][2], 0xFFFF << 48);
+    assert_eq!(devices[1][3] & 0xFFFF, 513);
+}
+
+#[test]
+fn small_structs_travel_in_registers() {
+    // Рекурсивные функции не встраиваются: структуры действительно идут через вызовы.
+    let module = compile_one(&[
+        "struct Mixed",
+        "{",
+        "    boolean flag",
+        "    int64 count",
+        "    float64 weight",
+        "    vector3_float32 direction",
+        "}",
+        "",
+        "struct Point",
+        "{",
+        "    float32 x",
+        "    float32 y",
+        "    float32 z",
+        "}",
+        "",
+        "function Mixed Step(Mixed state, int64 depth)",
+        "{",
+        "    if (depth == 0)",
+        "    {",
+        "        return state",
+        "    }",
+        "    let next = Mixed{",
+        "        flag: !state.flag,",
+        "        count: state.count + depth,",
+        "        weight: state.weight * 1.5,",
+        "        direction: state.direction + vector3_float32.Filled(1.0)",
+        "    }",
+        "    return Step(next, depth - 1)",
+        "}",
+        "",
+        "function Point Walk(Point point, int64 steps)",
+        "{",
+        "    if (steps == 0)",
+        "    {",
+        "        return point",
+        "    }",
+        "    return Walk(Point{x: point.y, y: point.z, z: point.x + 1.0}, steps - 1)",
+        "}",
+        "",
+        "function float64 Run(int64 depth)",
+        "{",
+        "    let start = Mixed{flag: true, count: 1, weight: 2.0, direction: vector3_float32{x: 0.5, y: -1.0, z: 2.0}}",
+        "    let finish = Step(start, depth)",
+        "    let point = Walk(Point{x: 1.0, y: 2.0, z: 3.0}, depth)",
+        "    mutable float64 total = finish.weight + float64.From(finish.direction.Dot(finish.direction))",
+        "    total = total + float64.From(point.x * 100.0 + point.y * 10.0 + point.z)",
+        "    if (finish.flag)",
+        "    {",
+        "        total = total + 1000000.0",
+        "    }",
+        "    let count = match (float64.TryFrom(finish.count))",
+        "    {",
+        "        Some(exact) => exact",
+        "        None => 0.0",
+        "    }",
+        "    return total + 1000.0 * count",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(&module, "game.Run", &integers(&[0, 1, 2, 5, 10])),
+        5
+    );
+}
+
+#[test]
+fn processor_counter_grows_and_pause_waits() {
+    let module = compile_one(&[
+        "function int64 SpinAndCount(int64 rounds)",
+        "{",
+        "    let start = Processor.ReadTimestampCounter()",
+        "    mutable int64 done = 0",
+        "    while (done < rounds) maximum_iterations 1000",
+        "    {",
+        "        Processor.Pause()",
+        "        done = done + 1",
+        "    }",
+        "    let finish = Processor.ReadTimestampCounter()",
+        "    if (finish >= start)",
+        "    {",
+        "        return done",
+        "    }",
+        "    return -1",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(&module, "game.SpinAndCount", &integers(&[0, 1, 10, 500])),
+        4
+    );
+}
+
+#[test]
+fn waiting_ends_by_condition_or_deadline() {
+    let module = compile_one(&[
+        "hardware_permissions",
+        "{",
+        "    map_device_registers",
+        "}",
+        "",
+        "registers Device",
+        "{",
+        "    uint32 status at 0x0",
+        "    {",
+        "        bit ready at 0",
+        "    }",
+        "}",
+        "",
+        "function int32 Describe(Result<void, WaitError> outcome)",
+        "{",
+        "    return match (outcome)",
+        "    {",
+        "        Ok(_) => 1",
+        "        Error(TimedOut) => 2",
+        "    }",
+        "}",
+        "",
+        "function int32 Wait(boolean ready, uint64 timeout)",
+        "{",
+        "    return Describe(Processor.WaitUntil(ready, timeoutMicroseconds: timeout))",
+        "}",
+        "",
+        "touches_hardware function int32 WaitForDevice(uint64 address, boolean makeReady)",
+        "{",
+        "    hardware",
+        "    {",
+        "        let device = Device.At(address)",
+        "        device.status.Write(ready: makeReady)",
+        "        let outcome = Processor.WaitUntil(device.status.Read().ready, timeoutMicroseconds: 200)",
+        "        return Describe(outcome)",
+        "    }",
+        "}",
+    ]);
+    let cases: Vec<Vec<Value>> = [(true, 0), (true, 1000), (false, 0), (false, 300)]
+        .iter()
+        .map(|(ready, timeout)| vec![Value::Boolean(*ready), Value::Integer(*timeout)])
+        .collect();
+    assert_eq!(assert_agreement(&module, "game.Wait", &cases), 4);
+    let mut devices: Vec<Vec<u64>> = vec![vec![0u64; 2], vec![0u64; 2]];
+    let inputs: Vec<Vec<Value>> = devices
+        .iter_mut()
+        .zip([true, false])
+        .map(|(device, ready)| {
+            vec![
+                Value::Integer(device.as_mut_ptr() as i128),
+                Value::Boolean(ready),
+            ]
+        })
+        .collect();
+    assert_eq!(assert_agreement(&module, "game.WaitForDevice", &inputs), 2);
+}
+
+#[test]
+fn parallel_tasks_give_the_same_result() {
+    let module = compile_one(&[
+        "task void Double(exclusive int64 value)",
+        "{",
+        "    value = value * 2",
+        "}",
+        "",
+        "task void AddTen(exclusive int64 value)",
+        "{",
+        "    value = value + 10",
+        "}",
+        "",
+        "function int64 Frame(int64 start)",
+        "{",
+        "    var first = start",
+        "    var second = start",
+        "    parallel",
+        "    {",
+        "        Double(first)",
+        "        AddTen(second)",
+        "    }",
+        "    return first * 1000 + second",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(&module, "game.Frame", &integers(&[0, 1, -7, 1000])),
+        4
+    );
+}
+
+#[test]
+fn parallel_tasks_share_nothing_and_agree() {
+    let module = compile_one(&[
+        "struct Settings",
+        "{",
+        "    float32 scale",
+        "    int64 offset",
+        "}",
+        "",
+        "task void Accumulate(exclusive Array<int64> values, Settings settings, vector2_float32 bias)",
+        "{",
+        "    for (exclusive int64 value in values)",
+        "    {",
+        "        value = value + settings.offset",
+        "    }",
+        "    values[0] = values[0] + 1000",
+        "}",
+        "",
+        "task void Square(exclusive Array<int64> values)",
+        "{",
+        "    for (exclusive int64 value in values)",
+        "    {",
+        "        value = value * value",
+        "    }",
+        "}",
+        "",
+        "task void Nested(exclusive Array<int64> left, exclusive Array<int64> right)",
+        "{",
+        "    parallel",
+        "    {",
+        "        Square(left)",
+        "        Square(right)",
+        "    }",
+        "}",
+        "",
+        "function int64 Sum(shared Array<int64> values)",
+        "{",
+        "    mutable int64 total = 0",
+        "    for (let value in values)",
+        "    {",
+        "        total = total + value",
+        "    }",
+        "    return total",
+        "}",
+        "",
+        "function Result<int64, MemoryError> Run(index count)",
+        "{",
+        "    region frame capacity 1048576",
+        "    {",
+        "        int64 seven = 7",
+        "        var first = try frame.NewArray(count + 1, seven)",
+        "        var second = try frame.NewArray(count + 2, seven)",
+        "        var third = try frame.NewArray(count + 3, seven)",
+        "        var fourth = try frame.NewArray(count + 4, seven)",
+        "        var fifth = try frame.NewArray(count + 5, seven)",
+        "        let settings = Settings{scale: 2.0, offset: 3}",
+        "        parallel",
+        "        {",
+        "            Accumulate(first, settings, vector2_float32{x: 1.0, y: 2.0})",
+        "            Square(second)",
+        "            Nested(third, fourth)",
+        "            Accumulate(fifth, settings, vector2_float32.Filled(0.5))",
+        "        }",
+        "        return ok(Sum(first) + Sum(second) * 10 + Sum(third) * 100 + Sum(fourth) * 1000 + Sum(fifth) * 10000)",
+        "    }",
+        "}",
+        "",
+        "function int64 Frame(index count)",
+        "{",
+        "    return match (Run(count))",
+        "    {",
+        "        Ok(total) => total",
+        "        Error(_) => -1",
+        "    }",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(&module, "game.Frame", &integers(&[0, 1, 10, 1000])),
+        4
     );
 }

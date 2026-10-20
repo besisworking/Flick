@@ -1010,10 +1010,10 @@ fn nvme_example_tree() {
             "  register read_only uint32 controllerStatus at 0x1C",
             "    bit ready at 0",
             "    bit fatalError at 1",
-            "touches_hardware function Result<void, DriverError> EnableController(exclusive DeviceRegisters<NvmeControllerRegisters> controller)",
+            "touches_hardware function Result<void, WaitError> EnableController(exclusive DeviceRegisters<NvmeControllerRegisters> controller)",
             "  hardware",
             "    controller.controllerConfiguration.Modify(enable: true)",
-            "    try WaitUntil(controller.controllerStatus.Read().ready, timeout: Microseconds{500})",
+            "    try Processor.WaitUntil(controller.controllerStatus.Read().ready, timeoutMicroseconds: 500)",
             "  return ok()",
         ])
     );

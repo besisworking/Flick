@@ -16,6 +16,7 @@ mod expressions;
 mod flow;
 mod literals;
 mod places;
+mod registers;
 mod render;
 mod statements;
 #[cfg(test)]
@@ -28,6 +29,7 @@ use diagnostics::Diagnostic;
 use name_resolution::{Location, ProgramFile, ResolvedProgram, SymbolId};
 
 pub use checker::{FieldInfo, Signature, VariantInfo};
+pub use registers::{BitFieldInfo, RegisterInfo, RegisterOperation, WHOLE_REGISTER_FIELD};
 pub use render::render_types;
 pub use types::{Contract, Primitive, Type, TypeParameter};
 
@@ -57,6 +59,8 @@ pub struct TypedProgram {
     pub local_types: HashMap<SymbolId, Type>,
     /// Символ параметра типа (`T`) → его владелец и номер.
     pub type_parameters: HashMap<SymbolId, TypeParameter>,
+    /// Регистры каждого блока `registers` (по символу блока).
+    pub registers: HashMap<SymbolId, Vec<RegisterInfo>>,
     /// Сообщения для каждого файла: `diagnostics[file.0]`.
     pub diagnostics: Vec<Vec<Diagnostic>>,
 }

@@ -11,6 +11,8 @@ pub enum Value {
     Integer(i128),
     Float(f64),
     Text(Rc<str>),
+    /// Вектор SIMD: числа `float32` (хранятся как `f64`, уже округлённые).
+    Vector(Vec<f64>),
     Struct(Vec<Value>),
     Variant {
         tag: usize,
@@ -52,6 +54,10 @@ impl fmt::Display for Value {
             Value::Integer(value) => write!(formatter, "{value}"),
             Value::Float(value) => write!(formatter, "{value}"),
             Value::Text(value) => write!(formatter, "{value:?}"),
+            Value::Vector(lanes) => {
+                let lanes: Vec<String> = lanes.iter().map(f64::to_string).collect();
+                write!(formatter, "<{}>", lanes.join(", "))
+            }
             Value::Struct(fields) => {
                 let fields: Vec<String> = fields.iter().map(Value::to_string).collect();
                 write!(formatter, "{{{}}}", fields.join(", "))

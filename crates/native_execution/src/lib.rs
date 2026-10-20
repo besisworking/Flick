@@ -5,7 +5,8 @@
 //! `extern "C" fn(аргументы: *const u64, результат: *mut u64)`.
 //!
 //! **Небезопасный код** — только в `call_trampoline` (решение 23): вызов функции по адресу,
-//! который компилятор Rust проверить не может. Всё остальное — обычный безопасный Rust.
+//! который компилятор Rust проверить не может, и чтение байтов текста, который вернула
+//! программа. Всё остальное — обычный безопасный Rust.
 //!
 //! **Остановка программы** (переполнение, выход за границы...) вызывает
 //! `flick_runtime_trap`: она печатает причину и завершает процесс с кодом 101. Вернуться в
@@ -17,20 +18,27 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::default_libcall_names;
 use intermediate_representation::{FunctionId, IrType, Module};
 use machine_code::{
-    CodeGenerationError, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, RuntimeTrap,
-    TRAP_HANDLER_NAME, compile_functions, define_entry_trampoline, reachable_functions,
+    CodeGenerationError, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, PAUSE_PROCESSOR_NAME,
+    READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME,
+    RuntimeTrap, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
+    define_entry_trampoline, reachable_functions,
 };
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 /// Код завершения процесса при остановке программы Flick.
 pub const TRAP_EXIT_CODE: i32 = 101;
 
 /// Значение, которое передаётся в функцию или возвращается из неё.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NativeValue {
     Unit,
     Boolean(bool),
     Integer(i128),
     Float(f64),
+    Text(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +71,260 @@ extern "C" fn flick_runtime_trap(code: i32) -> ! {
     let reason = RuntimeTrap::from_code(code).map_or("an unknown reason", RuntimeTrap::message);
     eprintln!("the program stopped: {reason}");
     std::process::exit(TRAP_EXIT_CODE)
+}
+
+// ----- Регионы -----
+
+/// Регион среды выполнения: память и заголовок, который читает и пишет машинный код.
+struct RuntimeRegion {
+    /// `[адрес памяти, занято, ёмкость]` — раскладка, которую ожидает `machine_code`.
+    header: Box<[u64; 3]>,
+    /// Память региона. Её адрес хранится в заголовке; сама память живёт здесь.
+    memory: Vec<u8>,
+}
+
+thread_local! {
+    /// Живые регионы по адресу их заголовка. Освобождение удаляет запись.
+    static REGIONS: std::cell::RefCell<std::collections::HashMap<usize, RuntimeRegion>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Память освобождённых регионов, готовая к повторному использованию. Регион кадра,
+    /// создаваемый каждый кадр, берёт уже «прогретую» память отсюда: создание становится
+    /// почти бесплатным, а система не тратит время на выдачу и возврат страниц.
+    static FREE_MEMORY: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Размер страницы, которую «прогревает» создание региона (правило B).
+const PAGE_SIZE: usize = 4096;
+/// Начало данных региона выровнено по строке кэша процессора: выравнивание внутри региона
+/// (до 16 байт у векторов SIMD) считается от начала, поэтому оно становится настоящим.
+const REGION_ALIGNMENT: usize = 64;
+/// Сколько освобождённых блоков памяти держать про запас.
+const FREE_MEMORY_LIMIT: usize = 16;
+
+/// Память для региона: из запаса, если там есть подходящий блок, иначе новая.
+/// В памяти есть запас на выравнивание начала: `aligned_start` находит его.
+fn region_memory(capacity: usize) -> Vec<u8> {
+    let size = capacity.saturating_add(REGION_ALIGNMENT);
+    let reused = FREE_MEMORY.with(|free| {
+        let mut free = free.borrow_mut();
+        let position = free.iter().position(|memory| memory.len() >= size)?;
+        Some(free.swap_remove(position))
+    });
+    if let Some(memory) = reused {
+        return memory;
+    }
+    let mut memory = Vec::new();
+    if memory.try_reserve_exact(size).is_err() {
+        flick_runtime_trap(RuntimeTrap::OutOfMemory as i32);
+    }
+    memory.resize(size, 0u8);
+    // Правило B: память отображается заранее — первое касание каждой страницы происходит
+    // здесь, а не посреди кадра. `black_box` не даёт компилятору убрать запись нуля в ноль.
+    for page in memory.chunks_mut(PAGE_SIZE) {
+        page[0] = std::hint::black_box(0);
+    }
+    memory
+}
+
+extern "C" fn flick_runtime_region_create(capacity: u64) -> *mut u64 {
+    let capacity = usize::try_from(capacity).unwrap_or(usize::MAX);
+    let mut memory = region_memory(capacity);
+    let base = memory.as_mut_ptr();
+    // Сдвиг до ближайшего адреса, кратного выравниванию; запас под него уже есть в памяти.
+    let start = base.wrapping_add(base.align_offset(REGION_ALIGNMENT));
+    let mut header = Box::new([start as u64, 0, capacity as u64]);
+    let address = header.as_mut_ptr();
+    REGIONS.with(|regions| {
+        regions
+            .borrow_mut()
+            .insert(address as usize, RuntimeRegion { header, memory });
+    });
+    address
+}
+
+extern "C" fn flick_runtime_region_release(header: *mut u64) {
+    let released = REGIONS.with(|regions| regions.borrow_mut().remove(&(header as usize)));
+    if let Some(region) = released {
+        drop(region.header);
+        FREE_MEMORY.with(|free| {
+            let mut free = free.borrow_mut();
+            if free.len() < FREE_MEMORY_LIMIT {
+                free.push(region.memory);
+            }
+        });
+    }
+}
+
+// ----- Задачи `parallel` -----
+
+/// Задача в очереди: адрес переходника, адрес буфера аргументов (числами — так их можно
+/// отдать другому потоку) и счётчик незаконченных задач её блока `parallel`.
+struct QueuedTask {
+    thunk: usize,
+    arguments: usize,
+    remaining: Arc<AtomicUsize>,
+}
+
+/// Потоки-исполнители: по одному на каждое ядро, кроме текущего. В Clutch OS это будут
+/// ядра аренды игры, без переключений и без вызовов системы.
+struct TaskPool {
+    queue: Mutex<VecDeque<QueuedTask>>,
+    available: Condvar,
+}
+
+static TASK_POOL: OnceLock<Arc<TaskPool>> = OnceLock::new();
+
+fn task_pool() -> &'static Arc<TaskPool> {
+    TASK_POOL.get_or_init(|| {
+        let pool = Arc::new(TaskPool {
+            queue: Mutex::new(VecDeque::new()),
+            available: Condvar::new(),
+        });
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .saturating_sub(1)
+            .max(1);
+        for index in 0..workers {
+            let pool = Arc::clone(&pool);
+            // Если поток не создался, его задачи выполнит ожидающий поток (см. ниже).
+            let _ = std::thread::Builder::new()
+                .name(format!("flick-task-{index}"))
+                .spawn(move || run_worker(&pool));
+        }
+        pool
+    })
+}
+
+fn run_worker(pool: &TaskPool) {
+    loop {
+        let task = {
+            let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(task) = queue.pop_front() {
+                    break task;
+                }
+                queue = pool
+                    .available
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        run_queued_task(task);
+    }
+}
+
+fn run_queued_task(task: QueuedTask) {
+    call_task_thunk(task.thunk, task.arguments);
+    task.remaining.fetch_sub(1, Ordering::Release);
+}
+
+/// `parallel`: первая задача — на текущем потоке, остальные — исполнителям. Пока задачи
+/// идут, текущий поток сам берёт задачи из очереди: так вложенные `parallel` не ждут
+/// друг друга вечно, а при нехватке потоков работа всё равно делается.
+extern "C" fn flick_runtime_run_parallel(entries: *const u64, count: u64) {
+    let entries = read_task_entries(entries, usize::try_from(count).unwrap_or(0));
+    let Some((&(first_thunk, first_arguments), rest)) = entries.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        call_task_thunk(first_thunk, first_arguments);
+        return;
+    }
+    let remaining = Arc::new(AtomicUsize::new(rest.len()));
+    let pool = task_pool();
+    {
+        let mut queue = pool.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        for &(thunk, arguments) in rest {
+            queue.push_back(QueuedTask {
+                thunk,
+                arguments,
+                remaining: Arc::clone(&remaining),
+            });
+        }
+    }
+    pool.available.notify_all();
+    call_task_thunk(first_thunk, first_arguments);
+    while remaining.load(Ordering::Acquire) != 0 {
+        let next = pool
+            .queue
+            .try_lock()
+            .ok()
+            .and_then(|mut queue| queue.pop_front());
+        match next {
+            Some(task) => run_queued_task(task),
+            None => std::hint::spin_loop(),
+        }
+    }
+}
+
+/// Записи `parallel`: пары «адрес переходника, адрес буфера».
+#[allow(unsafe_code)]
+fn read_task_entries(entries: *const u64, count: usize) -> Vec<(usize, usize)> {
+    if count == 0 || entries.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: машинный код (`translate_parallel`) передаёт адрес места в своей памяти, где
+    // подряд лежат `count` записей по два слова; место живо, пока идёт этот вызов.
+    let words = unsafe { std::slice::from_raw_parts(entries, count * 2) };
+    words
+        .chunks_exact(2)
+        .map(|pair| (pair[0] as usize, pair[1] as usize))
+        .collect()
+}
+
+/// Вызов переходника задачи.
+#[allow(unsafe_code)]
+fn call_task_thunk(thunk: usize, arguments: usize) {
+    type TaskThunk = extern "C" fn(*const u8);
+    // SAFETY: `thunk` — адрес переходника, созданного `define_task_thunks` с подписью «один
+    // адрес, без результата», то есть ровно `extern "C" fn(*const u8)`; код принадлежит
+    // модулю JIT, живому всё время выполнения программы. `arguments` — буфер, который
+    // заполнил вызывающий и который жив до конца его `parallel` (он ждёт все задачи).
+    // Задачи одного блока не трогают данные друг друга — это проверено при компиляции.
+    let thunk: TaskThunk = unsafe { std::mem::transmute::<usize, TaskThunk>(thunk) };
+    thunk(arguments as *const u8);
+}
+
+// ----- Процессор -----
+
+/// Счётчик тактов процессора. На x86-64 — команда `rdtsc`; на других процессорах —
+/// наносекунды с первого обращения (тоже только растут).
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+extern "C" fn flick_runtime_read_timestamp_counter() -> u64 {
+    // SAFETY: `rdtsc` есть у каждого процессора x86-64 и ничего не меняет: она только
+    // читает счётчик. Функция `unsafe` лишь потому, что так объявлены все команды
+    // `core::arch`.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn flick_runtime_read_timestamp_counter() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Тактов счётчика в секунду. Измеряется один раз: 5 мс по часам системы. В Clutch OS
+/// частоту измерит ядро при загрузке.
+extern "C" fn flick_runtime_timestamp_counter_frequency() -> u64 {
+    static FREQUENCY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FREQUENCY.get_or_init(|| {
+        let started = std::time::Instant::now();
+        let first = flick_runtime_read_timestamp_counter();
+        while started.elapsed() < std::time::Duration::from_millis(5) {
+            std::hint::spin_loop();
+        }
+        let ticks = flick_runtime_read_timestamp_counter().saturating_sub(first);
+        let nanoseconds = started.elapsed().as_nanos().max(1);
+        u64::try_from(u128::from(ticks) * 1_000_000_000 / nanoseconds)
+            .unwrap_or(u64::MAX)
+            .max(1)
+    })
+}
+
+extern "C" fn flick_runtime_pause_processor() {
+    std::hint::spin_loop();
 }
 
 extern "C" fn flick_runtime_float32_remainder(left: f32, right: f32) -> f32 {
@@ -122,12 +384,11 @@ impl CompiledProgram {
                 arguments.len()
             )));
         }
-        let encoded: Vec<u64> = arguments
-            .iter()
-            .zip(&self.parameter_types)
-            .map(|(argument, parameter_type)| encode_argument(*argument, parameter_type))
-            .collect::<Result<_, _>>()?;
-        let mut result: u64 = 0;
+        let mut encoded: Vec<u64> = Vec::new();
+        for (argument, parameter_type) in arguments.iter().zip(&self.parameter_types) {
+            encode_argument(argument, parameter_type, &mut encoded)?;
+        }
+        let mut result = [0u64; 2];
         call_trampoline(self.trampoline, &encoded, &mut result);
         Ok(decode_result(result, &self.return_type))
     }
@@ -155,6 +416,11 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     flags
         .set("is_pic", "false")
         .map_err(|error| setup(error.to_string()))?;
+    // Маленькие структуры возвращаются полями; если полей больше, чем регистров результата,
+    // остальные Cranelift сам кладёт в скрытую область памяти.
+    flags
+        .set("enable_multi_ret_implicit_sret", "true")
+        .map_err(|error| setup(error.to_string()))?;
     let isa = cranelift_native::builder()
         .map_err(|error| setup(format!("this processor is not supported: {error}")))?
         .finish(settings::Flags::new(flags))
@@ -169,27 +435,59 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
         FLOAT64_REMAINDER_NAME,
         flick_runtime_float64_remainder as *const u8,
     );
+    builder.symbol(REGION_CREATE_NAME, flick_runtime_region_create as *const u8);
+    builder.symbol(
+        READ_TIMESTAMP_COUNTER_NAME,
+        flick_runtime_read_timestamp_counter as *const u8,
+    );
+    builder.symbol(RUN_PARALLEL_NAME, flick_runtime_run_parallel as *const u8);
+    builder.symbol(
+        TIMESTAMP_COUNTER_FREQUENCY_NAME,
+        flick_runtime_timestamp_counter_frequency as *const u8,
+    );
+    builder.symbol(
+        PAUSE_PROCESSOR_NAME,
+        flick_runtime_pause_processor as *const u8,
+    );
+    builder.symbol(
+        REGION_RELEASE_NAME,
+        flick_runtime_region_release as *const u8,
+    );
     Ok(JITModule::new(builder))
 }
 
-fn encode_argument(argument: NativeValue, parameter_type: &IrType) -> Result<u64, ExecutionError> {
+/// Дописывает аргумент в буфер переходника: одно слово, у текста — два (адрес байтов
+/// и количество). Байты текста принадлежат `argument` и живы, пока идёт вызов.
+fn encode_argument(
+    argument: &NativeValue,
+    parameter_type: &IrType,
+    encoded: &mut Vec<u64>,
+) -> Result<(), ExecutionError> {
     let mismatch = || {
         ExecutionError::Setup(format!(
             "{argument:?} does not fit a parameter of type {parameter_type:?}"
         ))
     };
     match (argument, parameter_type) {
-        (NativeValue::Boolean(value), IrType::Boolean) => Ok(u64::from(value)),
-        (NativeValue::Integer(value), IrType::Integer(integer)) if integer.contains(value) => {
+        (NativeValue::Boolean(value), IrType::Boolean) => encoded.push(u64::from(*value)),
+        (NativeValue::Integer(value), IrType::Integer(integer)) if integer.contains(*value) => {
             // Битовый вид: отрицательные числа — в дополнительном коде.
-            Ok(value as i64 as u64)
+            encoded.push(*value as i64 as u64);
         }
-        (NativeValue::Float(value), IrType::Float32 | IrType::Float64) => Ok(value.to_bits()),
-        _ => Err(mismatch()),
+        (NativeValue::Float(value), IrType::Float32 | IrType::Float64) => {
+            encoded.push(value.to_bits());
+        }
+        (NativeValue::Text(text), IrType::Text) => {
+            encoded.push(text.as_ptr() as u64);
+            encoded.push(text.len() as u64);
+        }
+        _ => return Err(mismatch()),
     }
+    Ok(())
 }
 
-fn decode_result(bits: u64, return_type: &IrType) -> NativeValue {
+fn decode_result(words: [u64; 2], return_type: &IrType) -> NativeValue {
+    let bits = words[0];
     match return_type {
         IrType::Boolean => NativeValue::Boolean(bits != 0),
         IrType::Integer(integer) if integer.is_signed => {
@@ -197,20 +495,35 @@ fn decode_result(bits: u64, return_type: &IrType) -> NativeValue {
         }
         IrType::Integer(_) => NativeValue::Integer(i128::from(bits)),
         IrType::Float32 | IrType::Float64 => NativeValue::Float(f64::from_bits(bits)),
+        IrType::Text => NativeValue::Text(read_returned_text(words[0], words[1])),
         _ => NativeValue::Unit,
     }
 }
 
+/// Байты текста, который вернула программа.
+#[allow(unsafe_code)]
+fn read_returned_text(address: u64, count: u64) -> String {
+    if count == 0 {
+        return String::new();
+    }
+    // SAFETY: во Flick текст создаётся только из констант (данные модуля JIT, который живёт
+    // в `CompiledProgram`) или приходит параметром (строки аргументов, живые до конца `run`),
+    // поэтому `address` указывает на `count` байтов, которые ещё не освобождены. Байты
+    // копируются в `String` сразу, до возврата из `run`.
+    let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, count as usize) };
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 /// Единственный небезопасный вызов компилятора.
 #[allow(unsafe_code)]
-fn call_trampoline(address: *const u8, arguments: &[u64], result: &mut u64) {
+fn call_trampoline(address: *const u8, arguments: &[u64], result: &mut [u64; 2]) {
     type Trampoline = extern "C" fn(*const u64, *mut u64);
     // SAFETY: `address` — начало переходника, созданного `define_entry_trampoline` с подписью
     // «два адреса, без результата» в соглашении о вызовах этого процессора, то есть ровно
     // `extern "C" fn(*const u64, *mut u64)`. Его модуль JIT принадлежит `CompiledProgram`,
     // который жив во время вызова, поэтому память кода не освобождена. Переходник читает
-    // `arguments.len()` значений (столько параметров у функции — проверено в `run`) и пишет
-    // не больше одного значения в `result`.
+    // `arguments.len()` слов (их заполнил `encode_argument` по типам параметров функции,
+    // число параметров проверено в `run`) и пишет не больше двух слов в `result`.
     let trampoline: Trampoline = unsafe { std::mem::transmute::<*const u8, Trampoline>(address) };
-    trampoline(arguments.as_ptr(), result);
+    trampoline(arguments.as_ptr(), result.as_mut_ptr());
 }

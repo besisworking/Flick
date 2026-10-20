@@ -314,6 +314,12 @@ pub enum StatementKind {
     Break,
     Continue,
     Hardware(Block),
+    /// `region frame capacity 16 * Megabyte` и блок: регион памяти, который живёт до конца
+    /// блока (`memory-model-v1.md`). Его данные не могут пережить блок.
+    Region(RegionStatement),
+    /// `parallel { Task(a)  Task(b) }`: вызовы задач, которые не мешают друг другу и могут
+    /// выполняться одновременно (`concurrency-v1.md`, раздел 3).
+    Parallel(Block),
 }
 
 /// Объявление переменной. Все четыре записи (`let`, `var`, `Type`, `mutable Type`)
@@ -354,6 +360,14 @@ pub struct LoopVariable {
     pub is_mutable: bool,
     pub declared_type: Option<TypeReference>,
     pub name: Name,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegionStatement {
+    pub name: Name,
+    /// Ёмкость в байтах (`index`).
+    pub capacity: Expression,
+    pub body: Block,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

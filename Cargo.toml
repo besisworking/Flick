@@ -9,6 +9,7 @@ members = [
     "crates/name_resolution",
     "crates/type_checking",
     "crates/effect_checking",
+    "crates/memory_checking",
     "crates/intermediate_representation",
     "crates/lowering",
     "crates/optimization",

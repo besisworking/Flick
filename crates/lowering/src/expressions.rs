@@ -1,8 +1,8 @@
 //! Перевод выражений, мест в памяти и вызовов.
 
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, IntegerType, IrType,
-    Operation, Terminator, UnaryOperator, ValueId,
+    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, FunctionId, IntegerType,
+    IrType, MathFunction, Operation, Terminator, UnaryOperator, ValueId,
 };
 use name_resolution::{Location, Resolution, SymbolId, SymbolKind};
 use source_files::Span;
@@ -10,14 +10,14 @@ use syntax_tree::{
     Argument, BinaryOperator as SourceBinaryOperator, Expression, ExpressionKind, Name,
     PassingMode, UnaryOperator as SourceUnaryOperator,
 };
-use type_checking::Type;
+use type_checking::{Primitive, Type};
 
 use crate::lowerer::{
     FunctionState, Local, Lowerer, LoweringResult, Substitution, substitute, unsupported,
 };
 
 impl Lowerer<'_> {
-    fn append(
+    pub(crate) fn append(
         &mut self,
         state: &mut FunctionState,
         operation: Operation,
@@ -26,7 +26,7 @@ impl Lowerer<'_> {
         state.builder.append(operation, result_type)
     }
 
-    fn constant(
+    pub(crate) fn constant(
         &mut self,
         state: &mut FunctionState,
         constant: Constant,
@@ -276,6 +276,28 @@ impl Lowerer<'_> {
         Some((*symbol, index))
     }
 
+    /// Номер места компонента вектора (`y` — 1), если `object_type` — вектор SIMD
+    /// (в том числе `distinct`-тип над ним).
+    pub(crate) fn vector_lane(&self, object_type: &Type, component: &str) -> Option<usize> {
+        let mut current = object_type.clone();
+        // `distinct`-типы раскрываются до основы (их цепочка конечна — проверено типами).
+        for _ in 0..64 {
+            match current {
+                Type::Primitive(primitive) => {
+                    return primitive
+                        .vector_components()
+                        .iter()
+                        .position(|name| *name == component);
+                }
+                Type::Named { symbol, .. } => {
+                    current = self.typed.distinct_bases.get(&symbol)?.clone();
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     fn lower_field_read(
         &mut self,
         state: &mut FunctionState,
@@ -291,6 +313,14 @@ impl Lowerer<'_> {
         {
             let array = self.lower_expression(state, object)?;
             return Ok(self.append(state, Operation::ArrayCount { array }, value_type));
+        }
+        if let Type::RegisterValue { block, register } = &object_type {
+            let value = self.lower_expression(state, object)?;
+            return self.lower_register_value_field(state, *block, *register, value, member);
+        }
+        if let Some(lane) = self.vector_lane(&object_type, &member.text) {
+            let vector = self.lower_expression(state, object)?;
+            return Ok(self.append(state, Operation::VectorLane { vector, lane }, value_type));
         }
         let Some((_, field)) = self.field_index(&object_type, &member.text) else {
             return unsupported(member.span, format!("the field `{}`", member.text));
@@ -549,6 +579,7 @@ impl Lowerer<'_> {
             },
             IrType::Enum(return_layout),
         );
+        self.release_regions(state, 0);
         state.builder.terminate(Terminator::Return(Some(returned)));
 
         state.builder.switch_to(ok_block);
@@ -604,6 +635,11 @@ impl Lowerer<'_> {
         expression: &Expression,
     ) -> LoweringResult<ValueId> {
         let value_type = self.expression_type(state, expression);
+        if let Type::Primitive(primitive) = &value_type
+            && primitive.is_vector()
+        {
+            return self.lower_vector_literal(state, *primitive, fields, expression);
+        }
         let Type::Named { symbol, .. } = &value_type else {
             return unsupported(expression.span, "this value literal");
         };
@@ -642,6 +678,35 @@ impl Lowerer<'_> {
         Ok(self.append(state, Operation::MakeStruct { layout, fields }, ir_type))
     }
 
+    /// `vector3_float32{x: 1.0, y: 2.0, z: 3.0}`: числа вычисляются в порядке записи и
+    /// встают на места своих компонентов.
+    fn lower_vector_literal(
+        &mut self,
+        state: &mut FunctionState,
+        primitive: Primitive,
+        fields: &[Argument],
+        expression: &Expression,
+    ) -> LoweringResult<ValueId> {
+        let components = primitive.vector_components();
+        let mut lanes: Vec<Option<ValueId>> = vec![None; components.len()];
+        for field in fields {
+            let lane = field.name.as_ref().and_then(|name| {
+                components
+                    .iter()
+                    .position(|component| *component == name.text)
+            });
+            let value = self.lower_expression(state, &field.value)?;
+            if let Some(lane) = lane {
+                lanes[lane] = Some(value);
+            }
+        }
+        let Some(lanes) = lanes.into_iter().collect::<Option<Vec<ValueId>>>() else {
+            return unsupported(expression.span, "a vector with missing numbers");
+        };
+        let vector_type = IrType::Vector(components.len() as u8);
+        Ok(self.append(state, Operation::MakeVector { lanes }, vector_type))
+    }
+
     // ----- Вызовы -----
 
     fn lower_call(
@@ -655,6 +720,10 @@ impl Lowerer<'_> {
             file: state.file,
             span: expression.span,
         };
+        // `controller.controllerStatus.Read()`: обращение к регистру устройства.
+        if let Some(value) = self.lower_register_call(state, callee, arguments)? {
+            return Ok(value);
+        }
         let result_type = self.expression_ir_type(state, expression)?;
         let Some(&target) = self.typed.call_targets.get(&location) else {
             // Конструктор варианта: `InputEvent.MouseMoved(1, 2)`.
@@ -677,6 +746,33 @@ impl Lowerer<'_> {
                 result_type,
             );
         }
+        let (function, lowered_arguments) =
+            self.lower_call_parts(state, target, callee, arguments, expression)?;
+        Ok(self.append(
+            state,
+            Operation::Call {
+                function,
+                arguments: lowered_arguments,
+            },
+            result_type,
+        ))
+    }
+
+    /// Вызываемая функция (копия обобщённой — для типов этого вызова) и вычисленные
+    /// аргументы в порядке параметров. Сам вызов не создаётся: его делает `lower_call`
+    /// или блок `parallel`.
+    pub(crate) fn lower_call_parts(
+        &mut self,
+        state: &mut FunctionState,
+        target: SymbolId,
+        callee: &Expression,
+        arguments: &[Argument],
+        expression: &Expression,
+    ) -> LoweringResult<(FunctionId, Vec<ValueId>)> {
+        let location = Location {
+            file: state.file,
+            span: expression.span,
+        };
         let Some(signature) = self.typed.functions.get(&target).cloned() else {
             return unsupported(expression.span, "a call of an unknown function");
         };
@@ -708,14 +804,7 @@ impl Lowerer<'_> {
                 parameter.passing,
             )?);
         }
-        Ok(self.append(
-            state,
-            Operation::Call {
-                function,
-                arguments: lowered_arguments,
-            },
-            result_type,
-        ))
+        Ok((function, lowered_arguments))
     }
 
     /// `exclusive` — указатель на место, остальное — значение.
@@ -793,34 +882,131 @@ impl Lowerer<'_> {
         result_type: IrType,
     ) -> LoweringResult<ValueId> {
         let name = self.program.symbol(method).name.clone();
-        let Some(argument) = arguments.first() else {
-            return unsupported(expression.span, format!("`{name}` without a value"));
-        };
-        let argument = self.lower_expression(state, &argument.value)?;
-        if name == "From" || name == "TryFrom" {
-            let mode = if name == "From" {
-                ConversionMode::Exact
+        if name == "NewArray" {
+            return self.lower_new_array(state, callee, arguments, expression, result_type);
+        }
+        if name == "WaitUntil" {
+            return self.lower_wait_until(state, arguments, expression, result_type);
+        }
+        if name == "ReadTimestampCounter" || name == "Pause" {
+            let operation = if name == "Pause" {
+                Operation::PauseProcessor
             } else {
-                let IrType::Enum(layout) = result_type else {
-                    return unsupported(expression.span, "`TryFrom` without an `Option`");
-                };
-                ConversionMode::Checked(layout)
+                Operation::ReadTimestampCounter
             };
+            return Ok(self.append(state, operation, result_type));
+        }
+        if name == "At" {
+            // `NvmeControllerRegisters.At(address)`: регистры — это адрес начала их блока.
+            let Some(address) = arguments.first() else {
+                return unsupported(expression.span, "`At` without an address");
+            };
+            return self.lower_expression(state, &address.value);
+        }
+        if name == "From" || name == "TryFrom" || name == "Filled" {
+            // Методы, вызванные через тип: `int64.From(x)`, `vector3_float32.Filled(0.0)`.
+            let Some(argument) = arguments.first() else {
+                return unsupported(expression.span, format!("`{name}` without a value"));
+            };
+            let argument = self.lower_expression(state, &argument.value)?;
+            let operation = match (name.as_str(), &result_type) {
+                ("From", _) => Operation::Convert {
+                    value: argument,
+                    mode: ConversionMode::Exact,
+                },
+                ("TryFrom", IrType::Enum(layout)) => Operation::Convert {
+                    value: argument,
+                    mode: ConversionMode::Checked(*layout),
+                },
+                ("Filled", IrType::Vector(lanes)) => Operation::MakeVector {
+                    lanes: vec![argument; usize::from(*lanes)],
+                },
+                _ => return unsupported(expression.span, format!("this use of `{name}`")),
+            };
+            return Ok(self.append(state, operation, result_type));
+        }
+
+        // Методы значения: сначала само значение, затем аргументы — в порядке записи.
+        let ExpressionKind::Member { object, .. } = &callee.kind else {
+            return unsupported(callee.span, format!("`{name}` without a value"));
+        };
+        let receiver = self.lower_expression(state, object)?;
+        let receiver_type = state.builder.value_type(receiver).clone();
+        let mut values = vec![receiver];
+        for argument in arguments {
+            values.push(self.lower_expression(state, &argument.value)?);
+        }
+        let math = match name.as_str() {
+            "SquareRoot" => Some(MathFunction::SquareRoot),
+            "Absolute" => Some(MathFunction::Absolute),
+            "Floor" => Some(MathFunction::Floor),
+            "Ceiling" => Some(MathFunction::Ceiling),
+            "Round" => Some(MathFunction::Round),
+            "Truncate" => Some(MathFunction::Truncate),
+            "Minimum" => Some(MathFunction::Minimum),
+            "Maximum" => Some(MathFunction::Maximum),
+            "Dot" => Some(MathFunction::Dot),
+            _ => None,
+        };
+        if let Some(function) = math {
             return Ok(self.append(
                 state,
-                Operation::Convert {
-                    value: argument,
-                    mode,
+                Operation::Math {
+                    function,
+                    arguments: values,
                 },
                 result_type,
             ));
         }
+        match (name.as_str(), &receiver_type) {
+            // Длина: квадратный корень из скалярного произведения вектора на себя.
+            ("Length", IrType::Vector(_)) => {
+                let dot = self.append(
+                    state,
+                    Operation::Math {
+                        function: MathFunction::Dot,
+                        arguments: vec![receiver, receiver],
+                    },
+                    IrType::Float32,
+                );
+                return Ok(self.append(
+                    state,
+                    Operation::Math {
+                        function: MathFunction::SquareRoot,
+                        arguments: vec![dot],
+                    },
+                    IrType::Float32,
+                ));
+            }
+            // Умножение на число: число размножается по всем местам вектора.
+            ("Scaled", IrType::Vector(lanes)) => {
+                let Some(&factor) = values.get(1) else {
+                    return unsupported(expression.span, "`Scaled` without a factor");
+                };
+                let factors = self.append(
+                    state,
+                    Operation::MakeVector {
+                        lanes: vec![factor; usize::from(*lanes)],
+                    },
+                    receiver_type.clone(),
+                );
+                return Ok(self.append(
+                    state,
+                    Operation::Binary {
+                        operator: BinaryOperator::Multiply,
+                        mode: ArithmeticMode::Checked,
+                        left: receiver,
+                        right: factors,
+                    },
+                    receiver_type,
+                ));
+            }
+            _ => {}
+        }
 
-        let ExpressionKind::Member { object, .. } = &callee.kind else {
-            return unsupported(callee.span, format!("`{name}` without a value"));
+        let Some(&argument) = values.get(1) else {
+            return unsupported(expression.span, format!("`{name}` without a value"));
         };
-        let left = self.lower_expression(state, object)?;
-        let left_type = state.builder.value_type(left).clone();
         let (operator, mode) = match name.as_str() {
             "WrappingAdd" => (BinaryOperator::Add, ArithmeticMode::Wrapping),
             "WrappingSubtract" => (BinaryOperator::Subtract, ArithmeticMode::Wrapping),
@@ -843,14 +1029,14 @@ impl Lowerer<'_> {
         let result_type = if matches!(mode, ArithmeticMode::Optional(_)) {
             result_type
         } else {
-            left_type
+            receiver_type
         };
         Ok(self.append(
             state,
             Operation::Binary {
                 operator,
                 mode,
-                left,
+                left: receiver,
                 right: argument,
             },
             result_type,
@@ -858,8 +1044,48 @@ impl Lowerer<'_> {
     }
 }
 
+impl Lowerer<'_> {
+    /// `frame.NewArray(count, initial)`: массив в регионе.
+    fn lower_new_array(
+        &mut self,
+        state: &mut FunctionState,
+        callee: &Expression,
+        arguments: &[Argument],
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let ExpressionKind::Member { object, .. } = &callee.kind else {
+            return unsupported(callee.span, "`NewArray` without a region");
+        };
+        let IrType::Enum(result) = result_type else {
+            return unsupported(expression.span, "`NewArray` without a `Result`");
+        };
+        let region = self.lower_expression(state, object)?;
+        let parameters = [
+            type_checking::FieldInfo::new(Some("count".to_string()), Type::Error),
+            type_checking::FieldInfo::new(Some("initial".to_string()), Type::Error),
+        ];
+        let ordered = order_arguments(arguments, &parameters);
+        let [Some(count), Some(initial)] = ordered.as_slice() else {
+            return unsupported(expression.span, "`NewArray` with missing values");
+        };
+        let count = self.lower_expression(state, &count.value)?;
+        let initial = self.lower_expression(state, &initial.value)?;
+        Ok(self.append(
+            state,
+            Operation::RegionAllocateArray {
+                region,
+                count,
+                initial,
+                result,
+            },
+            IrType::Enum(result),
+        ))
+    }
+}
+
 /// Аргументы в порядке параметров: сначала позиционные, затем именованные.
-fn order_arguments<'e>(
+pub(crate) fn order_arguments<'e>(
     arguments: &'e [Argument],
     parameters: &[type_checking::FieldInfo],
 ) -> Vec<Option<&'e Argument>> {

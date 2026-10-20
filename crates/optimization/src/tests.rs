@@ -110,23 +110,32 @@ fn add(
 fn loop_variables_become_block_parameters() {
     let mut function = counting_loop();
     optimize_function(&mut function);
+    // Переменные стали параметрами блока, а условие цикла проверяется в его конце
+    // (поворот цикла): перед циклом — первая проверка, в block2 — тело и следующая.
     assert_eq!(
         render(function),
         "\
 function Sum(v0: i32) -> i32
   block0(v0: i32):
     v1 = constant 0 : i32
-    jump block1(v1, v1)
-  block1(v2: i32, v3: i32):
-    v4 = less v3, v0 : bool
-    branch v4, block2, block3
-  block2():
-    v5 = add v2, v3 : i32
+    v2 = less v1, v0 : bool
+    branch v2, block1, block5
+  block1():
+    jump block2(v1, v1)
+  block2(v3: i32, v4: i32):
+    v5 = add v3, v4 : i32
     v6 = constant 1 : i32
-    v7 = add v3, v6 : i32
-    jump block1(v5, v7)
+    v7 = add v4, v6 : i32
+    v8 = less v7, v0 : bool
+    branch v8, block3, block4
   block3():
-    return v2
+    jump block2(v5, v7)
+  block4():
+    jump block6(v5)
+  block5():
+    jump block6(v1)
+  block6(v9: i32):
+    return v9
 "
     );
 }

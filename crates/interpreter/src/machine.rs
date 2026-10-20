@@ -7,9 +7,9 @@ use intermediate_representation::arithmetic::{
     self, ArithmeticFailure, Number, convert_number, round_float,
 };
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, BlockId, Comparison, Constant, ConversionMode, EnumId,
-    Function, FunctionId, IntegerType, IrType, Module, Operation, Terminator, TrapCode,
-    UnaryOperator, ValueId,
+    ArithmeticMode, BinaryOperator, BlockId, Comparison, Constant, ConversionMode, DataLayout,
+    EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation, Terminator,
+    TrapCode, UnaryOperator, ValueId,
 };
 
 use crate::value::{Address, Value};
@@ -36,6 +36,8 @@ pub enum Trap {
     TooManySteps,
     /// Цикл прошёл больше раз, чем обещал `maximum_iterations`.
     IterationLimitExceeded,
+    /// Число не помещается в битовое поле регистра устройства.
+    BitFieldOverflow,
     TooDeepRecursion,
     /// Ошибка в самом IR (её не должен пропускать компилятор).
     MalformedProgram(String),
@@ -69,6 +71,10 @@ impl fmt::Display for Trap {
                     "a loop ran more times than its `maximum_iterations`"
                 )
             }
+            Trap::BitFieldOverflow => write!(
+                formatter,
+                "a number does not fit a bit field of a device register"
+            ),
             Trap::TooDeepRecursion => write!(formatter, "calls are nested too deeply"),
             Trap::MalformedProgram(message) => write!(formatter, "malformed IR: {message}"),
         }
@@ -81,7 +87,13 @@ const CALL_DEPTH_LIMIT: usize = 2_000;
 
 pub struct Machine<'module> {
     module: &'module Module,
+    /// Раскладка данных: выделение в регионе считает байты так же, как машинный код.
+    layout: DataLayout,
     memory: Vec<Value>,
+    /// Память устройств: байты по адресам, которые программа читала и писала через
+    /// регистры (`DeviceRead`, `DeviceWrite`). Нетронутые байты — нули, как в памяти,
+    /// которую тесты отдают машинному коду.
+    device_memory: std::collections::HashMap<u64, u8>,
     steps: u64,
     call_depth: usize,
 }
@@ -90,7 +102,9 @@ impl<'module> Machine<'module> {
     pub fn new(module: &'module Module) -> Self {
         Machine {
             module,
+            layout: DataLayout::new(module),
             memory: Vec::new(),
+            device_memory: std::collections::HashMap::new(),
             steps: 0,
             call_depth: 0,
         }
@@ -224,6 +238,9 @@ impl<'module> Machine<'module> {
                 }
                 Terminator::Trap(TrapCode::IterationLimitExceeded) => {
                     return Err(Trap::IterationLimitExceeded);
+                }
+                Terminator::Trap(TrapCode::BitFieldOverflow) => {
+                    return Err(Trap::BitFieldOverflow);
                 }
             }
         }
@@ -399,6 +416,39 @@ impl<'module> Machine<'module> {
                 };
                 Ok(Value::Pointer(address.child(position as usize)))
             }
+            Operation::RegionCreate { capacity } => {
+                let Value::Integer(capacity) = get(values, *capacity)? else {
+                    return Err(Trap::MalformedProgram(
+                        "the capacity is not a number".to_string(),
+                    ));
+                };
+                Ok(self.allocate(Value::Struct(vec![
+                    Value::Integer(0),
+                    Value::Integer(capacity),
+                ])))
+            }
+            Operation::RegionRelease { region } => {
+                let (address, _, capacity) = self.region_counters(&get(values, *region)?)?;
+                *self.at_mut(&address)? =
+                    Value::Struct(vec![Value::Integer(-1), Value::Integer(capacity)]);
+                Ok(Value::Unit)
+            }
+            Operation::RegionAllocateArray {
+                region,
+                count,
+                initial,
+                result,
+            } => {
+                let region = get(values, *region)?;
+                let Value::Integer(count) = get(values, *count)? else {
+                    return Err(Trap::MalformedProgram(
+                        "the count is not a number".to_string(),
+                    ));
+                };
+                let element_type = function.value_type(*initial).clone();
+                let initial = get(values, *initial)?;
+                self.allocate_in_region(&region, count, initial, &element_type, *result)
+            }
             Operation::Call {
                 function,
                 arguments,
@@ -409,6 +459,108 @@ impl<'module> Machine<'module> {
                     .collect::<Result<Vec<Value>, Trap>>()?;
                 self.call(*function, arguments)
             }
+            // У интерпретатора нет настоящих тактов: счётчик — число выполненных шагов.
+            // Он, как и настоящий, только растёт.
+            Operation::ReadTimestampCounter => Ok(Value::Integer(i128::from(self.steps))),
+            Operation::PauseProcessor => Ok(Value::Unit),
+            // Один шаг интерпретатора считается микросекундой.
+            Operation::TimestampCounterFrequency => Ok(Value::Integer(1_000_000)),
+            Operation::DeviceRead { address, offset } => {
+                let address = device_address(&get(values, *address)?, *offset)?;
+                let IrType::Integer(integer) = result_type else {
+                    return Err(Trap::MalformedProgram(
+                        "a register is an integer".to_string(),
+                    ));
+                };
+                let mut value: u64 = 0;
+                for byte in 0..u64::from(integer.bits / 8) {
+                    let stored = self
+                        .device_memory
+                        .get(&address.wrapping_add(byte))
+                        .copied()
+                        .unwrap_or(0);
+                    value |= u64::from(stored) << (8 * byte);
+                }
+                Ok(Value::Integer(i128::from(value)))
+            }
+            Operation::DeviceWrite {
+                address,
+                offset,
+                value: written,
+            } => {
+                let address = device_address(&get(values, *address)?, *offset)?;
+                let IrType::Integer(integer) = function.value_type(*written) else {
+                    return Err(Trap::MalformedProgram(
+                        "a register is an integer".to_string(),
+                    ));
+                };
+                let Value::Integer(written) = get(values, *written)? else {
+                    return Err(Trap::MalformedProgram(
+                        "a register is an integer".to_string(),
+                    ));
+                };
+                for byte in 0..u64::from(integer.bits / 8) {
+                    // Байты числа по порядку x86-64: младший — по меньшему адресу.
+                    let part = ((written as u64) >> (8 * byte)) as u8;
+                    self.device_memory.insert(address.wrapping_add(byte), part);
+                }
+                Ok(Value::Unit)
+            }
+            // Задачи не мешают друг другу, поэтому по очереди — тот же результат.
+            Operation::Parallel { calls } => {
+                for call in calls {
+                    let arguments = call
+                        .arguments
+                        .iter()
+                        .map(|value| get(values, *value))
+                        .collect::<Result<Vec<Value>, Trap>>()?;
+                    self.call(call.function, arguments)?;
+                }
+                Ok(Value::Unit)
+            }
+            Operation::Math {
+                function: math,
+                arguments,
+            } => {
+                let operand_type = arguments
+                    .first()
+                    .map_or(IrType::Unit, |first| function.value_type(*first).clone());
+                let arguments = arguments
+                    .iter()
+                    .map(|value| get(values, *value))
+                    .collect::<Result<Vec<Value>, Trap>>()?;
+                math_function(*math, &arguments, &operand_type)
+            }
+            Operation::MakeVector { lanes } => Ok(Value::Vector(
+                lanes
+                    .iter()
+                    .map(|lane| match get(values, *lane)? {
+                        Value::Float(value) => Ok(value),
+                        other => Err(Trap::MalformedProgram(format!("{other} is not a float"))),
+                    })
+                    .collect::<Result<_, _>>()?,
+            )),
+            Operation::VectorLane { vector, lane } => match get(values, *vector)? {
+                Value::Vector(lanes) => {
+                    lanes.get(*lane).copied().map(Value::Float).ok_or_else(|| {
+                        Trap::MalformedProgram(format!("a vector has no number {lane}"))
+                    })
+                }
+                other => Err(Trap::MalformedProgram(format!("{other} is not a vector"))),
+            },
+            Operation::ReplaceVectorLane {
+                vector,
+                lane,
+                value,
+            } => match (get(values, *vector)?, get(values, *value)?) {
+                (Value::Vector(mut lanes), Value::Float(value)) if *lane < lanes.len() => {
+                    lanes[*lane] = value;
+                    Ok(Value::Vector(lanes))
+                }
+                (vector, value) => Err(Trap::MalformedProgram(format!(
+                    "cannot put {value} into {vector} at {lane}"
+                ))),
+            },
         }
     }
 
@@ -436,6 +588,15 @@ impl<'module> Machine<'module> {
             (Value::Integer(left), Value::Integer(right), IrType::Integer(integer)) => {
                 self.integer_binary(operator, mode, left, right, *integer)
             }
+            (Value::Vector(left), Value::Vector(right), _) => left
+                .iter()
+                .zip(&right)
+                .map(|(left, right)| {
+                    arithmetic::float_binary(operator, *left, *right, &IrType::Float32)
+                })
+                .collect::<Option<Vec<f64>>>()
+                .map(Value::Vector)
+                .ok_or_else(|| Trap::MalformedProgram("this operation on vectors".to_string())),
             (Value::Float(left), Value::Float(right), _) => {
                 arithmetic::float_binary(operator, left, right, operand_type)
                     .map(Value::Float)
@@ -472,6 +633,80 @@ impl<'module> Machine<'module> {
     }
 
     // ----- Option -----
+
+    // ----- Регионы -----
+
+    /// Регион в памяти машины: ячейка со счётчиком занятых байт и ёмкостью. После
+    /// освобождения занятое становится `-1`.
+    fn region_counters(&self, region: &Value) -> Result<(Address, i128, i128), Trap> {
+        let Value::Pointer(address) = region else {
+            return Err(Trap::MalformedProgram(format!("{region} is not a region")));
+        };
+        match self.at(address)? {
+            Value::Struct(fields) => match fields.as_slice() {
+                [Value::Integer(used), Value::Integer(capacity)] if *used >= 0 => {
+                    Ok((address.clone(), *used, *capacity))
+                }
+                [Value::Integer(_), Value::Integer(_)] => Err(Trap::MalformedProgram(
+                    "a region is used after it was released".to_string(),
+                )),
+                _ => Err(Trap::MalformedProgram("not a region".to_string())),
+            },
+            other => Err(Trap::MalformedProgram(format!("{other} is not a region"))),
+        }
+    }
+
+    /// Те же правила, что у машинного кода: смещение выравнивается под элемент, массив
+    /// помещается целиком или не выделяется вовсе (`MemoryError.RegionFull`).
+    fn allocate_in_region(
+        &mut self,
+        region: &Value,
+        count: i128,
+        initial: Value,
+        element_type: &IrType,
+        result: EnumId,
+    ) -> Result<Value, Trap> {
+        let (address, used, capacity) = self.region_counters(region)?;
+        let element = self.layout.layout_of(element_type);
+        let alignment = i128::from(element.alignment.max(1));
+        let offset = (used + alignment - 1) / alignment * alignment;
+        let end = count
+            .checked_mul(i128::from(element.size))
+            .and_then(|size| size.checked_add(offset));
+        match end {
+            Some(end) if end <= capacity => {
+                *self.at_mut(&address)? =
+                    Value::Struct(vec![Value::Integer(end), Value::Integer(capacity)]);
+                let elements = vec![initial; usize::try_from(count).unwrap_or(0)];
+                let array = self.allocate_array(elements);
+                Ok(Value::Variant {
+                    tag: self.variant_index(result, "Ok")?,
+                    payload: vec![array],
+                })
+            }
+            _ => {
+                let error_tag = self.variant_index(result, "Error")?;
+                let memory_error = match self.module.enums[result.0].variants[error_tag]
+                    .payload
+                    .first()
+                {
+                    Some(IrType::Enum(layout)) => *layout,
+                    _ => {
+                        return Err(Trap::MalformedProgram(
+                            "`MemoryError` is missing".to_string(),
+                        ));
+                    }
+                };
+                Ok(Value::Variant {
+                    tag: error_tag,
+                    payload: vec![Value::Variant {
+                        tag: self.variant_index(memory_error, "RegionFull")?,
+                        payload: Vec::new(),
+                    }],
+                })
+            }
+        }
+    }
 
     fn variant_index(&self, layout: EnumId, name: &str) -> Result<usize, Trap> {
         self.module
@@ -555,11 +790,57 @@ fn unary(operator: UnaryOperator, operand: Value, result_type: &IrType) -> Resul
             .map(Value::Integer)
             .map_err(trap_from),
         (UnaryOperator::Negate, Value::Float(value), _) => Ok(Value::Float(-value)),
+        (UnaryOperator::Negate, Value::Vector(lanes), _) => {
+            Ok(Value::Vector(lanes.iter().map(|lane| -lane).collect()))
+        }
         (UnaryOperator::LogicalNot, Value::Boolean(value), _) => Ok(Value::Boolean(!value)),
         (_, operand, _) => Err(Trap::MalformedProgram(format!(
             "unary operation on {operand}"
         ))),
     }
+}
+
+/// Адрес регистра устройства: начало блока (`u64`) плюс смещение регистра.
+fn device_address(base: &Value, offset: u64) -> Result<u64, Trap> {
+    match base {
+        Value::Integer(base) => Ok((*base as u64).wrapping_add(offset)),
+        other => Err(Trap::MalformedProgram(format!("{other} is not an address"))),
+    }
+}
+
+/// Математическая функция для числа или вектора (по каждому числу; `Dot` — одно число).
+fn math_function(
+    function: MathFunction,
+    arguments: &[Value],
+    operand_type: &IrType,
+) -> Result<Value, Trap> {
+    let malformed = || Trap::MalformedProgram(format!("`{}` on {arguments:?}", function.name()));
+    let lanes = |function: MathFunction, first: &[f64], second: Option<&[f64]>| {
+        first
+            .iter()
+            .enumerate()
+            .map(|(index, lane)| {
+                let other = second.and_then(|second| second.get(index)).copied();
+                arithmetic::float_math(function, *lane, other.unwrap_or(0.0), &IrType::Float32)
+            })
+            .collect::<Option<Vec<f64>>>()
+            .map(Value::Vector)
+    };
+    let result = match arguments {
+        [Value::Vector(left), Value::Vector(right)] if function == MathFunction::Dot => {
+            Some(Value::Float(arithmetic::vector_dot(left, right)))
+        }
+        [Value::Float(value)] => {
+            arithmetic::float_math(function, *value, 0.0, operand_type).map(Value::Float)
+        }
+        [Value::Float(first), Value::Float(second)] => {
+            arithmetic::float_math(function, *first, *second, operand_type).map(Value::Float)
+        }
+        [Value::Vector(first)] => lanes(function, first, None),
+        [Value::Vector(first), Value::Vector(second)] => lanes(function, first, Some(second)),
+        _ => None,
+    };
+    result.ok_or_else(malformed)
 }
 
 fn trap_from(failure: ArithmeticFailure) -> Trap {

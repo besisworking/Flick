@@ -72,6 +72,8 @@ impl DataLayout {
             module,
             structs: vec![None; module.structs.len()],
             enums: vec![None; module.enums.len()],
+            structs_in_progress: vec![false; module.structs.len()],
+            enums_in_progress: vec![false; module.enums.len()],
         };
         for index in 0..module.structs.len() {
             calculator.struct_placement(StructId(index));
@@ -113,8 +115,10 @@ fn scalar_layout(value_type: &IrType) -> Option<TypeLayout> {
         }
         IrType::Float32 => (4, 4),
         IrType::Float64 => (8, 8),
-        IrType::Pointer(_) => (POINTER_SIZE, POINTER_SIZE),
+        IrType::Pointer(_) | IrType::Region => (POINTER_SIZE, POINTER_SIZE),
         IrType::Array(_) | IrType::Text => (2 * POINTER_SIZE, POINTER_SIZE),
+        IrType::Vector(2) => (8, 8),
+        IrType::Vector(_) => (16, 16),
         IrType::Struct(_) | IrType::Enum(_) => return None,
     };
     Some(TypeLayout { size, alignment })
@@ -124,6 +128,11 @@ struct Calculator<'a> {
     module: &'a Module,
     structs: Vec<Option<StructPlacement>>,
     enums: Vec<Option<EnumPlacement>>,
+    /// Типы, размер которых считается прямо сейчас: встретить такой тип снова — значит,
+    /// он содержит сам себя. Проверка типов отвергает такие программы, здесь — защита от ошибки
+    /// компилятора вместо переполнения стека.
+    structs_in_progress: Vec<bool>,
+    enums_in_progress: Vec<bool>,
 }
 
 impl Calculator<'_> {
@@ -142,6 +151,12 @@ impl Calculator<'_> {
         if let Some(placement) = &self.structs[id.0] {
             return placement.clone();
         }
+        assert!(
+            !self.structs_in_progress[id.0],
+            "структура `{}` содержит сама себя: проверка типов должна была это отвергнуть",
+            self.module.structs[id.0].name
+        );
+        self.structs_in_progress[id.0] = true;
         let module = self.module;
         let fields: Vec<TypeLayout> = module.structs[id.0]
             .fields
@@ -156,6 +171,7 @@ impl Calculator<'_> {
             },
             field_offsets,
         };
+        self.structs_in_progress[id.0] = false;
         self.structs[id.0] = Some(placement.clone());
         placement
     }
@@ -164,6 +180,12 @@ impl Calculator<'_> {
         if let Some(placement) = &self.enums[id.0] {
             return placement.clone();
         }
+        assert!(
+            !self.enums_in_progress[id.0],
+            "перечисление `{}` содержит само себя: проверка типов должна была это отвергнуть",
+            self.module.enums[id.0].name
+        );
+        self.enums_in_progress[id.0] = true;
         let module = self.module;
         let variants = &module.enums[id.0].variants;
         let tag_size: u64 = match variants.len() {
@@ -205,6 +227,7 @@ impl Calculator<'_> {
             tag_size,
             variant_field_offsets,
         };
+        self.enums_in_progress[id.0] = false;
         self.enums[id.0] = Some(placement.clone());
         placement
     }

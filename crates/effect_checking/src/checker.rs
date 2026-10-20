@@ -290,6 +290,27 @@ impl<'a> EffectChecker<'a> {
                 self.check_hardware_block(statement.span, context);
                 self.walk_block(body, context);
             }
+            // Задачи в `parallel` проверяются как обычные вызовы: их эффекты входят в эффекты
+            // вызывающего. Сам блок разрешён и в `realtime`: задачи раздаются уже
+            // арендованным ядрам, без запросов к системе.
+            StatementKind::Parallel(body) => self.walk_block(body, context),
+            StatementKind::Region(region) => {
+                // Правило G: создание региона — запрос памяти у системы, его время не ограничено.
+                // Выделение внутри уже созданного региона — сдвиг указателя, оно разрешено.
+                if effects.is_bounded() {
+                    let word = self.bounded_word(context);
+                    self.error(
+                        statement.span,
+                        format!("a region cannot be created in `{word}` code"),
+                        Some(
+                            "create the region outside and pass it in: `shared Region frame`"
+                                .to_string(),
+                        ),
+                    );
+                }
+                self.walk_expression(&region.capacity, context);
+                self.walk_block(&region.body, context);
+            }
         }
     }
 

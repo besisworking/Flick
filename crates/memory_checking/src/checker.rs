@@ -1,0 +1,995 @@
+//! Проверка одной функции: откуда данные каждого значения и куда их можно положить.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use diagnostics::Diagnostic;
+use name_resolution::{Location, Resolution, ResolvedProgram, SymbolId, SymbolKind};
+use source_files::{FileId, Span};
+use syntax_tree::{
+    Argument, Block, ElseBranch, Expression, ExpressionKind, FunctionDeclaration, IfStatement,
+    Item, ItemKind, MatchArmBody, MatchExpression, PassingMode, Pattern, PatternKind, Statement,
+    StatementKind,
+};
+use type_checking::{Type, TypedProgram};
+
+/// Все функции и методы файла с телами.
+pub(crate) fn function_declarations(items: &[Item]) -> Vec<&FunctionDeclaration> {
+    let mut declarations = Vec::new();
+    for item in items {
+        match &item.kind {
+            ItemKind::Function(declaration) => declarations.push(declaration),
+            ItemKind::Extend(extend) => {
+                for method in &extend.methods {
+                    if let ItemKind::Function(declaration) = &method.kind {
+                        declarations.push(declaration);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    declarations
+}
+
+/// Откуда данные значения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Origin {
+    /// Выделено в регионе этой функции; `site` — место выделения (для правила C:
+    /// два массива из разных мест — разные данные).
+    Allocation { region: SymbolId, site: Span },
+    /// Данные вызывающего: параметр, `this` или регион, переданный параметром.
+    Parameter(SymbolId),
+}
+
+/// Сведения о переменной функции.
+#[derive(Debug, Clone)]
+struct LocalInfo {
+    /// Регионы, внутри которых объявлена переменная (от внешнего к внутреннему).
+    enclosing_regions: Vec<SymbolId>,
+    is_parameter: bool,
+}
+
+/// Место, переданное в вызов: корень и путь полей (`state.cursor.x`). Индекс — `None`
+/// (любой элемент).
+#[derive(Debug, Clone)]
+struct Place {
+    root: SymbolId,
+    path: Vec<Option<String>>,
+}
+
+impl Place {
+    fn overlaps(&self, other: &Place) -> bool {
+        self.root == other.root
+            && self
+                .path
+                .iter()
+                .zip(&other.path)
+                .all(|(first, second)| first.is_none() || second.is_none() || first == second)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// Сбор происхождения переменных (повторяется, пока что-то меняется).
+    Collect,
+    /// Проверка и сообщения.
+    Check,
+}
+
+pub(crate) struct FunctionChecker<'a> {
+    file: FileId,
+    program: &'a ResolvedProgram,
+    typed: &'a TypedProgram,
+    pass: Pass,
+    locals: HashMap<SymbolId, LocalInfo>,
+    /// Регионы функции: какие регионы их окружают.
+    regions: HashMap<SymbolId, Vec<SymbolId>>,
+    /// Параметры типа `Region`.
+    region_parameters: HashSet<SymbolId>,
+    origins: HashMap<SymbolId, BTreeSet<Origin>>,
+    is_changed: bool,
+    /// Переменные `for (exclusive ...)` и массивы, элементы которых они меняют.
+    exclusive_elements: HashMap<SymbolId, SymbolId>,
+    /// Массивы, которые сейчас меняет `for (exclusive ...)`.
+    locked_roots: Vec<SymbolId>,
+    /// Аргументы последнего проверенного вызова: для сравнения задач в `parallel`.
+    last_call_arguments: Option<Vec<PassedArgument>>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl<'a> FunctionChecker<'a> {
+    pub(crate) fn new(file: FileId, program: &'a ResolvedProgram, typed: &'a TypedProgram) -> Self {
+        FunctionChecker {
+            file,
+            program,
+            typed,
+            pass: Pass::Collect,
+            locals: HashMap::new(),
+            regions: HashMap::new(),
+            region_parameters: HashSet::new(),
+            origins: HashMap::new(),
+            is_changed: false,
+            last_call_arguments: None,
+            exclusive_elements: HashMap::new(),
+            locked_roots: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    pub(crate) fn into_diagnostics(self) -> Vec<Diagnostic> {
+        self.diagnostics
+    }
+
+    pub(crate) fn check(&mut self, declaration: &FunctionDeclaration) {
+        if let Some(receiver) = &declaration.receiver
+            && let Some(symbol) = self.declared_at(receiver.span)
+        {
+            self.declare_parameter(symbol);
+        }
+        for parameter in &declaration.parameters {
+            if let Some(symbol) = self.declared_at(parameter.name.span) {
+                self.declare_parameter(symbol);
+                if self.is_region_type(self.typed.local_types.get(&symbol)) {
+                    self.region_parameters.insert(symbol);
+                }
+            }
+        }
+        // Происхождение переменных растёт от прохода к проходу; проходов не больше, чем
+        // нужно, чтобы значение дошло по цепочке присваиваний.
+        for _ in 0..32 {
+            self.is_changed = false;
+            self.walk_block(&declaration.body, &mut Vec::new());
+            if !self.is_changed {
+                break;
+            }
+        }
+        self.pass = Pass::Check;
+        self.walk_block(&declaration.body, &mut Vec::new());
+    }
+
+    // ----- Помощники -----
+
+    fn location(&self, span: Span) -> Location {
+        Location {
+            file: self.file,
+            span,
+        }
+    }
+
+    fn resolution(&self, span: Span) -> Option<&'a Resolution> {
+        self.program.resolutions.get(&self.location(span))
+    }
+
+    fn declared_at(&self, span: Span) -> Option<SymbolId> {
+        match self.resolution(span)? {
+            Resolution::Declaration(symbol) => Some(*symbol),
+            _ => None,
+        }
+    }
+
+    fn referenced_at(&self, span: Span) -> Option<SymbolId> {
+        match self.resolution(span)? {
+            Resolution::Reference(symbol) => Some(*symbol),
+            _ => None,
+        }
+    }
+
+    fn name_of(&self, symbol: SymbolId) -> &'a str {
+        &self.program.symbol(symbol).name
+    }
+
+    fn error(&mut self, span: Span, message: String, help: &str) {
+        if self.pass == Pass::Check {
+            self.diagnostics
+                .push(Diagnostic::error(message, span).with_help(help.to_string()));
+        }
+    }
+
+    fn declare_parameter(&mut self, symbol: SymbolId) {
+        self.locals.insert(
+            symbol,
+            LocalInfo {
+                enclosing_regions: Vec::new(),
+                is_parameter: true,
+            },
+        );
+        self.add_origins(symbol, &BTreeSet::from([Origin::Parameter(symbol)]));
+    }
+
+    fn declare_local(&mut self, symbol: SymbolId, regions: &[SymbolId]) {
+        self.locals.entry(symbol).or_insert_with(|| LocalInfo {
+            enclosing_regions: regions.to_vec(),
+            is_parameter: false,
+        });
+    }
+
+    fn add_origins(&mut self, symbol: SymbolId, origins: &BTreeSet<Origin>) {
+        let entry = self.origins.entry(symbol).or_default();
+        for origin in origins {
+            if entry.insert(*origin) {
+                self.is_changed = true;
+            }
+        }
+    }
+
+    fn is_region_type(&self, value_type: Option<&Type>) -> bool {
+        let region = self
+            .program
+            .symbols
+            .iter()
+            .position(|symbol| symbol.location.is_none() && symbol.name == "Region");
+        matches!(value_type, Some(Type::Named { symbol, .. }) if Some(symbol.0) == region)
+    }
+
+    fn expression_type(&self, expression: &Expression) -> Option<&'a Type> {
+        self.typed
+            .expression_types
+            .get(&self.location(expression.span))
+    }
+
+    /// Может ли значение типа хранить данные из памяти (массивы, регионы). Числа и
+    /// структуры из чисел — нет: их копия ни на что не указывает.
+    fn carries_data(&self, value_type: &Type, visited: &mut HashSet<SymbolId>) -> bool {
+        match value_type {
+            Type::Primitive(_) | Type::Range(_) | Type::RegisterValue { .. } => false,
+            Type::Parameter(_) | Type::Error => true,
+            Type::Named { symbol, arguments } => {
+                let name = self.name_of(*symbol);
+                if self.program.symbol(*symbol).location.is_none()
+                    && (name == "Array" || name == "Region")
+                {
+                    return true;
+                }
+                if arguments
+                    .iter()
+                    .any(|argument| self.carries_data(argument, visited))
+                {
+                    return true;
+                }
+                if !visited.insert(*symbol) {
+                    return false;
+                }
+                if let Some(base) = self.typed.distinct_bases.get(symbol) {
+                    return self.carries_data(base, visited);
+                }
+                let fields = self.typed.struct_fields.get(symbol).into_iter().flatten();
+                let payloads = self
+                    .typed
+                    .enum_variants
+                    .get(symbol)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|variant| variant.payload.iter());
+                fields
+                    .chain(payloads)
+                    .any(|field| self.carries_data(&field.field_type, visited))
+            }
+        }
+    }
+
+    fn expression_carries_data(&self, expression: &Expression) -> bool {
+        self.expression_type(expression)
+            .is_none_or(|value_type| self.carries_data(value_type, &mut HashSet::new()))
+    }
+
+    // ----- Время жизни -----
+
+    /// Для сравнения времени жизни: данные, выделенные в регионе вызывающего (переданном
+    /// параметром), живут как данные этого параметра.
+    fn lifetime(&self, origin: Origin) -> Origin {
+        match origin {
+            Origin::Allocation { region, .. } if self.region_parameters.contains(&region) => {
+                Origin::Parameter(region)
+            }
+            other => other,
+        }
+    }
+
+    /// Переживут ли данные `origin` переменную `local`.
+    fn outlives_local(&self, origin: Origin, local: SymbolId) -> bool {
+        match self.lifetime(origin) {
+            Origin::Parameter(_) => true,
+            // Параметр живёт до конца функции — дольше любого её региона.
+            Origin::Allocation { region, .. } => self
+                .locals
+                .get(&local)
+                .is_none_or(|info| info.enclosing_regions.contains(&region)),
+        }
+    }
+
+    /// Переживут ли данные `origin` данные `target` (можно ли положить одно в другое).
+    fn outlives_origin(&self, origin: Origin, target: Origin) -> bool {
+        match (self.lifetime(origin), self.lifetime(target)) {
+            (Origin::Parameter(_), Origin::Allocation { .. }) => true,
+            (
+                Origin::Allocation { region, .. },
+                Origin::Allocation {
+                    region: target_region,
+                    ..
+                },
+            ) => {
+                region == target_region
+                    || self
+                        .regions
+                        .get(&target_region)
+                        .is_some_and(|enclosing| enclosing.contains(&region))
+            }
+            (Origin::Parameter(first), Origin::Parameter(second)) => first == second,
+            (Origin::Allocation { .. }, Origin::Parameter(_)) => false,
+        }
+    }
+
+    fn describe_origin(&self, origin: Origin) -> String {
+        match origin {
+            Origin::Allocation { region, .. } => {
+                format!("data of region `{}`", self.name_of(region))
+            }
+            Origin::Parameter(parameter) if self.region_parameters.contains(&parameter) => {
+                format!("data of region `{}`", self.name_of(parameter))
+            }
+            Origin::Parameter(parameter) => format!("data of `{}`", self.name_of(parameter)),
+        }
+    }
+
+    // ----- Команды -----
+
+    /// `parallel { A(x)  B(y) }`: правило C между задачами. То, что одна задача меняет
+    /// (`exclusive`), другая не может ни менять, ни читать — иначе задачи, идущие
+    /// одновременно, увидели бы данные наполовину изменёнными (гонка данных).
+    fn walk_parallel(&mut self, body: &Block, regions: &mut Vec<SymbolId>) {
+        let mut tasks: Vec<(String, Vec<PassedArgument>)> = Vec::new();
+        for statement in &body.statements {
+            self.last_call_arguments = None;
+            self.walk_statement(statement, regions);
+            let name = match &statement.kind {
+                StatementKind::Expression(expression) => self
+                    .typed
+                    .call_targets
+                    .get(&self.location(expression.span))
+                    .map_or("this task", |target| self.name_of(*target)),
+                _ => "this task",
+            };
+            if let Some(arguments) = self.last_call_arguments.take() {
+                tasks.push((name.to_string(), arguments));
+            }
+        }
+        // Регион в двух задачах: обе выделяли бы в нём память одновременно, сдвигая один
+        // указатель «занято» — гонка. Регион получает не больше одной задачи блока.
+        for (index, (first_task, first_arguments)) in tasks.iter().enumerate() {
+            for argument in first_arguments.iter().filter(|argument| argument.is_region) {
+                let other = tasks.iter().skip(index + 1).find(|(_, arguments)| {
+                    arguments.iter().any(|other| {
+                        other.is_region
+                            && named_regions(other)
+                                .iter()
+                                .any(|region| named_regions(argument).contains(region))
+                    })
+                });
+                if let Some((second_task, _)) = other {
+                    self.error(
+                        argument.span,
+                        format!(
+                            "the same region is passed to `{first_task}` and `{second_task}` in one `parallel` block"
+                        ),
+                        "two tasks would allocate in one region at the same time; give each task its own region",
+                    );
+                }
+            }
+        }
+        for (index, (changer, changed)) in tasks.iter().enumerate() {
+            for argument in changed {
+                if argument.passing != Some(PassingMode::Exclusive) || argument.is_region {
+                    continue;
+                }
+                let conflict = tasks
+                    .iter()
+                    .enumerate()
+                    .filter(|(other_index, _)| *other_index != index)
+                    .find_map(|(_, (user, used))| {
+                        used.iter()
+                            .any(|other| !other.is_region && same_data(argument, other))
+                            .then_some(user)
+                    });
+                if let Some(user) = conflict {
+                    let name = argument.place.as_ref().map_or_else(
+                        || "this value".to_string(),
+                        |place| format!("`{}`", self.name_of(place.root)),
+                    );
+                    self.error(
+                        argument.span,
+                        format!(
+                            "{name} is changed by `{changer}` and also used by `{user}` in the same `parallel` block"
+                        ),
+                        "tasks in `parallel` run at the same time: data one task changes must not be visible to another (rule C); move one of the calls out of the block",
+                    );
+                }
+            }
+        }
+    }
+
+    fn walk_block(&mut self, block: &Block, regions: &mut Vec<SymbolId>) {
+        for statement in &block.statements {
+            self.walk_statement(statement, regions);
+        }
+    }
+
+    fn walk_statement(&mut self, statement: &Statement, regions: &mut Vec<SymbolId>) {
+        match &statement.kind {
+            StatementKind::VariableDeclaration(declaration) => {
+                let origins = self.origins_of(&declaration.initializer, regions);
+                self.reject_region_copy(&declaration.initializer);
+                if let Some(symbol) = self.declared_at(declaration.name.span) {
+                    self.declare_local(symbol, regions);
+                    self.check_store_into_local(&origins, symbol, declaration.initializer.span);
+                    self.add_origins(symbol, &origins);
+                }
+            }
+            StatementKind::Assignment { target, value } => {
+                let origins = self.origins_of(value, regions);
+                self.reject_region_copy(value);
+                self.check_assignment(target, &origins, value.span);
+            }
+            StatementKind::Expression(expression) => {
+                self.origins_of(expression, regions);
+            }
+            StatementKind::If(if_statement) => self.walk_if(if_statement, regions),
+            StatementKind::For(for_statement) => {
+                let origins = self.origins_of(&for_statement.iterable, regions);
+                let iterated_root =
+                    place_of(&for_statement.iterable).and_then(|place| self.place_root(&place));
+                if let Some(symbol) = self.declared_at(for_statement.variable.name.span) {
+                    self.declare_local(symbol, regions);
+                    self.add_origins(symbol, &origins);
+                    if for_statement.variable.passing == Some(PassingMode::Exclusive)
+                        && let Some(root) = iterated_root
+                    {
+                        self.exclusive_elements.insert(symbol, root);
+                    }
+                }
+                let locks = for_statement.variable.passing == Some(PassingMode::Exclusive);
+                if locks && let Some(root) = iterated_root {
+                    self.locked_roots.push(root);
+                }
+                self.walk_block(&for_statement.body, regions);
+                if locks && iterated_root.is_some() {
+                    self.locked_roots.pop();
+                }
+            }
+            StatementKind::While(while_statement) => {
+                self.origins_of(&while_statement.condition, regions);
+                if let Some(limit) = &while_statement.maximum_iterations {
+                    self.origins_of(limit, regions);
+                }
+                self.walk_block(&while_statement.body, regions);
+            }
+            StatementKind::Loop(body) | StatementKind::Hardware(body) => {
+                self.walk_block(body, regions)
+            }
+            StatementKind::Parallel(body) => self.walk_parallel(body, regions),
+            StatementKind::Return(Some(value)) => {
+                let origins = self.origins_of(value, regions);
+                self.reject_region_copy(value);
+                for origin in origins {
+                    if let Origin::Allocation { region, .. } = self.lifetime(origin) {
+                        self.error(
+                            value.span,
+                            format!(
+                                "data of region `{}` cannot be returned: the region ends with its block",
+                                self.name_of(region)
+                            ),
+                            "allocate it in a region the caller passes in: `shared Region frame`",
+                        );
+                    }
+                }
+            }
+            StatementKind::Return(None) | StatementKind::Break | StatementKind::Continue => {}
+            StatementKind::Region(region) => {
+                self.origins_of(&region.capacity, regions);
+                if let Some(symbol) = self.declared_at(region.name.span) {
+                    self.regions.insert(symbol, regions.clone());
+                    regions.push(symbol);
+                    self.walk_block(&region.body, regions);
+                    regions.pop();
+                } else {
+                    self.walk_block(&region.body, regions);
+                }
+            }
+        }
+    }
+
+    fn walk_if(&mut self, if_statement: &IfStatement, regions: &mut Vec<SymbolId>) {
+        self.origins_of(&if_statement.condition, regions);
+        self.walk_block(&if_statement.then_block, regions);
+        match &if_statement.else_branch {
+            Some(ElseBranch::If(else_if)) => self.walk_if(else_if, regions),
+            Some(ElseBranch::Block(block)) => self.walk_block(block, regions),
+            None => {}
+        }
+    }
+
+    /// Данные `origins` кладутся в переменную `local` целиком.
+    fn check_store_into_local(&mut self, origins: &BTreeSet<Origin>, local: SymbolId, span: Span) {
+        for origin in origins {
+            if !self.outlives_local(*origin, local) {
+                let what = self.describe_origin(*origin);
+                self.error(
+                    span,
+                    format!(
+                        "{what} cannot be stored in `{}`: `{}` lives longer than the region",
+                        self.name_of(local),
+                        self.name_of(local)
+                    ),
+                    "declare the variable inside the `region` block, or allocate the data in an outer region",
+                );
+            }
+        }
+    }
+
+    /// `target = value`: значение кладётся в переменную или в её данные (поле, элемент).
+    fn check_assignment(&mut self, target: &Expression, origins: &BTreeSet<Origin>, span: Span) {
+        let Some(place) = place_of(target) else {
+            return;
+        };
+        let Some(root) = self.place_root(&place) else {
+            return;
+        };
+        self.check_not_locked(root, target.span);
+        // Переменная `for (exclusive ...)` — это элемент массива: запись идёт в данные массива.
+        let (data_owner, is_element) = match self.exclusive_elements.get(&root) {
+            Some(array) => (*array, true),
+            None => (root, false),
+        };
+        let writes_into_data = is_element || !place.path.is_empty();
+        let owner_is_parameter = self
+            .locals
+            .get(&data_owner)
+            .is_some_and(|info| info.is_parameter);
+        let mut reported = false;
+        if writes_into_data || owner_is_parameter {
+            let mut target_origins: BTreeSet<Origin> =
+                self.origins.get(&data_owner).cloned().unwrap_or_default();
+            if owner_is_parameter {
+                target_origins.insert(Origin::Parameter(data_owner));
+            }
+            'origins: for origin in origins {
+                for target_origin in &target_origins {
+                    if !self.outlives_origin(*origin, *target_origin) {
+                        let what = self.describe_origin(*origin);
+                        let into = self.describe_origin(*target_origin);
+                        self.error(
+                            span,
+                            format!("{what} cannot be stored in {into}: it would outlive its region"),
+                            "data may only point to data that lives at least as long (regions further out, or the caller's data)",
+                        );
+                        reported = true;
+                        break 'origins;
+                    }
+                }
+            }
+        }
+        if !reported {
+            self.check_store_into_local(origins, data_owner, span);
+        }
+        self.add_origins(data_owner, origins);
+    }
+
+    fn check_not_locked(&mut self, symbol: SymbolId, span: Span) {
+        if self.locked_roots.contains(&symbol) {
+            self.error(
+                span,
+                format!(
+                    "`{}` cannot be used while `for (exclusive ...)` changes its elements",
+                    self.name_of(symbol)
+                ),
+                "change the elements through the loop variable, or loop with `for (let ...)`",
+            );
+        }
+    }
+
+    fn place_root(&self, place: &PlaceSyntax) -> Option<SymbolId> {
+        self.referenced_at(place.root_span)
+    }
+
+    /// Регион нельзя скопировать, сохранить или вернуть.
+    fn reject_region_copy(&mut self, value: &Expression) {
+        if self.is_region_type(self.expression_type(value)) {
+            self.error(
+                value.span,
+                "a region cannot be copied, stored or returned".to_string(),
+                "allocate in it (`frame.NewArray(...)`) or pass it to a `Region` parameter",
+            );
+        }
+    }
+
+    // ----- Выражения -----
+
+    /// Откуда данные значения выражения (пусто — значение ни на что не указывает).
+    fn origins_of(
+        &mut self,
+        expression: &Expression,
+        regions: &mut Vec<SymbolId>,
+    ) -> BTreeSet<Origin> {
+        let origins = self.raw_origins(expression, regions);
+        if self.expression_carries_data(expression) {
+            origins
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    fn raw_origins(
+        &mut self,
+        expression: &Expression,
+        regions: &mut Vec<SymbolId>,
+    ) -> BTreeSet<Origin> {
+        match &expression.kind {
+            ExpressionKind::IntegerLiteral(_)
+            | ExpressionKind::FloatLiteral(_)
+            | ExpressionKind::StringLiteral(_)
+            | ExpressionKind::BooleanLiteral(_) => BTreeSet::new(),
+            ExpressionKind::Name(name) => self.name_origins(name.span),
+            ExpressionKind::This => self.name_origins(expression.span),
+            ExpressionKind::Member { object, member } => {
+                if matches!(self.resolution(member.span), Some(Resolution::Reference(_))) {
+                    return BTreeSet::new();
+                }
+                self.origins_of_projection(object, regions)
+            }
+            ExpressionKind::Index { object, index } => {
+                self.origins_of(index, regions);
+                self.origins_of_projection(object, regions)
+            }
+            ExpressionKind::Call {
+                callee, arguments, ..
+            } => self.call_origins(callee, arguments, expression.span, regions),
+            ExpressionKind::Unary { operand, .. } => {
+                self.origins_of(operand, regions);
+                BTreeSet::new()
+            }
+            ExpressionKind::Binary { left, right, .. } => {
+                self.origins_of(left, regions);
+                self.origins_of(right, regions);
+                BTreeSet::new()
+            }
+            ExpressionKind::Try(inner)
+            | ExpressionKind::Parenthesized(inner)
+            | ExpressionKind::Failure(inner) => self.origins_of(inner, regions),
+            ExpressionKind::Success(value) => match value {
+                Some(value) => self.origins_of(value, regions),
+                None => BTreeSet::new(),
+            },
+            ExpressionKind::ValueLiteral { fields, .. } => {
+                let mut origins = BTreeSet::new();
+                for field in fields {
+                    origins.extend(self.origins_of(&field.value, regions));
+                }
+                origins
+            }
+            ExpressionKind::Match(match_expression) => {
+                self.match_origins(match_expression, regions)
+            }
+        }
+    }
+
+    /// Поле или элемент: данные те же, что у целого (но регион читать так нельзя).
+    fn origins_of_projection(
+        &mut self,
+        object: &Expression,
+        regions: &mut Vec<SymbolId>,
+    ) -> BTreeSet<Origin> {
+        self.raw_origins(object, regions)
+    }
+
+    fn name_origins(&mut self, span: Span) -> BTreeSet<Origin> {
+        let Some(symbol) = self.referenced_at(span) else {
+            return BTreeSet::new();
+        };
+        self.check_not_locked(symbol, span);
+        match self.program.symbol(symbol).kind {
+            SymbolKind::Region => {
+                self.error(
+                    span,
+                    "a region can only allocate or be passed to a `Region` parameter".to_string(),
+                    "write `frame.NewArray(count, initial)` or pass `frame` to a function taking `shared Region frame`",
+                );
+                BTreeSet::new()
+            }
+            kind if kind.is_local() => self.origins.get(&symbol).cloned().unwrap_or_default(),
+            _ => BTreeSet::new(),
+        }
+    }
+
+    fn match_origins(
+        &mut self,
+        match_expression: &MatchExpression,
+        regions: &mut Vec<SymbolId>,
+    ) -> BTreeSet<Origin> {
+        let scrutinee = self.origins_of(&match_expression.scrutinee, regions);
+        let mut origins = BTreeSet::new();
+        for arm in &match_expression.arms {
+            self.bind_pattern(&arm.pattern, &scrutinee, regions);
+            match &arm.body {
+                MatchArmBody::Expression(value) => origins.extend(self.origins_of(value, regions)),
+                MatchArmBody::Block(block) => self.walk_block(block, regions),
+            }
+        }
+        origins
+    }
+
+    fn bind_pattern(
+        &mut self,
+        pattern: &Pattern,
+        origins: &BTreeSet<Origin>,
+        regions: &[SymbolId],
+    ) {
+        match &pattern.kind {
+            PatternKind::Wildcard | PatternKind::Literal(_) => {}
+            PatternKind::Name(path) => {
+                if let Some(last) = path.segments.last()
+                    && let Some(symbol) = self.declared_at(last.span)
+                {
+                    self.declare_local(symbol, regions);
+                    self.add_origins(symbol, origins);
+                }
+            }
+            PatternKind::Constructor { arguments, .. } => {
+                for argument in arguments {
+                    self.bind_pattern(argument, origins, regions);
+                }
+            }
+        }
+    }
+
+    // ----- Вызовы -----
+
+    fn call_origins(
+        &mut self,
+        callee: &Expression,
+        arguments: &[Argument],
+        span: Span,
+        regions: &mut Vec<SymbolId>,
+    ) -> BTreeSet<Origin> {
+        let target = self.typed.call_targets.get(&self.location(span)).copied();
+        // `value.Method(...)`: значение перед точкой передаётся первым (получатель).
+        let is_method = target.is_some_and(|target| {
+            matches!(self.program.symbol(target).kind, SymbolKind::Method { .. })
+        });
+        let receiver = match &callee.kind {
+            ExpressionKind::Member { object, .. } if is_method => Some(object.as_ref()),
+            _ => None,
+        };
+
+        if let Some(target) = target
+            && self.program.symbol(target).location.is_none()
+            && self.name_of(target) == "NewArray"
+        {
+            return self.new_array_origins(receiver, arguments, span, regions);
+        }
+
+        // Аргументы в порядке записи и их способы передачи.
+        let signature = target.and_then(|target| self.typed.functions.get(&target));
+        let mut passed: Vec<(&Expression, Option<PassingMode>)> = Vec::new();
+        if let Some(receiver) = receiver {
+            let passing = signature
+                .and_then(|signature| signature.receiver.as_ref())
+                .and_then(|(passing, _)| *passing);
+            passed.push((receiver, passing));
+        }
+        for (position, argument) in arguments.iter().enumerate() {
+            let passing = signature.and_then(|signature| {
+                let parameter = match &argument.name {
+                    Some(name) => signature
+                        .parameters
+                        .iter()
+                        .find(|parameter| parameter.name.as_deref() == Some(name.text.as_str())),
+                    None => signature.parameters.get(position),
+                };
+                parameter.and_then(|parameter| parameter.passing)
+            });
+            passed.push((&argument.value, passing));
+        }
+
+        let mut all_origins = BTreeSet::new();
+        let mut checked: Vec<PassedArgument> = Vec::new();
+        for (value, passing) in passed {
+            let is_region = self.is_region_type(self.expression_type(value));
+            let origins = if is_region {
+                self.region_argument_origins(value)
+            } else {
+                self.origins_of(value, regions)
+            };
+            all_origins.extend(origins.iter().copied());
+            let place = place_of(value).and_then(|syntax| {
+                self.place_root(&syntax).map(|root| Place {
+                    root,
+                    path: syntax.path,
+                })
+            });
+            checked.push(PassedArgument {
+                place,
+                origins,
+                passing,
+                is_region,
+                span: value.span,
+            });
+        }
+        self.check_exclusive_arguments(&checked);
+        self.last_call_arguments = Some(checked);
+        all_origins
+    }
+
+    /// Регион как аргумент: допустим, только если это сам регион по имени.
+    fn region_argument_origins(&mut self, value: &Expression) -> BTreeSet<Origin> {
+        match self.region_of(value) {
+            Some(origin) => BTreeSet::from([origin]),
+            None => {
+                self.error(
+                    value.span,
+                    "only a region itself can be passed here".to_string(),
+                    "pass the region by its name: `Spawn(frame)`",
+                );
+                BTreeSet::new()
+            }
+        }
+    }
+
+    /// Какой регион назван выражением: регион функции или регион-параметр.
+    fn region_of(&self, value: &Expression) -> Option<Origin> {
+        let ExpressionKind::Name(name) = &value.kind else {
+            return None;
+        };
+        let symbol = self.referenced_at(name.span)?;
+        if self.program.symbol(symbol).kind == SymbolKind::Region {
+            Some(Origin::Allocation {
+                region: symbol,
+                site: value.span,
+            })
+        } else if self.region_parameters.contains(&symbol) {
+            // Регион вызывающего: каждое выделение в нём — свои данные (для правила C),
+            // а живут они как данные параметра (см. `lifetime`).
+            Some(Origin::Allocation {
+                region: symbol,
+                site: value.span,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// `frame.NewArray(count, initial)`: новые данные региона `frame`. Начальное значение
+    /// кладётся в регион, поэтому должно жить не меньше региона.
+    fn new_array_origins(
+        &mut self,
+        receiver: Option<&Expression>,
+        arguments: &[Argument],
+        span: Span,
+        regions: &mut Vec<SymbolId>,
+    ) -> BTreeSet<Origin> {
+        let Some(receiver) = receiver else {
+            return BTreeSet::new();
+        };
+        let Some(region_origin) = self.region_of(receiver) else {
+            self.error(
+                receiver.span,
+                "`NewArray` needs a region by its name".to_string(),
+                "write `frame.NewArray(count, initial)`",
+            );
+            return BTreeSet::new();
+        };
+        let allocation = match region_origin {
+            Origin::Allocation { region, .. } => Origin::Allocation { region, site: span },
+            other => other,
+        };
+        let mut origins = BTreeSet::from([allocation]);
+        for argument in arguments {
+            let initial = self.origins_of(&argument.value, regions);
+            for origin in &initial {
+                if !self.outlives_origin(*origin, allocation) {
+                    let what = self.describe_origin(*origin);
+                    let into = self.describe_origin(allocation);
+                    self.error(
+                        argument.value.span,
+                        format!("{what} cannot be stored in {into}: it would outlive its region"),
+                        "data may only point to data that lives at least as long (regions further out, or the caller's data)",
+                    );
+                }
+            }
+            origins.extend(initial);
+        }
+        origins
+    }
+
+    /// Правило C: то, что передано как `exclusive`, не передаётся в тот же вызов ещё раз.
+    fn check_exclusive_arguments(&mut self, arguments: &[PassedArgument]) {
+        for (index, argument) in arguments.iter().enumerate() {
+            if argument.passing != Some(PassingMode::Exclusive) || argument.is_region {
+                continue;
+            }
+            for (other_index, other) in arguments.iter().enumerate() {
+                if other_index == index || other.is_region {
+                    continue;
+                }
+                if same_data(argument, other) {
+                    let name = argument.place.as_ref().map_or_else(
+                        || "this value".to_string(),
+                        |place| format!("`{}`", self.name_of(place.root)),
+                    );
+                    self.error(
+                        argument.span,
+                        format!("{name} is passed as `exclusive` and also as another argument of the same call"),
+                        "data changed through one name must not be visible through another at the same time (rule C)",
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Видны ли через два аргумента одни и те же данные: одно место (`state` и
+/// `state.buttons`) или разные имена одних данных (ручки массива из одного места
+/// выделения, один параметр).
+fn same_data(first: &PassedArgument, second: &PassedArgument) -> bool {
+    let (same_place, different_roots) = match (&first.place, &second.place) {
+        (Some(first_place), Some(second_place)) => (
+            first_place.overlaps(second_place),
+            first_place.root != second_place.root,
+        ),
+        _ => (false, true),
+    };
+    same_place || (different_roots && !first.origins.is_disjoint(&second.origins))
+}
+
+/// Какие регионы передаёт аргумент-регион (у каждого упоминания свой `site`, поэтому
+/// сравниваются сами регионы).
+fn named_regions(argument: &PassedArgument) -> Vec<SymbolId> {
+    argument
+        .origins
+        .iter()
+        .filter_map(|origin| match origin {
+            Origin::Allocation { region, .. } => Some(*region),
+            Origin::Parameter(_) => None,
+        })
+        .collect()
+}
+
+/// Аргумент вызова для проверки правила C.
+struct PassedArgument {
+    place: Option<Place>,
+    origins: BTreeSet<Origin>,
+    passing: Option<PassingMode>,
+    /// Регион как аргумент: в нём только выделяют, правило C его не касается.
+    is_region: bool,
+    span: Span,
+}
+
+/// Место в тексте: корень (`state`, `this`) и путь полей и индексов.
+struct PlaceSyntax {
+    root_span: Span,
+    path: Vec<Option<String>>,
+}
+
+fn place_of(expression: &Expression) -> Option<PlaceSyntax> {
+    match &expression.kind {
+        ExpressionKind::Name(name) => Some(PlaceSyntax {
+            root_span: name.span,
+            path: Vec::new(),
+        }),
+        ExpressionKind::This => Some(PlaceSyntax {
+            root_span: expression.span,
+            path: Vec::new(),
+        }),
+        ExpressionKind::Parenthesized(inner) => place_of(inner),
+        ExpressionKind::Member { object, member } => {
+            let mut place = place_of(object)?;
+            place.path.push(Some(member.text.clone()));
+            Some(place)
+        }
+        ExpressionKind::Index { object, .. } => {
+            let mut place = place_of(object)?;
+            place.path.push(None);
+            Some(place)
+        }
+        _ => None,
+    }
+}
