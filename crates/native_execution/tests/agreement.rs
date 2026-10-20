@@ -1633,3 +1633,56 @@ fn slice_outside_its_array_stops_the_program() {
         );
     }
 }
+
+/// После встраивания в начале тела цикла оказывается `if`, ветки которого сходятся снова.
+/// Поворот циклов не должен принимать такое `if` за начало цикла.
+#[test]
+fn an_inlined_branch_at_the_start_of_a_loop_is_not_a_loop_header() {
+    let module = compile_one(&[
+        "struct Counter",
+        "{",
+        "    int32 value",
+        "}",
+        "",
+        "extend Counter",
+        "{",
+        "    function Option<int32> Take(exclusive this)",
+        "    {",
+        "        if (this.value == 0)",
+        "        {",
+        "            return Option.None",
+        "        }",
+        "        this.value = this.value - 1",
+        "        return Option.Some(this.value)",
+        "    }",
+        "}",
+        "",
+        "function int32 Drain(int32 rounds)",
+        "{",
+        "    var counter = Counter{value: 5}",
+        "    mutable int32 total = 0",
+        "    for (let round in 0..rounds)",
+        "    {",
+        "        let taken = match (counter.Take())",
+        "        {",
+        "            Some(value) => value * (round + 1)",
+        "            None => -round",
+        "        }",
+        "        total = total + taken",
+        "    }",
+        "    return total",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(&module, "game.Drain", &integers(&[0, 1, 3, 6, 10])),
+        5
+    );
+    let id = module.function_by_name("game.Drain").unwrap();
+    // 4·1 + 3·2 + 2·3 + 1·4 + 0·5 − 5 − 6 = 9.
+    assert_eq!(
+        Machine::new(&module)
+            .call(id, vec![Value::Integer(7)])
+            .unwrap(),
+        Value::Integer(9)
+    );
+}

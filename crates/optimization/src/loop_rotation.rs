@@ -87,6 +87,19 @@ fn find_rotatable_header(function: &Function, rotated: &HashSet<usize>) -> Optio
         if !all_jumps || !is_loop {
             continue;
         }
+        // Всё, что лежит под началом цикла, лежит под телом или под выходом: пути из тела и
+        // из выхода не сходятся снова. Иначе блок схождения видел бы параметры начала, а его
+        // не перепишешь ни на копию параметров тела, ни на копию выхода. (Так бывает, когда
+        // «началом» кажется проверка внутри тела, например `if` после встраивания `Pop`.)
+        let paths_rejoin = (0..function.blocks.len()).any(|other| {
+            other != index
+                && dominates(&dominators, index, other)
+                && !dominates(&dominators, body, other)
+                && !dominates(&dominators, exit, other)
+        });
+        if paths_rejoin {
+            continue;
+        }
         // Значения начала цикла нужны только ему самому.
         let defined: HashSet<ValueId> = block
             .instructions

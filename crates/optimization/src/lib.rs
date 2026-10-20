@@ -53,8 +53,9 @@ const INLINING_ROUNDS: usize = 3;
 
 /// Оптимизирует все функции модуля.
 pub fn optimize_module(module: &mut Module) {
-    for function in &mut module.functions {
-        optimize_function(function);
+    for index in 0..module.functions.len() {
+        optimize_function(&mut module.functions[index]);
+        check_in_debug_builds(module, index);
     }
     for _ in 0..INLINING_ROUNDS {
         let changed = inline_small_functions(module);
@@ -63,7 +64,22 @@ pub fn optimize_module(module: &mut Module) {
         }
         for function in changed {
             optimize_function(&mut module.functions[function.0]);
+            check_in_debug_builds(module, function.0);
         }
+    }
+}
+
+/// В отладочной сборке (и в тестах) IR проверяется после каждой оптимизированной функции:
+/// ошибка оптимизации, которую следующие шаги случайно «починили» бы в неверную, но
+/// правильно устроенную программу, видна сразу и с именем функции.
+fn check_in_debug_builds(module: &Module, index: usize) {
+    if cfg!(debug_assertions) {
+        let errors = intermediate_representation::verify_module(module);
+        let name = &module.functions[index].name;
+        assert!(
+            errors.is_empty(),
+            "an optimization of `{name}` produced malformed IR: {errors:?}"
+        );
     }
 }
 

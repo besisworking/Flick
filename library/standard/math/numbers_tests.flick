@@ -1,0 +1,22 @@
+module standard.math
+
+test MinimumAndMaximumWorkForAnyComparableType
+{
+    Test.ExpectEqual(Minimum(3, -7), -7)
+    Test.ExpectEqual(Maximum(3, -7), 3)
+    Test.ExpectEqual(Minimum(2.5, 2.25), 2.25)
+}
+
+test ClampKeepsValuesInsideTheBounds
+{
+    Test.ExpectEqual(Clamp(15, 0, 10), 10)
+    Test.ExpectEqual(Clamp(-3, 0, 10), 0)
+    Test.ExpectEqual(Clamp(4, 0, 10), 4)
+}
+
+test InterpolateGoesFromStartToEnd
+{
+    Test.ExpectEqual(Interpolate(10.0, 20.0, 0.0), 10.0)
+    Test.ExpectEqual(Interpolate(10.0, 20.0, 0.5), 15.0)
+    Test.ExpectEqual(Interpolate(10.0, 20.0, 1.0), 20.0)
+}

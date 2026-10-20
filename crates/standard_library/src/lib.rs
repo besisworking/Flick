@@ -1,0 +1,38 @@
+//! Стандартная библиотека Flick, написанная на самом Flick (папка `library/standard`).
+//!
+//! Тексты встроены в компилятор, поэтому `flick` работает из любой папки: модули
+//! `standard.*` добавляются к каждой программе. Обобщённые функции переводятся в машинный
+//! код, только если программа ими пользуется, поэтому библиотека не делает программу больше.
+
+/// Файл библиотеки: имя для сообщений и текст.
+#[derive(Debug, Clone, Copy)]
+pub struct LibraryFile {
+    pub name: &'static str,
+    pub text: &'static str,
+}
+
+/// Все файлы библиотеки.
+pub const FILES: &[LibraryFile] = &[
+    LibraryFile {
+        name: "<standard>/collections/ring_queue.flick",
+        text: include_str!("../../../library/standard/collections/ring_queue.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/collections/fixed_list.flick",
+        text: include_str!("../../../library/standard/collections/fixed_list.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/math/numbers.flick",
+        text: include_str!("../../../library/standard/math/numbers.flick"),
+    },
+];
+
+/// Имя модуля файла: слова после `module` в первой непустой строке.
+pub fn module_name(file: &LibraryFile) -> Option<&'static str> {
+    file.text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("//"))
+        .and_then(|line| line.strip_prefix("module "))
+        .map(str::trim)
+}

@@ -97,11 +97,29 @@ pub(crate) struct FunctionChecker<'a> {
     locked_roots: Vec<SymbolId>,
     /// Аргументы последнего проверенного вызова: для сравнения задач в `parallel`.
     last_call_arguments: Option<Vec<PassedArgument>>,
+    /// Обязательства уже проверенных функций (см. `Requirements`).
+    known_requirements: &'a Requirements,
+    /// Номер каждого параметра этой функции (`this` — первый).
+    parameter_positions: HashMap<SymbolId, usize>,
+    /// Обязательства этой функции: что она кладёт из одного параметра в другой.
+    found_requirements: BTreeSet<(usize, usize)>,
     diagnostics: Vec<Diagnostic>,
 }
 
+/// Обязательства функций перед вызывающими: `(a, b)` — функция кладёт данные параметра
+/// номер `a` в данные параметра номер `b` (в его регион или в его поля). Сама функция не
+/// знает, сколько живут данные вызывающего, поэтому проверяет это каждый вызов: данные
+/// аргумента `a` должны жить не меньше данных аргумента `b`. Так обобщённая очередь может
+/// класть элементы в свой массив без аннотаций времени жизни.
+pub(crate) type Requirements = HashMap<SymbolId, BTreeSet<(usize, usize)>>;
+
 impl<'a> FunctionChecker<'a> {
-    pub(crate) fn new(file: FileId, program: &'a ResolvedProgram, typed: &'a TypedProgram) -> Self {
+    pub(crate) fn new(
+        file: FileId,
+        program: &'a ResolvedProgram,
+        typed: &'a TypedProgram,
+        known_requirements: &'a Requirements,
+    ) -> Self {
         FunctionChecker {
             file,
             program,
@@ -115,8 +133,16 @@ impl<'a> FunctionChecker<'a> {
             last_call_arguments: None,
             exclusive_elements: HashMap::new(),
             locked_roots: Vec::new(),
+            known_requirements,
+            parameter_positions: HashMap::new(),
+            found_requirements: BTreeSet::new(),
             diagnostics: Vec::new(),
         }
+    }
+
+    /// Обязательства, найденные в проверенной функции.
+    pub(crate) fn requirements(&self) -> &BTreeSet<(usize, usize)> {
+        &self.found_requirements
     }
 
     pub(crate) fn into_diagnostics(self) -> Vec<Diagnostic> {
@@ -128,10 +154,14 @@ impl<'a> FunctionChecker<'a> {
             && let Some(symbol) = self.declared_at(receiver.span)
         {
             self.declare_parameter(symbol);
+            self.parameter_positions.insert(symbol, 0);
         }
-        for parameter in &declaration.parameters {
+        let first_parameter = usize::from(declaration.receiver.is_some());
+        for (position, parameter) in declaration.parameters.iter().enumerate() {
             if let Some(symbol) = self.declared_at(parameter.name.span) {
                 self.declare_parameter(symbol);
+                self.parameter_positions
+                    .insert(symbol, first_parameter + position);
                 if self.is_region_type(self.typed.local_types.get(&symbol)) {
                     self.region_parameters.insert(symbol);
                 }
@@ -329,6 +359,46 @@ impl<'a> FunctionChecker<'a> {
             (Origin::Parameter(first), Origin::Parameter(second)) => first == second,
             (Origin::Allocation { .. }, Origin::Parameter(_)) => false,
         }
+    }
+
+    /// Данные `origin` кладутся в данные `target` (сама функция или вызов `callee`).
+    /// Если оба — данные параметров этой функции, решать вызывающему: это обязательство
+    /// функции. Иначе данные должны жить не меньше. Возвращает `true`, если сообщена ошибка.
+    fn require_stored(
+        &mut self,
+        origin: Origin,
+        target: Origin,
+        span: Span,
+        callee: Option<SymbolId>,
+    ) -> bool {
+        if self.outlives_origin(origin, target) {
+            return false;
+        }
+        if let (Origin::Parameter(source), Origin::Parameter(destination)) =
+            (self.lifetime(origin), self.lifetime(target))
+            && let (Some(&from), Some(&into)) = (
+                self.parameter_positions.get(&source),
+                self.parameter_positions.get(&destination),
+            )
+        {
+            self.found_requirements.insert((from, into));
+            return false;
+        }
+        let what = self.describe_origin(origin);
+        let into = self.describe_origin(target);
+        let message = match callee {
+            Some(callee) => format!(
+                "`{}` stores {what} in {into}, which would outlive it",
+                self.name_of(callee)
+            ),
+            None => format!("{what} cannot be stored in {into}: it would outlive its region"),
+        };
+        self.error(
+            span,
+            message,
+            "data may only point to data that lives at least as long (regions further out, or the caller's data)",
+        );
+        true
     }
 
     fn describe_origin(&self, origin: Origin) -> String {
@@ -588,14 +658,7 @@ impl<'a> FunctionChecker<'a> {
             }
             'origins: for origin in origins {
                 for target_origin in &target_origins {
-                    if !self.outlives_origin(*origin, *target_origin) {
-                        let what = self.describe_origin(*origin);
-                        let into = self.describe_origin(*target_origin);
-                        self.error(
-                            span,
-                            format!("{what} cannot be stored in {into}: it would outlive its region"),
-                            "data may only point to data that lives at least as long (regions further out, or the caller's data)",
-                        );
+                    if self.require_stored(*origin, *target_origin, span, None) {
                         reported = true;
                         break 'origins;
                     }
@@ -822,14 +885,8 @@ impl<'a> FunctionChecker<'a> {
                 let source = self.origins_of(&argument.value, regions);
                 for origin in &source {
                     let nested_is_frozen = *origin == Origin::Frozen;
-                    if !nested_is_frozen && !self.outlives_origin(*origin, allocation) {
-                        let what = self.describe_origin(*origin);
-                        let into = self.describe_origin(allocation);
-                        self.error(
-                            argument.value.span,
-                            format!("{what} cannot be stored in {into}: it would outlive its region"),
-                            "data may only point to data that lives at least as long (regions further out, or the caller's data)",
-                        );
+                    if !nested_is_frozen {
+                        self.require_stored(*origin, allocation, argument.value.span, None);
                     }
                 }
                 // Сами элементы теперь в регионе. Если элементы — ручки массивов постоянной
@@ -881,30 +938,39 @@ impl<'a> FunctionChecker<'a> {
 
         // Аргументы в порядке записи и их способы передачи.
         let signature = target.and_then(|target| self.typed.functions.get(&target));
-        let mut passed: Vec<(&Expression, Option<PassingMode>)> = Vec::new();
+        // Третье — номер параметра вызываемой функции (`this` — первый): для обязательств.
+        let mut passed: Vec<(&Expression, Option<PassingMode>, Option<usize>)> = Vec::new();
+        let first_parameter =
+            usize::from(signature.is_some_and(|signature| signature.receiver.is_some()));
         if let Some(receiver) = receiver {
             let passing = signature
                 .and_then(|signature| signature.receiver.as_ref())
                 .and_then(|(passing, _)| *passing);
-            passed.push((receiver, passing));
+            passed.push((receiver, passing, Some(0)));
         }
         for (position, argument) in arguments.iter().enumerate() {
-            let passing = signature.and_then(|signature| {
-                let parameter = match &argument.name {
-                    Some(name) => signature
-                        .parameters
-                        .iter()
-                        .find(|parameter| parameter.name.as_deref() == Some(name.text.as_str())),
-                    None => signature.parameters.get(position),
-                };
-                parameter.and_then(|parameter| parameter.passing)
+            let parameter_index = signature.and_then(|signature| match &argument.name {
+                Some(name) => signature
+                    .parameters
+                    .iter()
+                    .position(|parameter| parameter.name.as_deref() == Some(name.text.as_str())),
+                None => (position < signature.parameters.len()).then_some(position),
             });
-            passed.push((&argument.value, passing));
+            let passing = parameter_index.and_then(|index| {
+                signature.and_then(|signature| signature.parameters[index].passing)
+            });
+            passed.push((
+                &argument.value,
+                passing,
+                parameter_index.map(|index| first_parameter + index),
+            ));
         }
 
         let mut all_origins = BTreeSet::new();
         let mut checked: Vec<PassedArgument> = Vec::new();
-        for (value, passing) in passed {
+        let mut positions: Vec<Option<usize>> = Vec::new();
+        for (value, passing, position) in passed {
+            positions.push(position);
             let is_region = self.is_region_type(self.expression_type(value));
             let origins = if is_region {
                 self.region_argument_origins(value)
@@ -934,6 +1000,32 @@ impl<'a> FunctionChecker<'a> {
             });
         }
         self.check_exclusive_arguments(&checked);
+        // Обязательства вызываемой функции: данные одного аргумента она кладёт в данные
+        // другого.
+        if let Some(target) = target
+            && let Some(requirements) = self.known_requirements.get(&target)
+        {
+            for &(from, into) in requirements {
+                let argument_at = |wanted: usize| {
+                    positions
+                        .iter()
+                        .position(|position| *position == Some(wanted))
+                        .map(|index| (checked[index].origins.clone(), checked[index].span))
+                };
+                let (Some((sources, span)), Some((destinations, _))) =
+                    (argument_at(from), argument_at(into))
+                else {
+                    continue;
+                };
+                'pairs: for source in &sources {
+                    for destination in &destinations {
+                        if self.require_stored(*source, *destination, span, Some(target)) {
+                            break 'pairs;
+                        }
+                    }
+                }
+            }
+        }
         self.last_call_arguments = Some(checked);
         all_origins
     }
@@ -1004,15 +1096,7 @@ impl<'a> FunctionChecker<'a> {
         for argument in arguments {
             let initial = self.origins_of(&argument.value, regions);
             for origin in &initial {
-                if !self.outlives_origin(*origin, allocation) {
-                    let what = self.describe_origin(*origin);
-                    let into = self.describe_origin(allocation);
-                    self.error(
-                        argument.value.span,
-                        format!("{what} cannot be stored in {into}: it would outlive its region"),
-                        "data may only point to data that lives at least as long (regions further out, or the caller's data)",
-                    );
-                }
+                self.require_stored(*origin, allocation, argument.value.span, None);
             }
             origins.extend(initial);
         }

@@ -365,3 +365,56 @@ fn constant_tables_never_change() {
         ]
     );
 }
+
+#[test]
+fn callers_keep_the_promises_of_their_callees() {
+    assert_eq!(
+        messages(&[
+            "struct Box",
+            "{",
+            "    Array<uint32> values",
+            "}",
+            "",
+            "function void Keep(exclusive Box box, Array<uint32> values)",
+            "{",
+            "    box.values = values",
+            "}",
+            "",
+            "function void Forward(exclusive Box box, Array<uint32> values)",
+            "{",
+            "    Keep(box, values)",
+            "}",
+            "",
+            "function Result<Array<T>, MemoryError> Fill<T>(shared Region frame, T value)",
+            "{",
+            "    return frame.NewArray(4, value)",
+            "}",
+            "",
+            "function Result<void, MemoryError> Caller(exclusive Box box)",
+            "{",
+            "    uint32 zero = 0",
+            "    let outer = box.values[0..1].count",
+            "    region level capacity 1024",
+            "    {",
+            "        let kept = try level.NewArray(1, zero)",
+            "        region frame capacity 64",
+            "        {",
+            "            let local = try frame.NewArray(1, zero)",
+            "            Keep(box, local)",
+            "            Forward(box, local)",
+            "            Keep(box, box.values)",
+            "            let inner = try Fill(frame, kept)",
+            "            let leaking = try Fill(level, local)",
+            "        }",
+            "    }",
+            "    return ok()",
+            "}",
+        ]),
+        vec![
+            "33: `Keep` stores data of region `frame` in data of `box`, which would outlive it",
+            "34: `Forward` stores data of region `frame` in data of `box`, which would outlive it",
+            "35: `box` is passed as `exclusive` and also as another argument of the same call",
+            "37: `Fill` stores data of region `frame` in data of region `level`, which would outlive it",
+        ]
+    );
+}

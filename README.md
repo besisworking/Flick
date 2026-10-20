@@ -90,6 +90,9 @@ cargo run --release --bin flick -- run --time examples/program engine.math.SumOf
 сколько заняли перевод и выполнение. Если программа остановилась (переполнение, выход за
 границы...), код возврата — 101.
 
+Стандартная библиотека на самом Flick (`library/standard`, `docs/standard-library-v1.md`)
+встроена в компилятор: `import standard.collections.RingQueue`.
+
 `flick test <путь>` запускает все проверки программы (`test Имя { ... }`) интерпретатором и
 машинным кодом и сравнивает ответы (`docs/testing-v1.md`):
 

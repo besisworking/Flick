@@ -1,0 +1,93 @@
+module standard.collections
+
+/// Очередь фиксированной ёмкости: элементы лежат по кругу в массиве региона. Добавление и
+/// извлечение — несколько команд процессора, без выделения памяти, поэтому очередь годится
+/// для `realtime` кода: события ввода, команды для потока отрисовки, звуковые сэмплы.
+///
+/// ```flick
+/// var events = try RingQueue.Create(frame, 64, InputEvent.None)
+/// events.Push(event)
+/// ```
+public struct RingQueue<T>
+{
+    Array<T> slots
+    /// Номер первого (самого старого) элемента в `slots`.
+    index head
+    index count
+}
+
+extend RingQueue<T>
+{
+    /// Пустая очередь на `capacity` элементов в регионе `frame`. `filler` — значение, которым
+    /// заполняются свободные места (его никто не прочитает).
+    public function Result<RingQueue<T>, MemoryError> Create(shared Region frame, index capacity, T filler)
+    {
+        let slots = try frame.NewArray(capacity, filler)
+        return ok(RingQueue<T>{slots: slots, head: 0, count: 0})
+    }
+
+    public realtime function index Capacity(this)
+    {
+        return this.slots.count
+    }
+
+    public realtime function boolean IsEmpty(this)
+    {
+        return this.count == 0
+    }
+
+    public realtime function boolean IsFull(this)
+    {
+        return this.count == this.slots.count
+    }
+
+    /// Кладёт значение в конец. `false` — очередь полна, значение не добавлено.
+    public realtime function boolean Push(exclusive this, T value)
+    {
+        if (this.count == this.slots.count)
+        {
+            return false
+        }
+        mutable index position = this.head + this.count
+        if (position >= this.slots.count)
+        {
+            position = position - this.slots.count
+        }
+        this.slots[position] = value
+        this.count = this.count + 1
+        return true
+    }
+
+    /// Достаёт самое старое значение; `None`, если очередь пуста.
+    public realtime function Option<T> Pop(exclusive this)
+    {
+        if (this.count == 0)
+        {
+            return Option.None
+        }
+        let value = this.slots[this.head]
+        this.head = this.head + 1
+        if (this.head == this.slots.count)
+        {
+            this.head = 0
+        }
+        this.count = this.count - 1
+        return Option.Some(value)
+    }
+
+    /// Самое старое значение без извлечения.
+    public realtime function Option<T> Peek(this)
+    {
+        if (this.count == 0)
+        {
+            return Option.None
+        }
+        return Option.Some(this.slots[this.head])
+    }
+
+    public realtime function void Clear(exclusive this)
+    {
+        this.head = 0
+        this.count = 0
+    }
+}

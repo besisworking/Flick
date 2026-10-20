@@ -1,0 +1,133 @@
+module standard.collections
+
+// Проверки коллекций: `flick test library/standard`.
+
+test RingQueueKeepsOrderAndWrapsAround
+{
+    region frame capacity 1024
+    {
+        match (RingQueue.Create(frame, 3, 0))
+        {
+            Ok(created) =>
+            {
+                var queue = created
+                Test.Expect(queue.IsEmpty())
+                Test.Expect(queue.Push(1))
+                Test.Expect(queue.Push(2))
+                Test.Expect(queue.Push(3))
+                Test.Expect(queue.IsFull())
+                Test.Expect(!queue.Push(4))
+                // Каждый круг: достать самое старое, положить новое — места идут по кругу.
+                for (let round in 0..10)
+                {
+                    match (queue.Pop())
+                    {
+                        Some(value) => Test.ExpectEqual(value, round + 1)
+                        None => Test.Expect(false)
+                    }
+                    Test.Expect(queue.Push(round + 4))
+                }
+                Test.ExpectEqual(queue.count, 3)
+                queue.Clear()
+                Test.Expect(queue.IsEmpty())
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test RingQueuePeekDoesNotRemove
+{
+    region frame capacity 256
+    {
+        match (RingQueue.Create(frame, 2, 0.0))
+        {
+            Ok(created) =>
+            {
+                var queue = created
+                Test.Expect(queue.Push(2.5))
+                match (queue.Peek())
+                {
+                    Some(value) => Test.ExpectEqual(value, 2.5)
+                    None => Test.Expect(false)
+                }
+                Test.ExpectEqual(queue.count, 1)
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test RingQueueThatDoesNotFitReportsRegionFull
+{
+    region frame capacity 16
+    {
+        match (RingQueue.Create(frame, 100, 0))
+        {
+            Ok(_) => Test.Expect(false)
+            Error(_) => Test.Expect(true)
+        }
+    }
+}
+
+test FixedListAddsRemovesAndSwaps
+{
+    region frame capacity 1024
+    {
+        match (FixedList.Create(frame, 4, 0))
+        {
+            Ok(created) =>
+            {
+                var list = created
+                for (let value in 10..14)
+                {
+                    Test.Expect(list.Add(value))
+                }
+                Test.Expect(!list.Add(99))
+                Test.ExpectEqual(list.At(2), 12)
+                // Убираем 11: на его место встаёт последний, 13.
+                Test.ExpectEqual(list.RemoveBySwap(1), 11)
+                Test.ExpectEqual(list.At(1), 13)
+                Test.ExpectEqual(list.count, 3)
+                mutable int32 total = 0
+                for (let value in list.Items())
+                {
+                    total = total + value
+                }
+                Test.ExpectEqual(total, 10 + 13 + 12)
+                match (list.RemoveLast())
+                {
+                    Some(value) => Test.ExpectEqual(value, 12)
+                    None => Test.Expect(false)
+                }
+                list.Clear()
+                Test.Expect(list.IsEmpty())
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test FixedListItemsCanBeChangedInPlace
+{
+    region frame capacity 1024
+    {
+        match (FixedList.Create(frame, 8, 0))
+        {
+            Ok(created) =>
+            {
+                var list = created
+                Test.Expect(list.Add(1))
+                Test.Expect(list.Add(2))
+                var items = list.Items()
+                for (exclusive int32 item in items)
+                {
+                    item = item * 10
+                }
+                Test.ExpectEqual(list.At(0), 10)
+                Test.ExpectEqual(list.At(1), 20)
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

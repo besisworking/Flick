@@ -16,6 +16,7 @@ members = [
     "crates/interpreter",
     "crates/machine_code",
     "crates/native_execution",
+    "crates/standard_library",
     "crates/driver",
 ]
 

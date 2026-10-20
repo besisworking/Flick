@@ -34,17 +34,65 @@ pub fn check_memory(
     program: &ResolvedProgram,
     typed: &TypedProgram,
 ) -> Vec<Vec<Diagnostic>> {
-    let mut diagnostics: Vec<Vec<Diagnostic>> = files.iter().map(|_| Vec::new()).collect();
-    for (index, file) in files.iter().enumerate() {
-        if file.tree.module.is_none() {
-            continue;
+    let declarations: Vec<(usize, &syntax_tree::FunctionDeclaration)> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| file.tree.module.is_some())
+        .flat_map(|(index, file)| {
+            checker::function_declarations(&file.tree.items)
+                .into_iter()
+                .map(move |declaration| (index, declaration))
+        })
+        .collect();
+    let symbol_of = |index: usize, declaration: &syntax_tree::FunctionDeclaration| {
+        let location = name_resolution::Location {
+            file: source_files::FileId(index),
+            span: declaration.name.span,
+        };
+        match program.resolutions.get(&location) {
+            Some(name_resolution::Resolution::Declaration(symbol)) => Some(*symbol),
+            _ => None,
         }
-        let file_id = source_files::FileId(index);
-        for declaration in checker::function_declarations(&file.tree.items) {
-            let mut function = checker::FunctionChecker::new(file_id, program, typed);
+    };
+
+    // Обязательства функций зависят от обязательств вызываемых: считаем, пока они растут
+    // (каждый круг только добавляет пары, а пар конечное число).
+    let mut requirements = checker::Requirements::new();
+    loop {
+        let mut grown = requirements.clone();
+        for &(index, declaration) in &declarations {
+            let mut function = checker::FunctionChecker::new(
+                source_files::FileId(index),
+                program,
+                typed,
+                &requirements,
+            );
             function.check(declaration);
-            diagnostics[index].extend(function.into_diagnostics());
+            if let Some(symbol) = symbol_of(index, declaration)
+                && !function.requirements().is_empty()
+            {
+                grown
+                    .entry(symbol)
+                    .or_default()
+                    .extend(function.requirements().iter().copied());
+            }
         }
+        if grown == requirements {
+            break;
+        }
+        requirements = grown;
+    }
+
+    let mut diagnostics: Vec<Vec<Diagnostic>> = files.iter().map(|_| Vec::new()).collect();
+    for &(index, declaration) in &declarations {
+        let mut function = checker::FunctionChecker::new(
+            source_files::FileId(index),
+            program,
+            typed,
+            &requirements,
+        );
+        function.check(declaration);
+        diagnostics[index].extend(function.into_diagnostics());
     }
     for file_diagnostics in &mut diagnostics {
         file_diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);

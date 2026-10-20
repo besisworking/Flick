@@ -198,3 +198,63 @@ fn tests_run_with_both_engines_and_report_failures() {
     }
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// Проверки стандартной библиотеки: интерпретатор и машинный код должны пройти их все.
+#[test]
+fn the_standard_library_passes_its_tests() {
+    let library = concat!(env!("CARGO_MANIFEST_DIR"), "/../../library/standard");
+    let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .args(["test", library])
+        .output()
+        .expect("flick запускается");
+    let report = standard_output(&output);
+    assert!(
+        output.status.success(),
+        "{report}\n{}",
+        standard_error(&output)
+    );
+    assert!(report.ends_with("0 failed"), "{report}");
+}
+
+/// Программа пользуется библиотекой через `import`, библиотека добавляется сама.
+#[test]
+fn programs_use_the_standard_library() {
+    let lines = [
+        "import standard.collections.FixedList",
+        "import standard.math.Clamp",
+        "",
+        "function int32 SumOfClamped(int32 limit)",
+        "{",
+        "    mutable int32 total = 0",
+        "    region frame capacity 4096",
+        "    {",
+        "        match (FixedList.Create(frame, 16, 0))",
+        "        {",
+        "            Ok(created) =>",
+        "            {",
+        "                var list = created",
+        "                for (let value in 0..16)",
+        "                {",
+        "                    let added = list.Add(Clamp(value, 0, limit))",
+        "                }",
+        "                for (let value in list.Items())",
+        "                {",
+        "                    total = total + value",
+        "                }",
+        "            }",
+        "            Error(_) =>",
+        "            {",
+        "                total = -1",
+        "            }",
+        "        }",
+        "    }",
+        "    return total",
+        "}",
+    ];
+    for options in [&[][..], &["--interpreter"][..]] {
+        let output = run("library", &lines, options, "game.SumOfClamped", &["5"]);
+        assert!(output.status.success(), "{}", standard_error(&output));
+        // 0+1+2+3+4 и одиннадцать пятёрок.
+        assert_eq!(standard_output(&output), "65");
+    }
+}

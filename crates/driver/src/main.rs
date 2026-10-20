@@ -204,6 +204,20 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
             }
         }
     }
+    // Стандартная библиотека добавляется к каждой программе. Если программа сама содержит
+    // модуль `standard.…` (так проверяется сама библиотека), берётся её версия.
+    let user_modules: std::collections::HashSet<String> = source_files
+        .iter()
+        .filter_map(|file| module_of_text(file.text()))
+        .map(str::to_string)
+        .collect();
+    for library_file in standard_library::FILES {
+        if standard_library::module_name(library_file)
+            .is_some_and(|module| !user_modules.contains(module))
+        {
+            source_files.push(SourceFile::new(library_file.name, library_file.text));
+        }
+    }
 
     let parsed_files: Vec<parser::ParsedFile> = source_files.iter().map(parser::parse).collect();
     let program_files: Vec<ProgramFile> = source_files
@@ -333,7 +347,20 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         ProgramOutput::Run(options) => run_function(&module, options),
         ProgramOutput::Test {
             use_interpreter_only,
-        } => run_tests(&module, &tests, path, *use_interpreter_only),
+        } => {
+            // Только проверки самой программы: проверки библиотеки запускаются отдельно.
+            let own_tests: Vec<_> = tests
+                .iter()
+                .copied()
+                .filter(|test| {
+                    module.functions[test.0]
+                        .name
+                        .rsplit_once('.')
+                        .is_some_and(|(module_path, _)| user_modules.contains(module_path))
+                })
+                .collect();
+            run_tests(&module, &own_tests, path, *use_interpreter_only)
+        }
         _ => print_to_standard_output(&render_module(&module)).unwrap_or(ExitCode::SUCCESS),
     }
 }
@@ -628,6 +655,15 @@ fn parse_argument(written: &str, parameter_type: &IrType) -> Option<Value> {
         IrType::Text => Some(Value::Text(written.into())),
         _ => None,
     }
+}
+
+/// Имя модуля по тексту файла: слова после `module` в первой значащей строке.
+fn module_of_text(text: &str) -> Option<&str> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("//"))
+        .and_then(|line| line.strip_prefix("module "))
+        .map(str::trim)
 }
 
 /// Файл `.flick` или все файлы `.flick` в папке и её подпапках, в алфавитном порядке.

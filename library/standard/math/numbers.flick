@@ -1,0 +1,41 @@
+module standard.math
+
+/// Меньшее из двух значений.
+public realtime function T Minimum<Comparable T>(T first, T second)
+{
+    if (second < first)
+    {
+        return second
+    }
+    return first
+}
+
+/// Большее из двух значений.
+public realtime function T Maximum<Comparable T>(T first, T second)
+{
+    if (second > first)
+    {
+        return second
+    }
+    return first
+}
+
+/// Значение, зажатое в границы `lowest..highest` (включительно).
+public realtime function T Clamp<Comparable T>(T value, T lowest, T highest)
+{
+    if (value < lowest)
+    {
+        return lowest
+    }
+    if (value > highest)
+    {
+        return highest
+    }
+    return value
+}
+
+/// Точка между `from` и `to`: `amount = 0` — `from`, `amount = 1` — `to`.
+public realtime function float32 Interpolate(float32 from, float32 to, float32 amount)
+{
+    return from + (to - from) * amount
+}

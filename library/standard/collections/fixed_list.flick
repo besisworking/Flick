@@ -1,0 +1,82 @@
+module standard.collections
+
+/// Список с ёмкостью, заданной при создании: элементы идут подряд в массиве региона.
+/// Добавление в конец и удаление — без выделения памяти. Для частиц, снарядов, видимых
+/// объектов кадра: всё лежит подряд, проход по списку — самый быстрый для кэша процессора.
+public struct FixedList<T>
+{
+    Array<T> slots
+    index count
+}
+
+extend FixedList<T>
+{
+    /// Пустой список на `capacity` элементов в регионе `frame`. `filler` заполняет
+    /// свободные места (его никто не прочитает).
+    public function Result<FixedList<T>, MemoryError> Create(shared Region frame, index capacity, T filler)
+    {
+        let slots = try frame.NewArray(capacity, filler)
+        return ok(FixedList<T>{slots: slots, count: 0})
+    }
+
+    public realtime function index Capacity(this)
+    {
+        return this.slots.count
+    }
+
+    public realtime function boolean IsEmpty(this)
+    {
+        return this.count == 0
+    }
+
+    /// Все элементы — срез, по которому можно пройти `for` (и менять элементы через
+    /// `for (exclusive ...)`, если список изменяемый).
+    public realtime function Array<T> Items(this)
+    {
+        return this.slots[0..this.count]
+    }
+
+    /// Элемент по номеру; номер за пределами списка останавливает программу.
+    public realtime function T At(this, index position)
+    {
+        return this.slots[0..this.count][position]
+    }
+
+    /// Добавляет в конец. `false` — список полон, значение не добавлено.
+    public realtime function boolean Add(exclusive this, T value)
+    {
+        if (this.count == this.slots.count)
+        {
+            return false
+        }
+        this.slots[this.count] = value
+        this.count = this.count + 1
+        return true
+    }
+
+    /// Убирает последний элемент; `None`, если список пуст.
+    public realtime function Option<T> RemoveLast(exclusive this)
+    {
+        if (this.count == 0)
+        {
+            return Option.None
+        }
+        this.count = this.count - 1
+        return Option.Some(this.slots[this.count])
+    }
+
+    /// Убирает элемент по номеру за постоянное время: на его место встаёт последний.
+    /// Порядок элементов меняется — для частиц и снарядов это неважно.
+    public realtime function T RemoveBySwap(exclusive this, index position)
+    {
+        let removed = this.slots[0..this.count][position]
+        this.count = this.count - 1
+        this.slots[position] = this.slots[this.count]
+        return removed
+    }
+
+    public realtime function void Clear(exclusive this)
+    {
+        this.count = 0
+    }
+}

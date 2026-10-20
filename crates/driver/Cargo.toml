@@ -23,6 +23,7 @@ lowering = { path = "../lowering" }
 optimization = { path = "../optimization" }
 interpreter = { path = "../interpreter" }
 native_execution = { path = "../native_execution" }
+standard_library = { path = "../standard_library" }
 
 [lints]
 workspace = true
