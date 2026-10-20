@@ -615,17 +615,40 @@ impl<'a> Checker<'a> {
         self.is_numeric(value_type)
     }
 
-    /// Можно ли сравнивать на равенство: примитивы, текст, перечисления без данных.
+    /// Можно ли сравнивать на равенство: примитивы, текст, а также структуры и перечисления,
+    /// все поля и данные вариантов которых сравниваются (сравнение — по полям). Массивы
+    /// не сравниваются: неясно, что сравнивать — ручки или элементы.
     pub(crate) fn supports_equality(&self, value_type: &Type) -> bool {
+        self.supports_equality_within(value_type, 0)
+    }
+
+    fn supports_equality_within(&self, value_type: &Type, depth: usize) -> bool {
+        // Тип, содержащий сам себя, — уже ошибка; глубина не даёт зациклиться на нём.
+        if depth > 32 {
+            return false;
+        }
         match self.underlying(value_type) {
             Type::Error => true,
             parameter @ Type::Parameter(_) => self.parameter_has(&parameter, Contract::Equatable),
             Type::Primitive(primitive) => primitive != Primitive::Void,
-            Type::Named { symbol, .. } => {
-                Some(symbol) == self.library.text
-                    || self.enum_variants.get(&symbol).is_some_and(|variants| {
-                        variants.iter().all(|variant| variant.payload.is_empty())
+            Type::Named { symbol, arguments } => {
+                if Some(symbol) == self.library.text {
+                    return true;
+                }
+                if let Some(fields) = self.struct_fields.get(&symbol) {
+                    return fields.iter().all(|field| {
+                        let field_type = field.field_type.substitute(symbol, &arguments);
+                        self.supports_equality_within(&field_type, depth + 1)
+                    });
+                }
+                self.enum_variants.get(&symbol).is_some_and(|variants| {
+                    variants.iter().all(|variant| {
+                        variant.payload.iter().all(|field| {
+                            let field_type = field.field_type.substitute(symbol, &arguments);
+                            self.supports_equality_within(&field_type, depth + 1)
+                        })
                     })
+                })
             }
             _ => false,
         }

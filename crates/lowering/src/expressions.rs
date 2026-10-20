@@ -476,6 +476,24 @@ impl Lowerer<'_> {
             Source::GreaterOrEqual => Some(Comparison::GreaterOrEqual),
             _ => None,
         };
+        if matches!(operator, Source::Equal | Source::NotEqual) {
+            let operand_type = state.builder.value_type(left_value).clone();
+            if matches!(operand_type, IrType::Struct(_) | IrType::Enum(_)) {
+                let equal =
+                    self.lower_structural_equality(state, left_value, right_value, &operand_type)?;
+                if operator == Source::Equal {
+                    return Ok(equal);
+                }
+                return Ok(self.append(
+                    state,
+                    Operation::Unary {
+                        operator: UnaryOperator::LogicalNot,
+                        operand: equal,
+                    },
+                    IrType::Boolean,
+                ));
+            }
+        }
         if let Some(comparison) = comparison {
             return Ok(self.append(
                 state,
@@ -513,6 +531,178 @@ impl Lowerer<'_> {
             },
             value_type,
         ))
+    }
+
+    /// `==` для структур и перечислений — по полям: равны номера вариантов и все данные.
+    /// Каждое неравенство сразу ведёт к ответу `false`, поэтому лишнего не сравнивается.
+    fn lower_structural_equality(
+        &mut self,
+        state: &mut FunctionState,
+        left: ValueId,
+        right: ValueId,
+        value_type: &IrType,
+    ) -> LoweringResult<ValueId> {
+        let join = state.builder.create_block();
+        let result = state.builder.add_block_parameter(join, IrType::Boolean);
+        let false_value = self.constant(state, Constant::Boolean(false), IrType::Boolean);
+        self.lower_equal_parts(state, left, right, value_type, join, false_value)?;
+        let true_value = self.constant(state, Constant::Boolean(true), IrType::Boolean);
+        state.builder.jump(join, vec![true_value]);
+        state.builder.switch_to(join);
+        Ok(result)
+    }
+
+    /// Сравнивает части; если они не равны — переход в `join` с `false_value`, иначе код
+    /// продолжается в текущем блоке.
+    fn lower_equal_parts(
+        &mut self,
+        state: &mut FunctionState,
+        left: ValueId,
+        right: ValueId,
+        value_type: &IrType,
+        join: intermediate_representation::BlockId,
+        false_value: ValueId,
+    ) -> LoweringResult<()> {
+        match value_type {
+            IrType::Struct(layout) => {
+                let field_types: Vec<IrType> = self.module.structs[layout.0]
+                    .fields
+                    .iter()
+                    .map(|(_, field_type)| field_type.clone())
+                    .collect();
+                for (field, field_type) in field_types.iter().enumerate() {
+                    let left_field = self.append(
+                        state,
+                        Operation::ExtractField { value: left, field },
+                        field_type.clone(),
+                    );
+                    let right_field = self.append(
+                        state,
+                        Operation::ExtractField {
+                            value: right,
+                            field,
+                        },
+                        field_type.clone(),
+                    );
+                    self.lower_equal_parts(
+                        state,
+                        left_field,
+                        right_field,
+                        field_type,
+                        join,
+                        false_value,
+                    )?;
+                }
+            }
+            IrType::Enum(layout) => {
+                let tag_type = IrType::Integer(IntegerType::TAG);
+                let left_tag = self.append(
+                    state,
+                    Operation::VariantTag { value: left },
+                    tag_type.clone(),
+                );
+                let right_tag = self.append(
+                    state,
+                    Operation::VariantTag { value: right },
+                    tag_type.clone(),
+                );
+                self.branch_unless_equal(state, left_tag, right_tag, join, false_value);
+                let variants: Vec<Vec<IrType>> = self.module.enums[layout.0]
+                    .variants
+                    .iter()
+                    .map(|variant| variant.payload.clone())
+                    .collect();
+                // Для каждого варианта с данными: если это он — сравнить его данные.
+                let done = state.builder.create_block();
+                for (variant, payload) in variants.iter().enumerate() {
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    let number =
+                        self.constant(state, Constant::Integer(variant as i128), tag_type.clone());
+                    let is_this = self.append(
+                        state,
+                        Operation::Compare {
+                            comparison: Comparison::Equal,
+                            left: left_tag,
+                            right: number,
+                        },
+                        IrType::Boolean,
+                    );
+                    let compare_block = state.builder.create_block();
+                    let next_block = state.builder.create_block();
+                    state.builder.terminate(Terminator::Branch {
+                        condition: is_this,
+                        if_true: compare_block,
+                        if_false: next_block,
+                    });
+                    state.builder.switch_to(compare_block);
+                    for (field, field_type) in payload.iter().enumerate() {
+                        let left_field = self.append(
+                            state,
+                            Operation::ExtractVariantField {
+                                value: left,
+                                variant,
+                                field,
+                            },
+                            field_type.clone(),
+                        );
+                        let right_field = self.append(
+                            state,
+                            Operation::ExtractVariantField {
+                                value: right,
+                                variant,
+                                field,
+                            },
+                            field_type.clone(),
+                        );
+                        self.lower_equal_parts(
+                            state,
+                            left_field,
+                            right_field,
+                            field_type,
+                            join,
+                            false_value,
+                        )?;
+                    }
+                    state.builder.jump(done, Vec::new());
+                    state.builder.switch_to(next_block);
+                }
+                state.builder.jump(done, Vec::new());
+                state.builder.switch_to(done);
+            }
+            _ => self.branch_unless_equal(state, left, right, join, false_value),
+        }
+        Ok(())
+    }
+
+    fn branch_unless_equal(
+        &mut self,
+        state: &mut FunctionState,
+        left: ValueId,
+        right: ValueId,
+        join: intermediate_representation::BlockId,
+        false_value: ValueId,
+    ) {
+        let equal = self.append(
+            state,
+            Operation::Compare {
+                comparison: Comparison::Equal,
+                left,
+                right,
+            },
+            IrType::Boolean,
+        );
+        let different = state.builder.create_block();
+        let same = state.builder.create_block();
+        state.builder.terminate(Terminator::Branch {
+            condition: equal,
+            if_true: same,
+            if_false: different,
+        });
+        state.builder.switch_to(different);
+        state.builder.jump(join, vec![false_value]);
+        state.builder.switch_to(same);
     }
 
     /// `&&` и `||` вычисляют правую часть, только если она нужна.

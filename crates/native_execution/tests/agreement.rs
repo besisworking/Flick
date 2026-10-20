@@ -1686,3 +1686,114 @@ fn an_inlined_branch_at_the_start_of_a_loop_is_not_a_loop_header() {
         Value::Integer(9)
     );
 }
+
+#[test]
+fn structs_and_enums_compare_field_by_field() {
+    let module = compile_one(&[
+        "struct Point",
+        "{",
+        "    int32 x",
+        "    float32 y",
+        "}",
+        "",
+        "struct Named",
+        "{",
+        "    Text name",
+        "    Point where",
+        "}",
+        "",
+        "enum Shape",
+        "{",
+        "    Empty",
+        "    Dot(Point center)",
+        "    Line(Point from, Point to)",
+        "}",
+        "",
+        "function boolean Same<Equatable T>(T first, T second)",
+        "{",
+        "    return first == second",
+        "}",
+        "",
+        "function Shape Make(int32 kind, int32 value)",
+        "{",
+        "    let point = Point{x: value, y: 0.5}",
+        "    if (kind == 0)",
+        "    {",
+        "        return Shape.Empty",
+        "    }",
+        "    if (kind == 1)",
+        "    {",
+        "        return Shape.Dot(point)",
+        "    }",
+        "    return Shape.Line(point, Point{x: 1, y: 2.0})",
+        "}",
+        "",
+        "function int32 Compare(int32 kind, int32 first, int32 second)",
+        "{",
+        "    mutable int32 flags = 0",
+        "    if (Make(kind, first) == Make(kind, second))",
+        "    {",
+        "        flags = flags + 1",
+        "    }",
+        "    if (Make(kind, first) != Make(2 - kind, first))",
+        "    {",
+        "        flags = flags + 2",
+        "    }",
+        "    let a = Named{name: \"ёж\", where: Point{x: first, y: 1.0}}",
+        "    let b = Named{name: \"ёж\", where: Point{x: second, y: 1.0}}",
+        "    if (Same(a, b))",
+        "    {",
+        "        flags = flags + 4",
+        "    }",
+        "    let found = int32.Parse(\"42\")",
+        "    if (found == Option.Some(first))",
+        "    {",
+        "        flags = flags + 8",
+        "    }",
+        "    if (found != Option.None)",
+        "    {",
+        "        flags = flags + 16",
+        "    }",
+        "    return flags",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(
+            &module,
+            "game.Compare",
+            &[
+                (0, 1, 1),
+                (1, 3, 3),
+                (1, 3, 4),
+                (2, 42, 42),
+                (2, 42, 7),
+                (1, 42, 42),
+            ]
+            .map(|(kind, first, second)| vec![
+                Value::Integer(kind),
+                Value::Integer(first),
+                Value::Integer(second)
+            ])
+        ),
+        6
+    );
+    let id = module.function_by_name("game.Compare").unwrap();
+    let answer = |kind: i128, first: i128, second: i128| {
+        Machine::new(&module)
+            .call(
+                id,
+                vec![
+                    Value::Integer(kind),
+                    Value::Integer(first),
+                    Value::Integer(second),
+                ],
+            )
+            .unwrap()
+    };
+    // Равные формы, разные виды, равные Named, 42 найдено, Parse удался.
+    assert_eq!(answer(2, 42, 42), Value::Integer(1 + 2 + 4 + 8 + 16));
+    // Точки различаются полем x: формы и Named не равны; вид 2 - 1 тот же, `!=` ложно.
+    assert_eq!(answer(1, 3, 4), Value::Integer(16));
+    // Виды 1 и 1 (2 - 1): одинаковые, поэтому `!=` не срабатывает.
+    assert_eq!(answer(1, 3, 3), Value::Integer(1 + 4 + 16));
+}

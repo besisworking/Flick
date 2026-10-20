@@ -1974,3 +1974,41 @@ fn fields_are_private_unless_public() {
         ]
     );
 }
+
+#[test]
+fn structs_and_enums_are_equatable_when_their_parts_are() {
+    let analysis = analyze_one(&[
+        "struct Point",
+        "{",
+        "    int32 x",
+        "}",
+        "",
+        "struct Bag",
+        "{",
+        "    Array<int32> items",
+        "}",
+        "",
+        "function boolean Same<Equatable T>(T first, T second)",
+        "{",
+        "    return first == second",
+        "}",
+        "",
+        "function void Test(Point a, Point b, Bag c, Bag d, Array<int32> e, Option<Point> f)",
+        "{",
+        "    let points = a == b",
+        "    let options = f != Option.Some(a)",
+        "    let generic = Same(a, b)",
+        "    let bags = c == d",
+        "    let arrays = e == e",
+        "    let ordered = a < b",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: `==` cannot be applied to `Bag`",
+            "error: `==` cannot be applied to `Array<int32>`",
+            "error: `<` cannot be applied to `Point`",
+        ]
+    );
+}
