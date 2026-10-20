@@ -135,6 +135,10 @@ pub(crate) struct Checker<'a> {
     /// Проверяется выражение константы: его считает компилятор, поэтому в таблицах `[...]`
     /// можно вызывать функции (`compile_time` — это проверяют эффекты).
     pub(crate) is_in_constant: bool,
+    /// Какие типы выполняют какие свои контракты: `extend Circle fulfills Shape`.
+    pub(crate) fulfillments: HashSet<(SymbolId, SymbolId)>,
+    /// Метод контракта → методы типов, которые его выполняют.
+    pub(crate) contract_implementations: HashMap<SymbolId, Vec<SymbolId>>,
     pub(crate) enum_variants: HashMap<SymbolId, Vec<VariantInfo>>,
     pub(crate) functions: HashMap<SymbolId, Signature>,
     pub(crate) distinct_bases: HashMap<SymbolId, Type>,
@@ -178,6 +182,8 @@ impl<'a> Checker<'a> {
             struct_fields: HashMap::new(),
             private_fields: HashSet::new(),
             is_in_constant: false,
+            fulfillments: HashSet::new(),
+            contract_implementations: HashMap::new(),
             enum_variants: HashMap::new(),
             functions: HashMap::new(),
             distinct_bases: HashMap::new(),
@@ -397,6 +403,7 @@ impl<'a> Checker<'a> {
             local_types: self.local_types,
             type_parameters: self.type_parameters,
             registers: self.registers,
+            contract_implementations: self.contract_implementations,
             diagnostics: self.diagnostics,
         }
     }
@@ -526,6 +533,13 @@ impl<'a> Checker<'a> {
             .is_some_and(|primitive| primitive.is_integer() || primitive.is_float())
     }
 
+    pub(crate) fn contract_name(&self, contract: Contract) -> String {
+        match contract {
+            Contract::User(symbol) => self.symbol_name(symbol).to_string(),
+            builtin => builtin.builtin_name().unwrap_or_default().to_string(),
+        }
+    }
+
     /// Контракт параметра типа (если значение — параметр типа).
     pub(crate) fn contract_of(&self, value_type: &Type) -> Option<Contract> {
         match value_type {
@@ -548,6 +562,10 @@ impl<'a> Checker<'a> {
                 Contract::Equatable => self.supports_equality(value_type),
                 Contract::Comparable => self.supports_ordering(value_type),
                 Contract::Number => self.is_numeric(value_type),
+                Contract::User(contract) => match value_type {
+                    Type::Named { symbol, .. } => self.fulfillments.contains(&(*symbol, contract)),
+                    _ => false,
+                },
             },
         }
     }
@@ -571,16 +589,18 @@ impl<'a> Checker<'a> {
                 .get(parameter)
                 .cloned()
                 .unwrap_or_else(|| "?".to_string());
+            let contract_name = self.contract_name(contract);
             let message = format!(
-                "`{}` is not `{}`, which `{parameter_name}` of `{owner_name}` requires",
+                "`{}` is not `{contract_name}`, which `{parameter_name}` of `{owner_name}` requires",
                 self.describe(value),
-                contract.name()
             );
-            let help = format!(
-                "`{}` types are {}",
-                contract.name(),
-                contract.suitable_types()
-            );
+            let help = match contract {
+                Contract::User(_) => format!(
+                    "add `fulfills {contract_name}` to an `extend {}` block and write its methods",
+                    self.describe(value)
+                ),
+                _ => format!("`{contract_name}` types are {}", contract.suitable_types()),
+            };
             self.error(span, message, Some(help));
         }
     }

@@ -33,6 +33,8 @@
 | регистры | `registers Name { [доступ] Type name at 0x.. [{ bit/bits ... }] }` |
 | функция | `[эффекты] function\|task ReturnType Name[<T, ...>](параметры) { ... }` |
 | проверка | `test Name { ... }` — без параметров и результата; `test` — слово только здесь |
+| контракт | `contract Name { [эффекты] function ReturnType Method(this, параметры) ... }` — одна подпись на строку, без тела |
+| выполнение контракта | `extend Type[<T>] fulfills Contract[, Contract] { ... }` |
 
 - Эффекты (`realtime`, `may_block`, `touches_hardware`, `compile_time`, `interrupt_handler`)
   стоят перед `function`/`task`; повтор одного эффекта — ошибка (объявление сохраняется).

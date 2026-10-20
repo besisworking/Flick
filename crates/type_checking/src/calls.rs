@@ -371,6 +371,11 @@ impl Checker<'_> {
     fn method_owner(&self, value_type: &Type) -> Option<SymbolId> {
         match value_type {
             Type::Named { symbol, .. } => Some(*symbol),
+            // `shape.Area()` при `<Shape T>`: методы ищутся в контракте.
+            Type::Parameter(_) => match self.contract_of(value_type) {
+                Some(crate::types::Contract::User(contract)) => Some(contract),
+                _ => None,
+            },
             Type::Primitive(primitive) => self.primitive_symbols.get(primitive).copied(),
             _ => None,
         }

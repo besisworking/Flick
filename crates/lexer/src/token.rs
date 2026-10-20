@@ -93,8 +93,10 @@ define_keywords! {
     // Видимость
     Public => "public",
 
-    // Методы
+    // Методы и контракты
     Extend => "extend",
+    Contract => "contract",
+    Fulfills => "fulfills",
     This => "this",
 
     // Слова, которые встречаются в утверждённых документах, но не попали в таблицу

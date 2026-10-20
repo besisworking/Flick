@@ -77,6 +77,17 @@ pub fn check_memory(
                     .extend(function.requirements().iter().copied());
             }
         }
+        // Вызов через контракт может прийти в любой метод, который его выполняет.
+        for (contract_method, implementations) in &typed.contract_implementations {
+            let union: Vec<(usize, usize)> = implementations
+                .iter()
+                .filter_map(|implementation| grown.get(implementation))
+                .flat_map(|pairs| pairs.iter().copied())
+                .collect();
+            if !union.is_empty() {
+                grown.entry(*contract_method).or_default().extend(union);
+            }
+        }
         if grown == requirements {
             break;
         }

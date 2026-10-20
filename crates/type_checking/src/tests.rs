@@ -2012,3 +2012,71 @@ fn structs_and_enums_are_equatable_when_their_parts_are() {
         ]
     );
 }
+
+#[test]
+fn contracts_are_fulfilled_explicitly_and_completely() {
+    let analysis = analyze_one(&[
+        "contract Shape",
+        "{",
+        "    function float32 Area(this)",
+        "    function void Scale(exclusive this, float32 factor)",
+        "}",
+        "",
+        "struct Circle",
+        "{",
+        "    float32 radius",
+        "}",
+        "",
+        "struct Square",
+        "{",
+        "    float32 side",
+        "}",
+        "",
+        "struct Dot",
+        "{",
+        "    int32 x",
+        "}",
+        "",
+        "extend Circle fulfills Shape",
+        "{",
+        "    function float32 Area(this)",
+        "    {",
+        "        return this.radius",
+        "    }",
+        "",
+        "    function void Scale(this, float32 factor)",
+        "    {",
+        "    }",
+        "}",
+        "",
+        "extend Square fulfills Shape, Equatable",
+        "{",
+        "    function float32 Area(this)",
+        "    {",
+        "        return this.side",
+        "    }",
+        "}",
+        "",
+        "function float32 Measure<Shape T>(T shape)",
+        "{",
+        "    let wrong = shape.Perimeter()",
+        "    return shape.Area()",
+        "}",
+        "",
+        "function void Use(Circle circle, Dot dot)",
+        "{",
+        "    let fine = Measure(circle)",
+        "    let notShape = Measure(dot)",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: method `Scale` of `Circle` does not match contract `Shape`",
+            "error: `Square` fulfills `Shape` but has no method `Scale`",
+            "error: `Equatable` is built in: a type satisfies it by what it is, not by `fulfills`",
+            "error: `T` has no method `Perimeter`",
+            "error: `Dot` is not `Shape`, which `T` of `Measure` requires",
+        ]
+    );
+}

@@ -670,6 +670,7 @@ fn is_item_start(kind: TokenKind) -> bool {
                 | Keyword::Registers
                 | Keyword::HardwarePermissions
                 | Keyword::Extend
+                | Keyword::Contract
                 | Keyword::Public
                 | Keyword::Realtime
                 | Keyword::MayBlock

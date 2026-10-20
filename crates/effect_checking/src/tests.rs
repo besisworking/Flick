@@ -365,3 +365,50 @@ fn printing_may_block() {
         ]
     );
 }
+
+#[test]
+fn contract_methods_bound_their_implementations() {
+    assert_eq!(
+        short(messages_of(&[
+            "contract Sound",
+            "{",
+            "    realtime function float32 Sample(this)",
+            "}",
+            "",
+            "struct Tone",
+            "{",
+            "    float32 level",
+            "}",
+            "",
+            "struct Recording",
+            "{",
+            "    float32 level",
+            "}",
+            "",
+            "extend Tone fulfills Sound",
+            "{",
+            "    realtime function float32 Sample(this)",
+            "    {",
+            "        return this.level",
+            "    }",
+            "}",
+            "",
+            "extend Recording fulfills Sound",
+            "{",
+            "    may_block function float32 Sample(this)",
+            "    {",
+            "        return this.level",
+            "    }",
+            "}",
+            "",
+            "realtime function float32 Mix<Sound T>(T first, T second)",
+            "{",
+            "    return first.Sample() + second.Sample()",
+            "}",
+        ])),
+        vec![
+            "error: `Recording.Sample` fulfills `Sound.Sample`, which is `realtime`, so it must be `realtime` too",
+            "error: `Recording.Sample` fulfills `Sound.Sample`, which is not `may_block`, so it must not block",
+        ]
+    );
+}

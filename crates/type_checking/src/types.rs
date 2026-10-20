@@ -438,8 +438,9 @@ impl Primitive {
     }
 }
 
-/// Встроенный контракт параметра типа. Каждый следующий включает предыдущий:
-/// `Number` умеет всё, что `Comparable`, а `Comparable` — всё, что `Equatable`.
+/// Контракт параметра типа. Встроенные включают друг друга: `Number` умеет всё, что
+/// `Comparable`, а `Comparable` — всё, что `Equatable`. Свой контракт (`contract Shape`)
+/// выполняют типы, которые сказали об этом: `extend Circle fulfills Shape`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Contract {
     /// `==` и `!=`.
@@ -448,6 +449,8 @@ pub enum Contract {
     Comparable,
     /// Ещё `+`, `-`, `*`, `/`, `%`.
     Number,
+    /// Контракт программы: его методы.
+    User(name_resolution::SymbolId),
 }
 
 impl Contract {
@@ -460,11 +463,13 @@ impl Contract {
         }
     }
 
-    pub fn name(self) -> &'static str {
+    /// Имя встроенного контракта; у своего контракта имя — имя его символа.
+    pub fn builtin_name(self) -> Option<&'static str> {
         match self {
-            Contract::Equatable => "Equatable",
-            Contract::Comparable => "Comparable",
-            Contract::Number => "Number",
+            Contract::Equatable => Some("Equatable"),
+            Contract::Comparable => Some("Comparable"),
+            Contract::Number => Some("Number"),
+            Contract::User(_) => None,
         }
     }
 
@@ -475,11 +480,16 @@ impl Contract {
                 "numbers, `boolean`, `Text`, distinct types over them, and structs and enums made of such parts"
             }
             Contract::Comparable | Contract::Number => "numbers and distinct types over numbers",
+            Contract::User(_) => "types whose `extend` block says it fulfills it",
         }
     }
 
     /// Включает ли этот контракт требования `other`.
     pub(crate) fn includes(self, other: Contract) -> bool {
-        self >= other
+        match (self, other) {
+            (Contract::User(own), Contract::User(wanted)) => own == wanted,
+            (Contract::User(_), _) | (_, Contract::User(_)) => false,
+            (own, wanted) => own >= wanted,
+        }
     }
 }

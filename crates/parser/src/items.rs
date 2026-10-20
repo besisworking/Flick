@@ -3,10 +3,11 @@
 use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
-    BitField, BitPosition, ConstantDeclaration, Effect, EffectKind, EnumDeclaration, EnumVariant,
-    ExtendDeclaration, FieldDeclaration, FunctionDeclaration, FunctionKind, Item, ItemKind, Name,
-    NumberLiteral, Parameter, Path, Receiver, RegisterAccess, RegisterDeclaration,
-    RegistersDeclaration, StructDeclaration, TypeAliasDeclaration, TypeReference, VariantField,
+    BitField, BitPosition, Block, ConstantDeclaration, ContractDeclaration, Effect, EffectKind,
+    EnumDeclaration, EnumVariant, ExtendDeclaration, FieldDeclaration, FunctionDeclaration,
+    FunctionKind, Item, ItemKind, Name, NumberLiteral, Parameter, Path, Receiver, RegisterAccess,
+    RegisterDeclaration, RegistersDeclaration, StructDeclaration, TypeAliasDeclaration,
+    TypeReference, VariantField,
 };
 
 use crate::parser::{Abort, ParseResult, Parser};
@@ -46,6 +47,7 @@ impl Parser<'_> {
                 ItemKind::Function(self.parse_function()?)
             }
             TokenKind::Keyword(Keyword::Extend) => ItemKind::Extend(self.parse_extend()?),
+            TokenKind::Keyword(Keyword::Contract) => ItemKind::Contract(self.parse_contract()?),
             kind if effect_kind(kind).is_some() => ItemKind::Function(self.parse_function()?),
             // `test` — слово только здесь: `test Name` и блок. В остальных местах это
             // обычное имя (например, `module test`).
@@ -192,6 +194,14 @@ impl Parser<'_> {
     // ----- Функции -----
 
     fn parse_function(&mut self) -> ParseResult<FunctionDeclaration> {
+        let mut declaration = self.parse_function_signature()?;
+        declaration.body = self.parse_block()?;
+        Ok(declaration)
+    }
+
+    /// Всё, кроме тела: эффекты, `function`/`task`, тип результата, имя, параметры.
+    /// Тело остаётся пустым — его читает `parse_function` (у методов контракта его нет).
+    fn parse_function_signature(&mut self) -> ParseResult<FunctionDeclaration> {
         let mut effects: Vec<Effect> = Vec::new();
         while let Some(kind) = effect_kind(self.current().kind) {
             let token = self.advance();
@@ -242,7 +252,10 @@ impl Parser<'_> {
                 ParameterElement::Receiver(this) => receiver = Some(this),
             }
         }
-        let body = self.parse_block()?;
+        let body = Block {
+            statements: Vec::new(),
+            span: Span::new(self.previous_end(), self.previous_end()),
+        };
 
         Ok(FunctionDeclaration {
             effects,
@@ -292,6 +305,15 @@ impl Parser<'_> {
         }
         let type_name = self.expect_identifier()?;
         let type_parameters = self.parse_type_parameters()?;
+        let mut contracts = Vec::new();
+        if self.eat_keyword(Keyword::Fulfills).is_some() {
+            loop {
+                contracts.push(self.expect_identifier()?);
+                if self.eat(TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+        }
         self.skip_line_breaks();
         self.expect(TokenKind::LeftBrace, "`{`")?;
         let members = self.parse_extend_members();
@@ -311,8 +333,20 @@ impl Parser<'_> {
         Ok(ExtendDeclaration {
             type_name,
             type_parameters,
+            contracts,
             methods,
         })
+    }
+
+    /// `contract Shape { function float32 Area(this) }`: по одной подписи метода на строку.
+    fn parse_contract(&mut self) -> ParseResult<ContractDeclaration> {
+        self.advance(); // `contract`
+        let name = self.expect_identifier()?;
+        let was_inside_extend = std::mem::replace(&mut self.is_inside_extend, true);
+        let methods = self.parse_braced_lines(Self::parse_function_signature);
+        self.is_inside_extend = was_inside_extend;
+        let (methods, _) = methods?;
+        Ok(ContractDeclaration { name, methods })
     }
 
     /// Параметр (`exclusive Projectile projectile`) или `this` метода (`exclusive this`).

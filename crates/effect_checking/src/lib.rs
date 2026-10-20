@@ -38,5 +38,6 @@ pub fn check_effects(
     checker.check_bodies();
     checker.check_realtime_recursion();
     checker.check_constants();
+    checker.check_contract_implementations();
     checker.finish()
 }

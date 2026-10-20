@@ -47,6 +47,9 @@ impl Resolver<'_> {
                 if let ItemKind::Extend(declaration) = &item.kind {
                     self.declare_methods(declaration, module);
                 }
+                if let ItemKind::Contract(declaration) = &item.kind {
+                    self.declare_contract_methods(declaration, module, item.is_public);
+                }
             }
         }
 
@@ -121,6 +124,9 @@ impl Resolver<'_> {
                 SymbolKind::Registers,
                 "register block name",
             ),
+            ItemKind::Contract(declaration) => {
+                (&declaration.name, SymbolKind::Contract, "contract name")
+            }
             ItemKind::Import(_) | ItemKind::HardwarePermissions(_) | ItemKind::Extend(_) => return,
         };
 
@@ -269,6 +275,47 @@ impl Resolver<'_> {
                         name.text, type_name.text
                     ),
                     Some(help),
+                );
+                continue;
+            }
+            methods.insert(name.text.clone(), symbol);
+        }
+    }
+
+    /// Методы контракта: символы-методы, владелец которых — сам контракт. Их видят
+    /// вызовы на значениях параметра типа с этим контрактом (`shape.Area()` при `<Shape T>`).
+    fn declare_contract_methods(
+        &mut self,
+        declaration: &syntax_tree::ContractDeclaration,
+        module: ModuleId,
+        is_public: bool,
+    ) {
+        let Some(&owner) = self.modules[module.0].items.get(&declaration.name.text) else {
+            return;
+        };
+        if self.symbol(owner).kind != SymbolKind::Contract {
+            return;
+        }
+        for function in &declaration.methods {
+            let name = &function.name;
+            self.check_naming(name, NamingStyle::PascalCase, "method name");
+            let symbol = self.add_symbol(Symbol {
+                name: name.text.clone(),
+                kind: SymbolKind::Method { owner },
+                location: Some(self.location(name.span)),
+                module: Some(module),
+                is_public,
+            });
+            self.record(name.span, Resolution::Declaration(symbol));
+            let methods = self.methods.entry(owner).or_default();
+            if methods.contains_key(&name.text) {
+                self.error(
+                    name.span,
+                    format!(
+                        "method `{}` is declared twice in contract `{}`",
+                        name.text, declaration.name.text
+                    ),
+                    None,
                 );
                 continue;
             }

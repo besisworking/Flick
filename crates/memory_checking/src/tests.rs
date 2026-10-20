@@ -418,3 +418,47 @@ fn callers_keep_the_promises_of_their_callees() {
         ]
     );
 }
+
+#[test]
+fn calls_through_a_contract_keep_the_promises_of_every_implementation() {
+    assert_eq!(
+        messages(&[
+            "contract Sink",
+            "{",
+            "    function void Put(exclusive this, Array<uint32> values)",
+            "}",
+            "",
+            "struct Holder",
+            "{",
+            "    Array<uint32> values",
+            "}",
+            "",
+            "extend Holder fulfills Sink",
+            "{",
+            "    function void Put(exclusive this, Array<uint32> values)",
+            "    {",
+            "        this.values = values",
+            "    }",
+            "}",
+            "",
+            "function void Feed<Sink T>(exclusive T sink, Array<uint32> values)",
+            "{",
+            "    sink.Put(values)",
+            "}",
+            "",
+            "function Result<void, MemoryError> Caller(exclusive Holder holder)",
+            "{",
+            "    uint32 zero = 0",
+            "    region frame capacity 64",
+            "    {",
+            "        let local = try frame.NewArray(1, zero)",
+            "        Feed(holder, local)",
+            "    }",
+            "    return ok()",
+            "}",
+        ]),
+        vec![
+            "32: `Feed` stores data of region `frame` in data of `holder`, which would outlive it"
+        ]
+    );
+}

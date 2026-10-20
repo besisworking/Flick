@@ -352,8 +352,59 @@ public function T Max<Comparable T>(T first, T second)
   из `Largest<Number T>` можно вызвать `Max<Comparable T>`, из `Loose<T>` — нельзя.
 - В `extend Sorted<T>` контракт берётся из объявления типа; его можно повторить
   (`extend Sorted<Comparable T>`), но нельзя изменить.
-- Пока контракты только встроенные, и у параметра не больше одного контракта. Литералы
-  не подстраиваются под `T`: `first + 1` при `<Number T>` — ошибка.
+- У параметра не больше одного контракта. Литералы не подстраиваются под `T`:
+  `first + 1` при `<Number T>` — ошибка.
+
+### Свои контракты
+
+```flick
+public contract Shape
+{
+    realtime function float32 Area(this)
+    realtime function void Scale(exclusive this, float32 factor)
+}
+
+extend Circle fulfills Shape
+{
+    public realtime function float32 Area(this)
+    {
+        return 3.14159 * this.radius * this.radius
+    }
+
+    public realtime function void Scale(exclusive this, float32 factor)
+    {
+        this.radius = this.radius * factor
+    }
+}
+
+public realtime function float32 TotalArea<Shape T>(Array<T> shapes)
+{
+    mutable float32 total = 0.0
+    for (let shape in shapes)
+    {
+        total = total + shape.Area()
+    }
+    return total
+}
+```
+
+- **`contract`** перечисляет методы (только подписи, с `this`). **`extend Тип fulfills
+  Контракт`** говорит, что тип его выполняет: блок обязан содержать каждый метод контракта
+  с той же подписью — способ передачи `this` и параметров, их типы, тип результата. Тип,
+  который не сказал `fulfills`, контракт не выполняет, даже если методы совпадают по
+  именам: обещание видно в тексте.
+- В обобщённой функции `<Shape T>` у значений `T` есть методы контракта.
+- **Вызов статический.** Обобщение разворачивается, и в копии `TotalArea<Circle>` вызов
+  `shape.Area()` — обычный вызов `Circle.Area`, который можно встроить. Таблиц
+  виртуальных методов нет; выбор метода во время работы будет только явным (`dynamic`).
+- **Эффекты контракта — потолок для реализаций.** Если метод контракта `realtime`,
+  реализация тоже обязана быть `realtime`; реализация не может ждать или трогать железо,
+  если контракт этого не объявил. Код, вызывающий через контракт, полагается только на
+  эффекты контракта.
+- **Память:** если какая-то реализация кладёт данные параметра в `this`, это
+  обязательство переходит на метод контракта и проверяется в каждом вызове через него.
+- Встроенные контракты (`Equatable`…) в `fulfills` не пишутся: тип выполняет их тем, из
+  чего состоит.
 
 ## 15. Отладка
 

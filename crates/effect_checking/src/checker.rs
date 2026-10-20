@@ -118,6 +118,14 @@ impl<'a> EffectChecker<'a> {
                             }
                         }
                     }
+                    // Методы контракта: тела нет, но эффекты объявлены — по ним проверяются
+                    // вызовы через контракт и методы типов, которые его выполняют.
+                    ItemKind::Contract(contract) => {
+                        for declaration in &contract.methods {
+                            let name = format!("{}.{}", contract.name.text, declaration.name.text);
+                            self.add_function(file_id, declaration, name);
+                        }
+                    }
                     ItemKind::HardwarePermissions(_) => {
                         if let Some(module) = self.module_of_file(file_id) {
                             self.modules_with_permissions.push(module);
@@ -150,6 +158,68 @@ impl<'a> EffectChecker<'a> {
             effects,
             display_name,
         });
+    }
+
+    // ----- Контракты -----
+
+    /// Метод типа, выполняющего контракт, обещает не больше, чем метод контракта: код,
+    /// вызывающий через контракт, полагается только на эффекты контракта.
+    pub(crate) fn check_contract_implementations(&mut self) {
+        let mut pairs: Vec<(SymbolId, SymbolId)> = self
+            .typed
+            .contract_implementations
+            .iter()
+            .flat_map(|(contract, implementations)| {
+                implementations
+                    .iter()
+                    .map(move |implementation| (*contract, *implementation))
+            })
+            .collect();
+        pairs.sort();
+        for (contract_method, implementation) in pairs {
+            let (Some(&wanted), Some(&written)) = (
+                self.function_by_symbol.get(&contract_method),
+                self.function_by_symbol.get(&implementation),
+            ) else {
+                continue;
+            };
+            let promised = self.functions[wanted].effects;
+            let actual = self.functions[written].effects;
+            let contract_name = self.functions[wanted].display_name.clone();
+            let name = self.functions[written].display_name.clone();
+            let span = self.functions[written].declaration.name.span;
+            self.current_file = self.functions[written].file;
+            let problems = [
+                (
+                    promised.realtime && !actual.realtime,
+                    "`realtime`, so it must be `realtime` too",
+                ),
+                (
+                    promised.compile_time && !actual.compile_time,
+                    "`compile_time`, so it must be `compile_time` too",
+                ),
+                (
+                    actual.may_block && !promised.may_block,
+                    "not `may_block`, so it must not block",
+                ),
+                (
+                    actual.touches_hardware && !promised.touches_hardware,
+                    "not `touches_hardware`, so it must not touch hardware",
+                ),
+            ];
+            for (is_problem, what) in problems {
+                if is_problem {
+                    self.error(
+                        span,
+                        format!("`{name}` fulfills `{contract_name}`, which is {what}"),
+                        Some(
+                            "code that calls through the contract relies on the contract's effects"
+                                .to_string(),
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     // ----- Несовместимые эффекты -----

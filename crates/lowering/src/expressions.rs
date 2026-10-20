@@ -1005,10 +1005,6 @@ impl Lowerer<'_> {
             file: state.file,
             span: expression.span,
         };
-        let Some(signature) = self.typed.functions.get(&target).cloned() else {
-            return unsupported(expression.span, "a call of an unknown function");
-        };
-
         // Значения параметров типа вызова — в терминах текущей копии.
         let mut substitution = Substitution::new();
         if let Some(recorded) = self.typed.call_type_arguments.get(&location) {
@@ -1016,6 +1012,46 @@ impl Lowerer<'_> {
                 substitution.insert(*parameter, substitute(argument, &state.substitution));
             }
         }
+        // Вызов через контракт (`shape.Area()` при `<Shape T>`): в этой копии `T` уже
+        // известен, поэтому вызывается метод самого типа — без косвенного вызова.
+        let mut target = target;
+        if let SymbolKind::Method { owner } = self.program.symbol(target).kind
+            && self.program.symbol(owner).kind == SymbolKind::Contract
+        {
+            let ExpressionKind::Member { object, .. } = &callee.kind else {
+                return unsupported(callee.span, "a contract method without a value");
+            };
+            let Type::Named {
+                symbol: concrete,
+                arguments: concrete_arguments,
+            } = self.expression_type(state, object)
+            else {
+                return unsupported(callee.span, "a contract method of an unknown type");
+            };
+            let method_name = &self.program.symbol(target).name;
+            let Some(&implementation) = self
+                .program
+                .methods
+                .get(&concrete)
+                .and_then(|methods| methods.get(method_name))
+            else {
+                return unsupported(callee.span, "a type without the contract's method");
+            };
+            target = implementation;
+            substitution = Substitution::new();
+            for (index, argument) in concrete_arguments.into_iter().enumerate() {
+                substitution.insert(
+                    type_checking::TypeParameter {
+                        owner: concrete,
+                        index,
+                    },
+                    argument,
+                );
+            }
+        }
+        let Some(signature) = self.typed.functions.get(&target).cloned() else {
+            return unsupported(expression.span, "a call of an unknown function");
+        };
         let function = self.request_function(target, &substitution);
 
         let mut lowered_arguments = Vec::new();

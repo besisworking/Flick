@@ -61,6 +61,9 @@ pub struct TypedProgram {
     pub type_parameters: HashMap<SymbolId, TypeParameter>,
     /// Регистры каждого блока `registers` (по символу блока).
     pub registers: HashMap<SymbolId, Vec<RegisterInfo>>,
+    /// Метод своего контракта → методы типов, которые выполняют контракт. Нужно проверке
+    /// эффектов и памяти: вызов через контракт может прийти в любой из них.
+    pub contract_implementations: HashMap<SymbolId, Vec<SymbolId>>,
     /// Сообщения для каждого файла: `diagnostics[file.0]`.
     pub diagnostics: Vec<Vec<Diagnostic>>,
 }

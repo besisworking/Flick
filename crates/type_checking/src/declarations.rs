@@ -62,8 +62,163 @@ impl<'a> Checker<'a> {
             }
         }
 
+        self.check_fulfillments(files);
         self.reject_distinct_cycles();
         self.reject_infinite_types();
+    }
+
+    /// `extend Circle fulfills Shape`: у типа есть каждый метод контракта, и подписи
+    /// совпадают (способ передачи `this` и параметров, типы, результат).
+    fn check_fulfillments(&mut self, files: &[name_resolution::ProgramFile]) {
+        for (index, file) in files.iter().enumerate() {
+            self.current_file = FileId(index);
+            if file.tree.module.is_none() {
+                continue;
+            }
+            for item in &file.tree.items {
+                let ItemKind::Extend(declaration) = &item.kind else {
+                    continue;
+                };
+                let Some(Resolution::Reference(owner)) =
+                    self.resolution(declaration.type_name.span).cloned()
+                else {
+                    continue;
+                };
+                for contract_name in &declaration.contracts {
+                    let Some(contract) = self.symbol_at(contract_name.span) else {
+                        continue;
+                    };
+                    if self.symbol_kind(contract) != SymbolKind::Contract {
+                        continue;
+                    }
+                    if self.program.symbol(contract).location.is_none() {
+                        self.error(
+                            contract_name.span,
+                            format!(
+                                "`{}` is built in: a type satisfies it by what it is, not by `fulfills`",
+                                contract_name.text
+                            ),
+                            Some("remove it from the `fulfills` list".to_string()),
+                        );
+                        continue;
+                    }
+                    self.fulfillments.insert((owner, contract));
+                    self.check_fulfillment(owner, contract, contract_name);
+                }
+            }
+        }
+    }
+
+    fn check_fulfillment(&mut self, owner: SymbolId, contract: SymbolId, contract_name: &Name) {
+        let mut contract_methods: Vec<(String, SymbolId)> = self
+            .program
+            .methods
+            .get(&contract)
+            .map(|methods| {
+                methods
+                    .iter()
+                    .map(|(name, symbol)| (name.clone(), *symbol))
+                    .collect()
+            })
+            .unwrap_or_default();
+        contract_methods.sort_by_key(|(_, symbol)| *symbol);
+        let type_name = self.symbol_name(owner).to_string();
+        for (method_name, contract_method) in contract_methods {
+            let implementation = self
+                .program
+                .methods
+                .get(&owner)
+                .and_then(|methods| methods.get(&method_name))
+                .copied();
+            let Some(implementation) = implementation else {
+                self.error(
+                    contract_name.span,
+                    format!(
+                        "`{type_name}` fulfills `{}` but has no method `{method_name}`",
+                        contract_name.text
+                    ),
+                    Some(format!(
+                        "add `{}` to the `extend {type_name}` block",
+                        self.render_signature(contract_method, &method_name)
+                    )),
+                );
+                continue;
+            };
+            let (Some(wanted), Some(written)) = (
+                self.functions.get(&contract_method).cloned(),
+                self.functions.get(&implementation).cloned(),
+            ) else {
+                continue;
+            };
+            let same_receiver = match (&wanted.receiver, &written.receiver) {
+                (Some((wanted_passing, _)), Some((written_passing, _))) => {
+                    wanted_passing == written_passing
+                }
+                _ => false,
+            };
+            let same_parameters = wanted.parameters.len() == written.parameters.len()
+                && wanted
+                    .parameters
+                    .iter()
+                    .zip(&written.parameters)
+                    .all(|(wanted, written)| {
+                        wanted.passing == written.passing && wanted.field_type == written.field_type
+                    });
+            if !same_receiver
+                || !same_parameters
+                || wanted.return_type != written.return_type
+                || !written.explicit_parameters.is_empty()
+            {
+                let location = self.program.symbol(implementation).location;
+                let span = location.map_or(contract_name.span, |location| location.span);
+                let file = location.map_or(self.current_file, |location| location.file);
+                let saved = std::mem::replace(&mut self.current_file, file);
+                self.error(
+                    span,
+                    format!(
+                        "method `{method_name}` of `{type_name}` does not match contract `{}`",
+                        contract_name.text
+                    ),
+                    Some(format!(
+                        "the contract wants `{}`",
+                        self.render_signature(contract_method, &method_name)
+                    )),
+                );
+                self.current_file = saved;
+                continue;
+            }
+            self.contract_implementations
+                .entry(contract_method)
+                .or_default()
+                .push(implementation);
+        }
+    }
+
+    /// Подпись метода для сообщений: `function float32 Area(exclusive this, float32 factor)`.
+    fn render_signature(&self, method: SymbolId, name: &str) -> String {
+        let Some(signature) = self.functions.get(&method) else {
+            return name.to_string();
+        };
+        let passing_word = |passing: Option<syntax_tree::PassingMode>| {
+            passing.map_or(String::new(), |mode| format!("{} ", mode.keyword()))
+        };
+        let mut parts = Vec::new();
+        if let Some((passing, _)) = &signature.receiver {
+            parts.push(format!("{}this", passing_word(*passing)));
+        }
+        for parameter in &signature.parameters {
+            parts.push(format!(
+                "{}{} {}",
+                passing_word(parameter.passing),
+                self.describe(&parameter.field_type),
+                parameter.name.clone().unwrap_or_default()
+            ));
+        }
+        format!(
+            "function {} {name}({})",
+            self.describe(&signature.return_type),
+            parts.join(", ")
+        )
     }
 
     /// Запоминает параметры типа объявления и их контракты. В `extend Box<T>` параметры
@@ -87,7 +242,12 @@ impl<'a> Checker<'a> {
             }
             let contract = declaration.contract.as_ref().and_then(|contract| {
                 let symbol = self.symbol_at(contract.span)?;
-                Contract::from_name(self.symbol_name(symbol))
+                if self.program.symbol(symbol).location.is_none() {
+                    Contract::from_name(self.symbol_name(symbol))
+                } else {
+                    (self.symbol_kind(symbol) == SymbolKind::Contract)
+                        .then_some(Contract::User(symbol))
+                }
             });
             if !is_extend {
                 if let Some(contract) = contract {
@@ -103,7 +263,7 @@ impl<'a> Checker<'a> {
                 let help = match declared {
                     Some(declared) => format!(
                         "`{type_name}` declares it as `{} {}`; write that or just `{}`",
-                        declared.name(),
+                        self.contract_name(declared),
                         declaration.name.text,
                         declaration.name.text
                     ),
@@ -227,6 +387,20 @@ impl<'a> Checker<'a> {
     }
 
     fn collect_signature(&mut self, item: &Item) {
+        // Методы контракта: подписи без тела; `this` — тип, выполняющий контракт.
+        if let ItemKind::Contract(declaration) = &item.kind {
+            let Some(contract) = self.symbol_at(declaration.name.span) else {
+                return;
+            };
+            for function in &declaration.methods {
+                let Some(method_symbol) = self.symbol_at(function.name.span) else {
+                    continue;
+                };
+                let signature = self.function_signature(function, method_symbol, Some(contract));
+                self.functions.insert(method_symbol, signature);
+            }
+            return;
+        }
         if let ItemKind::Extend(declaration) = &item.kind {
             for method in &declaration.methods {
                 let ItemKind::Function(function) = &method.kind else {
@@ -643,6 +817,7 @@ pub(crate) fn name_and_type_parameters(
         ItemKind::Function(declaration) => Some((&declaration.name, &declaration.type_parameters)),
         ItemKind::Constant(declaration) => Some((&declaration.name, &[])),
         ItemKind::Registers(declaration) => Some((&declaration.name, &[])),
+        ItemKind::Contract(declaration) => Some((&declaration.name, &[])),
         ItemKind::Import(_) | ItemKind::HardwarePermissions(_) | ItemKind::Extend(_) => None,
     }
 }

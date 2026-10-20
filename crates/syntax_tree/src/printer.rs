@@ -292,14 +292,35 @@ impl Printer {
                 self.line(&format!("hardware_permissions {}", names.join(", ")));
             }
             ItemKind::Extend(declaration) => {
+                let contracts = if declaration.contracts.is_empty() {
+                    String::new()
+                } else {
+                    let names: Vec<&str> = declaration
+                        .contracts
+                        .iter()
+                        .map(|name| name.text.as_str())
+                        .collect();
+                    format!(" fulfills {}", names.join(", "))
+                };
                 self.line(&format!(
-                    "extend {}{}",
+                    "extend {}{}{contracts}",
                     declaration.type_name.text,
                     render_type_parameters(&declaration.type_parameters)
                 ));
                 self.indented(|printer| {
                     for method in &declaration.methods {
                         printer.item(method);
+                    }
+                });
+            }
+            ItemKind::Contract(declaration) => {
+                self.line(&format!(
+                    "{public}contract {}{documented}",
+                    declaration.name.text
+                ));
+                self.indented(|printer| {
+                    for method in &declaration.methods {
+                        printer.line(&render_function_signature(method));
                     }
                 });
             }

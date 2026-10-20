@@ -88,7 +88,15 @@ impl Resolver<'_> {
                 self.resolve_expression(&declaration.value);
             }
             ItemKind::Function(declaration) => self.resolve_function(declaration),
+            ItemKind::Contract(declaration) => {
+                for method in &declaration.methods {
+                    self.resolve_contract_method(method);
+                }
+            }
             ItemKind::Extend(declaration) => {
+                for contract in &declaration.contracts {
+                    self.resolve_contract(contract);
+                }
                 // Параметры типа из `extend Box<T>` видны во всех методах блока.
                 self.push_scope();
                 self.declare_type_parameters(&declaration.type_parameters);
@@ -156,6 +164,44 @@ impl Resolver<'_> {
         self.loop_depth = 0;
         self.resolve_block(&declaration.body);
         self.pop_scope();
+        self.pop_scope();
+    }
+
+    /// Подпись метода контракта: тела нет, поэтому параметры не бывают «неиспользованными».
+    fn resolve_contract_method(&mut self, declaration: &FunctionDeclaration) {
+        if let Some(first) = declaration.type_parameters.first() {
+            self.error(
+                first.name.span,
+                "a method of a contract cannot have type parameters yet".to_string(),
+                Some("give the contract a method with concrete types".to_string()),
+            );
+        }
+        if declaration.receiver.is_none() {
+            self.error(
+                declaration.name.span,
+                format!(
+                    "method `{}` of a contract must take `this`",
+                    declaration.name.text
+                ),
+                Some(
+                    "a contract describes what a value can do: `function float32 Area(this)`"
+                        .to_string(),
+                ),
+            );
+        }
+        self.push_scope();
+        self.resolve_type(&declaration.return_type);
+        if let Some(receiver) = &declaration.receiver {
+            let this = Name {
+                text: "this".to_string(),
+                span: receiver.span,
+            };
+            self.declare_local(&this, SymbolKind::Receiver, false);
+        }
+        for parameter in &declaration.parameters {
+            self.resolve_type(&parameter.type_reference);
+            self.declare_local(&parameter.name, SymbolKind::Parameter, false);
+        }
         self.pop_scope();
     }
 

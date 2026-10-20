@@ -105,6 +105,16 @@ pub enum ItemKind {
     Registers(RegistersDeclaration),
     HardwarePermissions(Vec<Name>),
     Extend(ExtendDeclaration),
+    Contract(ContractDeclaration),
+}
+
+/// `contract Shape { function float32 Area(this) ... }`: методы, которые обещает тип,
+/// выполняющий контракт (`extend Circle fulfills Shape`). У методов контракта нет тела
+/// (`body` пуст).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractDeclaration {
+    pub name: Name,
+    pub methods: Vec<FunctionDeclaration>,
 }
 
 /// `extend Vector3 { ... }`: методы типа. Каждый метод — объявление-функция (`ItemKind::Function`)
@@ -114,6 +124,8 @@ pub struct ExtendDeclaration {
     pub type_name: Name,
     /// `T` в `extend Box<T>`: имена параметров типа, под которыми тип виден в методах.
     pub type_parameters: Vec<TypeParameterDeclaration>,
+    /// Контракты, которые выполняет тип: `extend Circle fulfills Shape, Drawable`.
+    pub contracts: Vec<Name>,
     pub methods: Vec<Item>,
 }
 
