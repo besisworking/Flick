@@ -38,7 +38,11 @@ test SumOfSquaresMatchesTheFormula
 ```
 flick test examples/program
 flick test --interpreter examples/program
+flick test examples/program math.Adding
 ```
+
+Третье слово — часть имени: запускаются только проверки, в полном имени которых
+(`engine.math.AddingVectorsAddsEachCoordinate`) она есть.
 
 Каждая проверка выполняется **дважды**: интерпретатором (эталон смысла языка) и машинным
 кодом в отдельном процессе (остановка машинного кода завершает процесс, а проверки должны
@@ -59,6 +63,5 @@ test game.WrongOnPurpose ... FAILED
 
 ## Что дальше
 
-- Выбор проверок по имени (`flick test path SumOf`).
 - Ожидание остановки (`Test.ExpectStop`) — когда появятся вызовы с перехватом остановок.
 - Замеры (`benchmark Имя { ... }`) с отчётом о кадрах и задержках.

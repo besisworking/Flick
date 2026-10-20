@@ -216,6 +216,20 @@ fn the_standard_library_passes_its_tests() {
     assert!(report.ends_with("0 failed"), "{report}");
 }
 
+/// `flick test <путь> <часть имени>`: только проверки с этой частью в полном имени.
+#[test]
+fn tests_are_chosen_by_name() {
+    let library = concat!(env!("CARGO_MANIFEST_DIR"), "/../../library/standard");
+    let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .args(["test", "--interpreter", library, "text.Builder"])
+        .output()
+        .expect("flick запускается");
+    let report = standard_output(&output);
+    assert!(output.status.success(), "{report}");
+    assert!(report.ends_with("2 tests: 2 passed, 0 failed"), "{report}");
+    assert!(report.contains("BuilderRefusesWhatDoesNotFit"), "{report}");
+}
+
 /// Программа пользуется библиотекой через `import`, библиотека добавляется сама.
 #[test]
 fn programs_use_the_standard_library() {

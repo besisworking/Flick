@@ -8,7 +8,7 @@
 //! `flick ir [--unoptimized] <путь>` показывает программу в промежуточном представлении (IR),
 //! `flick run [--interpreter] [--time] <путь> <функция> [аргументы]` переводит функцию в
 //! машинный код и выполняет её (или выполняет интерпретатором IR),
-//! `flick test [--interpreter] <путь>` запускает все проверки (`test Name { ... }`).
+//! `flick test [--interpreter] <путь> [часть имени]` запускает проверки (`test Name { ... }`).
 //! Остальные команды появятся вместе с генератором машинного кода.
 
 use std::io::{BufWriter, ErrorKind, Write};
@@ -45,9 +45,10 @@ Usage:
                          --interpreter runs the IR interpreter instead of machine code,
                          --time prints how long compiling and running took,
                          --repeat N runs it N times and reports the best time
-  flick test [--interpreter] <path>
+  flick test [--interpreter] <path> [name]
                          run every `test` of the program with the interpreter and as
                          machine code; the answers must agree
+                         name: only tests whose full name contains it
                          --interpreter runs the tests with the interpreter only";
 
 fn main() -> ExitCode {
@@ -69,18 +70,13 @@ fn main() -> ExitCode {
                 is_optimized: false,
             },
         ),
-        [command, path] if command == "test" => run_on_program(
-            path,
-            &ProgramOutput::Test {
-                use_interpreter_only: false,
-            },
-        ),
-        [command, flag, path] if command == "test" && flag == "--interpreter" => run_on_program(
-            path,
-            &ProgramOutput::Test {
-                use_interpreter_only: true,
-            },
-        ),
+        [command, rest @ ..] if command == "test" => match parse_test_options(rest) {
+            Some((path, output)) => run_on_program(path, &output),
+            None => {
+                eprintln!("{USAGE}");
+                ExitCode::from(2)
+            }
+        },
         [command, rest @ ..] if command == "run" => match parse_run_options(rest) {
             Some((path, run)) => run_on_program(path, &ProgramOutput::Run(run)),
             None => {
@@ -166,7 +162,29 @@ enum ProgramOutput {
     /// Перевести в IR и запустить все проверки.
     Test {
         use_interpreter_only: bool,
+        /// Только проверки, в полном имени которых есть этот текст.
+        name_filter: Option<String>,
     },
+}
+
+/// `flick test [--interpreter] <путь> [часть имени]`.
+fn parse_test_options(arguments: &[String]) -> Option<(&str, ProgramOutput)> {
+    let (use_interpreter_only, rest) = match arguments {
+        [flag, rest @ ..] if flag == "--interpreter" => (true, rest),
+        rest => (false, rest),
+    };
+    let (path, name_filter) = match rest {
+        [path] => (path, None),
+        [path, filter] => (path, Some(filter.clone())),
+        _ => return None,
+    };
+    Some((
+        path.as_str(),
+        ProgramOutput::Test {
+            use_interpreter_only,
+            name_filter,
+        },
+    ))
 }
 
 impl ProgramOutput {
@@ -347,6 +365,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         ProgramOutput::Run(options) => run_function(&module, options),
         ProgramOutput::Test {
             use_interpreter_only,
+            name_filter,
         } => {
             // Только проверки самой программы: проверки библиотеки запускаются отдельно.
             let own_tests: Vec<_> = tests
@@ -357,6 +376,11 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
                         .name
                         .rsplit_once('.')
                         .is_some_and(|(module_path, _)| user_modules.contains(module_path))
+                })
+                .filter(|test| {
+                    name_filter.as_ref().is_none_or(|filter| {
+                        module.functions[test.0].name.contains(filter.as_str())
+                    })
                 })
                 .collect();
             run_tests(&module, &own_tests, path, *use_interpreter_only)
