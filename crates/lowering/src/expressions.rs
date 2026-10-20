@@ -1677,6 +1677,38 @@ impl Lowerer<'_> {
             let value_type = state.builder.value_type(value).clone();
             return self.lower_hash(state, value, &value_type, expression.span);
         }
+        if let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && Some(owner) == self.text_symbol
+        {
+            let ExpressionKind::Member { object, .. } = &callee.kind else {
+                return unsupported(callee.span, format!("`{name}` without a text"));
+            };
+            let text = self.lower_expression(state, object)?;
+            return Ok(match name.as_str() {
+                "Bytes" => self.append(state, Operation::TextBytes { text }, result_type),
+                // Символы — тот же текст; `for` раскладывает его на коды Unicode.
+                _ => text,
+            });
+        }
+        if name == "TextFromBytes" {
+            let (ExpressionKind::Member { object, .. }, [bytes]) = (&callee.kind, arguments) else {
+                return unsupported(callee.span, "`TextFromBytes` without a region or bytes");
+            };
+            let IrType::Enum(result) = result_type else {
+                return unsupported(expression.span, "`TextFromBytes` without a `Result`");
+            };
+            let region = self.lower_expression(state, object)?;
+            let bytes = self.lower_expression(state, &bytes.value)?;
+            return Ok(self.append(
+                state,
+                Operation::TextFromBytes {
+                    region,
+                    bytes,
+                    result,
+                },
+                result_type,
+            ));
+        }
         if name == "NewAtomic" {
             return self.lower_new_atomic(state, callee, arguments, expression, result_type);
         }

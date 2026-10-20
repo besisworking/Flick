@@ -83,6 +83,8 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) array_symbol: Option<SymbolId>,
     atomic_symbol: Option<SymbolId>,
     pub(crate) text_symbol: Option<SymbolId>,
+    /// `text.Characters()`: тот же текст, по которому `for` идёт символами.
+    pub(crate) text_characters_symbol: Option<SymbolId>,
     diagnostics: Vec<Vec<Diagnostic>>,
     tests: Vec<FunctionId>,
     /// Функция IR для каждой константы: её значение считает компилятор (`constants.rs`).
@@ -121,6 +123,7 @@ impl<'a> Lowerer<'a> {
             array_symbol: builtin("Array"),
             atomic_symbol: builtin("Atomic"),
             text_symbol: builtin("Text"),
+            text_characters_symbol: builtin("TextCharacters"),
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
             tests: Vec::new(),
             constant_functions: HashMap::new(),
@@ -533,7 +536,7 @@ impl<'a> Lowerer<'a> {
             let base = base.substitute_parameters(symbol, arguments);
             return self.lower_type(&base, span);
         }
-        if Some(symbol) == self.text_symbol {
+        if Some(symbol) == self.text_symbol || Some(symbol) == self.text_characters_symbol {
             return Ok(IrType::Text);
         }
         if Some(symbol) == self.region_symbol {

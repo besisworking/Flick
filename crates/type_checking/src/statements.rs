@@ -10,7 +10,7 @@ use syntax_tree::{
 
 use crate::checker::{Access, Checker, FieldInfo, ReadOnlyReason};
 use crate::flow::{Exit, block_always_exits, statement_always_exits};
-use crate::types::Type;
+use crate::types::{Primitive, Type};
 
 impl Checker<'_> {
     pub(crate) fn check_bodies(&mut self) {
@@ -208,15 +208,29 @@ impl Checker<'_> {
                     .as_ref()
                     .map(|declared| Type::Range(Box::new(self.lower_type(declared))));
                 let iterable_type = self.check_expression(&for_statement.iterable, hint.as_ref());
+                let variable = &for_statement.variable;
                 let element_type = if iterable_type.is_error() {
                     Type::Error
                 } else if let Some(element) = self.array_element(&iterable_type) {
                     element
                 } else if let Type::Range(bound) = &iterable_type {
                     (**bound).clone()
+                } else if matches!(&iterable_type, Type::Named { symbol, .. }
+                    if Some(*symbol) == self.library.text_characters)
+                {
+                    // Символ — код Unicode; байтов у него от одного до четырёх.
+                    if variable.passing == Some(PassingMode::Exclusive) {
+                        self.error(
+                            for_statement.iterable.span,
+                            "the characters of a text cannot be changed: a text never changes"
+                                .to_string(),
+                            Some("remove `exclusive`".to_string()),
+                        );
+                    }
+                    Type::Primitive(Primitive::UInt32)
                 } else {
                     let message = format!(
-                        "`for` goes over an `Array` or a range `first..last`, found `{}`",
+                        "`for` goes over an `Array`, a range `first..last` or `text.Characters()`, found `{}`",
                         self.describe(&iterable_type)
                     );
                     self.error(for_statement.iterable.span, message, None);

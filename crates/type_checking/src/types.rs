@@ -484,7 +484,8 @@ impl Contract {
             Contract::Equatable => {
                 "numbers, `boolean`, `Text`, distinct types over them, and structs and enums made of such parts"
             }
-            Contract::Comparable | Contract::Number => "numbers and distinct types over numbers",
+            Contract::Comparable => "numbers, `Text` and distinct types over them",
+            Contract::Number => "numbers and distinct types over numbers",
             Contract::User(_) => "types whose `extend` block says it fulfills it",
             Contract::Hashable => {
                 "integers, `boolean`, `Text`, distinct types over them, and structs and enums made of such parts"

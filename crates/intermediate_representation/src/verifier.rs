@@ -760,6 +760,26 @@ impl FunctionVerifier<'_> {
                 self.expect_type(*text, &IrType::Text, "the text");
                 self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
             }
+            Operation::TextBytes { text } => {
+                self.expect_type(*text, &IrType::Text, "the text");
+                self.expect_result(
+                    &result_type,
+                    &IrType::Array(Box::new(IrType::Integer(crate::IntegerType::UINT8))),
+                );
+            }
+            Operation::TextFromBytes {
+                region,
+                bytes,
+                result,
+            } => {
+                self.expect_type(*region, &IrType::Region, "the region");
+                self.expect_type(
+                    *bytes,
+                    &IrType::Array(Box::new(IrType::Integer(crate::IntegerType::UINT8))),
+                    "the bytes",
+                );
+                self.expect_result(&result_type, &IrType::Enum(*result));
+            }
             Operation::TextConcatenate {
                 region,
                 first,

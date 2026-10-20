@@ -36,6 +36,9 @@ struct ExternalFunctions {
     text_functions: Option<[FuncRef; 3]>,
     /// Отпечаток текста.
     text_hash: Option<FuncRef>,
+    /// Порядок двух текстов (−1, 0, 1) и текст из байтов в регионе.
+    text_order: Option<FuncRef>,
+    text_from_bytes: Option<FuncRef>,
     /// Функции вывода: целое, дробное, `boolean`, текст, вектор, перевод строки.
     print: Option<[FuncRef; 6]>,
     /// Переходники задач `parallel` и функция среды выполнения, которая их запускает.
@@ -277,6 +280,46 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    // Порядок текстов нужен только для `< <= > >=` над текстом.
+    let orders_texts = function.blocks.iter().any(|block| {
+        block.instructions.iter().any(|instruction| {
+            matches!(
+                instruction.operation,
+                Operation::Compare { comparison, left, .. }
+                    if !matches!(comparison, Comparison::Equal | Comparison::NotEqual)
+                        && *function.value_type(left) == IrType::Text
+            )
+        })
+    });
+    let text_order = if orders_texts {
+        let pointer = target.target_config().pointer_type();
+        let mut signature = target.make_signature();
+        for parameter in [pointer, types::I64, pointer, types::I64] {
+            signature.params.push(AbiParam::new(parameter));
+        }
+        signature.returns.push(AbiParam::new(types::I64));
+        let id = target
+            .declare_function(crate::TEXT_ORDER_NAME, Linkage::Import, &signature)
+            .map_err(|error| error.to_string())?;
+        Some(target.declare_func_in_func(id, &mut context.func))
+    } else {
+        None
+    };
+    let text_from_bytes = if uses(|operation| matches!(operation, Operation::TextFromBytes { .. }))
+    {
+        let pointer = target.target_config().pointer_type();
+        let mut signature = target.make_signature();
+        for parameter in [pointer, pointer, types::I64, pointer] {
+            signature.params.push(AbiParam::new(parameter));
+        }
+        signature.returns.push(AbiParam::new(types::I8));
+        let id = target
+            .declare_function(crate::TEXT_FROM_BYTES_NAME, Linkage::Import, &signature)
+            .map_err(|error| error.to_string())?;
+        Some(target.declare_func_in_func(id, &mut context.func))
+    } else {
+        None
+    };
     let print = if uses(|operation| matches!(operation, Operation::Print { .. })) {
         let pointer = target.target_config().pointer_type();
         let signatures: [(&str, Vec<types::Type>); 6] = [
@@ -389,6 +432,8 @@ fn declare_external_functions<M: CodeModule>(
         print,
         text_functions,
         text_hash,
+        text_order,
+        text_from_bytes,
         timestamp_counter_frequency,
         pause_processor,
         texts,
@@ -898,6 +943,27 @@ impl Translator<'_, '_> {
                     .load(types::I64, memory_flags(), handle, 8);
                 let call = self.builder.ins().call(hash, &[address, count]);
                 Some(self.builder.inst_results(call)[0])
+            }
+            // Ручка текста и ручка массива устроены одинаково: `[адрес, число байтов]`.
+            Operation::TextBytes { text } => Some(self.value(*text)?),
+            Operation::TextFromBytes {
+                region,
+                bytes,
+                result,
+            } => {
+                let from_bytes = self
+                    .external
+                    .text_from_bytes
+                    .ok_or("the text from bytes is not declared")?;
+                let region = self.value(*region)?;
+                let (address, count) = self.array_parts_of(*bytes)?;
+                let new_text = self.new_slot(&IrType::Text);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(from_bytes, &[region, address, count, new_text]);
+                let status = self.builder.inst_results(call)[0];
+                Some(self.text_from_bytes_result(*result, status, new_text)?)
             }
             Operation::TextConcatenate {
                 region,
@@ -1459,6 +1525,32 @@ impl Translator<'_, '_> {
         let ok_value = self.make_variant(result, ok_index, &[text]);
         let error_value = self.make_variant(result, error_index, &[region_full]);
         Ok(self.builder.ins().select(succeeded, ok_value, error_value))
+    }
+
+    /// Результат `TextFromBytes`: 1 — `Ok(text)`, 0 — `Error(RegionFull)`, 2 — `Error(InvalidUtf8)`.
+    fn text_from_bytes_result(
+        &mut self,
+        result: EnumId,
+        status: Value,
+        text: Value,
+    ) -> TranslationResult<Value> {
+        let ok_index = self.variant_index(result, "Ok")?;
+        let error_index = self.variant_index(result, "Error")?;
+        let IrType::Enum(text_error) = self.module.enums[result.0].variants[error_index].payload[0]
+        else {
+            return Err("`TextError` is missing".to_string());
+        };
+        let region_full_index = self.variant_index(text_error, "RegionFull")?;
+        let invalid_index = self.variant_index(text_error, "InvalidUtf8")?;
+        let region_full = self.make_variant(text_error, region_full_index, &[]);
+        let region_full = self.make_variant(result, error_index, &[region_full]);
+        let invalid = self.make_variant(text_error, invalid_index, &[]);
+        let invalid = self.make_variant(result, error_index, &[invalid]);
+        let ok_value = self.make_variant(result, ok_index, &[text]);
+        let is_invalid = self.builder.ins().icmp_imm_u(IntCC::Equal, status, 2);
+        let is_ok = self.builder.ins().icmp_imm_u(IntCC::Equal, status, 1);
+        let error_value = self.builder.ins().select(is_invalid, invalid, region_full);
+        Ok(self.builder.ins().select(is_ok, ok_value, error_value))
     }
 
     /// `frame.TextOf(value)`: значение и его вид — функции среды выполнения.
@@ -2088,12 +2180,42 @@ impl Translator<'_, '_> {
                 right_value = self.load_tag(layout, right_value);
             }
             IrType::Text => {
-                let equal = self.texts_equal(left_value, right_value);
-                return Ok(match comparison {
-                    Comparison::Equal => equal,
-                    Comparison::NotEqual => self.builder.ins().bxor_imm_u(equal, 1),
-                    _ => return Err("only `==` and `!=` compare texts".to_string()),
-                });
+                if matches!(comparison, Comparison::Equal | Comparison::NotEqual) {
+                    let equal = self.texts_equal(left_value, right_value);
+                    return Ok(match comparison {
+                        Comparison::Equal => equal,
+                        _ => self.builder.ins().bxor_imm_u(equal, 1),
+                    });
+                }
+                // Порядок: функция среды выполнения даёт −1, 0 или 1, его сравнивают с нулём.
+                let order = self
+                    .external
+                    .text_order
+                    .ok_or("the text order is not declared")?;
+                let mut arguments = Vec::new();
+                for handle in [left_value, right_value] {
+                    arguments.push(self.builder.ins().load(
+                        self.pointer,
+                        memory_flags(),
+                        handle,
+                        0,
+                    ));
+                    arguments.push(
+                        self.builder
+                            .ins()
+                            .load(types::I64, memory_flags(), handle, 8),
+                    );
+                }
+                let call = self.builder.ins().call(order, &arguments);
+                left_value = self.builder.inst_results(call)[0];
+                right_value = self.builder.ins().iconst(types::I64, 0);
+                let condition = match comparison {
+                    Comparison::Less => IntCC::SignedLessThan,
+                    Comparison::LessOrEqual => IntCC::SignedLessThanOrEqual,
+                    Comparison::Greater => IntCC::SignedGreaterThan,
+                    _ => IntCC::SignedGreaterThanOrEqual,
+                };
+                return Ok(self.builder.ins().icmp(condition, left_value, right_value));
             }
             IrType::Integer(_) | IrType::Boolean | IrType::Pointer(_) => {}
             other => {

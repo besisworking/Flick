@@ -124,6 +124,8 @@ pub(crate) struct LibraryTypes {
     pub(crate) test: Option<SymbolId>,
     pub(crate) atomic: Option<SymbolId>,
     pub(crate) hash: Option<SymbolId>,
+    pub(crate) text_characters: Option<SymbolId>,
+    pub(crate) text_error: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -248,6 +250,14 @@ impl<'a> Checker<'a> {
                     self.library.text = Some(symbol_id);
                     0
                 }
+                "TextCharacters" => {
+                    self.library.text_characters = Some(symbol_id);
+                    0
+                }
+                "TextError" => {
+                    self.library.text_error = Some(symbol_id);
+                    0
+                }
                 "Option" => {
                     self.library.option = Some(symbol_id);
                     1
@@ -358,11 +368,15 @@ impl<'a> Checker<'a> {
             self.enum_variants.insert(result, variants);
         }
 
-        // Варианты `MemoryError` и `WaitError` без данных; у `NewArray` один параметр
-        // типа — тип элемента.
-        for memory_error in [self.library.memory_error, self.library.wait_error]
-            .into_iter()
-            .flatten()
+        // Варианты `MemoryError`, `WaitError` и `TextError` без данных; у `NewArray` один
+        // параметр типа — тип элемента.
+        for memory_error in [
+            self.library.memory_error,
+            self.library.wait_error,
+            self.library.text_error,
+        ]
+        .into_iter()
+        .flatten()
         {
             let variants = self
                 .program
@@ -647,7 +661,12 @@ impl<'a> Checker<'a> {
         if matches!(value_type, Type::Parameter(_)) {
             return self.parameter_has(value_type, Contract::Comparable);
         }
-        self.is_numeric(value_type)
+        // Текст упорядочен по байтам UTF-8 — это и порядок кодов Unicode.
+        self.is_numeric(value_type) || self.is_text(value_type)
+    }
+
+    pub(crate) fn is_text(&self, value_type: &Type) -> bool {
+        matches!(self.underlying(value_type), Type::Named { symbol, .. } if Some(symbol) == self.library.text)
     }
 
     /// Можно ли сравнивать на равенство: примитивы, текст, а также структуры и перечисления,

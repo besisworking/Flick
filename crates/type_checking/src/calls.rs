@@ -440,6 +440,9 @@ impl Checker<'_> {
         if Some(owner) == self.library.atomic {
             return self.atomic_method_signature(method, owner);
         }
+        if Some(owner) == self.library.text {
+            return self.text_method_signature(method);
+        }
         if Some(owner) == self.library.processor {
             let (parameters, return_type) = match self.symbol_name(method) {
                 "ReadTimestampCounter" => (Vec::new(), Type::Primitive(Primitive::UInt64)),
@@ -531,6 +534,33 @@ impl Checker<'_> {
         })
     }
 
+    /// `name.Bytes()`: байты UTF-8 только для чтения (`Array<uint8>`, без копирования).
+    /// `name.Characters()`: символы текста для `for` — коды Unicode (`uint32`).
+    fn text_method_signature(&self, method: SymbolId) -> Option<Signature> {
+        let text = Type::Named {
+            symbol: self.library.text?,
+            arguments: Vec::new(),
+        };
+        let return_type = match self.symbol_name(method) {
+            "Bytes" => Type::Named {
+                symbol: self.library.array?,
+                arguments: vec![Type::Primitive(Primitive::UInt8)],
+            },
+            "Characters" => Type::Named {
+                symbol: self.library.text_characters?,
+                arguments: Vec::new(),
+            },
+            _ => return None,
+        };
+        Some(Signature {
+            inferred_parameters: Vec::new(),
+            explicit_parameters: Vec::new(),
+            receiver: Some((None, text)),
+            parameters: Vec::new(),
+            return_type,
+        })
+    }
+
     /// `frame.NewArray(count, initial)`: массив из `count` копий `initial` в регионе.
     /// Результат — `Result<Array<T>, MemoryError>`: регион может быть заполнен (правило B).
     fn region_method_signature(&self, method: SymbolId) -> Option<Signature> {
@@ -571,6 +601,31 @@ impl Checker<'_> {
                     receiver: Some((None, self.region_type())),
                     parameters: vec![FieldInfo::new(Some("value".to_string()), Type::Error)],
                     return_type: text_result,
+                });
+            }
+            // `frame.TextFromBytes(bytes)`: копия байтов в регионе, если это UTF-8.
+            "TextFromBytes" => {
+                return Some(Signature {
+                    inferred_parameters: Vec::new(),
+                    explicit_parameters: Vec::new(),
+                    receiver: Some((None, self.region_type())),
+                    parameters: vec![FieldInfo::new(
+                        Some("bytes".to_string()),
+                        Type::Named {
+                            symbol: self.library.array?,
+                            arguments: vec![Type::Primitive(Primitive::UInt8)],
+                        },
+                    )],
+                    return_type: Type::Named {
+                        symbol: self.library.result?,
+                        arguments: vec![
+                            text,
+                            Type::Named {
+                                symbol: self.library.text_error?,
+                                arguments: Vec::new(),
+                            },
+                        ],
+                    },
                 });
             }
             "NewArray" | "CopyOf" | "NewAtomic" => {}

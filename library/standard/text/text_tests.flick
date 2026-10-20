@@ -1,0 +1,93 @@
+module standard.text
+
+test CharactersAreCountedNotBytes
+{
+    Test.ExpectEqual(CharacterCount(""), 0)
+    Test.ExpectEqual(CharacterCount("ёж и 🦔"), 6)
+    Test.ExpectEqual("ёж и 🦔".byteCount, 12)
+}
+
+test PrefixesSuffixesAndParts
+{
+    Test.Expect(StartsWith("Привет, мир", "При"))
+    Test.Expect(!StartsWith("При", "Привет"))
+    Test.Expect(EndsWith("Привет, мир", "мир"))
+    Test.Expect(!EndsWith("Привет, мир", "Мир"))
+    Test.Expect(Contains("game over", "e o"))
+    Test.Expect(!Contains("game over", "eo"))
+    Test.Expect(Contains("abc", ""))
+    match (FindByte("ёж и ёж", "ёж"))
+    {
+        Some(position) => Test.ExpectEqual(position, 0)
+        None => Test.Expect(false)
+    }
+    match (FindByte("и ёж", "ёж"))
+    {
+        Some(position) => Test.ExpectEqual(position, 3)
+        None => Test.Expect(false)
+    }
+}
+
+test TextsAreOrderedByCharacterCodes
+{
+    Test.Expect("apple" < "banana")
+    Test.Expect("app" < "apple")
+    Test.Expect("z" < "ё")
+    Test.Expect("ёж" >= "ёж")
+}
+
+test BuilderJoinsTextsCharactersAndNumbers
+{
+    region frame capacity 256
+    {
+        match (TextBuilder.Create(frame, 64))
+        {
+            Ok(created) =>
+            {
+                var line = created
+                Test.Expect(line.Append("Счёт: "))
+                Test.Expect(line.AppendInteger(-9223372036854775807 - 1))
+                Test.Expect(line.AppendCharacter(0x20))
+                Test.Expect(line.AppendCharacter(0x1F994))
+                Test.Expect(line.AppendCharacter(0x451))
+                Test.Expect(line.AppendUnsigned(0))
+                Test.Expect(!line.AppendCharacter(0xD800))
+                Test.Expect(!line.AppendCharacter(0x110000))
+                match (line.ToText(frame))
+                {
+                    Ok(text) => Test.ExpectEqual(text, "Счёт: -9223372036854775808 🦔ё0")
+                    Error(_) => Test.Expect(false)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test BuilderRefusesWhatDoesNotFit
+{
+    region frame capacity 64
+    {
+        match (TextBuilder.Create(frame, 4))
+        {
+            Ok(created) =>
+            {
+                var line = created
+                Test.Expect(line.Append("ёж"))
+                Test.Expect(!line.Append("!"))
+                Test.Expect(!line.AppendInteger(5))
+                Test.ExpectEqual(line.ByteCount(), 4)
+                line.Clear()
+                Test.Expect(line.AppendInteger(-123))
+                Test.Expect(!line.AppendCharacter(0x1F994))
+                Test.Expect(!line.AppendCharacter(0x21))
+                match (line.ToText(frame))
+                {
+                    Ok(text) => Test.ExpectEqual(text, "-123")
+                    Error(_) => Test.Expect(false)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

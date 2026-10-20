@@ -2050,3 +2050,107 @@ fn wrapping_and_nearest_conversions() {
     .collect();
     assert_eq!(assert_agreement(&module, "game.Near", &inputs), 6);
 }
+
+#[test]
+fn texts_are_ordered_split_into_characters_and_built_from_bytes() {
+    let module = compile_one(&[
+        "function uint32 SumOfCharacters(Text text)",
+        "{",
+        "    mutable uint32 sum = 0",
+        "    for (let character in text.Characters())",
+        "    {",
+        "        sum = sum + character",
+        "    }",
+        "    return sum",
+        "}",
+        "",
+        "function index CountCharacters(Text text)",
+        "{",
+        "    mutable index count = 0",
+        "    for (let _ in text.Characters())",
+        "    {",
+        "        count = count + 1",
+        "        if (count > 3)",
+        "        {",
+        "            continue",
+        "        }",
+        "    }",
+        "    return count",
+        "}",
+        "",
+        "function int32 Order(Text first, Text second)",
+        "{",
+        "    mutable int32 answer = 0",
+        "    if (first < second) { answer = answer + 1 }",
+        "    if (first <= second) { answer = answer + 10 }",
+        "    if (first > second) { answer = answer + 100 }",
+        "    if (first >= second) { answer = answer + 1000 }",
+        "    return answer",
+        "}",
+        "",
+        "function uint8 ByteAt(Text text, index position)",
+        "{",
+        "    return text.Bytes()[position]",
+        "}",
+        "",
+        "may_block function void Rebuild(Text text, index start, index end, index capacity)",
+        "{",
+        "    region frame capacity capacity",
+        "    {",
+        "        match (frame.TextFromBytes(text.Bytes()[start..end]))",
+        "        {",
+        "            Ok(part) => Console.PrintLine(part)",
+        "            Error(InvalidUtf8) => Console.PrintLine(\"invalid\")",
+        "            Error(RegionFull) => Console.PrintLine(\"full\")",
+        "        }",
+        "    }",
+        "}",
+    ]);
+    let texts = |values: &[&str]| -> Vec<Vec<Value>> {
+        values
+            .iter()
+            .map(|value| vec![Value::Text((*value).into())])
+            .collect()
+    };
+    let samples = ["", "a", "ёж", "aé€🦔", "ёж и 🦔!", "日本語のテキスト"];
+    assert_eq!(
+        assert_agreement(&module, "game.SumOfCharacters", &texts(&samples)),
+        samples.len()
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.CountCharacters", &texts(&samples)),
+        samples.len()
+    );
+    let words = ["", "a", "app", "apple", "banana", "ё", "z", "Ж", "apple"];
+    let mut pairs = Vec::new();
+    for first in words {
+        for second in words {
+            pairs.push(vec![Value::Text(first.into()), Value::Text(second.into())]);
+        }
+    }
+    assert_eq!(
+        assert_agreement(&module, "game.Order", &pairs),
+        words.len() * words.len()
+    );
+    let positions: Vec<Vec<Value>> = (0..5)
+        .map(|position| vec![Value::Text("ёжa".into()), Value::Integer(position)])
+        .collect();
+    // Байт за концом текста — остановка программы, такой набор пропускается.
+    assert_eq!(assert_agreement(&module, "game.ByteAt", &positions), 5);
+    let rebuild = |start: i128, end: i128, capacity: i128| {
+        assert_same_output(
+            &module,
+            "game.Rebuild",
+            &[
+                Value::Text("ёж и 🦔".into()),
+                Value::Integer(start),
+                Value::Integer(end),
+                Value::Integer(capacity),
+            ],
+        )
+    };
+    assert_eq!(rebuild(0, 4, 64), "ёж\n");
+    assert_eq!(rebuild(0, 3, 64), "invalid\n");
+    assert_eq!(rebuild(8, 12, 64), "🦔\n");
+    assert_eq!(rebuild(0, 12, 4), "full\n");
+}

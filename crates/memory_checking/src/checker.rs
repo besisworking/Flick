@@ -413,7 +413,7 @@ impl<'a> FunctionChecker<'a> {
                 format!("data of region `{}`", self.name_of(parameter))
             }
             Origin::Parameter(parameter) => format!("data of `{}`", self.name_of(parameter)),
-            Origin::Frozen => "constant data".to_string(),
+            Origin::Frozen => "read-only data".to_string(),
         }
     }
 
@@ -422,7 +422,7 @@ impl<'a> FunctionChecker<'a> {
         if origins.contains(&Origin::Frozen) {
             self.error(
                 span,
-                format!("{what} constant data, which never changes"),
+                format!("{what} read-only data (a constant table or the bytes of a text)"),
                 "copy it into a region first: `var copy = try frame.CopyOf(table)`",
             );
         }
@@ -911,11 +911,28 @@ impl<'a> FunctionChecker<'a> {
             }
             return result;
         }
-        // `frame.Concatenate(a, b)`, `frame.TextOf(x)`: новый текст в регионе. Байты
-        // копируются, поэтому откуда были аргументы, неважно; данные результата — региона.
+        // `name.Bytes()`: те же байты, что у текста, — живут столько же, но только для
+        // чтения. `name.Characters()`: тот же текст.
         if let Some(target) = target
             && self.program.symbol(target).location.is_none()
-            && matches!(self.name_of(target), "Concatenate" | "TextOf")
+            && matches!(self.name_of(target), "Bytes" | "Characters")
+            && let Some(receiver) = receiver
+        {
+            let mut origins = self.origins_of(receiver, regions);
+            if self.name_of(target) == "Bytes" {
+                origins.insert(Origin::Frozen);
+            }
+            return origins;
+        }
+        // `frame.Concatenate(a, b)`, `frame.TextOf(x)`, `frame.TextFromBytes(bytes)`: новый
+        // текст в регионе. Байты копируются, поэтому откуда были аргументы, неважно; данные
+        // результата — региона.
+        if let Some(target) = target
+            && self.program.symbol(target).location.is_none()
+            && matches!(
+                self.name_of(target),
+                "Concatenate" | "TextOf" | "TextFromBytes"
+            )
         {
             for argument in arguments {
                 self.origins_of(&argument.value, regions);

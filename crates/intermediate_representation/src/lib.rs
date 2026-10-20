@@ -408,6 +408,18 @@ pub enum Operation {
     TextHash {
         text: ValueId,
     },
+    /// Байты текста как массив `uint8` — те же байты, без копирования. Проверка памяти
+    /// не даёт их менять.
+    TextBytes {
+        text: ValueId,
+    },
+    /// Текст из копии байтов в регионе. `Result<Text, TextError>` с раскладкой `result`:
+    /// `Error(InvalidUtf8)`, если байты — не UTF-8, `Error(RegionFull)`, если нет места.
+    TextFromBytes {
+        region: ValueId,
+        bytes: ValueId,
+        result: EnumId,
+    },
     /// Новый текст в регионе: байты `first`, затем `second`. `Result<Text, MemoryError>` с
     /// раскладкой `result` (`Error(RegionFull)`, если в регионе нет места).
     TextConcatenate {
@@ -503,7 +515,12 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::Print { value, .. } => value.iter_mut().for_each(visit),
         Operation::TextByteCount { text }
         | Operation::TextHash { text }
+        | Operation::TextBytes { text }
         | Operation::TextParse { text, .. } => visit(text),
+        Operation::TextFromBytes { region, bytes, .. } => {
+            visit(region);
+            visit(bytes);
+        }
         Operation::TextConcatenate {
             region,
             first,

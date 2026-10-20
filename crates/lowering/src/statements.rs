@@ -1,8 +1,8 @@
 //! Перевод команд: переменные, присваивания, ветвления и циклы.
 
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, Comparison, Constant, IntegerType, IrType, Operation,
-    Terminator, TrapCode, ValueId,
+    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, IntegerType, IrType,
+    Operation, Terminator, TrapCode, ValueId,
 };
 use name_resolution::SymbolKind;
 use syntax_tree::{
@@ -356,7 +356,12 @@ impl Lowerer<'_> {
         for_statement: &ForStatement,
     ) -> LoweringResult<()> {
         let index_type = IrType::Integer(IntegerType::INDEX);
+        let over_characters = matches!(
+            self.expression_type(state, &for_statement.iterable),
+            type_checking::Type::Named { symbol, .. } if Some(symbol) == self.text_characters_symbol
+        );
         // Диапазон: счётчик от начала до конца. Массив: номер элемента от 0 до числа элементов.
+        // Символы текста: номер байта; шаг — число байтов символа.
         let (start, end, array, counter_type) = match &for_statement.iterable.kind {
             ExpressionKind::Binary {
                 operator: SourceBinaryOperator::Range,
@@ -369,7 +374,13 @@ impl Lowerer<'_> {
                 (start, end, None, counter_type)
             }
             _ => {
-                let array = self.lower_expression(state, &for_statement.iterable)?;
+                let mut array = self.lower_expression(state, &for_statement.iterable)?;
+                if over_characters {
+                    array = state.builder.append(
+                        Operation::TextBytes { text: array },
+                        IrType::Array(Box::new(IrType::Integer(IntegerType::UINT8))),
+                    );
+                }
                 let start = state.builder.append(
                     Operation::Constant(Constant::Integer(0)),
                     index_type.clone(),
@@ -382,6 +393,19 @@ impl Lowerer<'_> {
         };
         let Local::Pointer(counter) = self.store_in_new_slot(state, start) else {
             unreachable!("store_in_new_slot всегда даёт указатель");
+        };
+        // Сколько байтов у текущего символа: шаг цикла по символам.
+        let character_width = if over_characters {
+            let one = state.builder.append(
+                Operation::Constant(Constant::Integer(1)),
+                index_type.clone(),
+            );
+            let Local::Pointer(width) = self.store_in_new_slot(state, one) else {
+                unreachable!("store_in_new_slot всегда даёт указатель");
+            };
+            Some(width)
+        } else {
+            None
         };
 
         let header = state.builder.create_block();
@@ -410,6 +434,14 @@ impl Lowerer<'_> {
         state.builder.switch_to(body);
         let variable = &for_statement.variable;
         let local = match array {
+            Some(bytes) if let Some(width) = character_width => {
+                let character = self.decode_character(state, bytes, current, width);
+                if variable.is_mutable {
+                    self.store_in_new_slot(state, character)
+                } else {
+                    Local::Value(character)
+                }
+            }
             Some(array) => {
                 let element_type = match state.builder.value_type(array) {
                     IrType::Array(element) => (**element).clone(),
@@ -452,10 +484,15 @@ impl Lowerer<'_> {
         let current = state
             .builder
             .append(Operation::Load { pointer: counter }, counter_type.clone());
-        let one = state.builder.append(
-            Operation::Constant(Constant::Integer(1)),
-            counter_type.clone(),
-        );
+        let one = match character_width {
+            Some(width) => state
+                .builder
+                .append(Operation::Load { pointer: width }, counter_type.clone()),
+            None => state.builder.append(
+                Operation::Constant(Constant::Integer(1)),
+                counter_type.clone(),
+            ),
+        };
         let next = state.builder.append(
             Operation::Binary {
                 operator: BinaryOperator::Add,
@@ -475,6 +512,177 @@ impl Lowerer<'_> {
         state.builder.jump(header, Vec::new());
         state.builder.switch_to(exit);
         Ok(())
+    }
+
+    /// Символ текста, начинающийся с байта `position`: код Unicode (`uint32`). Текст —
+    /// всегда правильный UTF-8, поэтому первый байт говорит, сколько байтов у символа
+    /// (их число пишется в `width`), и все они есть.
+    fn decode_character(
+        &mut self,
+        state: &mut FunctionState,
+        bytes: ValueId,
+        position: ValueId,
+        width: ValueId,
+    ) -> ValueId {
+        let code_type = IrType::Integer(IntegerType::UINT32);
+        let index_type = IrType::Integer(IntegerType::INDEX);
+        let byte_at = |state: &mut FunctionState, offset: i128| {
+            let offset = state.builder.append(
+                Operation::Constant(Constant::Integer(offset)),
+                index_type.clone(),
+            );
+            let index = state.builder.append(
+                Operation::Binary {
+                    operator: BinaryOperator::Add,
+                    mode: ArithmeticMode::Wrapping,
+                    left: position,
+                    right: offset,
+                },
+                index_type.clone(),
+            );
+            let address = state.builder.append(
+                Operation::ArrayElementAddress {
+                    array: bytes,
+                    index,
+                },
+                IrType::pointer_to(IrType::Integer(IntegerType::UINT8)),
+            );
+            let byte = state.builder.append(
+                Operation::Load { pointer: address },
+                IrType::Integer(IntegerType::UINT8),
+            );
+            state.builder.append(
+                Operation::Convert {
+                    value: byte,
+                    mode: ConversionMode::Exact,
+                },
+                IrType::Integer(IntegerType::UINT32),
+            )
+        };
+        let constant = |state: &mut FunctionState, value: i128, value_type: &IrType| {
+            state.builder.append(
+                Operation::Constant(Constant::Integer(value)),
+                value_type.clone(),
+            )
+        };
+        let binary = |state: &mut FunctionState, operator, left, right| {
+            state.builder.append(
+                Operation::Binary {
+                    operator,
+                    mode: ArithmeticMode::Wrapping,
+                    left,
+                    right,
+                },
+                IrType::Integer(IntegerType::UINT32),
+            )
+        };
+        // Байт продолжения: шесть младших битов, сдвинутые на своё место.
+        let continuation = |state: &mut FunctionState, offset: i128, shift: i128| {
+            let byte = byte_at(state, offset);
+            let mask = constant(state, 0x3F, &IrType::Integer(IntegerType::UINT32));
+            let bits = binary(state, BinaryOperator::BitwiseAnd, byte, mask);
+            let shift = constant(state, shift, &IrType::Integer(IntegerType::UINT32));
+            binary(state, BinaryOperator::ShiftLeft, bits, shift)
+        };
+        // Первый байт: `lead_mask` оставляет биты кода, сдвиг ставит их на место.
+        let lead = |state: &mut FunctionState, first: ValueId, lead_mask: i128, shift: i128| {
+            let mask = constant(state, lead_mask, &IrType::Integer(IntegerType::UINT32));
+            let bits = binary(state, BinaryOperator::BitwiseAnd, first, mask);
+            let shift = constant(state, shift, &IrType::Integer(IntegerType::UINT32));
+            binary(state, BinaryOperator::ShiftLeft, bits, shift)
+        };
+        let below = |state: &mut FunctionState, value: ValueId, limit: i128| {
+            let limit = constant(state, limit, &IrType::Integer(IntegerType::UINT32));
+            state.builder.append(
+                Operation::Compare {
+                    comparison: Comparison::Less,
+                    left: value,
+                    right: limit,
+                },
+                IrType::Boolean,
+            )
+        };
+
+        let decoded = state.builder.create_block();
+        let code = state
+            .builder
+            .add_block_parameter(decoded, code_type.clone());
+        let byte_count = state
+            .builder
+            .add_block_parameter(decoded, index_type.clone());
+        let one_byte = state.builder.create_block();
+        let several = state.builder.create_block();
+        let two_bytes = state.builder.create_block();
+        let more = state.builder.create_block();
+        let three_bytes = state.builder.create_block();
+        let four_bytes = state.builder.create_block();
+
+        let first = byte_at(state, 0);
+        let is_ascii = below(state, first, 0x80);
+        state.builder.terminate(Terminator::Branch {
+            condition: is_ascii,
+            if_true: one_byte,
+            if_false: several,
+        });
+
+        state.builder.switch_to(one_byte);
+        let count = constant(state, 1, &index_type);
+        state.builder.jump(decoded, vec![first, count]);
+
+        state.builder.switch_to(several);
+        let second = continuation(state, 1, 0);
+        let is_two = below(state, first, 0xE0);
+        state.builder.terminate(Terminator::Branch {
+            condition: is_two,
+            if_true: two_bytes,
+            if_false: more,
+        });
+
+        state.builder.switch_to(two_bytes);
+        let high = lead(state, first, 0x1F, 6);
+        let value = binary(state, BinaryOperator::BitwiseOr, high, second);
+        let count = constant(state, 2, &index_type);
+        state.builder.jump(decoded, vec![value, count]);
+
+        state.builder.switch_to(more);
+        let is_three = below(state, first, 0xF0);
+        state.builder.terminate(Terminator::Branch {
+            condition: is_three,
+            if_true: three_bytes,
+            if_false: four_bytes,
+        });
+
+        state.builder.switch_to(three_bytes);
+        let high = lead(state, first, 0x0F, 12);
+        let shift = constant(state, 6, &code_type);
+        let middle = binary(state, BinaryOperator::ShiftLeft, second, shift);
+        let third = continuation(state, 2, 0);
+        let value = binary(state, BinaryOperator::BitwiseOr, high, middle);
+        let value = binary(state, BinaryOperator::BitwiseOr, value, third);
+        let count = constant(state, 3, &index_type);
+        state.builder.jump(decoded, vec![value, count]);
+
+        state.builder.switch_to(four_bytes);
+        let high = lead(state, first, 0x07, 18);
+        let shift = constant(state, 12, &code_type);
+        let second_part = binary(state, BinaryOperator::ShiftLeft, second, shift);
+        let third = continuation(state, 2, 6);
+        let fourth = continuation(state, 3, 0);
+        let value = binary(state, BinaryOperator::BitwiseOr, high, second_part);
+        let value = binary(state, BinaryOperator::BitwiseOr, value, third);
+        let value = binary(state, BinaryOperator::BitwiseOr, value, fourth);
+        let count = constant(state, 4, &index_type);
+        state.builder.jump(decoded, vec![value, count]);
+
+        state.builder.switch_to(decoded);
+        state.builder.append(
+            Operation::Store {
+                pointer: width,
+                value: byte_count,
+            },
+            IrType::Unit,
+        );
+        code
     }
 
     /// Тип выражения из проверки типов, с подставленными параметрами копии.

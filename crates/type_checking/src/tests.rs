@@ -259,7 +259,7 @@ fn operators_need_suitable_types() {
                 "let a = flag + flag",
                 "let b = ratio & ratio",
                 "let c = -mask",
-                "let d = name < name",
+                "let d = flag < flag",
                 "let e = !mask",
                 "let f = mask && flag",
                 "let g = ratio..ratio",
@@ -270,7 +270,7 @@ fn operators_need_suitable_types() {
             "error: `+` cannot be applied to `boolean`",
             "error: `&` cannot be applied to `float32`",
             "error: `-` cannot be applied to `uint32`",
-            "error: `<` cannot be applied to `Text`",
+            "error: `<` cannot be applied to `boolean`",
             "error: expected `boolean`, found `uint32`",
             "error: expected `boolean`, found `uint32`",
             "error: `..` cannot be applied to `float32`",
@@ -591,7 +591,7 @@ fn type_arguments_must_satisfy_contracts() {
         analysis.messages_with_help(),
         vec![
             "error: `Point` is not `Comparable`, which `T` of `Max` requires \
-             (help: `Comparable` types are numbers and distinct types over numbers)",
+             (help: `Comparable` types are numbers, `Text` and distinct types over them)",
             "error: `boolean` is not `Number`, which `T` of `Sum` requires \
              (help: `Number` types are numbers and distinct types over numbers)",
             "error: `Point` is not `Equatable`, which `T` of `Same` requires \
@@ -956,7 +956,7 @@ fn for_goes_over_arrays_and_ranges() {
         analysis.messages(),
         vec![
             "error: the loop variable is declared as `int64`, but the elements are `float32`",
-            "error: `for` goes over an `Array` or a range `first..last`, found `int32`",
+            "error: `for` goes over an `Array`, a range `first..last` or `text.Characters()`, found `int32`",
         ]
     );
 }
@@ -2160,6 +2160,53 @@ fn hash_takes_integers_text_and_their_combinations() {
         vec![
             "error: `Hash.Of` takes integers, `boolean`, `Text` and structs and enums made of them, found `Spot`",
             "error: `float64` is not `Hashable`, which `K` of `Code` requires",
+        ]
+    );
+}
+
+#[test]
+fn texts_have_bytes_characters_and_order() {
+    let analysis = analyze_one(&[
+        "function void Use(Text name, shared Region frame)",
+        "{",
+        "    let bytes = name.Bytes()",
+        "    let characters = name.Characters()",
+        "    for (let character in characters)",
+        "    {",
+        "        let code = character + 1",
+        "    }",
+        "    var changeable = name.Characters()",
+        "    for (exclusive uint32 character in changeable)",
+        "    {",
+        "    }",
+        "    let earlier = name < \"m\"",
+        "    let rebuilt = frame.TextFromBytes(bytes)",
+        "    let wrong = name.Characters() + 1",
+        "}",
+        "",
+        "function T Smallest<Comparable T>(T first, T second)",
+        "{",
+        "    if (first < second)",
+        "    {",
+        "        return first",
+        "    }",
+        "    return second",
+        "}",
+        "",
+        "function Text First()",
+        "{",
+        "    return Smallest(\"b\", \"a\")",
+        "}",
+    ]);
+    analysis.assert_type("name.Bytes()", "Array<uint8>");
+    analysis.assert_type("name.Characters()", "TextCharacters");
+    analysis.assert_type("character + 1", "uint32");
+    analysis.assert_type("frame.TextFromBytes(bytes)", "Result<Text, TextError>");
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: the characters of a text cannot be changed: a text never changes",
+            "error: `+` needs both sides of the same type, found `TextCharacters` and `int32`",
         ]
     );
 }

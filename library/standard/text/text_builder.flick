@@ -1,0 +1,188 @@
+module standard.text
+
+/// Собирает текст из частей: кусков текста, символов и чисел. Байты копятся в буфере
+/// постоянной ёмкости в регионе, поэтому добавление не выделяет память и разрешено в
+/// `realtime`. Готовый текст копируется в регион методом `ToText`.
+///
+/// ```flick
+/// var line = try TextBuilder.Create(frame, 64)
+/// line.Append("Счёт: ")
+/// line.AppendInteger(score)
+/// Console.PrintLine(try line.ToText(frame))
+/// ```
+public struct TextBuilder
+{
+    Array<uint8> buffer
+    index count
+}
+
+extend TextBuilder
+{
+    /// Пустой сборщик на `byteCapacity` байтов UTF-8 в регионе `frame`.
+    public function Result<TextBuilder, MemoryError> Create(shared Region frame, index byteCapacity)
+    {
+        uint8 empty = 0
+        let buffer = try frame.NewArray(byteCapacity, empty)
+        return ok(TextBuilder{buffer: buffer, count: 0})
+    }
+
+    /// Сколько байтов уже собрано.
+    public realtime function index ByteCount(this)
+    {
+        return this.count
+    }
+
+    /// Сколько байтов помещается всего.
+    public realtime function index ByteCapacity(this)
+    {
+        return this.buffer.count
+    }
+
+    /// Начинает заново: собранное забывается, буфер остаётся.
+    public realtime function void Clear(exclusive this)
+    {
+        this.count = 0
+    }
+
+    /// Добавляет текст. `false` — не поместился; тогда ничего не добавлено.
+    public realtime function boolean Append(exclusive this, Text part)
+    {
+        let bytes = part.Bytes()
+        if (bytes.count > this.buffer.count - this.count)
+        {
+            return false
+        }
+        for (let byte in bytes)
+        {
+            this.buffer[this.count] = byte
+            this.count = this.count + 1
+        }
+        return true
+    }
+
+    /// Добавляет символ по его коду Unicode (от одного до четырёх байтов UTF-8). `false` —
+    /// не поместился или это не символ (больше `0x10FFFF` или половинка пары UTF-16
+    /// `0xD800..0xDFFF`); тогда ничего не добавлено.
+    public realtime function boolean AppendCharacter(exclusive this, uint32 character)
+    {
+        if (character > 0x10FFFF || (character >= 0xD800 && character <= 0xDFFF))
+        {
+            return false
+        }
+        let width = CharacterByteCount(character)
+        if (width > this.buffer.count - this.count)
+        {
+            return false
+        }
+        let start = this.count
+        if (width == 1)
+        {
+            this.buffer[start] = uint8.WrappingFrom(character)
+        }
+        else if (width == 2)
+        {
+            this.buffer[start] = uint8.WrappingFrom(0xC0 | (character >> 6))
+            this.buffer[start + 1] = ContinuationByte(character, 0)
+        }
+        else if (width == 3)
+        {
+            this.buffer[start] = uint8.WrappingFrom(0xE0 | (character >> 12))
+            this.buffer[start + 1] = ContinuationByte(character, 6)
+            this.buffer[start + 2] = ContinuationByte(character, 0)
+        }
+        else
+        {
+            this.buffer[start] = uint8.WrappingFrom(0xF0 | (character >> 18))
+            this.buffer[start + 1] = ContinuationByte(character, 12)
+            this.buffer[start + 2] = ContinuationByte(character, 6)
+            this.buffer[start + 3] = ContinuationByte(character, 0)
+        }
+        this.count = start + width
+        return true
+    }
+
+    /// Добавляет целое десятичными цифрами, как его показывает `Console.Print`. `false` —
+    /// не поместилось; тогда ничего не добавлено.
+    public realtime function boolean AppendInteger(exclusive this, int64 value)
+    {
+        // Модуль числа в `uint64`: у `-9223372036854775808` нет пары среди `int64`.
+        uint64 zero = 0
+        mutable uint64 magnitude = uint64.WrappingFrom(value)
+        if (value < 0)
+        {
+            magnitude = zero.WrappingSubtract(magnitude)
+        }
+        return this.AppendDigits(magnitude, value < 0)
+    }
+
+    /// Добавляет беззнаковое целое десятичными цифрами. `false` — не поместилось.
+    public realtime function boolean AppendUnsigned(exclusive this, uint64 value)
+    {
+        return this.AppendDigits(value, false)
+    }
+
+    /// Цифры пишутся с конца: сначала считается, сколько их, и хватит ли места.
+    realtime function boolean AppendDigits(exclusive this, uint64 magnitude, boolean isNegative)
+    {
+        mutable index digitCount = 1
+        mutable uint64 rest = magnitude / 10
+        while (rest > 0) maximum_iterations 20
+        {
+            digitCount = digitCount + 1
+            rest = rest / 10
+        }
+        mutable index width = digitCount
+        if (isNegative)
+        {
+            width = width + 1
+        }
+        if (width > this.buffer.count - this.count)
+        {
+            return false
+        }
+        if (isNegative)
+        {
+            this.buffer[this.count] = 45
+        }
+        mutable uint64 remaining = magnitude
+        mutable index position = this.count + width
+        for (let _ in 0..digitCount)
+        {
+            position = position - 1
+            this.buffer[position] = 48 + uint8.WrappingFrom(remaining % 10)
+            remaining = remaining / 10
+        }
+        this.count = this.count + width
+        return true
+    }
+
+    /// Собранный текст — копия в регионе `frame`; сборщиком можно пользоваться дальше.
+    public function Result<Text, TextError> ToText(this, shared Region frame)
+    {
+        return frame.TextFromBytes(this.buffer[0..this.count])
+    }
+}
+
+/// Сколько байтов UTF-8 занимает символ с кодом `character` (от 1 до 4).
+public realtime function index CharacterByteCount(uint32 character)
+{
+    if (character < 0x80)
+    {
+        return 1
+    }
+    if (character < 0x800)
+    {
+        return 2
+    }
+    if (character < 0x10000)
+    {
+        return 3
+    }
+    return 4
+}
+
+/// Байт продолжения UTF-8: шесть битов кода, начиная с бита `shift`, и метка `10`.
+realtime function uint8 ContinuationByte(uint32 character, uint32 shift)
+{
+    return uint8.WrappingFrom(0x80 | ((character >> shift) & 0x3F))
+}

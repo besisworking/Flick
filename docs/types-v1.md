@@ -249,9 +249,33 @@ public struct RingQueue<T>
 | `frame.Concatenate(first, second)` | `Result<Text, MemoryError>`: склейка в регионе `frame` |
 | `frame.TextOf(value)` | `Result<Text, MemoryError>`: число, `boolean`, `Text` или вектор текстом — так же, как его показывает `Console.Print` |
 | `int32.Parse(text)` | `Option<int32>`: число из текста; `None`, если это не число или оно не помещается в тип |
+| `name.Bytes()` | `Array<uint8>`: те же байты UTF-8 без копирования; менять их нельзя (проверка памяти), живут столько же, сколько текст |
+| `name.Characters()` | `TextCharacters`: символы для `for` — коды Unicode (`uint32`) |
+| `frame.TextFromBytes(bytes)` | `Result<Text, TextError>`: копия байтов в регионе; `Error(InvalidUtf8)`, если это не UTF-8, `Error(RegionFull)`, если нет места |
+| `a < b`, `<=`, `>`, `>=` | порядок по байтам UTF-8 — он же порядок кодов Unicode; `Text` — `Comparable` |
 
 `Parse` есть у всех числовых примитивов. Если в регионе нет места, результат —
 `Error(MemoryError.RegionFull)`, регион при этом не меняется.
+
+Символы — не байты: у русской буквы два байта, у эмодзи четыре. Цикл по символам
+раскладывает UTF-8 прямо в коде функции, без вызовов и без выделения памяти; шаг цикла —
+число байтов символа:
+
+```flick
+mutable index letters = 0
+for (let character in name.Characters())
+{
+    if (character >= 0x430 && character <= 0x44F)
+    {
+        letters = letters + 1
+    }
+}
+```
+
+Текст всегда правильный UTF-8: константы проверяет компилятор, `TextFromBytes` — байты,
+остальные операции собирают текст из текстов. Поэтому цикл по символам не проверяет байты
+и не может встретить «битый» символ. Собрать текст из частей без лишних копий помогает
+`TextBuilder` из библиотеки (`standard.text`).
 
 ```flick
 region frame capacity 256
@@ -345,7 +369,7 @@ public function T Max<Comparable T>(T first, T second)
 | Контракт | Разрешает над `T` | Подходящие типы |
 |---|---|---|
 | `Equatable` | `==`, `!=` | числа, `boolean`, `Text`, `distinct` над ними, структуры и перечисления из сравниваемых частей |
-| `Comparable` | ещё `<`, `<=`, `>`, `>=` | числа и `distinct` над числами |
+| `Comparable` | ещё `<`, `<=`, `>`, `>=` | числа, `Text` и `distinct` над ними |
 | `Number` | ещё `+`, `-`, `*`, `/`, `%` | числа и `distinct` над числами |
 
 | `Hashable` | `==`, `!=` и `Hash.Of(value)` → `uint64` | целые, `boolean`, `Text`, `distinct` над ними, структуры и перечисления из таких частей |

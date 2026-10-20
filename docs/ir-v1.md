@@ -124,6 +124,8 @@ function engine.math.SumOfSquares(v0: i64) -> i64
 | `vector a, b, …`, `lane v.N`, `replace_lane v.N, x` | создать вектор, прочитать число, заменить число |
 | `device_read a + смещение`, `device_write a + смещение, v` | регистр устройства: ровно одно обращение нужной ширины, без перестановок и склеек |
 | `text_byte_count t` | число байтов текста |
+| `text_bytes t` | байты текста как `array<u8>` — та же ручка, без копирования |
+| `text_from_bytes b in r` | текст из копии байтов в регионе: `Result<Text, TextError>` (`InvalidUtf8`, `RegionFull`) |
 | `text_concatenate r in a, b`, `text_format v in r` | новый текст в регионе `r`: `Result<Text, MemoryError>` |
 | `text_parse t` | число из текста: `Option<T>` |
 
@@ -148,6 +150,7 @@ function engine.math.SumOfSquares(v0: i64) -> i64
 | `if` / `else if` / `else` | `branch` и блок-слияние |
 | `while (…) maximum_iterations N` | скрытый счётчик; превышение `N` — `trap IterationLimitExceeded` |
 | `for (x in a..b)` | счётчик в памяти, `less`, шаг `+ 1` |
+| `for (c in text.Characters())` | номер байта в `text_bytes`; первый байт выбирает ветку разбора UTF-8 (1–4 байта), шаг — число байтов символа |
 | `for (exclusive T x in array)` | `x` — адрес элемента (`element_address`) |
 | `match` | проверки шаблонов сверху вниз; значение — параметр блока-слияния; после последней ветки `unreachable` (полноту проверил компилятор) |
 | `try значение` | `tag` = `Error` → `return` ошибки (перепакованной в `Result` функции); иначе `variant_field` значения `Ok` |

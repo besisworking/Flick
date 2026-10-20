@@ -108,6 +108,30 @@ import standard.math.Clamp
 перекоса). Одно зерно — одна последовательность на любом процессоре (повторы, сетевая
 игра). Не для криптографии.
 
+## `standard.text`
+
+`TextBuilder` собирает текст из частей в буфере постоянной ёмкости: добавление не выделяет
+память и разрешено в `realtime`, готовый текст копируется в регион один раз.
+
+| Метод | Что делает |
+|---|---|
+| `TextBuilder.Create(frame, byteCapacity)` | пустой сборщик в регионе: `Result<TextBuilder, MemoryError>` |
+| `Append(text)`, `AppendCharacter(code)` | текст, символ по коду Unicode; `false` — не поместилось (или не символ), ничего не добавлено |
+| `AppendInteger(int64)`, `AppendUnsigned(uint64)` | число десятичными цифрами, как у `Console.Print` |
+| `ByteCount()`, `ByteCapacity()`, `Clear()` | сколько собрано, сколько помещается, начать заново |
+| `ToText(frame)` | `Result<Text, TextError>`: копия собранного в регионе |
+
+```flick
+var line = try TextBuilder.Create(frame, 64)
+line.Append("Счёт: ")
+line.AppendInteger(score)
+match (line.ToText(frame)) { ... }
+```
+
+Функции текста: `CharacterCount(text)` (символы, не байты), `StartsWith(text, prefix)`,
+`EndsWith(text, suffix)`, `Contains(text, part)`, `FindByte(text, part)` → `Option<index>`
+(номер байта), `CharacterByteCount(code)` (сколько байтов UTF-8 у символа).
+
 ## Как библиотека проверяется памятью
 
 Коллекция кладёт элементы в свой массив. Компилятор не знает заранее, откуда эти элементы
@@ -118,4 +142,3 @@ import standard.math.Clamp
 ## Что дальше
 
 - Атомарные счётчики и очередь между ядрами (один производитель, один потребитель).
-- Текст: сборка строки из частей в регионе.

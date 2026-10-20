@@ -358,10 +358,47 @@ fn constant_tables_never_change() {
             "}",
         ]),
         vec![
-            "12: this would change constant data, which never changes",
-            "13: `for (exclusive ...)` would change constant data, which never changes",
-            "16: an `exclusive` parameter may change constant data, which never changes",
-            "17: an `exclusive` parameter may change constant data, which never changes",
+            "12: this would change read-only data (a constant table or the bytes of a text)",
+            "13: `for (exclusive ...)` would change read-only data (a constant table or the bytes of a text)",
+            "16: an `exclusive` parameter may change read-only data (a constant table or the bytes of a text)",
+            "17: an `exclusive` parameter may change read-only data (a constant table or the bytes of a text)",
+        ]
+    );
+}
+
+#[test]
+fn text_bytes_are_read_only_and_live_as_long_as_the_text() {
+    assert_eq!(
+        messages(&[
+            "function void Change(Text text)",
+            "{",
+            "    var bytes = text.Bytes()",
+            "    bytes[0] = 65",
+            "}",
+            "",
+            "function Array<uint8> Escape(Text kept)",
+            "{",
+            "    mutable Array<uint8> result = kept.Bytes()",
+            "    region frame capacity 64",
+            "    {",
+            "        match (frame.Concatenate(\"a\", \"b\"))",
+            "        {",
+            "            Ok(text) => { result = text.Bytes() }",
+            "            Error(_) => { result = \"\".Bytes() }",
+            "        }",
+            "        match (frame.TextFromBytes(kept.Bytes()))",
+            "        {",
+            "            Ok(text) => Console.PrintLine(text.byteCount)",
+            "            Error(_) => Console.PrintLine(0)",
+            "        }",
+            "    }",
+            "    return result",
+            "}",
+        ]),
+        vec![
+            "6: this would change read-only data (a constant table or the bytes of a text)",
+            "16: data of region `frame` cannot be stored in `result`: `result` lives longer than the region",
+            "25: data of region `frame` cannot be returned: the region ends with its block",
         ]
     );
 }

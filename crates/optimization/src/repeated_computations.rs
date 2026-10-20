@@ -96,6 +96,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::TimestampCounterFrequency
         | Operation::TextByteCount { .. }
         | Operation::TextHash { .. }
+        | Operation::TextBytes { .. }
         | Operation::TextParse { .. }
         | Operation::Math { .. }
         | Operation::MakeVector { .. }
@@ -124,6 +125,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::Parallel { .. }
         | Operation::Print { .. }
         | Operation::TextConcatenate { .. }
+        | Operation::TextFromBytes { .. }
         | Operation::TextFormat { .. }
         | Operation::DeviceRead { .. }
         | Operation::DeviceWrite { .. } => false,

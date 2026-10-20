@@ -89,6 +89,7 @@ fn may_write_memory(operation: &Operation) -> bool {
             | Operation::Parallel { .. }
             | Operation::TextConcatenate { .. }
             | Operation::TextFormat { .. }
+            | Operation::TextFromBytes { .. }
             | Operation::PauseProcessor
             | Operation::RegionCreate { .. }
             | Operation::RegionRelease { .. }

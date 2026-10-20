@@ -27,7 +27,7 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 11] = [
+pub(crate) const LIBRARY_TYPES: [&str; 12] = [
     "Console",
     "Hash",
     "Atomic",
@@ -36,6 +36,7 @@ pub(crate) const LIBRARY_TYPES: [&str; 11] = [
     "Array",
     "Result",
     "Text",
+    "TextCharacters",
     "Region",
     "DmaRegion",
     "DeviceRegisters",
@@ -50,8 +51,22 @@ pub(crate) const MEMORY_ERROR_TYPE: &str = "MemoryError";
 pub(crate) const MEMORY_ERROR_VARIANTS: [&str; 1] = ["RegionFull"];
 
 /// Методы региона: `frame.NewArray(count, initial)` — массив в регионе.
-pub(crate) const REGION_METHODS: [&str; 5] =
-    ["NewArray", "Concatenate", "TextOf", "CopyOf", "NewAtomic"];
+pub(crate) const REGION_METHODS: [&str; 6] = [
+    "NewArray",
+    "Concatenate",
+    "TextOf",
+    "TextFromBytes",
+    "CopyOf",
+    "NewAtomic",
+];
+
+/// Методы текста: `name.Bytes()` — байты UTF-8 только для чтения, `name.Characters()` —
+/// символы (коды Unicode) для цикла `for`.
+pub(crate) const TEXT_METHODS: [&str; 2] = ["Bytes", "Characters"];
+
+/// Встроенное перечисление ошибок `frame.TextFromBytes(bytes)`: места нет или байты — не UTF-8.
+pub(crate) const TEXT_ERROR_TYPE: &str = "TextError";
+pub(crate) const TEXT_ERROR_VARIANTS: [&str; 2] = ["RegionFull", "InvalidUtf8"];
 
 /// Атомарные операции над `Atomic<T>` (ячейка в регионе, общая для задач). Без суффикса —
 /// полный порядок памяти; суффиксы `Acquire`, `Release`, `Relaxed` — ручной порядок,

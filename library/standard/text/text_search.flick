@@ -1,0 +1,79 @@
+module standard.text
+
+/// Сколько символов в тексте (не байтов: `"ёж".byteCount == 4`, а символов два).
+public realtime function index CharacterCount(Text text)
+{
+    mutable index count = 0
+    for (let _ in text.Characters())
+    {
+        count = count + 1
+    }
+    return count
+}
+
+/// Начинается ли `text` с `prefix`.
+public realtime function boolean StartsWith(Text text, Text prefix)
+{
+    let bytes = text.Bytes()
+    let wanted = prefix.Bytes()
+    if (wanted.count > bytes.count)
+    {
+        return false
+    }
+    return SameBytes(bytes, 0, wanted)
+}
+
+/// Кончается ли `text` на `suffix`.
+public realtime function boolean EndsWith(Text text, Text suffix)
+{
+    let bytes = text.Bytes()
+    let wanted = suffix.Bytes()
+    if (wanted.count > bytes.count)
+    {
+        return false
+    }
+    return SameBytes(bytes, bytes.count - wanted.count, wanted)
+}
+
+/// Номер первого байта, с которого `part` входит в `text`; `None`, если не входит.
+/// Пустая часть входит в начало. Простой поиск: O(длина текста × длина части).
+public realtime function Option<index> FindByte(Text text, Text part)
+{
+    let bytes = text.Bytes()
+    let wanted = part.Bytes()
+    if (wanted.count > bytes.count)
+    {
+        return Option.None
+    }
+    for (index start in 0..bytes.count - wanted.count + 1)
+    {
+        if (SameBytes(bytes, start, wanted))
+        {
+            return Option.Some(start)
+        }
+    }
+    return Option.None
+}
+
+/// Входит ли `part` в `text`.
+public realtime function boolean Contains(Text text, Text part)
+{
+    return match (FindByte(text, part))
+    {
+        Some(_) => true
+        None => false
+    }
+}
+
+/// Совпадают ли байты `bytes` с `start` с байтами `wanted` (все они есть в `bytes`).
+realtime function boolean SameBytes(Array<uint8> bytes, index start, Array<uint8> wanted)
+{
+    for (index offset in 0..wanted.count)
+    {
+        if (bytes[start + offset] != wanted[offset])
+        {
+            return false
+        }
+    }
+    return true
+}

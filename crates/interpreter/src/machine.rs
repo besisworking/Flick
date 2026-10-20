@@ -656,6 +656,35 @@ impl<'module> Machine<'module> {
                 )))),
                 other => Err(Trap::MalformedProgram(format!("{other} is not a text"))),
             },
+            // Байты текста — новый массив: менять его не даёт проверка памяти, поэтому
+            // копия неотличима от тех же байтов.
+            Operation::TextBytes { text } => match get(values, *text)? {
+                Value::Text(text) => Ok(self.allocate_array(
+                    text.bytes()
+                        .map(|byte| Value::Integer(i128::from(byte)))
+                        .collect(),
+                )),
+                other => Err(Trap::MalformedProgram(format!("{other} is not a text"))),
+            },
+            Operation::TextFromBytes {
+                region,
+                bytes,
+                result,
+            } => {
+                let bytes = self
+                    .array_elements(&get(values, *bytes)?)?
+                    .iter()
+                    .map(|byte| match byte {
+                        Value::Integer(byte) => u8::try_from(*byte)
+                            .map_err(|_| Trap::MalformedProgram(format!("{byte} is not a byte"))),
+                        other => Err(Trap::MalformedProgram(format!("{other} is not a byte"))),
+                    })
+                    .collect::<Result<Vec<u8>, Trap>>()?;
+                match String::from_utf8(bytes) {
+                    Ok(text) => self.text_in_region(&get(values, *region)?, text, *result),
+                    Err(_) => self.error_variant(*result, "InvalidUtf8"),
+                }
+            }
             Operation::TextConcatenate {
                 region,
                 first,
@@ -935,19 +964,25 @@ impl<'module> Machine<'module> {
 
     /// `Error(MemoryError.RegionFull)` с раскладкой `result`.
     fn region_full(&self, result: EnumId) -> Result<Value, Trap> {
+        self.error_variant(result, "RegionFull")
+    }
+
+    /// `Error(reason)` с раскладкой `result`: `reason` — вариант без данных перечисления
+    /// ошибок (`MemoryError`, `TextError`).
+    fn error_variant(&self, result: EnumId, reason: &str) -> Result<Value, Trap> {
         let error_tag = self.variant_index(result, "Error")?;
-        let Some(IrType::Enum(memory_error)) = self.module.enums[result.0].variants[error_tag]
+        let Some(IrType::Enum(error_enum)) = self.module.enums[result.0].variants[error_tag]
             .payload
             .first()
         else {
             return Err(Trap::MalformedProgram(
-                "`MemoryError` is missing".to_string(),
+                "the error enum is missing".to_string(),
             ));
         };
         Ok(Value::Variant {
             tag: error_tag,
             payload: vec![Value::Variant {
-                tag: self.variant_index(*memory_error, "RegionFull")?,
+                tag: self.variant_index(*error_enum, reason)?,
                 payload: Vec::new(),
             }],
         })
@@ -1141,6 +1176,10 @@ fn compare(comparison: Comparison, left: &Value, right: &Value) -> Result<Value,
             arithmetic::compare_ordered(comparison, left, right)
         }
         (Value::Float(left), Value::Float(right)) => {
+            arithmetic::compare_ordered(comparison, left, right)
+        }
+        // Текст упорядочен по байтам UTF-8 — так же сравнивает `str` в Rust.
+        (Value::Text(left), Value::Text(right)) => {
             arithmetic::compare_ordered(comparison, left, right)
         }
         // Остальное (логические значения, текст, варианты) сравнивается только на равенство.

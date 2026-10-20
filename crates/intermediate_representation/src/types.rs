@@ -42,6 +42,16 @@ impl IntegerType {
         bits: 32,
         is_signed: false,
     };
+    /// Байт: элемент `text.Bytes()`.
+    pub const UINT8: IntegerType = IntegerType {
+        bits: 8,
+        is_signed: false,
+    };
+    /// Код символа Unicode: переменная цикла `for (let c in text.Characters())`.
+    pub const UINT32: IntegerType = IntegerType {
+        bits: 32,
+        is_signed: false,
+    };
 
     pub fn minimum(self) -> i128 {
         if self.is_signed {

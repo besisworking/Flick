@@ -22,9 +22,9 @@ use machine_code::{
     CodeGenerationError, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, PAUSE_PROCESSOR_NAME,
     PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME,
     PRINT_VECTOR_NAME, READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_RELEASE_NAME,
-    RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_HASH_NAME,
-    TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
-    define_entry_trampoline, reachable_functions,
+    RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME,
+    TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME,
+    TRAP_HANDLER_NAME, compile_functions, define_entry_trampoline, reachable_functions,
 };
 
 use std::collections::VecDeque;
@@ -261,6 +261,36 @@ fn text_bytes<'a>(address: u64, count: u64) -> &'a [u8] {
 
 extern "C" fn flick_runtime_text_hash(address: u64, count: u64) -> u64 {
     text_format::text_hash(text_bytes(address, count))
+}
+
+/// Порядок двух текстов по байтам: −1, 0 или 1.
+extern "C" fn flick_runtime_text_order(
+    first_address: u64,
+    first_count: u64,
+    second_address: u64,
+    second_count: u64,
+) -> i64 {
+    let first = text_bytes(first_address, first_count);
+    let second = text_bytes(second_address, second_count);
+    match first.cmp(second) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+/// `frame.TextFromBytes(bytes)`: 1 — текст в регионе, 0 — места нет, 2 — байты не UTF-8.
+extern "C" fn flick_runtime_text_from_bytes(
+    header: *mut u64,
+    address: u64,
+    count: u64,
+    out: *mut u64,
+) -> i8 {
+    let bytes = text_bytes(address, count);
+    if std::str::from_utf8(bytes).is_err() {
+        return 2;
+    }
+    place_text_in_region(header, bytes, out)
 }
 
 extern "C" fn flick_runtime_text_concatenate(
@@ -652,6 +682,11 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     builder.symbol(TEXT_FORMAT_NAME, flick_runtime_text_format as *const u8);
     builder.symbol(TEXT_PARSE_NAME, flick_runtime_text_parse as *const u8);
     builder.symbol(TEXT_HASH_NAME, flick_runtime_text_hash as *const u8);
+    builder.symbol(TEXT_ORDER_NAME, flick_runtime_text_order as *const u8);
+    builder.symbol(
+        TEXT_FROM_BYTES_NAME,
+        flick_runtime_text_from_bytes as *const u8,
+    );
     builder.symbol(
         TIMESTAMP_COUNTER_FREQUENCY_NAME,
         flick_runtime_timestamp_counter_frequency as *const u8,
