@@ -263,6 +263,12 @@ impl<'a> Checker<'a> {
                     })
                     .collect();
                 self.struct_fields.insert(symbol, fields);
+                for field in &declaration.fields {
+                    if !field.is_public {
+                        self.private_fields
+                            .insert((symbol, field.name.text.clone()));
+                    }
+                }
             }
             ItemKind::Enum(declaration) => {
                 let mut variants = Vec::new();

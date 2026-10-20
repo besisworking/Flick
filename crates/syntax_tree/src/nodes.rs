@@ -127,6 +127,8 @@ pub struct StructDeclaration {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldDeclaration {
+    /// `public` — поле видно другим модулям; без него — только модулю структуры.
+    pub is_public: bool,
     pub type_reference: TypeReference,
     pub name: Name,
     pub span: Span,

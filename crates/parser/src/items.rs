@@ -98,9 +98,11 @@ impl Parser<'_> {
 
     fn parse_field(&mut self) -> ParseResult<FieldDeclaration> {
         let start = self.current().span.start;
+        let is_public = self.eat_keyword(Keyword::Public).is_some();
         let type_reference = self.parse_type()?;
         let name = self.expect_identifier()?;
         Ok(FieldDeclaration {
+            is_public,
             type_reference,
             name,
             span: Span::new(start, self.previous_end()),

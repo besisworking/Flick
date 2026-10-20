@@ -31,6 +31,12 @@ extend RingQueue<T>
         return this.slots.count
     }
 
+    /// Сколько элементов сейчас лежит.
+    public realtime function index Count(this)
+    {
+        return this.count
+    }
+
     public realtime function boolean IsEmpty(this)
     {
         return this.count == 0

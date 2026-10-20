@@ -1,7 +1,7 @@
 //! Состояние проверки типов и общие части: сведения об объявлениях, сообщения,
 //! названия типов для людей и классификация типов по допустимым операциям.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use diagnostics::Diagnostic;
 use name_resolution::{ModuleId, ProgramFile, Resolution, ResolvedProgram, SymbolId, SymbolKind};
@@ -130,6 +130,8 @@ pub(crate) struct Checker<'a> {
     /// Объявление верхнего уровня по его символу и файл, в котором оно лежит.
     pub(crate) items: HashMap<SymbolId, (FileId, &'a Item)>,
     pub(crate) struct_fields: HashMap<SymbolId, Vec<FieldInfo>>,
+    /// Закрытые поля структур (без `public`): видны только модулю структуры.
+    pub(crate) private_fields: HashSet<(SymbolId, String)>,
     pub(crate) enum_variants: HashMap<SymbolId, Vec<VariantInfo>>,
     pub(crate) functions: HashMap<SymbolId, Signature>,
     pub(crate) distinct_bases: HashMap<SymbolId, Type>,
@@ -171,6 +173,7 @@ impl<'a> Checker<'a> {
             program,
             items: HashMap::new(),
             struct_fields: HashMap::new(),
+            private_fields: HashSet::new(),
             enum_variants: HashMap::new(),
             functions: HashMap::new(),
             distinct_bases: HashMap::new(),

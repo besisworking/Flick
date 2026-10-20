@@ -1911,3 +1911,66 @@ fn tests_check_expectations_and_are_not_called() {
         ]
     );
 }
+
+#[test]
+fn fields_are_private_unless_public() {
+    let analysis = analyze(&[
+        (
+            "shapes.flick",
+            &lines(&[
+                "module shapes",
+                "",
+                "public struct Counter",
+                "{",
+                "    public int32 limit",
+                "    int32 value",
+                "}",
+                "",
+                "public struct Point",
+                "{",
+                "    public int32 x",
+                "    public int32 y",
+                "}",
+                "",
+                "extend Counter",
+                "{",
+                "    public function Counter Create(int32 limit)",
+                "    {",
+                "        return Counter{limit: limit, value: 0}",
+                "    }",
+                "",
+                "    public function int32 Value(this)",
+                "    {",
+                "        return this.value",
+                "    }",
+                "}",
+            ]),
+        ),
+        (
+            "game.flick",
+            &lines(&[
+                "module game",
+                "",
+                "import shapes.Counter",
+                "import shapes.Point",
+                "",
+                "function int32 Use()",
+                "{",
+                "    var counter = Counter.Create(10)",
+                "    let made = Counter{limit: 1, value: 2}",
+                "    counter.value = 5",
+                "    let point = Point{x: 1, y: 2}",
+                "    return counter.limit + counter.Value() + counter.value + point.x",
+                "}",
+            ]),
+        ),
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: `Counter` has fields that are not public, so only module `shapes` can create it with braces",
+            "error: field `value` of `Counter` is not public",
+            "error: field `value` of `Counter` is not public",
+        ]
+    );
+}

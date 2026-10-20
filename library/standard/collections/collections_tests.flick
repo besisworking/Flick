@@ -27,7 +27,7 @@ test RingQueueKeepsOrderAndWrapsAround
                     }
                     Test.Expect(queue.Push(round + 4))
                 }
-                Test.ExpectEqual(queue.count, 3)
+                Test.ExpectEqual(queue.Count(), 3)
                 queue.Clear()
                 Test.Expect(queue.IsEmpty())
             }
@@ -51,7 +51,7 @@ test RingQueuePeekDoesNotRemove
                     Some(value) => Test.ExpectEqual(value, 2.5)
                     None => Test.Expect(false)
                 }
-                Test.ExpectEqual(queue.count, 1)
+                Test.ExpectEqual(queue.Count(), 1)
             }
             Error(_) => Test.Expect(false)
         }
@@ -88,7 +88,7 @@ test FixedListAddsRemovesAndSwaps
                 // Убираем 11: на его место встаёт последний, 13.
                 Test.ExpectEqual(list.RemoveBySwap(1), 11)
                 Test.ExpectEqual(list.At(1), 13)
-                Test.ExpectEqual(list.count, 3)
+                Test.ExpectEqual(list.Count(), 3)
                 mutable int32 total = 0
                 for (let value in list.Items())
                 {

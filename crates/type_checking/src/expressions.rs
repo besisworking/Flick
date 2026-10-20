@@ -509,7 +509,9 @@ impl Checker<'_> {
                         .iter()
                         .find(|field| field.name.as_deref() == Some(member.text.as_str()))
                     {
-                        return field.field_type.substitute(*symbol, arguments);
+                        let field_type = field.field_type.substitute(*symbol, arguments);
+                        self.check_field_visibility(*symbol, member);
+                        return field_type;
                     }
                     let names: Vec<String> = fields
                         .iter()
@@ -537,6 +539,41 @@ impl Checker<'_> {
         }
         self.report_unknown_member(object_type, member, &[]);
         Type::Error
+    }
+
+    /// Закрытое поле видно только в модуле, где объявлена структура: так структура
+    /// хранит свои правила (например, `count` очереди меняют только её методы).
+    fn check_field_visibility(&mut self, structure: SymbolId, member: &Name) {
+        if !self
+            .private_fields
+            .contains(&(structure, member.text.clone()))
+            || self.is_own_module(structure)
+        {
+            return;
+        }
+        let type_name = self.symbol_name(structure);
+        let module_path = self.module_path_of(structure);
+        self.error(
+            member.span,
+            format!("field `{}` of `{type_name}` is not public", member.text),
+            Some(format!(
+                "use a method of `{type_name}`, or add `public` to the field in module `{module_path}`"
+            )),
+        );
+    }
+
+    /// Объявлен ли символ в модуле проверяемого файла.
+    pub(crate) fn is_own_module(&self, symbol: SymbolId) -> bool {
+        self.program.symbol(symbol).module == self.file_modules[self.current_file.0]
+    }
+
+    pub(crate) fn module_path_of(&self, symbol: SymbolId) -> String {
+        self.program
+            .symbol(symbol)
+            .module
+            .map_or(String::new(), |module| {
+                self.program.modules[module.0].path.clone()
+            })
     }
 
     fn report_unknown_member(&mut self, object_type: &Type, member: &Name, known: &[String]) {
@@ -971,6 +1008,21 @@ impl Checker<'_> {
         let vector = self
             .primitive_of_symbol(target_symbol)
             .filter(|primitive| primitive.is_vector());
+        // Структуру с закрытыми полями собирает только её модуль: снаружи — её функции.
+        if self.struct_fields.contains_key(&target_symbol)
+            && !self.is_own_module(target_symbol)
+            && self
+                .private_fields
+                .iter()
+                .any(|(structure, _)| *structure == target_symbol)
+        {
+            let module_path = self.module_path_of(target_symbol);
+            self.error(
+                span,
+                format!("`{type_name}` has fields that are not public, so only module `{module_path}` can create it with braces"),
+                Some(format!("call a function of `{type_name}` that creates it, or make its fields `public`")),
+            );
+        }
         let field_list: Vec<FieldInfo> =
             if let Some(fields) = self.struct_fields.get(&target_symbol) {
                 fields.clone()
