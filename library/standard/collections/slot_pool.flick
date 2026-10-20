@@ -1,0 +1,110 @@
+module standard.collections
+
+/// Дескриптор элемента `SlotPool`: номер места и его поколение. Вместо прямой ссылки между
+/// долгоживущими объектами (снаряд → цель): если цель удалили, а место заняли заново,
+/// старый дескриптор не найдёт чужой объект — поколение уже другое.
+public struct Handle
+{
+    index slot
+    uint32 generation
+}
+
+/// Пул объектов с постоянной ёмкостью: добавление, поиск и удаление по дескриптору — за
+/// постоянное время, без выделения памяти после создания. Освободившиеся места
+/// используются снова.
+public struct SlotPool<T>
+{
+    Array<T> values
+    /// Поколение каждого места: нечётное — место занято, чётное — свободно.
+    Array<uint32> generations
+    /// Стопка свободных мест.
+    Array<index> free
+    index freeCount
+}
+
+extend SlotPool<T>
+{
+    /// Пустой пул на `capacity` объектов в регионе `frame`. `filler` заполняет свободные
+    /// места (его никто не прочитает).
+    public function Result<SlotPool<T>, MemoryError> Create(shared Region frame, index capacity, T filler)
+    {
+        let values = try frame.NewArray(capacity, filler)
+        uint32 zero = 0
+        let generations = try frame.NewArray(capacity, zero)
+        index none = 0
+        var free = try frame.NewArray(capacity, none)
+        // Первым выдаётся место 0: стопка заполняется с конца.
+        for (index position in 0..capacity)
+        {
+            free[position] = capacity - 1 - position
+        }
+        return ok(SlotPool<T>{values: values, generations: generations, free: free, freeCount: capacity})
+    }
+
+    public realtime function index Capacity(this)
+    {
+        return this.values.count
+    }
+
+    /// Сколько объектов сейчас в пуле.
+    public realtime function index Count(this)
+    {
+        return this.values.count - this.freeCount
+    }
+
+    /// Кладёт объект; `None`, если мест нет.
+    public realtime function Option<Handle> Add(exclusive this, T value)
+    {
+        if (this.freeCount == 0)
+        {
+            return Option.None
+        }
+        this.freeCount = this.freeCount - 1
+        let slot = this.free[this.freeCount]
+        let generation = this.generations[slot].WrappingAdd(1)
+        this.generations[slot] = generation
+        this.values[slot] = value
+        return Option.Some(Handle{slot: slot, generation: generation})
+    }
+
+    /// Жив ли объект дескриптора.
+    public realtime function boolean Contains(this, Handle handle)
+    {
+        return handle.slot < this.values.count && this.generations[handle.slot] == handle.generation
+    }
+
+    /// Объект по дескриптору; `None`, если его уже удалили.
+    public realtime function Option<T> Get(this, Handle handle)
+    {
+        if (!this.Contains(handle))
+        {
+            return Option.None
+        }
+        return Option.Some(this.values[handle.slot])
+    }
+
+    /// Заменяет объект; `false`, если дескриптор устарел.
+    public realtime function boolean Set(exclusive this, Handle handle, T value)
+    {
+        if (!this.Contains(handle))
+        {
+            return false
+        }
+        this.values[handle.slot] = value
+        return true
+    }
+
+    /// Удаляет объект; `false`, если его уже нет. Место освобождается, а все его
+    /// дескрипторы становятся устаревшими.
+    public realtime function boolean Remove(exclusive this, Handle handle)
+    {
+        if (!this.Contains(handle))
+        {
+            return false
+        }
+        this.generations[handle.slot] = this.generations[handle.slot].WrappingAdd(1)
+        this.free[this.freeCount] = handle.slot
+        this.freeCount = this.freeCount + 1
+        return true
+    }
+}

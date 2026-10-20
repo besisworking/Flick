@@ -1,0 +1,37 @@
+module standard.math
+
+/// Число π с точностью `float32`.
+public constant float32 Pi = 3.14159265
+public constant float32 HalfPi = 1.57079633
+public constant float32 TwoPi = 6.28318531
+
+/// Синус угла в радианах. Считается только сложениями и умножениями (ряд Тейлора до x¹¹
+/// после приведения угла к −π/2…π/2), поэтому ответ одинаков на любом процессоре — это
+/// важно для сетевой игры и повторов. Погрешность — меньше 10⁻⁶. Для очень больших углов
+/// (тысячи оборотов) теряется точность приведения: храните углы в пределах оборота.
+public realtime compile_time function float32 Sine(float32 radians)
+{
+    let turns = (radians / TwoPi).Round()
+    mutable float32 angle = radians - turns * TwoPi
+    if (angle > HalfPi)
+    {
+        angle = Pi - angle
+    }
+    if (angle < -HalfPi)
+    {
+        angle = -Pi - angle
+    }
+    let square = angle * angle
+    let series = 1.0 - square / 110.0
+    let ninth = 1.0 - square / 72.0 * series
+    let seventh = 1.0 - square / 42.0 * ninth
+    let fifth = 1.0 - square / 20.0 * seventh
+    let third = 1.0 - square / 6.0 * fifth
+    return angle * third
+}
+
+/// Косинус угла в радианах (через синус, с той же точностью).
+public realtime compile_time function float32 Cosine(float32 radians)
+{
+    return Sine(radians + HalfPi)
+}

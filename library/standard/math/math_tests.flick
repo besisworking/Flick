@@ -1,0 +1,61 @@
+module standard.math
+
+function boolean Near(float32 actual, float32 expected)
+{
+    return (actual - expected).Absolute() < 0.000002
+}
+
+test SineAndCosineMatchKnownAngles
+{
+    Test.Expect(Near(Sine(0.0), 0.0))
+    Test.Expect(Near(Sine(HalfPi), 1.0))
+    Test.Expect(Near(Sine(-HalfPi), -1.0))
+    Test.Expect(Near(Sine(Pi / 6.0), 0.5))
+    Test.Expect(Near(Cosine(0.0), 1.0))
+    Test.Expect(Near(Cosine(Pi), -1.0))
+    Test.Expect(Near(Cosine(Pi / 3.0), 0.5))
+    // Несколько оборотов вперёд и назад — тот же угол.
+    Test.Expect(Near(Sine(Pi / 6.0 + 4.0 * TwoPi), 0.5))
+    Test.Expect(Near(Sine(Pi / 6.0 - 3.0 * TwoPi), 0.5))
+}
+
+test SineSquaredPlusCosineSquaredIsOne
+{
+    for (let step in 0..64)
+    {
+        let angle = float32.NearestFrom(step) * 0.1 - 3.2
+        let sine = Sine(angle)
+        let cosine = Cosine(angle)
+        Test.Expect(Near(sine * sine + cosine * cosine, 1.0))
+    }
+}
+
+constant float32 SineOfThirty = Sine(Pi / 6.0)
+
+test ConstantsUseTheSameFunctions
+{
+    Test.ExpectEqual(SineOfThirty, Sine(Pi / 6.0))
+}
+
+test MatricesMoveRotateAndScalePoints
+{
+    let point = vector4_float32{x: 1.0, y: 0.0, z: 0.0, w: 1.0}
+    let moved = Matrix4.Translation(2.0, 3.0, 4.0).Transform(point)
+    Test.ExpectEqual(moved.x, 3.0)
+    Test.ExpectEqual(moved.y, 3.0)
+    Test.ExpectEqual(moved.z, 4.0)
+    let turned = Matrix4.RotationAroundZ(HalfPi).Transform(point)
+    Test.Expect(Near(turned.x, 0.0))
+    Test.Expect(Near(turned.y, 1.0))
+    let scaled = Matrix4.Scaling(2.0, 1.0, 1.0).Transform(point)
+    Test.ExpectEqual(scaled.x, 2.0)
+    // Сначала сдвиг на (1, 0, 0), потом поворот на 90° вокруг Z: (1,0,0) → (2,0,0) → (0,2,0).
+    let combined = Matrix4.RotationAroundZ(HalfPi).Multiply(Matrix4.Translation(1.0, 0.0, 0.0))
+    let result = combined.Transform(point)
+    Test.Expect(Near(result.x, 0.0))
+    Test.Expect(Near(result.y, 2.0))
+    // Направление (w = 0) не сдвигается.
+    let direction = Matrix4.Translation(5.0, 5.0, 5.0).Transform(vector4_float32{x: 0.0, y: 1.0, z: 0.0, w: 0.0})
+    Test.ExpectEqual(direction.y, 1.0)
+    Test.ExpectEqual(direction.x, 0.0)
+}

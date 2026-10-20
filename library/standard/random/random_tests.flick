@@ -1,0 +1,55 @@
+module standard.random
+
+test TheSameSeedGivesTheSameNumbers
+{
+    var first = RandomNumbers.Seeded(42)
+    var second = RandomNumbers.Seeded(42)
+    for (let _ in 0..100)
+    {
+        Test.ExpectEqual(first.NextUInt64(), second.NextUInt64())
+    }
+    var other = RandomNumbers.Seeded(43)
+    Test.Expect(RandomNumbers.Seeded(42).NextUInt64() != other.NextUInt64())
+}
+
+test FractionsStayInsideTheUnitInterval
+{
+    var numbers = RandomNumbers.Seeded(7)
+    mutable float32 total = 0.0
+    for (let _ in 0..1000)
+    {
+        let value = numbers.NextFloat32()
+        Test.Expect(value >= 0.0 && value < 1.0)
+        total = total + value
+    }
+    // Среднее близко к 0.5.
+    Test.Expect(total > 450.0 && total < 550.0)
+}
+
+test NumbersBelowALimitCoverEveryValue
+{
+    var numbers = RandomNumbers.Seeded(2026)
+    mutable index zeros = 0
+    mutable index fives = 0
+    for (let _ in 0..600)
+    {
+        let value = numbers.NextBelow(6)
+        Test.Expect(value < 6)
+        if (value == 0)
+        {
+            zeros = zeros + 1
+        }
+        if (value == 5)
+        {
+            fives = fives + 1
+        }
+    }
+    Test.Expect(zeros > 50 && zeros < 150)
+    Test.Expect(fives > 50 && fives < 150)
+}
+
+test ZeroSeedStillProducesNumbers
+{
+    var numbers = RandomNumbers.Seeded(0)
+    Test.Expect(numbers.NextUInt64() != 0)
+}

@@ -733,7 +733,12 @@ impl Checker<'_> {
                 Type::boolean()
             }
             Operator::Range => {
-                let (left_type, right_type) = self.check_operands(left, right, None);
+                // `for (index count in 0..40)`: числа диапазона берут тип переменной цикла.
+                let bound_hint = match expected {
+                    Some(Type::Range(bound)) => Some((**bound).clone()),
+                    _ => None,
+                };
+                let (left_type, right_type) = self.check_operands(left, right, bound_hint.as_ref());
                 let Some(bound) = self.common_operand_type(symbol, &left_type, &right_type, span)
                 else {
                     return Type::Error;

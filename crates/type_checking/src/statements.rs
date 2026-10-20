@@ -202,7 +202,12 @@ impl Checker<'_> {
             StatementKind::Expression(expression) => self.check_discarded_expression(expression),
             StatementKind::If(if_statement) => self.check_if(if_statement),
             StatementKind::For(for_statement) => {
-                let iterable_type = self.check_expression(&for_statement.iterable, None);
+                let hint = for_statement
+                    .variable
+                    .declared_type
+                    .as_ref()
+                    .map(|declared| Type::Range(Box::new(self.lower_type(declared))));
+                let iterable_type = self.check_expression(&for_statement.iterable, hint.as_ref());
                 let element_type = if iterable_type.is_error() {
                     Type::Error
                 } else if let Some(element) = self.array_element(&iterable_type) {

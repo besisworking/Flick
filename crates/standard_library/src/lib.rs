@@ -22,8 +22,28 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/collections/fixed_list.flick"),
     },
     LibraryFile {
+        name: "<standard>/collections/slot_pool.flick",
+        text: include_str!("../../../library/standard/collections/slot_pool.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/collections/sorting.flick",
+        text: include_str!("../../../library/standard/collections/sorting.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/random/random_numbers.flick",
+        text: include_str!("../../../library/standard/random/random_numbers.flick"),
+    },
+    LibraryFile {
         name: "<standard>/math/numbers.flick",
         text: include_str!("../../../library/standard/math/numbers.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/math/trigonometry.flick",
+        text: include_str!("../../../library/standard/math/trigonometry.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/math/matrix.flick",
+        text: include_str!("../../../library/standard/math/matrix.flick"),
     },
 ];
 

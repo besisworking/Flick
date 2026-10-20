@@ -131,3 +131,99 @@ test FixedListItemsCanBeChangedInPlace
         }
     }
 }
+
+test SortingOrdersNumbersOfAnyCount
+{
+    region frame capacity 65536
+    {
+        for (index count in 0..40)
+        {
+            match (frame.NewArray(count, 0))
+            {
+                Ok(created) =>
+                {
+                    var values = created
+                    // Числа вразброс, с повторами.
+                    mutable int32 next = 17
+                    for (exclusive int32 value in values)
+                    {
+                        value = next % 13
+                        next = next * 7 + 3
+                        next = next % 1000
+                    }
+                    Sort(values)
+                    Test.Expect(IsSorted(values))
+                }
+                Error(_) => Test.Expect(false)
+            }
+        }
+    }
+}
+
+test SortingWorksForFractionsAndSlices
+{
+    region frame capacity 4096
+    {
+        match (frame.CopyOf([5.5, -1.0, 3.25, 0.0, 9.0, -7.5]))
+        {
+            Ok(created) =>
+            {
+                var values = created
+                Sort(values[1..5])
+                Test.ExpectEqual(values[0], 5.5)
+                Test.ExpectEqual(values[1], -1.0)
+                Test.ExpectEqual(values[2], 0.0)
+                Test.ExpectEqual(values[4], 9.0)
+                Test.ExpectEqual(values[5], -7.5)
+                Sort(values)
+                Test.ExpectEqual(values[0], -7.5)
+                Test.ExpectEqual(values[5], 9.0)
+                Test.Expect(IsSorted(values))
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test SlotPoolHandlesNeverFindAStrangersObject
+{
+    region frame capacity 4096
+    {
+        match (SlotPool.Create(frame, 2, 0.0))
+        {
+            Ok(created) =>
+            {
+                var pool = created
+                let first = pool.Add(1.5)
+                let second = pool.Add(2.5)
+                Test.Expect(pool.Add(3.5) == Option.None)
+                Test.ExpectEqual(pool.Count(), 2)
+                match (first)
+                {
+                    Some(handle) =>
+                    {
+                        Test.Expect(pool.Get(handle) == Option.Some(1.5))
+                        Test.Expect(pool.Set(handle, 10.0))
+                        Test.Expect(pool.Get(handle) == Option.Some(10.0))
+                        Test.Expect(pool.Remove(handle))
+                        Test.Expect(!pool.Remove(handle))
+                        Test.Expect(pool.Get(handle) == Option.None)
+                        // Место занято заново — старый дескриптор его не видит.
+                        let reused = pool.Add(7.0)
+                        Test.Expect(reused != Option.None)
+                        Test.Expect(reused != Option.Some(handle))
+                        Test.Expect(pool.Get(handle) == Option.None)
+                        Test.Expect(!pool.Set(handle, 1.0))
+                    }
+                    None => Test.Expect(false)
+                }
+                match (second)
+                {
+                    Some(handle) => Test.Expect(pool.Get(handle) == Option.Some(2.5))
+                    None => Test.Expect(false)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

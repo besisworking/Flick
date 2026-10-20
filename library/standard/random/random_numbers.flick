@@ -1,0 +1,64 @@
+module standard.random
+
+/// Генератор псевдослучайных чисел (xorshift64*): 8 байт состояния, несколько команд на
+/// число, без выделения памяти. Одно и то же зерно даёт одну и ту же последовательность на
+/// любом процессоре — для повторов, сетевой игры и проверок. Не для криптографии.
+public struct RandomNumbers
+{
+    uint64 state
+}
+
+extend RandomNumbers
+{
+    /// Генератор с зерном `seed` (зерно 0 заменяется постоянным: у xorshift нулевое
+    /// состояние не меняется).
+    public realtime compile_time function RandomNumbers Seeded(uint64 seed)
+    {
+        if (seed == 0)
+        {
+            return RandomNumbers{state: 0x9E3779B97F4A7C15}
+        }
+        return RandomNumbers{state: seed}
+    }
+
+    /// Следующее 64-битное число.
+    public realtime compile_time function uint64 NextUInt64(exclusive this)
+    {
+        mutable uint64 value = this.state
+        value = value ^ (value >> 12)
+        value = value ^ (value << 25)
+        value = value ^ (value >> 27)
+        this.state = value
+        return value.WrappingMultiply(0x2545F4914F6CDD1D)
+    }
+
+    /// Следующее 32-битное число (старшие биты — у xorshift64* они лучше младших).
+    public realtime compile_time function uint32 NextUInt32(exclusive this)
+    {
+        return uint32.WrappingFrom(this.NextUInt64() >> 32)
+    }
+
+    /// Дробное в `0.0 ≤ x < 1.0`, все 2²⁴ значения равновероятны.
+    public realtime compile_time function float32 NextFloat32(exclusive this)
+    {
+        return float32.NearestFrom(this.NextUInt64() >> 40) * 0.000000059604645
+    }
+
+    /// Целое в `0 ≤ x < limit` без перекоса: значения из неполного последнего круга
+    /// отбрасываются. `limit` должен быть больше нуля.
+    public realtime compile_time function uint64 NextBelow(exclusive this, uint64 limit)
+    {
+        // Числа от `threshold` до максимума делятся на `limit` поровну.
+        uint64 zero = 0
+        let threshold = zero.WrappingSubtract(limit) % limit
+        mutable uint64 value = this.NextUInt64()
+        // Каждая попытка неудачна с вероятностью меньше 1/2: 64 подряд — практически никогда.
+        mutable index attempts = 0
+        while (value < threshold && attempts < 64) maximum_iterations 64
+        {
+            value = this.NextUInt64()
+            attempts = attempts + 1
+        }
+        return value % limit
+    }
+}

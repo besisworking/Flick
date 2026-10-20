@@ -1,0 +1,71 @@
+module standard.collections
+
+/// Сортирует элементы по возрастанию на месте. Пирамидальная сортировка: O(n log n) в
+/// худшем случае, без рекурсии и без дополнительной памяти — поэтому `realtime`.
+/// Порядок равных элементов может поменяться.
+public realtime function void Sort<Comparable T>(exclusive Array<T> values)
+{
+    let count = values.count
+    if (count < 2)
+    {
+        return
+    }
+    // Пирамида: каждый родитель не меньше своих потомков.
+    mutable index start = count / 2
+    while (start > 0) maximum_iterations count
+    {
+        start = start - 1
+        SiftDown(values, start, count)
+    }
+    // Наибольший — в конец, остаток снова в пирамиду.
+    mutable index end = count
+    while (end > 1) maximum_iterations count
+    {
+        end = end - 1
+        let largest = values[0]
+        values[0] = values[end]
+        values[end] = largest
+        SiftDown(values, 0, end)
+    }
+}
+
+/// Опускает элемент `start` вниз по пирамиде `values[0..end]`. Высота пирамиды — не больше
+/// 64 уровней (столько бит в `index`).
+realtime function void SiftDown<Comparable T>(exclusive Array<T> values, index start, index end)
+{
+    mutable index root = start
+    while (root < end / 2) maximum_iterations 64
+    {
+        let child = root * 2 + 1
+        mutable index largest = root
+        if (values[largest] < values[child])
+        {
+            largest = child
+        }
+        if (child + 1 < end && values[largest] < values[child + 1])
+        {
+            largest = child + 1
+        }
+        if (largest == root)
+        {
+            return
+        }
+        let moved = values[root]
+        values[root] = values[largest]
+        values[largest] = moved
+        root = largest
+    }
+}
+
+/// Отсортирован ли массив по возрастанию.
+public realtime function boolean IsSorted<Comparable T>(Array<T> values)
+{
+    for (let position in 1..values.count)
+    {
+        if (values[position] < values[position - 1])
+        {
+            return false
+        }
+    }
+    return true
+}

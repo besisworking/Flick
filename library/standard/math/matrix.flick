@@ -1,0 +1,95 @@
+module standard.math
+
+/// Матрица 4×4 по столбцам: перенос, поворот и масштаб точек в 3D одной операцией.
+/// Каждый столбец — вектор SIMD, поэтому преобразование точки — четыре умножения векторов
+/// и три сложения. Точка — `vector4_float32` с `w = 1`, направление — с `w = 0`.
+public struct Matrix4
+{
+    public vector4_float32 column0
+    public vector4_float32 column1
+    public vector4_float32 column2
+    public vector4_float32 column3
+}
+
+extend Matrix4
+{
+    /// Ничего не меняет.
+    public realtime compile_time function Matrix4 Identity()
+    {
+        return Matrix4{
+            column0: vector4_float32{x: 1.0, y: 0.0, z: 0.0, w: 0.0},
+            column1: vector4_float32{x: 0.0, y: 1.0, z: 0.0, w: 0.0},
+            column2: vector4_float32{x: 0.0, y: 0.0, z: 1.0, w: 0.0},
+            column3: vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 1.0}
+        }
+    }
+
+    /// Сдвиг на `(x, y, z)`.
+    public realtime compile_time function Matrix4 Translation(float32 x, float32 y, float32 z)
+    {
+        var result = Matrix4.Identity()
+        result.column3 = vector4_float32{x: x, y: y, z: z, w: 1.0}
+        return result
+    }
+
+    /// Растяжение вдоль осей.
+    public realtime compile_time function Matrix4 Scaling(float32 x, float32 y, float32 z)
+    {
+        var result = Matrix4.Identity()
+        result.column0.x = x
+        result.column1.y = y
+        result.column2.z = z
+        return result
+    }
+
+    /// Поворот вокруг оси Z на угол в радианах (против часовой стрелки, если смотреть с +Z).
+    public realtime compile_time function Matrix4 RotationAroundZ(float32 radians)
+    {
+        let sine = Sine(radians)
+        let cosine = Cosine(radians)
+        var result = Matrix4.Identity()
+        result.column0 = vector4_float32{x: cosine, y: sine, z: 0.0, w: 0.0}
+        result.column1 = vector4_float32{x: -sine, y: cosine, z: 0.0, w: 0.0}
+        return result
+    }
+
+    /// Поворот вокруг оси Y.
+    public realtime compile_time function Matrix4 RotationAroundY(float32 radians)
+    {
+        let sine = Sine(radians)
+        let cosine = Cosine(radians)
+        var result = Matrix4.Identity()
+        result.column0 = vector4_float32{x: cosine, y: 0.0, z: -sine, w: 0.0}
+        result.column2 = vector4_float32{x: sine, y: 0.0, z: cosine, w: 0.0}
+        return result
+    }
+
+    /// Поворот вокруг оси X.
+    public realtime compile_time function Matrix4 RotationAroundX(float32 radians)
+    {
+        let sine = Sine(radians)
+        let cosine = Cosine(radians)
+        var result = Matrix4.Identity()
+        result.column1 = vector4_float32{x: 0.0, y: cosine, z: sine, w: 0.0}
+        result.column2 = vector4_float32{x: 0.0, y: -sine, z: cosine, w: 0.0}
+        return result
+    }
+
+    /// Преобразованная точка (или направление, если `w = 0`).
+    public realtime compile_time function vector4_float32 Transform(this, vector4_float32 point)
+    {
+        return this.column0.Scaled(point.x) + this.column1.Scaled(point.y) + this.column2.Scaled(point.z) + this.column3.Scaled(point.w)
+    }
+
+    /// Сначала `other`, потом `this`: `rotation.Multiply(translation)` сдвигает, затем
+    /// поворачивает.
+    public realtime compile_time function Matrix4 Multiply(this, Matrix4 other)
+    {
+        return Matrix4{
+            column0: this.Transform(other.column0),
+            column1: this.Transform(other.column1),
+            column2: this.Transform(other.column2),
+            column3: this.Transform(other.column3)
+        }
+    }
+}
