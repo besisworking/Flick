@@ -66,6 +66,19 @@ impl Checker<'_> {
                 expected,
                 span,
             ),
+            Some((symbol, SymbolKind::Test)) => {
+                let name = self.symbol_name(symbol);
+                self.error(
+                    callee.span,
+                    format!("`{name}` is a test, so it cannot be called"),
+                    Some(
+                        "tests are run by `flick test`; move shared code into a function"
+                            .to_string(),
+                    ),
+                );
+                self.check_loose_arguments(arguments);
+                Type::Error
+            }
             Some((_, kind)) if kind.is_type() => {
                 // Об этой ошибке уже сообщил анализ имён: тип нельзя вызвать.
                 self.check_loose_arguments(arguments);
@@ -208,6 +221,9 @@ impl Checker<'_> {
         }
         if Some(owner) == self.library.console {
             return self.console_call(method_name, arguments, span);
+        }
+        if Some(owner) == self.library.test {
+            return self.test_call(method_name, arguments, span);
         }
         let Some(signature) = self.method_signature(method, owner) else {
             self.check_loose_arguments(arguments);
@@ -642,6 +658,49 @@ impl Checker<'_> {
                     "one value or none"
                 } else {
                     "one value"
+                };
+                self.error(span, format!("`{callee}` takes {expected}"), None);
+                self.check_loose_arguments(arguments);
+            }
+        }
+        Type::void()
+    }
+
+    /// `Test.Expect(condition)` и `Test.ExpectEqual(actual, expected)`. Значения
+    /// `ExpectEqual` сравниваются `==` и при несовпадении показываются, поэтому их тип
+    /// должен поддерживать и то, и другое.
+    fn test_call(&mut self, method_name: &str, arguments: &[Argument], span: Span) -> Type {
+        let callee = format!("Test.{method_name}");
+        match (method_name, arguments) {
+            ("Expect", [condition]) => {
+                self.check_expression_against(&condition.value, &Type::boolean());
+            }
+            ("ExpectEqual", [actual, expected]) => {
+                let actual_type = self.check_expression(&actual.value, None);
+                self.check_expression_against(&expected.value, &actual_type);
+                let is_vector = self
+                    .underlying_primitive(&actual_type)
+                    .is_some_and(Primitive::is_vector);
+                if is_vector
+                    || !self.supports_equality(&actual_type)
+                    || !self.is_printable(&actual_type)
+                {
+                    let message = format!(
+                        "`{callee}` compares numbers, `boolean` and `Text`, found `{}`",
+                        self.describe(&actual_type)
+                    );
+                    self.error(
+                        actual.value.span,
+                        message,
+                        Some("compare the fields one by one".to_string()),
+                    );
+                }
+            }
+            _ => {
+                let expected = if method_name == "Expect" {
+                    "one condition"
+                } else {
+                    "two values: the actual one and the expected one"
                 };
                 self.error(span, format!("`{callee}` takes {expected}"), None);
                 self.check_loose_arguments(arguments);

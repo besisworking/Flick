@@ -677,6 +677,9 @@ impl Translator<'_, '_> {
             Terminator::Trap(IrTrapCode::BitFieldOverflow) => {
                 self.emit_trap(RuntimeTrap::BitFieldOverflow);
             }
+            Terminator::Trap(IrTrapCode::ExpectationFailed) => {
+                self.emit_trap(RuntimeTrap::ExpectationFailed);
+            }
         }
         Ok(())
     }

@@ -904,6 +904,102 @@ impl Lowerer<'_> {
         ))
     }
 
+    /// `Test.Expect(condition)` и `Test.ExpectEqual(actual, expected)`: если ожидание не
+    /// сбылось — строка «файл:строка: ...» в вывод и `trap ExpectationFailed`.
+    fn lower_expectation(
+        &mut self,
+        state: &mut FunctionState,
+        method_name: &str,
+        arguments: &[Argument],
+        expression: &Expression,
+    ) -> LoweringResult<()> {
+        let (holds, shown) = match (method_name, arguments) {
+            ("Expect", [condition]) => (self.lower_expression(state, &condition.value)?, None),
+            ("ExpectEqual", [actual, expected]) => {
+                let actual = self.lower_expression(state, &actual.value)?;
+                let expected = self.lower_expression(state, &expected.value)?;
+                let holds = self.append(
+                    state,
+                    Operation::Compare {
+                        comparison: Comparison::Equal,
+                        left: actual,
+                        right: expected,
+                    },
+                    IrType::Boolean,
+                );
+                (holds, Some((actual, expected)))
+            }
+            _ => {
+                return unsupported(
+                    expression.span,
+                    format!("`Test.{method_name}` with wrong values"),
+                );
+            }
+        };
+        let failed_block = state.builder.create_block();
+        let continue_block = state.builder.create_block();
+        state.builder.terminate(Terminator::Branch {
+            condition: holds,
+            if_true: continue_block,
+            if_false: failed_block,
+        });
+        state.builder.switch_to(failed_block);
+        let source_file = self.files[state.file.0].source_file;
+        let position = source_file.locate(expression.span.start);
+        let print_text = |lowerer: &mut Self, state: &mut FunctionState, text: String| {
+            let value = lowerer.constant(state, Constant::Text(text), IrType::Text);
+            lowerer.append(
+                state,
+                Operation::Print {
+                    value: Some(value),
+                    newline: false,
+                },
+                IrType::Unit,
+            );
+        };
+        let place = format!(
+            "{}:{}: `Test.{method_name}` failed",
+            source_file.name(),
+            position.line
+        );
+        match shown {
+            None => print_text(self, state, place),
+            Some((actual, expected)) => {
+                print_text(self, state, format!("{place}: expected "));
+                self.append(
+                    state,
+                    Operation::Print {
+                        value: Some(expected),
+                        newline: false,
+                    },
+                    IrType::Unit,
+                );
+                print_text(self, state, ", found ".to_string());
+                self.append(
+                    state,
+                    Operation::Print {
+                        value: Some(actual),
+                        newline: false,
+                    },
+                    IrType::Unit,
+                );
+            }
+        }
+        self.append(
+            state,
+            Operation::Print {
+                value: None,
+                newline: true,
+            },
+            IrType::Unit,
+        );
+        state.builder.terminate(Terminator::Trap(
+            intermediate_representation::TrapCode::ExpectationFailed,
+        ));
+        state.builder.switch_to(continue_block);
+        Ok(())
+    }
+
     /// `int64.From(x)`, `int8.TryFrom(x)`, `count.WrappingAdd(1)` и другие встроенные методы.
     fn lower_builtin_method(
         &mut self,
@@ -915,6 +1011,13 @@ impl Lowerer<'_> {
         result_type: IrType,
     ) -> LoweringResult<ValueId> {
         let name = self.program.symbol(method).name.clone();
+        if let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).location.is_none()
+            && self.program.symbol(owner).name == "Test"
+        {
+            self.lower_expectation(state, &name, arguments, expression)?;
+            return Ok(self.constant(state, Constant::Unit, IrType::Unit));
+        }
         if name == "NewArray" {
             return self.lower_new_array(state, callee, arguments, expression, result_type);
         }

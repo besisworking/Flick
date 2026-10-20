@@ -5,8 +5,8 @@ use source_files::Span;
 use syntax_tree::{
     BitField, BitPosition, ConstantDeclaration, Effect, EffectKind, EnumDeclaration, EnumVariant,
     ExtendDeclaration, FieldDeclaration, FunctionDeclaration, FunctionKind, Item, ItemKind, Name,
-    NumberLiteral, Parameter, Receiver, RegisterAccess, RegisterDeclaration, RegistersDeclaration,
-    StructDeclaration, TypeAliasDeclaration, VariantField,
+    NumberLiteral, Parameter, Path, Receiver, RegisterAccess, RegisterDeclaration,
+    RegistersDeclaration, StructDeclaration, TypeAliasDeclaration, TypeReference, VariantField,
 };
 
 use crate::parser::{Abort, ParseResult, Parser};
@@ -47,6 +47,13 @@ impl Parser<'_> {
             }
             TokenKind::Keyword(Keyword::Extend) => ItemKind::Extend(self.parse_extend()?),
             kind if effect_kind(kind).is_some() => ItemKind::Function(self.parse_function()?),
+            // `test` — слово только здесь: `test Name` и блок. В остальных местах это
+            // обычное имя (например, `module test`).
+            TokenKind::Identifier
+                if self.text_of(token) == "test" && self.nth(1).kind == TokenKind::Identifier =>
+            {
+                ItemKind::Function(self.parse_test()?)
+            }
             _ => return Err(self.error_expected("a declaration")),
         };
 
@@ -243,6 +250,34 @@ impl Parser<'_> {
             type_parameters,
             receiver,
             parameters,
+            body,
+        })
+    }
+
+    /// `test SumOfSquaresIsCorrect { ... }`: функция без параметров с результатом `void`.
+    fn parse_test(&mut self) -> ParseResult<FunctionDeclaration> {
+        let test_token = self.advance(); // `test`
+        let name = self.expect_identifier()?;
+        let body = self.parse_block()?;
+        let void = Name {
+            text: "void".to_string(),
+            span: test_token.span,
+        };
+        Ok(FunctionDeclaration {
+            effects: Vec::new(),
+            kind: FunctionKind::Test,
+            return_type: TypeReference {
+                path: Path {
+                    segments: vec![void],
+                    span: test_token.span,
+                },
+                arguments: Vec::new(),
+                span: test_token.span,
+            },
+            name,
+            type_parameters: Vec::new(),
+            receiver: None,
+            parameters: Vec::new(),
             body,
         })
     }

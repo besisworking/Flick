@@ -29,6 +29,8 @@ use type_checking::TypedProgram;
 #[derive(Debug)]
 pub struct LoweredProgram {
     pub module: Module,
+    /// Проверки (`test Name { ... }`) в порядке объявления: их запускает `flick test`.
+    pub tests: Vec<intermediate_representation::FunctionId>,
     pub diagnostics: Vec<Vec<Diagnostic>>,
 }
 

@@ -121,6 +121,7 @@ pub(crate) struct LibraryTypes {
     pub(crate) processor: Option<SymbolId>,
     pub(crate) wait_error: Option<SymbolId>,
     pub(crate) console: Option<SymbolId>,
+    pub(crate) test: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -246,6 +247,10 @@ impl<'a> Checker<'a> {
                 }
                 "Console" => {
                     self.library.console = Some(symbol_id);
+                    0
+                }
+                "Test" => {
+                    self.library.test = Some(symbol_id);
                     0
                 }
                 "WaitError" => {

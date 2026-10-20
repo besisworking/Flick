@@ -83,6 +83,7 @@ pub(crate) struct Lowerer<'a> {
     array_symbol: Option<SymbolId>,
     pub(crate) text_symbol: Option<SymbolId>,
     diagnostics: Vec<Vec<Diagnostic>>,
+    tests: Vec<FunctionId>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -115,6 +116,7 @@ impl<'a> Lowerer<'a> {
             array_symbol: builtin("Array"),
             text_symbol: builtin("Text"),
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
+            tests: Vec::new(),
         }
     }
 
@@ -124,6 +126,7 @@ impl<'a> Lowerer<'a> {
         }
         crate::LoweredProgram {
             module: self.module,
+            tests: self.tests,
             diagnostics: self.diagnostics,
         }
     }
@@ -191,7 +194,10 @@ impl<'a> Lowerer<'a> {
         // Порядок объявлений в исходных файлах — чтобы IR печатался предсказуемо.
         roots.sort_by_key(|(file, span, _)| (*file, span.start));
         for (_, _, symbol) in roots {
-            self.request_function(symbol, &Substitution::new());
+            let id = self.request_function(symbol, &Substitution::new());
+            if self.program.symbol(symbol).kind == SymbolKind::Test {
+                self.tests.push(id);
+            }
         }
         while let Some(pending) = self.pending.pop() {
             self.lower_function(pending);

@@ -7,7 +7,8 @@
 //! `flick types <путь>` показывает тип каждого выражения,
 //! `flick ir [--unoptimized] <путь>` показывает программу в промежуточном представлении (IR),
 //! `flick run [--interpreter] [--time] <путь> <функция> [аргументы]` переводит функцию в
-//! машинный код и выполняет её (или выполняет интерпретатором IR).
+//! машинный код и выполняет её (или выполняет интерпретатором IR),
+//! `flick test [--interpreter] <путь>` запускает все проверки (`test Name { ... }`).
 //! Остальные команды появятся вместе с генератором машинного кода.
 
 use std::io::{BufWriter, ErrorKind, Write};
@@ -43,7 +44,11 @@ Usage:
                          flick run examples/program engine.math.SumOfSquares 10
                          --interpreter runs the IR interpreter instead of machine code,
                          --time prints how long compiling and running took,
-                         --repeat N runs it N times and reports the best time";
+                         --repeat N runs it N times and reports the best time
+  flick test [--interpreter] <path>
+                         run every `test` of the program with the interpreter and as
+                         machine code; the answers must agree
+                         --interpreter runs the tests with the interpreter only";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -62,6 +67,18 @@ fn main() -> ExitCode {
             path,
             &ProgramOutput::Ir {
                 is_optimized: false,
+            },
+        ),
+        [command, path] if command == "test" => run_on_program(
+            path,
+            &ProgramOutput::Test {
+                use_interpreter_only: false,
+            },
+        ),
+        [command, flag, path] if command == "test" && flag == "--interpreter" => run_on_program(
+            path,
+            &ProgramOutput::Test {
+                use_interpreter_only: true,
             },
         ),
         [command, rest @ ..] if command == "run" => match parse_run_options(rest) {
@@ -146,6 +163,20 @@ enum ProgramOutput {
     },
     /// Перевести в IR и выполнить функцию.
     Run(RunOptions),
+    /// Перевести в IR и запустить все проверки.
+    Test {
+        use_interpreter_only: bool,
+    },
+}
+
+impl ProgramOutput {
+    /// Нужен ли перевод в IR (иначе — только проверка программы).
+    fn needs_ir(&self) -> bool {
+        matches!(
+            self,
+            ProgramOutput::Ir { .. } | ProgramOutput::Run(_) | ProgramOutput::Test { .. }
+        )
+    }
 }
 
 /// Разбирает все файлы программы, анализирует имена, проверяет типы и эффекты
@@ -199,9 +230,10 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     };
 
     let output = match output_kind {
-        ProgramOutput::DiagnosticsOnly | ProgramOutput::Ir { .. } | ProgramOutput::Run(_) => {
-            String::new()
-        }
+        ProgramOutput::DiagnosticsOnly
+        | ProgramOutput::Ir { .. }
+        | ProgramOutput::Run(_)
+        | ProgramOutput::Test { .. } => String::new(),
         ProgramOutput::Names => render_resolutions(&program, &program_files),
         ProgramOutput::Types => render_types(&typed_program, &program, &program_files),
     };
@@ -245,10 +277,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         "files"
     };
     // Для `ir` и `run` итог проверки печатается, только если есть что сообщить.
-    let is_quiet = matches!(
-        output_kind,
-        ProgramOutput::Ir { .. } | ProgramOutput::Run(_)
-    ) && error_count + warning_count == 0;
+    let is_quiet = output_kind.needs_ir() && error_count + warning_count == 0;
     if !is_quiet {
         eprintln!(
             "\nchecked {} {file_word}: {error_count} error(s), {warning_count} warning(s)",
@@ -258,10 +287,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     if error_count > 0 {
         return ExitCode::FAILURE;
     }
-    if !matches!(
-        output_kind,
-        ProgramOutput::Ir { .. } | ProgramOutput::Run(_)
-    ) {
+    if !output_kind.needs_ir() {
         return ExitCode::SUCCESS;
     }
 
@@ -285,6 +311,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         }
         return ExitCode::from(3);
     }
+    let tests = lowered.tests;
     let mut module = lowered.module;
     if !matches!(
         output_kind,
@@ -304,6 +331,9 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     }
     match output_kind {
         ProgramOutput::Run(options) => run_function(&module, options),
+        ProgramOutput::Test {
+            use_interpreter_only,
+        } => run_tests(&module, &tests, path, *use_interpreter_only),
         _ => print_to_standard_output(&render_module(&module)).unwrap_or(ExitCode::SUCCESS),
     }
 }
@@ -424,6 +454,94 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
         }
     }
     exit_code
+}
+
+/// Запускает проверки по очереди. Каждая выполняется интерпретатором (эталон) и, если не
+/// сказано иное, машинным кодом в отдельном процессе `flick run`: остановка машинного кода
+/// завершает процесс, а проверки должны идти дальше. Проверка прошла, если обе её
+/// версии закончились без остановки и вывели одно и то же.
+fn run_tests(
+    module: &Module,
+    tests: &[intermediate_representation::FunctionId],
+    path: &str,
+    use_interpreter_only: bool,
+) -> ExitCode {
+    let mut report = String::new();
+    let mut failed = 0;
+    for test in tests {
+        let name = &module.functions[test.0].name;
+        let mut machine = Machine::new(module);
+        let outcome = machine.call(*test, Vec::new());
+        let expected_output = machine.output().to_string();
+        let mut problems: Vec<String> = Vec::new();
+        if let Err(trap) = &outcome {
+            if !expected_output.is_empty() {
+                problems.push(expected_output.trim_end().to_string());
+            }
+            if !matches!(trap, interpreter::Trap::ExpectationFailed) {
+                problems.push(format!("the test stopped: {trap}"));
+            }
+        } else if !use_interpreter_only
+            && let Some(problem) = native_disagreement(path, name, &expected_output)
+        {
+            problems.push(problem);
+        }
+        if problems.is_empty() {
+            report.push_str(&format!("test {name} ... ok\n"));
+        } else {
+            failed += 1;
+            report.push_str(&format!("test {name} ... FAILED\n"));
+            for problem in problems {
+                for line in problem.lines() {
+                    report.push_str(&format!("    {line}\n"));
+                }
+            }
+        }
+    }
+    let test_word = if tests.len() == 1 { "test" } else { "tests" };
+    report.push_str(&format!(
+        "\n{} {test_word}: {} passed, {failed} failed\n",
+        tests.len(),
+        tests.len() - failed
+    ));
+    if let Some(exit_code) = print_to_standard_output(&report) {
+        return exit_code;
+    }
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Запускает проверку машинным кодом (`flick run` в отдельном процессе) и сравнивает с
+/// интерпретатором. `None` — ответы совпали.
+fn native_disagreement(path: &str, test_name: &str, expected_output: &str) -> Option<String> {
+    let executable = match std::env::current_exe() {
+        Ok(executable) => executable,
+        Err(error) => return Some(format!("cannot start machine code: {error}")),
+    };
+    let output = match std::process::Command::new(executable)
+        .args(["run", path, test_name])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => return Some(format!("cannot start machine code: {error}")),
+    };
+    let actual_output = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        let reason = String::from_utf8_lossy(&output.stderr);
+        return Some(format!(
+            "the interpreter passes, but machine code fails (a compiler bug):\n{}{}",
+            actual_output,
+            reason.trim_end()
+        ));
+    }
+    (actual_output != expected_output).then(|| {
+        format!(
+            "machine code prints differently from the interpreter (a compiler bug):\ninterpreter:\n{expected_output}machine code:\n{actual_output}"
+        )
+    })
 }
 
 /// `flick run [--interpreter] [--time] [--repeat N] <путь> <функция> [аргументы]`.

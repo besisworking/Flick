@@ -1,0 +1,42 @@
+module engine.math
+
+// Проверки модуля: `flick test examples/program`.
+
+test AddingVectorsAddsEachCoordinate
+{
+    let sum = Add(Vector3{x: 1.0, y: 2.0, z: 3.0}, Vector3{x: 0.5, y: -2.0, z: 1.0})
+    Test.ExpectEqual(sum.x, 1.5)
+    Test.ExpectEqual(sum.y, 0.0)
+    Test.ExpectEqual(sum.z, 4.0)
+}
+
+test ScalingKeepsDirection
+{
+    let scaled = Vector3{x: 1.0, y: -2.0, z: 0.0}.Scaled(3.0)
+    Test.ExpectEqual(scaled.LengthSquared(), 45.0)
+}
+
+test ReverseFlipsEverySign
+{
+    var vector = Vector3{x: 1.0, y: -2.0, z: 3.0}
+    vector.Reverse()
+    Test.ExpectEqual(vector.x, -1.0)
+    Test.ExpectEqual(vector.y, 2.0)
+    Test.ExpectEqual(vector.z, -3.0)
+}
+
+test SumOfSquaresMatchesTheFormula
+{
+    for (let limit in 0..20)
+    {
+        // `SumOfSquares` не включает сам `limit`: последнее число — `limit - 1`.
+        let last = int64.From(limit) - 1
+        Test.ExpectEqual(SumOfSquares(last + 1), last * (last + 1) * (2 * last + 1) / 6)
+    }
+}
+
+test MaximumPicksTheLarger
+{
+    Test.ExpectEqual(Max(3, 7), 7)
+    Test.ExpectEqual(Max(-2.5, -3.0), -2.5)
+}

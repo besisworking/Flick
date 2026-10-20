@@ -135,3 +135,66 @@ fn texts_pass_in_and_out_unquoted() {
         assert_eq!(standard_output(&output), "неизвестно");
     }
 }
+
+#[test]
+fn tests_run_with_both_engines_and_report_failures() {
+    let folder: PathBuf =
+        std::env::temp_dir().join(format!("flick-test-command-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("временная папка создаётся");
+    let file = folder.join("main.flick");
+    let text = [
+        "module game",
+        "",
+        "function int32 Square(int32 value)",
+        "{",
+        "    return value * value",
+        "}",
+        "",
+        "test SquaresAreRight",
+        "{",
+        "    Console.PrintLine(\"вывод проверки\")",
+        "    Test.ExpectEqual(Square(4), 16)",
+        "}",
+        "",
+        "test WrongOnPurpose",
+        "{",
+        "    Test.ExpectEqual(Square(3), 10)",
+        "}",
+        "",
+        "test StopsOnOverflow",
+        "{",
+        "    Test.Expect(Square(50000) > 0)",
+        "}",
+        "",
+    ]
+    .join("\n");
+    std::fs::write(&file, text).expect("файл программы пишется");
+    for options in [&[][..], &["--interpreter"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+            .arg("test")
+            .args(options)
+            .arg(&file)
+            .output()
+            .expect("flick запускается");
+        let report = standard_output(&output);
+        assert!(!output.status.success(), "{report}");
+        assert!(
+            report.contains("test game.SquaresAreRight ... ok"),
+            "{report}"
+        );
+        assert!(
+            report.contains("test game.WrongOnPurpose ... FAILED"),
+            "{report}"
+        );
+        assert!(
+            report.contains("main.flick:16: `Test.ExpectEqual` failed: expected 10, found 9"),
+            "{report}"
+        );
+        assert!(
+            report.contains("the test stopped: integer overflow"),
+            "{report}"
+        );
+        assert!(report.ends_with("3 tests: 1 passed, 2 failed"), "{report}");
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}

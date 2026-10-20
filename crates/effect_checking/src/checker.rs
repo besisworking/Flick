@@ -139,10 +139,15 @@ impl<'a> EffectChecker<'a> {
         if let Some(symbol) = self.declared_symbol(file, declaration.name.span) {
             self.function_by_symbol.insert(symbol, index);
         }
+        let mut effects = EffectSet::from_declaration(&declaration.effects);
+        // Проверка может готовить данные как угодно, в том числе ждать (вывод, файлы).
+        if declaration.kind == syntax_tree::FunctionKind::Test {
+            effects.may_block = true;
+        }
         self.functions.push(FunctionEntry {
             file,
             declaration,
-            effects: EffectSet::from_declaration(&declaration.effects),
+            effects,
             display_name,
         });
     }

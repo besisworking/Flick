@@ -193,6 +193,9 @@ pub struct Receiver {
 pub enum FunctionKind {
     Function,
     Task,
+    /// `test Name { ... }`: проверка, которую запускает `flick test`. Без параметров и
+    /// результата (тип результата — `void`), вызывать её из кода нельзя.
+    Test,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

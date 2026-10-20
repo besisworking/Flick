@@ -27,8 +27,9 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 8] = [
+pub(crate) const LIBRARY_TYPES: [&str; 9] = [
     "Console",
+    "Test",
     "Processor",
     "Array",
     "Result",
@@ -55,6 +56,10 @@ pub(crate) const PROCESSOR_METHODS: [&str; 3] = ["ReadTimestampCounter", "Pause"
 
 /// Вывод на экран: `Console.Print(value)`, `Console.PrintLine(value)`, `Console.PrintLine()`.
 pub(crate) const CONSOLE_METHODS: [&str; 2] = ["Print", "PrintLine"];
+
+/// Ожидания проверок (`test`): `Test.Expect(condition)`, `Test.ExpectEqual(actual, expected)`.
+/// Если ожидание не сбылось — сообщение с местом в тексте и остановка.
+pub(crate) const TEST_METHODS: [&str; 2] = ["Expect", "ExpectEqual"];
 
 /// Встроенное перечисление ошибок ожидания: `Processor.WaitUntil` не дождался условия.
 pub(crate) const WAIT_ERROR_TYPE: &str = "WaitError";

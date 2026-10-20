@@ -762,4 +762,6 @@ pub enum TrapCode {
     IterationLimitExceeded,
     /// Число не помещается в битовое поле регистра устройства.
     BitFieldOverflow,
+    /// Не сбылось ожидание проверки (`Test.Expect`); сообщение уже выведено.
+    ExpectationFailed,
 }

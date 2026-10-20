@@ -44,6 +44,8 @@ pub enum Trap {
     IterationLimitExceeded,
     /// Число не помещается в битовое поле регистра устройства.
     BitFieldOverflow,
+    /// Не сбылось ожидание проверки (`Test.Expect`).
+    ExpectationFailed,
     TooDeepRecursion,
     /// Ошибка в самом IR (её не должен пропускать компилятор).
     MalformedProgram(String),
@@ -85,6 +87,7 @@ impl fmt::Display for Trap {
                 formatter,
                 "a number does not fit a bit field of a device register"
             ),
+            Trap::ExpectationFailed => write!(formatter, "an expectation of a test failed"),
             Trap::TooDeepRecursion => write!(formatter, "calls are nested too deeply"),
             Trap::MalformedProgram(message) => write!(formatter, "malformed IR: {message}"),
         }
@@ -265,6 +268,9 @@ impl<'module> Machine<'module> {
                 }
                 Terminator::Trap(TrapCode::BitFieldOverflow) => {
                     return Err(Trap::BitFieldOverflow);
+                }
+                Terminator::Trap(TrapCode::ExpectationFailed) => {
+                    return Err(Trap::ExpectationFailed);
                 }
             }
         }

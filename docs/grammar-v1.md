@@ -32,6 +32,7 @@
 | константа | `constant Type Name = выражение` |
 | регистры | `registers Name { [доступ] Type name at 0x.. [{ bit/bits ... }] }` |
 | функция | `[эффекты] function\|task ReturnType Name[<T, ...>](параметры) { ... }` |
+| проверка | `test Name { ... }` — без параметров и результата; `test` — слово только здесь |
 
 - Эффекты (`realtime`, `may_block`, `touches_hardware`, `compile_time`, `interrupt_handler`)
   стоят перед `function`/`task`; повтор одного эффекта — ошибка (объявление сохраняется).

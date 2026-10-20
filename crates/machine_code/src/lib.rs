@@ -98,6 +98,7 @@ pub enum RuntimeTrap {
     OutOfMemory = 7,
     BitFieldOverflow = 8,
     SliceOutOfBounds = 9,
+    ExpectationFailed = 10,
 }
 
 impl RuntimeTrap {
@@ -112,6 +113,7 @@ impl RuntimeTrap {
             7 => RuntimeTrap::OutOfMemory,
             8 => RuntimeTrap::BitFieldOverflow,
             9 => RuntimeTrap::SliceOutOfBounds,
+            10 => RuntimeTrap::ExpectationFailed,
             _ => return None,
         })
     }
@@ -131,6 +133,7 @@ impl RuntimeTrap {
                 "a number does not fit a bit field of a device register"
             }
             RuntimeTrap::SliceOutOfBounds => "a slice outside its array",
+            RuntimeTrap::ExpectationFailed => "an expectation of a test failed",
         }
     }
 }

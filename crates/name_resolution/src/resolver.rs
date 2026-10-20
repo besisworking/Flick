@@ -10,7 +10,7 @@ use syntax_tree::Name;
 use crate::builtins::{
     CONSOLE_METHODS, CONTRACTS, CONVERSION_METHODS, FLOAT_METHODS, FLOAT_TYPES, INTEGER_METHODS,
     INTEGER_TYPES, LIBRARY_TYPES, MEMORY_ERROR_TYPE, MEMORY_ERROR_VARIANTS, NUMERIC_TYPES,
-    OPTION_TYPE, OPTION_VARIANTS, PRIMITIVE_TYPES, PROCESSOR_METHODS, REGION_METHODS,
+    OPTION_TYPE, OPTION_VARIANTS, PRIMITIVE_TYPES, PROCESSOR_METHODS, REGION_METHODS, TEST_METHODS,
     VECTOR_METHODS, VECTOR_TYPES, WAIT_ERROR_TYPE, WAIT_ERROR_VARIANTS,
 };
 use crate::naming::{NamingStyle, most_similar_name};
@@ -159,6 +159,7 @@ impl<'a> Resolver<'a> {
             (["Region"].as_slice(), REGION_METHODS.as_slice()),
             (["Processor"].as_slice(), PROCESSOR_METHODS.as_slice()),
             (["Console"].as_slice(), CONSOLE_METHODS.as_slice()),
+            (["Test"].as_slice(), TEST_METHODS.as_slice()),
         ];
         for (type_names, method_names) in method_groups {
             for type_name in type_names {

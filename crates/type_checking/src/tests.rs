@@ -1878,3 +1878,36 @@ fn array_literals_and_slices() {
         ]
     );
 }
+
+#[test]
+fn tests_check_expectations_and_are_not_called() {
+    let analysis = analyze_one(&[
+        "struct Point",
+        "{",
+        "    int32 x",
+        "}",
+        "",
+        "test Simple",
+        "{",
+        "    Test.Expect(1 < 2)",
+        "    Test.ExpectEqual(\"a\", \"a\")",
+        "}",
+        "",
+        "function void Caller(Point point)",
+        "{",
+        "    Simple()",
+        "    Test.Expect(1)",
+        "    Test.ExpectEqual(point, point)",
+        "    Test.ExpectEqual(1)",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: `Simple` is a test, so it cannot be called",
+            "error: expected `boolean`, found `int32`",
+            "error: `Test.ExpectEqual` compares numbers, `boolean` and `Text`, found `Point`",
+            "error: `Test.ExpectEqual` takes two values: the actual one and the expected one",
+        ]
+    );
+}

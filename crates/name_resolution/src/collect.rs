@@ -114,6 +114,7 @@ impl Resolver<'_> {
                     (&declaration.name, SymbolKind::Function, "function name")
                 }
                 FunctionKind::Task => (&declaration.name, SymbolKind::Task, "task name"),
+                FunctionKind::Test => (&declaration.name, SymbolKind::Test, "test name"),
             },
             ItemKind::Registers(declaration) => (
                 &declaration.name,
