@@ -1488,3 +1488,148 @@ fn texts_are_built_in_regions_and_parsed() {
     let numbers = assert_same_output(&module, "game.Numbers", &[]);
     assert_eq!(numbers, "255\nнет\n-9223372036854775808\n2500.0\nнет\n4\n");
 }
+
+#[test]
+fn constant_tables_slices_and_copies() {
+    let module = compile_one(&[
+        "struct Weapon",
+        "{",
+        "    Text name",
+        "    uint32 damage",
+        "    float32 range",
+        "}",
+        "",
+        "enum Element",
+        "{",
+        "    Fire",
+        "    Ice(uint32 power)",
+        "}",
+        "",
+        "constant Array<int32> Primes = [2, 3, 5, 7, 11, 13]",
+        "constant uint32 Bonus = 100",
+        "constant Array<Weapon> Weapons = [",
+        "    Weapon{name: \"Меч\", damage: 12, range: 1.5},",
+        "    Weapon{name: \"Лук\", damage: 7 + Bonus, range: 30.0}",
+        "]",
+        "constant Array<Array<uint8>> Rows = [[1, 2], [], [3, 4, 5]]",
+        "constant Array<Element> Elements = [Element.Fire, Element.Ice(9)]",
+        "",
+        "function int32 SumOf(Array<int32> values)",
+        "{",
+        "    mutable int32 total = 0",
+        "    for (let value in values)",
+        "    {",
+        "        total = total + value",
+        "    }",
+        "    return total",
+        "}",
+        "",
+        "function int32 PrimeSum(index start, index end)",
+        "{",
+        "    return SumOf(Primes[start..end])",
+        "}",
+        "",
+        "function uint64 Tables(index which)",
+        "{",
+        "    let weapon = Weapons[which]",
+        "    mutable uint64 total = uint64.From(weapon.damage) + uint64.From(weapon.name.byteCount)",
+        "    for (let row in Rows)",
+        "    {",
+        "        total = total * 10 + uint64.From(row.count)",
+        "        for (let cell in row)",
+        "        {",
+        "            total = total + uint64.From(cell)",
+        "        }",
+        "    }",
+        "    let local = [0.5, 0.25]",
+        "    if (local[1] < weapon.range)",
+        "    {",
+        "        total = total + 1000",
+        "    }",
+        "    uint64 bonus = match (Elements[which])",
+        "    {",
+        "        Fire => 1",
+        "        Ice(power) => uint64.From(power)",
+        "    }",
+        "    return total + bonus",
+        "}",
+        "",
+        "/// Копия в регионе изменяема; срезы копии видят её элементы.",
+        "function int32 Doubled(index capacity)",
+        "{",
+        "    mutable int32 result = -1",
+        "    region frame capacity capacity",
+        "    {",
+        "        match (frame.CopyOf(Primes))",
+        "        {",
+        "            Ok(copy) =>",
+        "            {",
+        "                var values = copy",
+        "                for (exclusive int32 value in values[1..4])",
+        "                {",
+        "                    value = value * 2",
+        "                }",
+        "                values[0] = values[5] + values[1..3][1]",
+        "                result = SumOf(values) + SumOf(Primes)",
+        "            }",
+        "            Error(_) =>",
+        "            {",
+        "            }",
+        "        }",
+        "    }",
+        "    return result",
+        "}",
+    ]);
+    // 2+3+5 = 10, 7+11+13 = 31, пустой срез = 0.
+    assert_eq!(
+        assert_agreement(
+            &module,
+            "game.PrimeSum",
+            &[(0, 3), (3, 6), (4, 4), (0, 6)]
+                .map(|(start, end)| vec![Value::Integer(start), Value::Integer(end)])
+        ),
+        4
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.Tables", &integers(&[0, 1])),
+        2
+    );
+    // 6 чисел по 4 байта: 24 байта помещаются, 23 — нет.
+    assert_eq!(
+        assert_agreement(&module, "game.Doubled", &integers(&[24, 23, 1024])),
+        3
+    );
+    let answer = |function: &str, argument: i128| {
+        let id = module.function_by_name(function).unwrap();
+        Machine::new(&module)
+            .call(id, vec![Value::Integer(argument)])
+            .unwrap()
+    };
+    assert_eq!(answer("game.Tables", 0), Value::Integer(19516));
+    assert_eq!(answer("game.Tables", 1), Value::Integer(114524));
+    assert_eq!(answer("game.Doubled", 24), Value::Integer(118));
+    assert_eq!(answer("game.Doubled", 23), Value::Integer(-1));
+}
+
+#[test]
+fn slice_outside_its_array_stops_the_program() {
+    let module = compile_one(&[
+        "constant Array<int32> Primes = [2, 3, 5]",
+        "",
+        "function index Count(index start, index end)",
+        "{",
+        "    return Primes[start..end].count",
+        "}",
+    ]);
+    let id = module.function_by_name("game.Count").unwrap();
+    for (start, end) in [(2, 1), (0, 4)] {
+        let mut machine = Machine::new(&module);
+        let trap = machine
+            .call(id, vec![Value::Integer(start), Value::Integer(end)])
+            .unwrap_err();
+        assert!(
+            matches!(trap, interpreter::Trap::SliceOutOfBounds { .. }),
+            "{trap}"
+        );
+    }
+}

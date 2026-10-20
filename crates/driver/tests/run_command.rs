@@ -30,7 +30,7 @@ fn run(
     output
 }
 
-const PROGRAM: [&str; 24] = [
+const PROGRAM: [&str; 30] = [
     "function int8 Add(int8 first, int8 second)",
     "{",
     "    return first + second",
@@ -55,6 +55,12 @@ const PROGRAM: [&str; 24] = [
     "    return count",
     "}",
     "",
+    "constant Array<int32> Primes = [2, 3, 5]",
+    "",
+    "function index Window(index start, index end)",
+    "{",
+    "    return Primes[start..end].count",
+    "}",
 ];
 
 fn standard_output(output: &Output) -> String {
@@ -78,8 +84,9 @@ fn machine_code_and_interpreter_give_the_same_answer() {
 
 #[test]
 fn stops_have_their_own_exit_code_and_reason() {
-    let cases: [(&str, &[&str], &str); 3] = [
+    let cases: [(&str, &[&str], &str); 4] = [
         ("game.Add", &["100", "28"], "overflow"),
+        ("game.Window", &["2", "4"], "slice"),
         ("game.Pick", &["0"], ""),
         ("game.Spin", &["6"], "maximum_iterations"),
     ];

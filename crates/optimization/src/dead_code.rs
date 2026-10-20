@@ -54,6 +54,7 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::Load { .. }
         | Operation::FieldAddress { .. }
         | Operation::ArrayCount { .. }
+        | Operation::ConstantArray { .. }
         | Operation::TimestampCounterFrequency
         | Operation::TextByteCount { .. }
         | Operation::TextParse { .. }
@@ -90,6 +91,8 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         }
         // Выход за границы, запись и вызов — действия.
         Operation::ArrayElementAddress { .. }
+        | Operation::ArraySlice { .. }
+        | Operation::RegionCopyArray { .. }
         | Operation::Store { .. }
         | Operation::Call { .. }
         | Operation::RegionCreate { .. }

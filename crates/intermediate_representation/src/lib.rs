@@ -308,6 +308,19 @@ pub enum Operation {
         array: ValueId,
         index: ValueId,
     },
+    /// Срез `array[start..end]`: ручка на элементы `start..end` тех же данных. Если
+    /// `start > end` или `end` больше числа элементов — остановка программы.
+    ArraySlice {
+        array: ValueId,
+        start: ValueId,
+        end: ValueId,
+    },
+    /// Постоянная таблица `[a, b, c]`: элементы — значения, известные при компиляции
+    /// (константы, структуры и векторы из них, вложенные таблицы). Данные лежат в
+    /// программе и не меняются (проверка памяти запрещает запись).
+    ConstantArray {
+        elements: Vec<ValueId>,
+    },
     Call {
         function: FunctionId,
         arguments: Vec<ValueId>,
@@ -328,6 +341,12 @@ pub enum Operation {
         region: ValueId,
         count: ValueId,
         initial: ValueId,
+        result: EnumId,
+    },
+    /// Копия элементов массива в регионе: `Result<Array<T>, MemoryError>`.
+    RegionCopyArray {
+        region: ValueId,
+        array: ValueId,
         result: EnumId,
     },
     /// Счётчик тактов процессора (`u64`): растёт с постоянной частотой, читается за
@@ -498,6 +517,16 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::ArrayElementAddress { array, index } => {
             visit(array);
             visit(index);
+        }
+        Operation::ArraySlice { array, start, end } => {
+            visit(array);
+            visit(start);
+            visit(end);
+        }
+        Operation::ConstantArray { elements } => elements.iter_mut().for_each(visit),
+        Operation::RegionCopyArray { region, array, .. } => {
+            visit(region);
+            visit(array);
         }
     }
 }

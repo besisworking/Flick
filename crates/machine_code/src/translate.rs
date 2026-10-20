@@ -43,6 +43,8 @@ struct ExternalFunctions {
     pause_processor: Option<FuncRef>,
     /// Адреса байтов текстовых констант этой функции.
     texts: HashMap<String, GlobalValue>,
+    /// Данные постоянных таблиц функции: по значению `constant_array`.
+    constant_arrays: HashMap<ValueId, GlobalValue>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -57,7 +59,22 @@ pub(crate) fn translate_function<M: CodeModule>(
     builder_context: &mut FunctionBuilderContext,
 ) -> TranslationResult<()> {
     let function = &module.functions[function_id.0];
-    let external = declare_external_functions(target, compiled, trap_handler, function, context)?;
+    let mut external =
+        declare_external_functions(target, compiled, trap_handler, function, context)?;
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            if let Operation::ConstantArray { .. } = instruction.operation {
+                let Some(id) = compiled
+                    .constant_arrays
+                    .get(&(function_id, instruction.result))
+                else {
+                    return Err("a constant array was not placed in data".to_string());
+                };
+                let data = target.declare_data_in_func(*id, &mut context.func);
+                external.constant_arrays.insert(instruction.result, data);
+            }
+        }
+    }
     let frontend = target.target_config();
     let builder = FunctionBuilder::new(&mut context.func, builder_context);
     let mut translator = Translator {
@@ -359,6 +376,7 @@ fn declare_external_functions<M: CodeModule>(
         timestamp_counter_frequency,
         pause_processor,
         texts,
+        constant_arrays: HashMap::new(),
     })
 }
 
@@ -998,10 +1016,72 @@ impl Translator<'_, '_> {
                 Some(self.allocate_array_in_region(
                     region,
                     count,
-                    initial,
+                    ArrayFill::Repeat(initial),
                     &element_type,
                     *result,
                 )?)
+            }
+            Operation::RegionCopyArray {
+                region,
+                array,
+                result,
+            } => {
+                let IrType::Array(element_type) = self.ir_type(*array).clone() else {
+                    return Err("`region_copy_array` of a value that is not an array".to_string());
+                };
+                let region = self.value(*region)?;
+                let (data, count) = self.array_parts_of(*array)?;
+                Some(self.allocate_array_in_region(
+                    region,
+                    count,
+                    ArrayFill::CopyFrom(data),
+                    &element_type,
+                    *result,
+                )?)
+            }
+            Operation::ArraySlice { array, start, end } => {
+                let IrType::Array(element_type) = self.ir_type(*array).clone() else {
+                    return Err("`array_slice` of a value that is not an array".to_string());
+                };
+                let (data, count) = self.array_parts_of(*array)?;
+                let start = self.value(*start)?;
+                let end = self.value(*end)?;
+                let reversed = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, start, end);
+                let too_long = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, end, count);
+                let is_outside = self.builder.ins().bor(reversed, too_long);
+                self.trap_if(is_outside, RuntimeTrap::SliceOutOfBounds);
+                let (element_size, _) = self.size_and_alignment(&element_type);
+                let element_size = self.integer_constant(self.pointer, i128::from(element_size));
+                let offset = self.builder.ins().imul(start, element_size);
+                let slice_data = self.builder.ins().iadd(data, offset);
+                let slice_count = self.builder.ins().isub(end, start);
+                let handle = self.new_slot(&IrType::Array(element_type));
+                self.builder
+                    .ins()
+                    .store(memory_flags(), slice_data, handle, 0);
+                self.builder
+                    .ins()
+                    .store(memory_flags(), slice_count, handle, 8);
+                Some(handle)
+            }
+            Operation::ConstantArray { elements } => {
+                let data = *self
+                    .external
+                    .constant_arrays
+                    .get(&result)
+                    .ok_or("a constant array was not placed in data")?;
+                let address = self.builder.ins().symbol_value(self.pointer, data);
+                let count = self.integer_constant(types::I64, elements.len() as i128);
+                let handle = self.new_slot(&result_type);
+                self.builder.ins().store(memory_flags(), address, handle, 0);
+                self.builder.ins().store(memory_flags(), count, handle, 8);
+                Some(handle)
             }
         };
         if let Some(value) = value {
@@ -1052,7 +1132,7 @@ impl Translator<'_, '_> {
         &mut self,
         region: Value,
         count: Value,
-        initial: Value,
+        fill: ArrayFill,
         element_type: &IrType,
         result: EnumId,
     ) -> TranslationResult<Value> {
@@ -1114,7 +1194,8 @@ impl Translator<'_, '_> {
             .ins()
             .jump(join_block, &[BlockArg::Value(error_value)]);
 
-        // Помещается: занять место и заполнить элементы копиями `initial`.
+        // Помещается: занять место и заполнить элементы копиями `initial` (или элементами
+        // исходного массива).
         self.builder.switch_to_block(fits_block);
         self.builder.ins().store(memory_flags(), end, region, 8);
         let data = self.builder.ins().iadd(base, offset);
@@ -1135,7 +1216,15 @@ impl Translator<'_, '_> {
         self.builder.switch_to_block(fill_body);
         let element_offset = self.builder.ins().imul(fill_index, size);
         let element_address = self.builder.ins().iadd(data, element_offset);
-        self.store_value(element_address, 0, initial, element_type);
+        match fill {
+            ArrayFill::Repeat(initial) => {
+                self.store_value(element_address, 0, initial, element_type);
+            }
+            ArrayFill::CopyFrom(source) => {
+                let source_address = self.builder.ins().iadd(source, element_offset);
+                self.copy_memory(element_address, source_address, element_type);
+            }
+        }
         let one = self.integer_constant(types::I64, 1);
         let next_index = self.builder.ins().iadd(fill_index, one);
         self.builder
@@ -2357,4 +2446,13 @@ pub(crate) fn build_trampoline<M: CodeModule>(
     builder.seal_all_blocks();
     builder.finalize(frontend);
     Ok(())
+}
+
+/// Чем заполнить новый массив региона.
+#[derive(Clone, Copy)]
+enum ArrayFill {
+    /// Копиями одного значения (`frame.NewArray(count, initial)`).
+    Repeat(Value),
+    /// Элементами другого массива по этому адресу (`frame.CopyOf(array)`).
+    CopyFrom(Value),
 }

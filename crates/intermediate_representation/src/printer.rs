@@ -242,6 +242,19 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::ArrayElementAddress { array, index } => {
             format!("element_address v{}[v{}]", array.0, index.0)
         }
+        Operation::ArraySlice { array, start, end } => {
+            format!("array_slice v{}[v{}..v{}]", array.0, start.0, end.0)
+        }
+        Operation::ConstantArray { elements } => {
+            let elements: Vec<String> = elements
+                .iter()
+                .map(|value| format!("v{}", value.0))
+                .collect();
+            format!("constant_array [{}]", elements.join(", "))
+        }
+        Operation::RegionCopyArray { region, array, .. } => {
+            format!("region_copy_array v{}, v{}", region.0, array.0)
+        }
         Operation::Call {
             function,
             arguments,

@@ -77,6 +77,30 @@ impl Lowerer<'_> {
             ExpressionKind::Call {
                 callee, arguments, ..
             } => self.lower_call(state, callee, arguments, expression),
+            ExpressionKind::Index { object, index } if is_range(index) => {
+                let (start, end) = range_bounds(index);
+                let array = self.lower_expression(state, object)?;
+                let start = self.lower_expression(state, start)?;
+                let end = self.lower_expression(state, end)?;
+                let value_type = self.expression_ir_type(state, expression)?;
+                Ok(self.append(
+                    state,
+                    Operation::ArraySlice { array, start, end },
+                    value_type,
+                ))
+            }
+            ExpressionKind::ArrayLiteral(elements) => {
+                let mut values = Vec::with_capacity(elements.len());
+                for element in elements {
+                    values.push(self.lower_expression(state, element)?);
+                }
+                let value_type = self.expression_ir_type(state, expression)?;
+                Ok(self.append(
+                    state,
+                    Operation::ConstantArray { elements: values },
+                    value_type,
+                ))
+            }
             ExpressionKind::Index { .. } => {
                 let pointer = self.lower_place(state, expression)?;
                 let value_type = self.expression_ir_type(state, expression)?;
@@ -383,6 +407,8 @@ impl Lowerer<'_> {
                     IrType::pointer_to(field_type),
                 )))
             }
+            // Срез — новая ручка, а не место в памяти.
+            ExpressionKind::Index { index, .. } if is_range(index) => Ok(None),
             ExpressionKind::Index { object, index } => {
                 let array = self.lower_expression(state, object)?;
                 let index = self.lower_expression(state, index)?;
@@ -892,6 +918,26 @@ impl Lowerer<'_> {
         if name == "NewArray" {
             return self.lower_new_array(state, callee, arguments, expression, result_type);
         }
+        if name == "CopyOf" {
+            let (ExpressionKind::Member { object, .. }, [source]) = (&callee.kind, arguments)
+            else {
+                return unsupported(callee.span, "`CopyOf` without a region or an array");
+            };
+            let IrType::Enum(result) = result_type else {
+                return unsupported(expression.span, "`CopyOf` without a `Result`");
+            };
+            let region = self.lower_expression(state, object)?;
+            let array = self.lower_expression(state, &source.value)?;
+            return Ok(self.append(
+                state,
+                Operation::RegionCopyArray {
+                    region,
+                    array,
+                    result,
+                },
+                IrType::Enum(result),
+            ));
+        }
         if name == "Concatenate" || name == "TextOf" {
             let ExpressionKind::Member { object, .. } = &callee.kind else {
                 return unsupported(callee.span, format!("`{name}` without a region"));
@@ -1188,4 +1234,24 @@ fn unescape(written: &str) -> String {
         }
     }
     result
+}
+
+/// `start..end` (в скобках или без): индекс среза.
+fn is_range(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::Binary {
+            operator: syntax_tree::BinaryOperator::Range,
+            ..
+        } => true,
+        ExpressionKind::Parenthesized(inner) => is_range(inner),
+        _ => false,
+    }
+}
+
+fn range_bounds(expression: &Expression) -> (&Expression, &Expression) {
+    match &expression.kind {
+        ExpressionKind::Binary { left, right, .. } => (left, right),
+        ExpressionKind::Parenthesized(inner) => range_bounds(inner),
+        _ => (expression, expression),
+    }
 }

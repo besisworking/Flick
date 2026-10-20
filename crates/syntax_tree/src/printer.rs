@@ -105,6 +105,10 @@ pub fn render_expression(expression: &Expression) -> String {
         ExpressionKind::Success(Some(value)) => format!("ok({})", render_top_level(value)),
         ExpressionKind::Failure(value) => format!("error({})", render_top_level(value)),
         ExpressionKind::Match(match_expression) => render_match_inline(match_expression),
+        ExpressionKind::ArrayLiteral(elements) => {
+            let rendered: Vec<String> = elements.iter().map(render_top_level).collect();
+            format!("[{}]", rendered.join(", "))
+        }
     }
 }
 

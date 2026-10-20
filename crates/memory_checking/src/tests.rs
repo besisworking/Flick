@@ -325,3 +325,43 @@ fn texts_built_in_a_region_stay_in_it() {
         ]
     );
 }
+
+#[test]
+fn constant_tables_never_change() {
+    assert_eq!(
+        messages(&[
+            "constant Array<int32> Primes = [2, 3, 5]",
+            "",
+            "function void Change(exclusive Array<int32> values)",
+            "{",
+            "}",
+            "",
+            "function Result<int32, MemoryError> Use(shared Region frame)",
+            "{",
+            "    var table = Primes",
+            "    table[0] = 1",
+            "    for (exclusive int32 value in table)",
+            "    {",
+            "    }",
+            "    Change(table)",
+            "    Change(table[0..2])",
+            "    var copy = try frame.CopyOf(Primes)",
+            "    copy[0] = 1",
+            "    Change(copy[1..3])",
+            "    let local = [1, 2]",
+            "    return ok(Primes[0] + local[1])",
+            "}",
+            "",
+            "function Array<int32> Keep()",
+            "{",
+            "    return Primes",
+            "}",
+        ]),
+        vec![
+            "12: this would change constant data, which never changes",
+            "13: `for (exclusive ...)` would change constant data, which never changes",
+            "16: an `exclusive` parameter may change constant data, which never changes",
+            "17: an `exclusive` parameter may change constant data, which never changes",
+        ]
+    );
+}

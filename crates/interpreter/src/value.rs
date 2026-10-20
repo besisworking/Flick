@@ -20,8 +20,13 @@ pub enum Value {
     },
     /// Адрес значения в памяти машины.
     Pointer(Address),
-    /// Ручка массива: адрес, где лежат его элементы (`Elements`).
-    Array(Address),
+    /// Ручка массива: адрес, где лежат элементы (`Elements`), и какие из них видны — срез
+    /// `start..start + count`.
+    Array {
+        storage: Address,
+        start: usize,
+        count: usize,
+    },
     /// Элементы массива в памяти.
     Elements(Vec<Value>),
     /// Память, в которую ещё ничего не записали.
@@ -66,9 +71,20 @@ impl fmt::Display for Value {
                 let payload: Vec<String> = payload.iter().map(Value::to_string).collect();
                 write!(formatter, "#{tag}({})", payload.join(", "))
             }
-            Value::Pointer(address) | Value::Array(address) => {
+            Value::Pointer(address) => {
                 write!(formatter, "@{}{:?}", address.cell, address.path)
             }
+            Value::Array {
+                storage,
+                start,
+                count,
+            } => write!(
+                formatter,
+                "@{}{:?}[{start}..{}]",
+                storage.cell,
+                storage.path,
+                start + count
+            ),
             Value::Elements(elements) => {
                 let elements: Vec<String> = elements.iter().map(Value::to_string).collect();
                 write!(formatter, "[{}]", elements.join(", "))

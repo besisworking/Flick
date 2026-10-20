@@ -114,6 +114,9 @@ function engine.math.SumOfSquares(v0: i64) -> i64
 | `stack_slot T`, `load p`, `store p, v` | место в памяти функции, чтение, запись |
 | `field_address p.N` | адрес поля по адресу структуры |
 | `array_count a`, `element_address a[i]` | число элементов; адрес элемента с проверкой границ |
+| `array_slice a[s..e]` | срез: ручка на часть тех же элементов, с проверкой границ |
+| `constant_array [v…]` | постоянная таблица: элементы — значения, известные при компиляции; в машинном коде — данные программы только для чтения |
+| `region_copy_array r, a` | копия элементов массива в регионе: `Result<Array<T>, MemoryError>` |
 | `call f(…)` | вызов функции (или копии обобщённой) |
 | `region_create`, `region_release`, `region_allocate_array` | регионы (`memory-v1.md`) |
 | `square_root`, `absolute`, `floor`, `ceiling`, `round`, `truncate`, `minimum`, `maximum` | математика дробных; для векторов — по каждому числу |

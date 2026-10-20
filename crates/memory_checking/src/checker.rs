@@ -39,6 +39,9 @@ enum Origin {
     Allocation { region: SymbolId, site: Span },
     /// Данные вызывающего: параметр, `this` или регион, переданный параметром.
     Parameter(SymbolId),
+    /// Постоянные данные программы (`[2, 3, 5]`, константа-таблица): живут всё время работы
+    /// программы и не меняются.
+    Frozen,
 }
 
 /// Сведения о переменной функции.
@@ -229,20 +232,25 @@ impl<'a> FunctionChecker<'a> {
 
     /// Может ли значение типа хранить данные из памяти (массивы, регионы). Числа и
     /// структуры из чисел — нет: их копия ни на что не указывает.
-    fn carries_data(&self, value_type: &Type, visited: &mut HashSet<SymbolId>) -> bool {
+    fn carries_data_of_kind(
+        &self,
+        value_type: &Type,
+        visited: &mut HashSet<SymbolId>,
+        counts_text: bool,
+    ) -> bool {
         match value_type {
             Type::Primitive(_) | Type::Range(_) | Type::RegisterValue { .. } => false,
             Type::Parameter(_) | Type::Error => true,
             Type::Named { symbol, arguments } => {
                 let name = self.name_of(*symbol);
                 if self.program.symbol(*symbol).location.is_none()
-                    && (name == "Array" || name == "Region" || name == "Text")
+                    && (name == "Array" || name == "Region" || (counts_text && name == "Text"))
                 {
                     return true;
                 }
                 if arguments
                     .iter()
-                    .any(|argument| self.carries_data(argument, visited))
+                    .any(|argument| self.carries_data_of_kind(argument, visited, counts_text))
                 {
                     return true;
                 }
@@ -250,7 +258,7 @@ impl<'a> FunctionChecker<'a> {
                     return false;
                 }
                 if let Some(base) = self.typed.distinct_bases.get(symbol) {
-                    return self.carries_data(base, visited);
+                    return self.carries_data_of_kind(base, visited, counts_text);
                 }
                 let fields = self.typed.struct_fields.get(symbol).into_iter().flatten();
                 let payloads = self
@@ -262,14 +270,15 @@ impl<'a> FunctionChecker<'a> {
                     .flat_map(|variant| variant.payload.iter());
                 fields
                     .chain(payloads)
-                    .any(|field| self.carries_data(&field.field_type, visited))
+                    .any(|field| self.carries_data_of_kind(&field.field_type, visited, counts_text))
             }
         }
     }
 
     fn expression_carries_data(&self, expression: &Expression) -> bool {
-        self.expression_type(expression)
-            .is_none_or(|value_type| self.carries_data(value_type, &mut HashSet::new()))
+        self.expression_type(expression).is_none_or(|value_type| {
+            self.carries_data_of_kind(value_type, &mut HashSet::new(), true)
+        })
     }
 
     // ----- Время жизни -----
@@ -288,7 +297,7 @@ impl<'a> FunctionChecker<'a> {
     /// Переживут ли данные `origin` переменную `local`.
     fn outlives_local(&self, origin: Origin, local: SymbolId) -> bool {
         match self.lifetime(origin) {
-            Origin::Parameter(_) => true,
+            Origin::Parameter(_) | Origin::Frozen => true,
             // Параметр живёт до конца функции — дольше любого её региона.
             Origin::Allocation { region, .. } => self
                 .locals
@@ -300,6 +309,9 @@ impl<'a> FunctionChecker<'a> {
     /// Переживут ли данные `origin` данные `target` (можно ли положить одно в другое).
     fn outlives_origin(&self, origin: Origin, target: Origin) -> bool {
         match (self.lifetime(origin), self.lifetime(target)) {
+            // Постоянные данные живут дольше всего; в них самих ничего не кладут (запись
+            // запрещена отдельно).
+            (Origin::Frozen, _) | (_, Origin::Frozen) => true,
             (Origin::Parameter(_), Origin::Allocation { .. }) => true,
             (
                 Origin::Allocation { region, .. },
@@ -328,6 +340,18 @@ impl<'a> FunctionChecker<'a> {
                 format!("data of region `{}`", self.name_of(parameter))
             }
             Origin::Parameter(parameter) => format!("data of `{}`", self.name_of(parameter)),
+            Origin::Frozen => "constant data".to_string(),
+        }
+    }
+
+    /// Запись в постоянные данные программы невозможна: они лежат в памяти только для чтения.
+    fn reject_frozen_change(&mut self, origins: &BTreeSet<Origin>, span: Span, what: &str) {
+        if origins.contains(&Origin::Frozen) {
+            self.error(
+                span,
+                format!("{what} constant data, which never changes"),
+                "copy it into a region first: `var copy = try frame.CopyOf(table)`",
+            );
         }
     }
 
@@ -447,6 +471,13 @@ impl<'a> FunctionChecker<'a> {
                     }
                 }
                 let locks = for_statement.variable.passing == Some(PassingMode::Exclusive);
+                if locks {
+                    self.reject_frozen_change(
+                        &origins,
+                        for_statement.iterable.span,
+                        "`for (exclusive ...)` would change",
+                    );
+                }
                 if locks && let Some(root) = iterated_root {
                     self.locked_roots.push(root);
                 }
@@ -540,6 +571,10 @@ impl<'a> FunctionChecker<'a> {
             None => (root, false),
         };
         let writes_into_data = is_element || !place.path.is_empty();
+        if writes_into_data {
+            let owner_origins = self.origins.get(&data_owner).cloned().unwrap_or_default();
+            self.reject_frozen_change(&owner_origins, target.span, "this would change");
+        }
         let owner_is_parameter = self
             .locals
             .get(&data_owner)
@@ -668,6 +703,12 @@ impl<'a> FunctionChecker<'a> {
             ExpressionKind::Match(match_expression) => {
                 self.match_origins(match_expression, regions)
             }
+            ExpressionKind::ArrayLiteral(elements) => {
+                for element in elements {
+                    self.origins_of(element, regions);
+                }
+                BTreeSet::from([Origin::Frozen])
+            }
         }
     }
 
@@ -695,6 +736,7 @@ impl<'a> FunctionChecker<'a> {
                 BTreeSet::new()
             }
             kind if kind.is_local() => self.origins.get(&symbol).cloned().unwrap_or_default(),
+            SymbolKind::Constant => BTreeSet::from([Origin::Frozen]),
             _ => BTreeSet::new(),
         }
     }
@@ -765,6 +807,50 @@ impl<'a> FunctionChecker<'a> {
         {
             return self.new_array_origins(receiver, arguments, span, regions);
         }
+        // `frame.CopyOf(array)`: элементы копируются в регион. Данные, на которые указывают
+        // сами элементы, остаются прежними — они должны пережить регион.
+        if let Some(target) = target
+            && self.program.symbol(target).location.is_none()
+            && self.name_of(target) == "CopyOf"
+        {
+            let origins = self.new_array_origins(receiver, &[], span, regions);
+            let Some(&allocation) = origins.iter().next() else {
+                return origins;
+            };
+            let mut result = origins;
+            for argument in arguments {
+                let source = self.origins_of(&argument.value, regions);
+                for origin in &source {
+                    let nested_is_frozen = *origin == Origin::Frozen;
+                    if !nested_is_frozen && !self.outlives_origin(*origin, allocation) {
+                        let what = self.describe_origin(*origin);
+                        let into = self.describe_origin(allocation);
+                        self.error(
+                            argument.value.span,
+                            format!("{what} cannot be stored in {into}: it would outlive its region"),
+                            "data may only point to data that lives at least as long (regions further out, or the caller's data)",
+                        );
+                    }
+                }
+                // Сами элементы теперь в регионе. Если элементы — ручки массивов постоянной
+                // таблицы, их данные по-прежнему только для чтения (текст не меняется и так).
+                let nested_changeable = self
+                    .expression_type(&argument.value)
+                    .and_then(|array| match array {
+                        Type::Named { arguments, .. } => arguments.first(),
+                        _ => None,
+                    })
+                    .is_none_or(|element| {
+                        self.carries_data_of_kind(element, &mut HashSet::new(), false)
+                    });
+                result.extend(
+                    source
+                        .into_iter()
+                        .filter(|origin| *origin != Origin::Frozen || nested_changeable),
+                );
+            }
+            return result;
+        }
         // `frame.Concatenate(a, b)`, `frame.TextOf(x)`: новый текст в регионе. Байты
         // копируются, поэтому откуда были аргументы, неважно; данные результата — региона.
         if let Some(target) = target
@@ -825,6 +911,13 @@ impl<'a> FunctionChecker<'a> {
             } else {
                 self.origins_of(value, regions)
             };
+            if passing == Some(PassingMode::Exclusive) {
+                self.reject_frozen_change(
+                    &origins,
+                    value.span,
+                    "an `exclusive` parameter may change",
+                );
+            }
             all_origins.extend(origins.iter().copied());
             let place = place_of(value).and_then(|syntax| {
                 self.place_root(&syntax).map(|root| Place {
@@ -975,7 +1068,7 @@ fn named_regions(argument: &PassedArgument) -> Vec<SymbolId> {
         .iter()
         .filter_map(|origin| match origin {
             Origin::Allocation { region, .. } => Some(*region),
-            Origin::Parameter(_) => None,
+            Origin::Parameter(_) | Origin::Frozen => None,
         })
         .collect()
 }

@@ -65,6 +65,17 @@ impl Checker<'_> {
             );
             return;
         }
+        if action.is_none()
+            && let ExpressionKind::Index { index, .. } = &place.kind
+            && crate::expressions::is_range(index)
+        {
+            self.error(
+                place.span,
+                "a slice cannot be assigned".to_string(),
+                Some("change its elements: `slice[index] = value`".to_string()),
+            );
+            return;
+        }
         match self.place_root(place) {
             PlaceRoot::Local(symbol) => {
                 let Some(Access::ReadOnly(reason)) = self.local_access.get(&symbol).copied() else {

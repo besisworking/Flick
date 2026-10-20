@@ -544,6 +544,49 @@ impl FunctionVerifier<'_> {
                     _ => self.error(format!("v{} is not an array", array.0)),
                 }
             }
+            Operation::ArraySlice { array, start, end } => {
+                for bound in [start, end] {
+                    self.expect_type(
+                        *bound,
+                        &IrType::Integer(crate::IntegerType::INDEX),
+                        "the slice bound",
+                    );
+                }
+                let array_type = self.value_type(*array).clone();
+                if !matches!(array_type, IrType::Array(_)) {
+                    self.error(format!("v{} is not an array", array.0));
+                }
+                self.expect_result(&result_type, &array_type);
+            }
+            Operation::ConstantArray { elements } => match &result_type {
+                IrType::Array(element) => {
+                    for value in elements {
+                        self.expect_type(*value, element, "the element");
+                    }
+                }
+                _ => self.error("`constant_array` must give an array".to_string()),
+            },
+            Operation::RegionCopyArray {
+                region,
+                array,
+                result,
+            } => {
+                self.expect_type(*region, &IrType::Region, "the region");
+                self.expect_result(&result_type, &IrType::Enum(*result));
+                let ok_payload = self.module.enums.get(result.0).and_then(|layout| {
+                    layout
+                        .variants
+                        .iter()
+                        .find(|variant| variant.name == "Ok")
+                        .and_then(|variant| variant.payload.first().cloned())
+                });
+                if ok_payload.as_ref() != Some(self.function.value_type(*array)) {
+                    self.error(
+                        "`region_copy_array` must give `Result<Array<T>, MemoryError>` for its array"
+                            .to_string(),
+                    );
+                }
+            }
             Operation::RegionCreate { capacity } => {
                 self.expect_type(
                     *capacity,

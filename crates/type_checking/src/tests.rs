@@ -1842,3 +1842,39 @@ fn texts_are_measured_joined_shown_and_parsed() {
         ]
     );
 }
+
+#[test]
+fn array_literals_and_slices() {
+    let analysis = analyze_one(&[
+        "constant Array<int32> Primes = [2, 3, 5]",
+        "constant Array<float32> Weights = [0.5, 1]",
+        "",
+        "function int32 Next()",
+        "{",
+        "    return 1",
+        "}",
+        "",
+        "function void Test(Array<int32> values, int32 seed)",
+        "{",
+        "    let window = values[1..3]",
+        "    let first = window[0]",
+        "    let names = [\"a\", \"b\"]",
+        "    let empty = []",
+        "    Array<int32> none = []",
+        "    let mixed = [1, true]",
+        "    let computed = [seed, Next()]",
+        "    var copy = values",
+        "    copy[0..1] = values",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: the element type of `[]` is unknown",
+            "error: expected `int32`, found `boolean`",
+            "error: an element of `[...]` must be known at compile time",
+            "error: an element of `[...]` must be known at compile time",
+            "error: a slice cannot be assigned",
+        ]
+    );
+}

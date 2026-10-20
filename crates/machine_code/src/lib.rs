@@ -30,7 +30,9 @@ use std::collections::{HashMap, HashSet};
 use cranelift_codegen::ir::{AbiParam, InstBuilder, Signature, UserFuncName, types};
 use cranelift_frontend::FunctionBuilderContext;
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module as CodeModule};
-use intermediate_representation::{Constant, DataLayout, FunctionId, IrType, Module, Operation};
+use intermediate_representation::{
+    Constant, DataLayout, FunctionId, IrType, Module, Operation, ValueId,
+};
 
 /// Имя функции среды выполнения, которую вызывает остановленная программа.
 /// Аргумент — `RuntimeTrap as i32`. Функция не возвращается.
@@ -95,6 +97,7 @@ pub enum RuntimeTrap {
     UnreachableReached = 6,
     OutOfMemory = 7,
     BitFieldOverflow = 8,
+    SliceOutOfBounds = 9,
 }
 
 impl RuntimeTrap {
@@ -108,6 +111,7 @@ impl RuntimeTrap {
             6 => RuntimeTrap::UnreachableReached,
             7 => RuntimeTrap::OutOfMemory,
             8 => RuntimeTrap::BitFieldOverflow,
+            9 => RuntimeTrap::SliceOutOfBounds,
             _ => return None,
         })
     }
@@ -126,6 +130,7 @@ impl RuntimeTrap {
             RuntimeTrap::BitFieldOverflow => {
                 "a number does not fit a bit field of a device register"
             }
+            RuntimeTrap::SliceOutOfBounds => "a slice outside its array",
         }
     }
 }
@@ -152,6 +157,8 @@ pub struct CompiledFunctions {
     pub task_thunks: HashMap<FunctionId, FuncId>,
     /// Данные модуля для каждой текстовой константы (по её содержимому).
     pub texts: HashMap<String, DataId>,
+    /// Элементы каждой постоянной таблицы (`constant_array`): функция и значение.
+    pub constant_arrays: HashMap<(FunctionId, ValueId), DataId>,
 }
 
 /// Функции, до которых можно дойти вызовами из `entry` (включая её саму).
@@ -313,9 +320,11 @@ pub fn compile_functions<M: CodeModule>(
         functions: HashMap::new(),
         task_thunks: HashMap::new(),
         texts: HashMap::new(),
+        constant_arrays: HashMap::new(),
     };
     define_text_constants(target, module, functions, &mut compiled)
         .map_err(|error| vec![module_error("text constants", *error)])?;
+    define_constant_arrays(target, module, &layout, functions, &mut compiled)?;
     for function in functions {
         let signature = function_signature(target, module, &layout, *function);
         // Имена IR (`engine.math.Max<float32>`) не годятся для компоновщика: функции
@@ -490,6 +499,206 @@ fn define_text_constants<M: CodeModule>(
         }
     }
     Ok(())
+}
+
+/// Кладёт элементы каждой постоянной таблицы в данные модуля (только для чтения).
+/// Элементы — значения, известные при компиляции: после оптимизаций это константы и
+/// собранные из них структуры, варианты, векторы и вложенные таблицы.
+fn define_constant_arrays<M: CodeModule>(
+    target: &mut M,
+    module: &Module,
+    layout: &DataLayout,
+    functions: &[FunctionId],
+    compiled: &mut CompiledFunctions,
+) -> Result<(), Vec<CodeGenerationError>> {
+    for function_id in functions {
+        let function = &module.functions[function_id.0];
+        let definitions: HashMap<ValueId, &Operation> = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .map(|instruction| (instruction.result, &instruction.operation))
+            .collect();
+        let mut writer = ConstantDataWriter {
+            target: &mut *target,
+            module,
+            layout,
+            function,
+            definitions: &definitions,
+            compiled: &mut *compiled,
+            function_id: *function_id,
+        };
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                if let Operation::ConstantArray { .. } = instruction.operation {
+                    writer.array_data(instruction.result).map_err(|message| {
+                        vec![CodeGenerationError {
+                            function: function.name.clone(),
+                            message,
+                        }]
+                    })?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Байты одного значения и ссылки из них на другие данные модуля.
+struct ConstantBytes {
+    bytes: Vec<u8>,
+    /// Смещение в байтах и данные, адрес которых там лежит.
+    addresses: Vec<(u32, DataId)>,
+}
+
+struct ConstantDataWriter<'a, M: CodeModule> {
+    target: &'a mut M,
+    module: &'a Module,
+    layout: &'a DataLayout,
+    function: &'a intermediate_representation::Function,
+    definitions: &'a HashMap<ValueId, &'a Operation>,
+    compiled: &'a mut CompiledFunctions,
+    function_id: FunctionId,
+}
+
+impl<M: CodeModule> ConstantDataWriter<'_, M> {
+    /// Данные элементов таблицы `value` (создаются один раз).
+    fn array_data(&mut self, value: ValueId) -> Result<DataId, String> {
+        if let Some(id) = self
+            .compiled
+            .constant_arrays
+            .get(&(self.function_id, value))
+        {
+            return Ok(*id);
+        }
+        let Some(Operation::ConstantArray { elements }) = self.definitions.get(&value).copied()
+        else {
+            return Err("a constant array element is not known at compile time".to_string());
+        };
+        let IrType::Array(element_type) = self.function.value_type(value).clone() else {
+            return Err("a constant array that is not an array".to_string());
+        };
+        let element = self.layout.layout_of(&element_type);
+        let mut data = ConstantBytes {
+            bytes: vec![0; (element.size as usize * elements.len()).max(1)],
+            addresses: Vec::new(),
+        };
+        for (index, element_value) in elements.iter().enumerate() {
+            self.write_value(
+                &mut data,
+                index as u64 * element.size,
+                *element_value,
+                &element_type,
+            )?;
+        }
+        let id = self
+            .target
+            .declare_anonymous_data(false, false)
+            .map_err(|error| error.to_string())?;
+        let mut description = DataDescription::new();
+        description.set_align(element.alignment.max(1));
+        let addresses = std::mem::take(&mut data.addresses);
+        description.define(data.bytes.into_boxed_slice());
+        for (offset, target_data) in addresses {
+            let global = self
+                .target
+                .declare_data_in_data(target_data, &mut description);
+            description.write_data_addr(offset, global, 0);
+        }
+        self.target
+            .define_data(id, &description)
+            .map_err(|error| error.to_string())?;
+        self.compiled
+            .constant_arrays
+            .insert((self.function_id, value), id);
+        Ok(id)
+    }
+
+    fn write_value(
+        &mut self,
+        data: &mut ConstantBytes,
+        offset: u64,
+        value: ValueId,
+        value_type: &IrType,
+    ) -> Result<(), String> {
+        let not_known = || "a constant array element is not known at compile time".to_string();
+        let operation = self
+            .definitions
+            .get(&value)
+            .copied()
+            .ok_or_else(not_known)?;
+        let at = offset as usize;
+        match (operation, value_type) {
+            (Operation::Constant(Constant::Integer(number)), IrType::Integer(integer)) => {
+                let width = (integer.bits / 8) as usize;
+                data.bytes[at..at + width].copy_from_slice(&number.to_le_bytes()[..width]);
+            }
+            (Operation::Constant(Constant::Boolean(flag)), _) => data.bytes[at] = u8::from(*flag),
+            (Operation::Constant(Constant::Float(number)), IrType::Float32) => {
+                data.bytes[at..at + 4].copy_from_slice(&(*number as f32).to_le_bytes());
+            }
+            (Operation::Constant(Constant::Float(number)), _) => {
+                data.bytes[at..at + 8].copy_from_slice(&number.to_le_bytes());
+            }
+            (Operation::Constant(Constant::Text(text)), _) => {
+                let bytes = *self.compiled.texts.get(text).ok_or_else(not_known)?;
+                data.addresses.push((offset as u32, bytes));
+                data.bytes[at + 8..at + 16].copy_from_slice(&(text.len() as u64).to_le_bytes());
+            }
+            (Operation::ConstantArray { elements }, _) => {
+                let count = elements.len() as u64;
+                let nested = self.array_data(value)?;
+                data.addresses.push((offset as u32, nested));
+                data.bytes[at + 8..at + 16].copy_from_slice(&count.to_le_bytes());
+            }
+            (Operation::MakeStruct { fields, .. }, IrType::Struct(layout)) => {
+                let field_types: Vec<IrType> = self.module.structs[layout.0]
+                    .fields
+                    .iter()
+                    .map(|(_, field_type)| field_type.clone())
+                    .collect();
+                let offsets = self.layout.structs[layout.0].field_offsets.clone();
+                for ((field, field_type), field_offset) in
+                    fields.iter().zip(&field_types).zip(offsets)
+                {
+                    self.write_value(data, offset + field_offset, *field, field_type)?;
+                }
+            }
+            (
+                Operation::MakeVariant {
+                    variant, payload, ..
+                },
+                IrType::Enum(layout),
+            ) => {
+                let placement = self.layout.enums[layout.0].clone();
+                let tag_size = placement.tag_size as usize;
+                data.bytes[at..at + tag_size]
+                    .copy_from_slice(&(*variant as u64).to_le_bytes()[..tag_size]);
+                let field_types = self.module.enums[layout.0].variants[*variant]
+                    .payload
+                    .clone();
+                for ((field, field_type), field_offset) in payload
+                    .iter()
+                    .zip(&field_types)
+                    .zip(&placement.variant_field_offsets[*variant])
+                {
+                    self.write_value(data, offset + field_offset, *field, field_type)?;
+                }
+            }
+            (Operation::MakeVector { lanes }, IrType::Vector(_)) => {
+                for (lane, lane_value) in lanes.iter().enumerate() {
+                    self.write_value(
+                        data,
+                        offset + 4 * lane as u64,
+                        *lane_value,
+                        &IrType::Float32,
+                    )?;
+                }
+            }
+            _ => return Err(not_known()),
+        }
+        Ok(())
+    }
 }
 
 /// Создаёт «переходник» для запуска функции из Rust: `extern "C" fn(аргументы: *const u64,

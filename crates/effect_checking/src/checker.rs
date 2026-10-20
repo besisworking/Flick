@@ -371,6 +371,11 @@ impl<'a> EffectChecker<'a> {
                 }
             }
             ExpressionKind::Failure(value) => self.walk_expression(value, context),
+            ExpressionKind::ArrayLiteral(elements) => {
+                for element in elements {
+                    self.walk_expression(element, context);
+                }
+            }
             ExpressionKind::Match(match_expression) => {
                 self.walk_expression(&match_expression.scrutinee, context);
                 for arm in &match_expression.arms {

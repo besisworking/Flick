@@ -70,6 +70,13 @@ impl Checker<'_> {
                     return Type::Error;
                 }
                 match self.array_element(&object_type) {
+                    // `values[start..end]`: срез — ручка на часть тех же элементов.
+                    Some(_) if is_range(index) => {
+                        let (start, end) = range_bounds(index);
+                        self.check_expression_against(start, &Type::index());
+                        self.check_expression_against(end, &Type::index());
+                        object_type
+                    }
                     Some(element) => {
                         self.check_expression_against(index, &Type::index());
                         element
@@ -110,6 +117,9 @@ impl Checker<'_> {
             ExpressionKind::Match(match_expression) => {
                 self.check_match(match_expression, expected, false)
             }
+            ExpressionKind::ArrayLiteral(elements) => {
+                self.array_literal(elements, expected, expression.span)
+            }
             ExpressionKind::This => match self.resolution(expression.span) {
                 Some(Resolution::Reference(receiver)) => self
                     .local_types
@@ -122,6 +132,105 @@ impl Checker<'_> {
     }
 
     // ----- Литералы -----
+
+    /// `[a, b, c]`: постоянная таблица `Array<T>`. Тип элементов — из ожидаемого типа или
+    /// по первому элементу. Элементы должны быть известны при компиляции.
+    fn array_literal(
+        &mut self,
+        elements: &[Expression],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let Some(array) = self.library.array else {
+            return Type::Error;
+        };
+        let mut element_type = expected.and_then(|expected| self.array_element(expected));
+        for element in elements {
+            let actual = match &element_type {
+                Some(element_type) => self.check_expression_against(element, &element_type.clone()),
+                None => {
+                    let actual = self.check_expression(element, None);
+                    element_type = Some(actual.clone());
+                    actual
+                }
+            };
+            if !actual.is_error() && !self.is_known_at_compile_time(element) {
+                self.error(
+                    element.span,
+                    "an element of `[...]` must be known at compile time".to_string(),
+                    Some(
+                        "use literals and constants; for changing data use `frame.NewArray(count, initial)`"
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+        let Some(element_type) = element_type else {
+            self.error(
+                span,
+                "the element type of `[]` is unknown".to_string(),
+                Some("write the type: `Array<int32> empty = []`".to_string()),
+            );
+            return Type::Error;
+        };
+        Type::Named {
+            symbol: array,
+            arguments: vec![element_type],
+        }
+    }
+
+    /// Известно ли значение при компиляции: литералы, константы, варианты перечислений,
+    /// действия над ними, структуры, векторы и таблицы из них.
+    pub(crate) fn is_known_at_compile_time(&self, expression: &Expression) -> bool {
+        let is_constant_name = |span: Span| {
+            matches!(
+                self.resolution(span),
+                Some(Resolution::Reference(symbol))
+                    if matches!(
+                        self.symbol_kind(*symbol),
+                        SymbolKind::Constant | SymbolKind::EnumVariant { .. }
+                    )
+            )
+        };
+        match &expression.kind {
+            ExpressionKind::IntegerLiteral(_)
+            | ExpressionKind::FloatLiteral(_)
+            | ExpressionKind::StringLiteral(_)
+            | ExpressionKind::BooleanLiteral(_) => true,
+            ExpressionKind::Name(name) => is_constant_name(name.span),
+            ExpressionKind::Member { member, .. } => is_constant_name(member.span),
+            ExpressionKind::Parenthesized(inner) => self.is_known_at_compile_time(inner),
+            ExpressionKind::Unary { operand, .. } => self.is_known_at_compile_time(operand),
+            ExpressionKind::Binary { left, right, .. } => {
+                self.is_known_at_compile_time(left) && self.is_known_at_compile_time(right)
+            }
+            ExpressionKind::ValueLiteral { fields, .. } => fields
+                .iter()
+                .all(|field| self.is_known_at_compile_time(&field.value)),
+            ExpressionKind::ArrayLiteral(elements) => elements
+                .iter()
+                .all(|element| self.is_known_at_compile_time(element)),
+            ExpressionKind::Call {
+                callee, arguments, ..
+            } => {
+                let constructor = match &callee.kind {
+                    ExpressionKind::Name(name) => Some(name.span),
+                    ExpressionKind::Member { member, .. } => Some(member.span),
+                    _ => None,
+                };
+                constructor.is_some_and(|span| {
+                    matches!(
+                        self.resolution(span),
+                        Some(Resolution::Reference(symbol))
+                            if matches!(self.symbol_kind(*symbol), SymbolKind::EnumVariant { .. })
+                    )
+                }) && arguments
+                    .iter()
+                    .all(|argument| self.is_known_at_compile_time(&argument.value))
+            }
+            _ => false,
+        }
+    }
 
     fn integer_literal(
         &mut self,
@@ -1083,4 +1192,25 @@ fn edit_distance(first: &str, second: &str) -> usize {
         previous = current;
     }
     previous[second.len()]
+}
+
+/// `start..end` (в скобках или без).
+pub(crate) fn is_range(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Range,
+            ..
+        } => true,
+        ExpressionKind::Parenthesized(inner) => is_range(inner),
+        _ => false,
+    }
+}
+
+/// Границы `start..end`; вызывается только для `is_range`.
+pub(crate) fn range_bounds(expression: &Expression) -> (&Expression, &Expression) {
+    match &expression.kind {
+        ExpressionKind::Binary { left, right, .. } => (left, right),
+        ExpressionKind::Parenthesized(inner) => range_bounds(inner),
+        _ => (expression, expression),
+    }
 }

@@ -370,6 +370,11 @@ impl Resolver<'_> {
                 }
             }
             ExpressionKind::Failure(value) => self.resolve_expression(value),
+            ExpressionKind::ArrayLiteral(elements) => {
+                for element in elements {
+                    self.resolve_expression(element);
+                }
+            }
             ExpressionKind::Match(match_expression) => self.resolve_match(match_expression),
             ExpressionKind::This => self.resolve_this(expression.span),
         }

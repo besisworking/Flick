@@ -47,7 +47,7 @@ pub(crate) const MEMORY_ERROR_TYPE: &str = "MemoryError";
 pub(crate) const MEMORY_ERROR_VARIANTS: [&str; 1] = ["RegionFull"];
 
 /// Методы региона: `frame.NewArray(count, initial)` — массив в регионе.
-pub(crate) const REGION_METHODS: [&str; 3] = ["NewArray", "Concatenate", "TextOf"];
+pub(crate) const REGION_METHODS: [&str; 4] = ["NewArray", "Concatenate", "TextOf", "CopyOf"];
 
 /// Встроенные функции процессора: `Processor.ReadTimestampCounter()` — счётчик тактов,
 /// `Processor.Pause()` — подсказка процессору внутри цикла ожидания.

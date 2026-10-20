@@ -507,7 +507,7 @@ impl Checker<'_> {
                     return_type: text_result,
                 });
             }
-            "NewArray" => {}
+            "NewArray" | "CopyOf" => {}
             _ => return None,
         }
         let element_parameter = TypeParameter {
@@ -527,10 +527,16 @@ impl Checker<'_> {
             inferred_parameters: vec![element_parameter],
             explicit_parameters: Vec::new(),
             receiver: Some((None, self.region_type())),
-            parameters: vec![
-                FieldInfo::new(Some("count".to_string()), Type::index()),
-                FieldInfo::new(Some("initial".to_string()), element),
-            ],
+            // `frame.CopyOf(array)`: копия элементов в регионе — изменяемая, даже если
+            // исходный массив — постоянная таблица.
+            parameters: if self.symbol_name(method) == "CopyOf" {
+                vec![FieldInfo::new(Some("array".to_string()), array.clone())]
+            } else {
+                vec![
+                    FieldInfo::new(Some("count".to_string()), Type::index()),
+                    FieldInfo::new(Some("initial".to_string()), element),
+                ]
+            },
             return_type: Type::Named {
                 symbol: self.library.result?,
                 arguments: vec![array, memory_error],

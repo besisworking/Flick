@@ -415,6 +415,19 @@ impl Parser<'_> {
                 ExpressionKind::Failure(Box::new(value))
             }
             TokenKind::Keyword(Keyword::Match) => return self.parse_match_expression(),
+            TokenKind::LeftBracket => {
+                let (elements, brackets) = self.parse_bracketed(
+                    TokenKind::LeftBracket,
+                    "`[`",
+                    TokenKind::RightBracket,
+                    "`]`",
+                    Self::parse_expression,
+                )?;
+                return Ok(Expression {
+                    kind: ExpressionKind::ArrayLiteral(elements),
+                    span: brackets,
+                });
+            }
             _ => return Err(self.error_expected("an expression")),
         };
 

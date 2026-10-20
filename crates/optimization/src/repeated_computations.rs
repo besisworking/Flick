@@ -108,6 +108,9 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::Call { .. }
         | Operation::ArrayCount { .. }
         | Operation::ArrayElementAddress { .. }
+        | Operation::ArraySlice { .. }
+        | Operation::ConstantArray { .. }
+        | Operation::RegionCopyArray { .. }
         | Operation::RegionCreate { .. }
         | Operation::RegionRelease { .. }
         | Operation::RegionAllocateArray { .. }

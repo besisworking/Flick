@@ -431,6 +431,9 @@ pub enum ExpressionKind {
     /// `error(значение)`.
     Failure(Box<Expression>),
     Match(MatchExpression),
+    /// `[2, 3, 5, 7]`: постоянная таблица. Элементы известны при компиляции, данные лежат
+    /// в программе и не меняются.
+    ArrayLiteral(Vec<Expression>),
 }
 
 /// Аргумент вызова или поле значения: `500` или `timeout: 500`.

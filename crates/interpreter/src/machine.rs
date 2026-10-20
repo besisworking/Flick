@@ -30,6 +30,11 @@ pub enum Trap {
         index: i128,
         count: usize,
     },
+    SliceOutOfBounds {
+        start: i128,
+        end: i128,
+        count: usize,
+    },
     UnreachableReached {
         function: String,
     },
@@ -58,6 +63,10 @@ impl fmt::Display for Trap {
                     "index {index} is outside an array of {count} elements"
                 )
             }
+            Trap::SliceOutOfBounds { start, end, count } => write!(
+                formatter,
+                "slice {start}..{end} is outside an array of {count} elements"
+            ),
             Trap::UnreachableReached { function } => {
                 write!(
                     formatter,
@@ -130,17 +139,23 @@ impl<'module> Machine<'module> {
 
     /// Создаёт массив в памяти и возвращает его ручку.
     pub fn allocate_array(&mut self, elements: Vec<Value>) -> Value {
+        let count = elements.len();
         self.memory.push(Value::Elements(elements));
-        Value::Array(Address {
-            cell: self.memory.len() - 1,
-            path: Vec::new(),
-        })
+        Value::Array {
+            storage: Address {
+                cell: self.memory.len() - 1,
+                path: Vec::new(),
+            },
+            start: 0,
+            count,
+        }
     }
 
     /// Значение по указателю или все элементы по ручке массива.
     pub fn read(&self, pointer: &Value) -> Result<Value, Trap> {
         match pointer {
-            Value::Pointer(address) | Value::Array(address) => self.at(address).cloned(),
+            Value::Pointer(address) => self.at(address).cloned(),
+            Value::Array { .. } => Ok(Value::Elements(self.array_elements(pointer)?.to_vec())),
             other => Err(Trap::MalformedProgram(format!("{other} is not an address"))),
         }
     }
@@ -406,6 +421,55 @@ impl<'module> Machine<'module> {
                 let elements = self.array_elements(&get(values, *array)?)?;
                 Ok(Value::Integer(elements.len() as i128))
             }
+            Operation::ArraySlice { array, start, end } => {
+                let handle = get(values, *array)?;
+                let (Value::Integer(first), Value::Integer(last)) =
+                    (get(values, *start)?, get(values, *end)?)
+                else {
+                    return Err(Trap::MalformedProgram(
+                        "slice bounds are not integers".to_string(),
+                    ));
+                };
+                let Value::Array {
+                    storage,
+                    start: offset,
+                    count,
+                } = handle
+                else {
+                    return Err(Trap::MalformedProgram("not an array".to_string()));
+                };
+                if first < 0 || first > last || last > count as i128 {
+                    return Err(Trap::SliceOutOfBounds {
+                        start: first,
+                        end: last,
+                        count,
+                    });
+                }
+                Ok(Value::Array {
+                    storage,
+                    start: offset + first as usize,
+                    count: (last - first) as usize,
+                })
+            }
+            Operation::ConstantArray { elements } => {
+                let elements = elements
+                    .iter()
+                    .map(|value| get(values, *value))
+                    .collect::<Result<Vec<Value>, Trap>>()?;
+                Ok(self.allocate_array(elements))
+            }
+            Operation::RegionCopyArray {
+                region,
+                array,
+                result,
+            } => {
+                let region = get(values, *region)?;
+                let IrType::Array(element_type) = function.value_type(*array).clone() else {
+                    return Err(Trap::MalformedProgram("not an array".to_string()));
+                };
+                let elements = self.array_elements(&get(values, *array)?)?.to_vec();
+                self.allocate_in_region(&region, elements, &element_type, *result)
+            }
             Operation::ArrayElementAddress { array, index } => {
                 let handle = get(values, *array)?;
                 let Value::Integer(position) = get(values, *index)? else {
@@ -420,10 +484,10 @@ impl<'module> Machine<'module> {
                         count,
                     });
                 }
-                let Value::Array(address) = handle else {
+                let Value::Array { storage, start, .. } = handle else {
                     return Err(Trap::MalformedProgram("not an array".to_string()));
                 };
-                Ok(Value::Pointer(address.child(position as usize)))
+                Ok(Value::Pointer(storage.child(start + position as usize)))
             }
             Operation::RegionCreate { capacity } => {
                 let Value::Integer(capacity) = get(values, *capacity)? else {
@@ -456,7 +520,8 @@ impl<'module> Machine<'module> {
                 };
                 let element_type = function.value_type(*initial).clone();
                 let initial = get(values, *initial)?;
-                self.allocate_in_region(&region, count, initial, &element_type, *result)
+                let elements = vec![initial; usize::try_from(count).unwrap_or(0)];
+                self.allocate_in_region(&region, elements, &element_type, *result)
             }
             Operation::Call {
                 function,
@@ -625,12 +690,19 @@ impl<'module> Machine<'module> {
         }
     }
 
-    fn array_elements(&self, handle: &Value) -> Result<&Vec<Value>, Trap> {
-        let Value::Array(address) = handle else {
+    fn array_elements(&self, handle: &Value) -> Result<&[Value], Trap> {
+        let Value::Array {
+            storage,
+            start,
+            count,
+        } = handle
+        else {
             return Err(Trap::MalformedProgram(format!("{handle} is not an array")));
         };
-        match self.at(address)? {
-            Value::Elements(elements) => Ok(elements),
+        match self.at(storage)? {
+            Value::Elements(elements) => elements
+                .get(*start..start + count)
+                .ok_or_else(|| Trap::MalformedProgram("a slice outside its storage".to_string())),
             other => Err(Trap::MalformedProgram(format!(
                 "{other} is not array storage"
             ))),
@@ -722,11 +794,11 @@ impl<'module> Machine<'module> {
     fn allocate_in_region(
         &mut self,
         region: &Value,
-        count: i128,
-        initial: Value,
+        elements: Vec<Value>,
         element_type: &IrType,
         result: EnumId,
     ) -> Result<Value, Trap> {
+        let count = elements.len() as i128;
         let (address, used, capacity) = self.region_counters(region)?;
         let element = self.layout.layout_of(element_type);
         let alignment = i128::from(element.alignment.max(1));
@@ -738,7 +810,6 @@ impl<'module> Machine<'module> {
             Some(end) if end <= capacity => {
                 *self.at_mut(&address)? =
                     Value::Struct(vec![Value::Integer(end), Value::Integer(capacity)]);
-                let elements = vec![initial; usize::try_from(count).unwrap_or(0)];
                 let array = self.allocate_array(elements);
                 Ok(Value::Variant {
                     tag: self.variant_index(result, "Ok")?,
