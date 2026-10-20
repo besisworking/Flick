@@ -1902,3 +1902,88 @@ fn contracts_call_the_method_of_each_type() {
         Value::Float(51.0)
     );
 }
+
+/// Атомарная ячейка, общая для задач `parallel`: машинный код идёт на нескольких ядрах,
+/// интерпретатор — по очереди; ответ один.
+#[test]
+fn atomic_cells_are_shared_by_parallel_tasks() {
+    let module = compile_one(&[
+        "task void Count(shared Atomic<uint64> counter, uint64 times)",
+        "{",
+        "    for (let _ in 0..times)",
+        "    {",
+        "        counter.WrappingAdd(1)",
+        "    }",
+        "}",
+        "",
+        "function Result<uint64, MemoryError> CountTogether(uint64 times)",
+        "{",
+        "    region frame capacity 1024",
+        "    {",
+        "        let counter = try frame.NewAtomic(uint64.From(0))",
+        "        parallel",
+        "        {",
+        "            Count(counter, times)",
+        "            Count(counter, times)",
+        "            Count(counter, times)",
+        "            Count(counter, times)",
+        "        }",
+        "        return ok(counter.Load())",
+        "    }",
+        "}",
+        "",
+        "function uint64 Run(uint64 times)",
+        "{",
+        "    return match (CountTogether(times))",
+        "    {",
+        "        Ok(total) => total",
+        "        Error(_) => 0",
+        "    }",
+        "}",
+        "",
+        "function int32 Flags()",
+        "{",
+        "    mutable int32 result = 0",
+        "    region frame capacity 64",
+        "    {",
+        "        match (frame.NewAtomic(false))",
+        "        {",
+        "            Ok(flag) =>",
+        "            {",
+        "                if (flag.CompareExchange(false, true) == false)",
+        "                {",
+        "                    result = result + 1",
+        "                }",
+        "                if (flag.CompareExchange(false, true) == true)",
+        "                {",
+        "                    result = result + 10",
+        "                }",
+        "                if (flag.Exchange(false))",
+        "                {",
+        "                    result = result + 100",
+        "                }",
+        "                flag.Store(true)",
+        "                if (flag.Load())",
+        "                {",
+        "                    result = result + 1000",
+        "                }",
+        "            }",
+        "            Error(_) =>",
+        "            {",
+        "            }",
+        "        }",
+        "    }",
+        "    return result",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(&module, "game.Run", &integers(&[0, 1, 1000, 25000])),
+        4
+    );
+    assert_eq!(assert_agreement(&module, "game.Flags", &[Vec::new()]), 1);
+    let id = module.function_by_name("game.Flags").unwrap();
+    assert_eq!(
+        Machine::new(&module).call(id, Vec::new()).unwrap(),
+        Value::Integer(1111)
+    );
+}

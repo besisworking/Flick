@@ -587,6 +587,39 @@ impl FunctionVerifier<'_> {
                     );
                 }
             }
+            Operation::AtomicLoad { pointer, .. } => match self.value_type(*pointer).pointee() {
+                Some(cell) => {
+                    let cell = cell.clone();
+                    self.expect_result(&result_type, &cell);
+                }
+                None => self.error(format!("v{} is not an atomic cell", pointer.0)),
+            },
+            Operation::AtomicStore { pointer, value, .. }
+            | Operation::AtomicUpdate { pointer, value, .. } => {
+                match self.value_type(*pointer).pointee().cloned() {
+                    Some(cell) => {
+                        self.expect_type(*value, &cell, "the value");
+                        if matches!(operation, Operation::AtomicUpdate { .. }) {
+                            self.expect_result(&result_type, &cell);
+                        } else {
+                            self.expect_result(&result_type, &IrType::Unit);
+                        }
+                    }
+                    None => self.error(format!("v{} is not an atomic cell", pointer.0)),
+                }
+            }
+            Operation::AtomicCompareExchange {
+                pointer,
+                expected,
+                desired,
+            } => match self.value_type(*pointer).pointee().cloned() {
+                Some(cell) => {
+                    self.expect_type(*expected, &cell, "the expected value");
+                    self.expect_type(*desired, &cell, "the desired value");
+                    self.expect_result(&result_type, &cell);
+                }
+                None => self.error(format!("v{} is not an atomic cell", pointer.0)),
+            },
             Operation::RegionCreate { capacity } => {
                 self.expect_type(
                     *capacity,

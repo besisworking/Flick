@@ -412,3 +412,35 @@ fn contract_methods_bound_their_implementations() {
         ]
     );
 }
+
+#[test]
+fn manual_memory_order_needs_a_permission() {
+    assert_eq!(
+        short(messages_of(&[
+            "realtime function uint64 Peek(Atomic<uint64> counter)",
+            "{",
+            "    counter.StoreRelease(5)",
+            "    return counter.LoadRelaxed() + counter.Load()",
+            "}",
+        ])),
+        vec![
+            "error: `StoreRelease` sets the memory order by hand, but module `game` does not list `concurrency_primitives`",
+            "error: `LoadRelaxed` sets the memory order by hand, but module `game` does not list `concurrency_primitives`",
+        ]
+    );
+    assert_eq!(
+        messages_of(&[
+            "hardware_permissions",
+            "{",
+            "    concurrency_primitives",
+            "}",
+            "",
+            "realtime function uint64 Peek(Atomic<uint64> counter)",
+            "{",
+            "    counter.StoreRelease(5)",
+            "    return counter.LoadAcquire()",
+            "}",
+        ]),
+        Vec::<String>::new()
+    );
+}

@@ -94,6 +94,9 @@ fn may_write_memory(operation: &Operation) -> bool {
             | Operation::RegionRelease { .. }
             | Operation::RegionAllocateArray { .. }
             | Operation::RegionCopyArray { .. }
+            | Operation::AtomicStore { .. }
+            | Operation::AtomicUpdate { .. }
+            | Operation::AtomicCompareExchange { .. }
     )
 }
 

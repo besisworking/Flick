@@ -2080,3 +2080,25 @@ fn contracts_are_fulfilled_explicitly_and_completely() {
         ]
     );
 }
+
+#[test]
+fn atomic_cells_hold_integers_and_flags() {
+    let analysis = analyze_one(&[
+        "function void Test(shared Region frame, Atomic<uint64> counter, Atomic<boolean> flag)",
+        "{",
+        "    uint64 before = counter.WrappingAdd(1)",
+        "    counter.WrappingSubtract(2)",
+        "    boolean was = flag.Exchange(true)",
+        "    let wrong = flag.WrappingAdd(true)",
+        "    let made = frame.NewAtomic(0)",
+        "    let real = frame.NewAtomic(1.5)",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: `WrappingAdd` needs an integer `Atomic`, not `Atomic<boolean>`",
+            "error: `Atomic` holds an integer or `boolean`, not `float32`",
+        ]
+    );
+}

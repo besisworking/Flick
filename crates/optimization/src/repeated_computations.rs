@@ -111,6 +111,10 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::ArraySlice { .. }
         | Operation::ConstantArray { .. }
         | Operation::RegionCopyArray { .. }
+        | Operation::AtomicLoad { .. }
+        | Operation::AtomicStore { .. }
+        | Operation::AtomicUpdate { .. }
+        | Operation::AtomicCompareExchange { .. }
         | Operation::RegionCreate { .. }
         | Operation::RegionRelease { .. }
         | Operation::RegionAllocateArray { .. }

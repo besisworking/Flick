@@ -122,6 +122,7 @@ pub(crate) struct LibraryTypes {
     pub(crate) wait_error: Option<SymbolId>,
     pub(crate) console: Option<SymbolId>,
     pub(crate) test: Option<SymbolId>,
+    pub(crate) atomic: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -253,6 +254,10 @@ impl<'a> Checker<'a> {
                 "Region" => {
                     self.library.region = Some(symbol_id);
                     0
+                }
+                "Atomic" => {
+                    self.library.atomic = Some(symbol_id);
+                    1
                 }
                 "MemoryError" => {
                     self.library.memory_error = Some(symbol_id);

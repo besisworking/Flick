@@ -252,6 +252,31 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
                 .collect();
             format!("constant_array [{}]", elements.join(", "))
         }
+        Operation::AtomicLoad { pointer, ordering } => {
+            format!("atomic_load.{ordering:?} v{}", pointer.0)
+        }
+        Operation::AtomicStore {
+            pointer,
+            value,
+            ordering,
+        } => format!("atomic_store.{ordering:?} v{}, v{}", pointer.0, value.0),
+        Operation::AtomicUpdate {
+            pointer,
+            operation,
+            value,
+            ordering,
+        } => format!(
+            "atomic_update.{operation:?}.{ordering:?} v{}, v{}",
+            pointer.0, value.0
+        ),
+        Operation::AtomicCompareExchange {
+            pointer,
+            expected,
+            desired,
+        } => format!(
+            "atomic_compare_exchange v{}, expected v{}, desired v{}",
+            pointer.0, expected.0, desired.0
+        ),
         Operation::RegionCopyArray { region, array, .. } => {
             format!("region_copy_array v{}, v{}", region.0, array.0)
         }

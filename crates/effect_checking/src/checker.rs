@@ -39,6 +39,8 @@ pub(crate) struct EffectChecker<'a> {
     function_by_symbol: HashMap<SymbolId, usize>,
     /// Есть ли у модуля манифест `hardware_permissions`.
     modules_with_permissions: Vec<ModuleId>,
+    /// Разрешения манифеста каждого модуля (`concurrency_primitives` и другие).
+    module_permissions: HashMap<ModuleId, Vec<String>>,
     diagnostics: Vec<Vec<Diagnostic>>,
     current_file: FileId,
     /// Вызовы между функциями с ограниченным временем: вызывающая, вызываемая.
@@ -58,6 +60,7 @@ impl<'a> EffectChecker<'a> {
             functions: Vec::new(),
             function_by_symbol: HashMap::new(),
             modules_with_permissions: Vec::new(),
+            module_permissions: HashMap::new(),
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
             current_file: FileId(0),
             bounded_calls: Vec::new(),
@@ -126,9 +129,12 @@ impl<'a> EffectChecker<'a> {
                             self.add_function(file_id, declaration, name);
                         }
                     }
-                    ItemKind::HardwarePermissions(_) => {
+                    ItemKind::HardwarePermissions(permissions) => {
                         if let Some(module) = self.module_of_file(file_id) {
                             self.modules_with_permissions.push(module);
+                            self.module_permissions.entry(module).or_default().extend(
+                                permissions.iter().map(|permission| permission.text.clone()),
+                            );
                         }
                     }
                     _ => {}
@@ -517,6 +523,7 @@ impl<'a> EffectChecker<'a> {
     }
 
     fn check_call(&mut self, span: Span, target: SymbolId, context: Context) {
+        self.check_memory_ordering_permission(span, target);
         let callee_index = self.function_by_symbol.get(&target).copied();
         let callee = callee_index.map_or_else(
             || self.builtin_effects(target),
@@ -627,6 +634,46 @@ impl<'a> EffectChecker<'a> {
                 format!("module `{module_path}` uses `hardware` but has no `hardware_permissions`"),
                 Some(
                     "list what the module may do: `hardware_permissions { map_device_registers }`"
+                        .to_string(),
+                ),
+            );
+        }
+    }
+
+    /// Атомарные операции с ручным порядком памяти (`LoadAcquire`, `StoreRelease`,
+    /// `…Relaxed`) — зона аудита: модуль перечисляет `concurrency_primitives` в манифесте.
+    fn check_memory_ordering_permission(&mut self, span: Span, target: SymbolId) {
+        let symbol = self.program.symbol(target);
+        let SymbolKind::Method { owner } = symbol.kind else {
+            return;
+        };
+        let owner = self.program.symbol(owner);
+        let has_manual_order = ["Acquire", "Release", "Relaxed"]
+            .iter()
+            .any(|suffix| symbol.name.ends_with(suffix));
+        if owner.location.is_some() || owner.name != "Atomic" || !has_manual_order {
+            return;
+        }
+        let module = self.module_of_file(self.current_file);
+        let permitted = module
+            .and_then(|module| self.module_permissions.get(&module))
+            .is_some_and(|permissions| {
+                permissions
+                    .iter()
+                    .any(|permission| permission == "concurrency_primitives")
+            });
+        if !permitted {
+            let module_path = module.map_or(String::new(), |module| {
+                self.program.modules[module.0].path.clone()
+            });
+            self.error(
+                span,
+                format!(
+                    "`{}` sets the memory order by hand, but module `{module_path}` does not list `concurrency_primitives`",
+                    symbol.name
+                ),
+                Some(
+                    "use the plain operation (`Load`, `Store`, `WrappingAdd`), or add `hardware_permissions { concurrency_primitives }`"
                         .to_string(),
                 ),
             );

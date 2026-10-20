@@ -1073,6 +1073,67 @@ impl Translator<'_, '_> {
                     .store(memory_flags(), slice_count, handle, 8);
                 Some(handle)
             }
+            // Атомарные операции — с полным порядком памяти: на x86-64 это `lock`-команды и
+            // `xchg`; более слабый порядок, который просил код, тоже соблюдён.
+            Operation::AtomicLoad { pointer, .. } => {
+                let address = self.value(*pointer)?;
+                let machine = self.machine_type_of(&result_type)?;
+                Some(
+                    self.builder
+                        .ins()
+                        .atomic_load(machine, MemFlagsData::new(), address),
+                )
+            }
+            Operation::AtomicStore { pointer, value, .. } => {
+                let address = self.value(*pointer)?;
+                let value = self.value(*value)?;
+                self.builder
+                    .ins()
+                    .atomic_store(MemFlagsData::new(), value, address);
+                None
+            }
+            Operation::AtomicUpdate {
+                pointer,
+                operation,
+                value,
+                ..
+            } => {
+                let address = self.value(*pointer)?;
+                let value = self.value(*value)?;
+                let machine = self.machine_type_of(&result_type)?;
+                let operation = match operation {
+                    intermediate_representation::AtomicOperation::WrappingAdd => {
+                        cranelift_codegen::ir::AtomicRmwOp::Add
+                    }
+                    intermediate_representation::AtomicOperation::WrappingSubtract => {
+                        cranelift_codegen::ir::AtomicRmwOp::Sub
+                    }
+                    intermediate_representation::AtomicOperation::Exchange => {
+                        cranelift_codegen::ir::AtomicRmwOp::Xchg
+                    }
+                };
+                Some(self.builder.ins().atomic_rmw(
+                    machine,
+                    MemFlagsData::new(),
+                    operation,
+                    address,
+                    value,
+                ))
+            }
+            Operation::AtomicCompareExchange {
+                pointer,
+                expected,
+                desired,
+            } => {
+                let address = self.value(*pointer)?;
+                let expected = self.value(*expected)?;
+                let desired = self.value(*desired)?;
+                Some(
+                    self.builder
+                        .ins()
+                        .atomic_cas(MemFlagsData::new(), address, expected, desired),
+                )
+            }
             Operation::ConstantArray { elements } => {
                 let data = *self
                     .external

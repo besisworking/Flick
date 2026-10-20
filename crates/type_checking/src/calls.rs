@@ -342,6 +342,19 @@ impl Checker<'_> {
         if let Some((Some(PassingMode::Exclusive), _)) = signature.receiver {
             self.require_changeable(object, Some(format!("`{method_name}` changes its value")));
         }
+        if Some(owner) == self.library.atomic
+            && method_name.starts_with("Wrapping")
+            && let Type::Named { arguments, .. } = &object_type
+            && arguments.first().is_some_and(|element| {
+                self.underlying_primitive(element) == Some(Primitive::Boolean)
+            })
+        {
+            self.error(
+                member.span,
+                format!("`{method_name}` needs an integer `Atomic`, not `Atomic<boolean>`"),
+                Some("use `Store` or `Exchange` for a flag".to_string()),
+            );
+        }
 
         let mut inference = Inference::new(signature.inferred_parameters.clone());
         if let Type::Named {
@@ -356,7 +369,7 @@ impl Checker<'_> {
             }
         }
         let display_name = format!("{type_name}.{method_name}");
-        self.check_call_arguments(
+        let result = self.check_call_arguments(
             &signature,
             &display_name,
             type_arguments,
@@ -364,7 +377,33 @@ impl Checker<'_> {
             expected,
             span,
             inference,
-        )
+        );
+        // `frame.NewAtomic(1.5)`: тип ячейки выводится из значения — проверяем его здесь.
+        if Some(owner) == self.library.region
+            && method_name == "NewAtomic"
+            && let Type::Named {
+                arguments: parts, ..
+            } = &result
+            && let Some(Type::Named {
+                arguments: cell, ..
+            }) = parts.first()
+            && let Some(element) = cell.first()
+            && !element.is_error()
+            && !matches!(self.underlying_primitive(element), Some(primitive)
+                if primitive.is_integer() || primitive == Primitive::Boolean)
+        {
+            let message = format!(
+                "`Atomic` holds an integer or `boolean`, not `{}`",
+                self.describe(element)
+            );
+            self.error(
+                span,
+                message,
+                Some("share bigger data between tasks through a queue".to_string()),
+            );
+            return Type::Error;
+        }
+        result
     }
 
     /// Тип, в котором ищутся методы значения: сама структура или встроенный тип примитива.
@@ -394,6 +433,9 @@ impl Checker<'_> {
         }
         if Some(owner) == self.library.region {
             return self.region_method_signature(method);
+        }
+        if Some(owner) == self.library.atomic {
+            return self.atomic_method_signature(method, owner);
         }
         if Some(owner) == self.library.processor {
             let (parameters, return_type) = match self.symbol_name(method) {
@@ -528,7 +570,7 @@ impl Checker<'_> {
                     return_type: text_result,
                 });
             }
-            "NewArray" | "CopyOf" => {}
+            "NewArray" | "CopyOf" | "NewAtomic" => {}
             _ => return None,
         }
         let element_parameter = TypeParameter {
@@ -552,16 +594,65 @@ impl Checker<'_> {
             // исходный массив — постоянная таблица.
             parameters: if self.symbol_name(method) == "CopyOf" {
                 vec![FieldInfo::new(Some("array".to_string()), array.clone())]
+            } else if self.symbol_name(method) == "NewAtomic" {
+                vec![FieldInfo::new(Some("initial".to_string()), element.clone())]
             } else {
                 vec![
                     FieldInfo::new(Some("count".to_string()), Type::index()),
-                    FieldInfo::new(Some("initial".to_string()), element),
+                    FieldInfo::new(Some("initial".to_string()), element.clone()),
                 ]
             },
             return_type: Type::Named {
                 symbol: self.library.result?,
-                arguments: vec![array, memory_error],
+                arguments: vec![
+                    if self.symbol_name(method) == "NewAtomic" {
+                        Type::Named {
+                            symbol: self.library.atomic?,
+                            arguments: vec![element.clone()],
+                        }
+                    } else {
+                        array
+                    },
+                    memory_error,
+                ],
             },
+        })
+    }
+
+    /// `counter.Load()`, `counter.WrappingAdd(1)`: значение ячейки `Atomic<T>` — `T`.
+    fn atomic_method_signature(&self, method: SymbolId, owner: SymbolId) -> Option<Signature> {
+        let element_parameter = TypeParameter { owner, index: 0 };
+        let element = Type::Parameter(element_parameter);
+        let value = || FieldInfo::new(Some("value".to_string()), element.clone());
+        let (parameters, return_type) = match self.symbol_name(method) {
+            "Load" | "LoadAcquire" | "LoadRelaxed" => (Vec::new(), element.clone()),
+            "Store" | "StoreRelease" | "StoreRelaxed" => (vec![value()], Type::void()),
+            "Exchange"
+            | "WrappingAdd"
+            | "WrappingSubtract"
+            | "WrappingAddRelaxed"
+            | "WrappingSubtractRelaxed" => (vec![value()], element.clone()),
+            "CompareExchange" => (
+                vec![
+                    FieldInfo::new(Some("expected".to_string()), element.clone()),
+                    FieldInfo::new(Some("desired".to_string()), element.clone()),
+                ],
+                element.clone(),
+            ),
+            _ => return None,
+        };
+        Some(Signature {
+            inferred_parameters: vec![element_parameter],
+            explicit_parameters: Vec::new(),
+            receiver: Some((
+                None,
+                Type::Named {
+                    symbol: owner,
+                    arguments: vec![element],
+                },
+            )),
+            parameters,
+            return_type,
         })
     }
 

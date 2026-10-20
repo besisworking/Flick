@@ -457,6 +457,66 @@ impl<'module> Machine<'module> {
                     count: (last - first) as usize,
                 })
             }
+            // Задачи `parallel` интерпретатор выполняет по очереди, поэтому атомарные
+            // операции — обычные чтения и записи ячейки.
+            Operation::AtomicLoad { pointer, .. } => self.read(&get(values, *pointer)?),
+            Operation::AtomicStore { pointer, value, .. } => {
+                let Value::Pointer(address) = get(values, *pointer)? else {
+                    return Err(Trap::MalformedProgram("not an atomic cell".to_string()));
+                };
+                *self.at_mut(&address)? = get(values, *value)?;
+                Ok(Value::Unit)
+            }
+            Operation::AtomicUpdate {
+                pointer,
+                operation,
+                value,
+                ..
+            } => {
+                let Value::Pointer(address) = get(values, *pointer)? else {
+                    return Err(Trap::MalformedProgram("not an atomic cell".to_string()));
+                };
+                let previous = self.at(&address)?.clone();
+                let operand = get(values, *value)?;
+                let updated = match (operation, &previous, &operand) {
+                    (intermediate_representation::AtomicOperation::Exchange, _, _) => operand,
+                    (operation, Value::Integer(old), Value::Integer(change)) => {
+                        let IrType::Integer(integer) = function.value_type(*value) else {
+                            return Err(Trap::MalformedProgram(
+                                "atomic arithmetic on a non-integer".to_string(),
+                            ));
+                        };
+                        let exact = match operation {
+                            intermediate_representation::AtomicOperation::WrappingAdd => {
+                                old + change
+                            }
+                            _ => old - change,
+                        };
+                        Value::Integer(integer.wrap(exact))
+                    }
+                    _ => {
+                        return Err(Trap::MalformedProgram(
+                            "atomic arithmetic on a non-integer".to_string(),
+                        ));
+                    }
+                };
+                *self.at_mut(&address)? = updated;
+                Ok(previous)
+            }
+            Operation::AtomicCompareExchange {
+                pointer,
+                expected,
+                desired,
+            } => {
+                let Value::Pointer(address) = get(values, *pointer)? else {
+                    return Err(Trap::MalformedProgram("not an atomic cell".to_string()));
+                };
+                let previous = self.at(&address)?.clone();
+                if previous == get(values, *expected)? {
+                    *self.at_mut(&address)? = get(values, *desired)?;
+                }
+                Ok(previous)
+            }
             Operation::ConstantArray { elements } => {
                 let elements = elements
                     .iter()

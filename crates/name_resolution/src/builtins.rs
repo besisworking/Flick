@@ -27,8 +27,9 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 9] = [
+pub(crate) const LIBRARY_TYPES: [&str; 10] = [
     "Console",
+    "Atomic",
     "Test",
     "Processor",
     "Array",
@@ -48,7 +49,26 @@ pub(crate) const MEMORY_ERROR_TYPE: &str = "MemoryError";
 pub(crate) const MEMORY_ERROR_VARIANTS: [&str; 1] = ["RegionFull"];
 
 /// Методы региона: `frame.NewArray(count, initial)` — массив в регионе.
-pub(crate) const REGION_METHODS: [&str; 4] = ["NewArray", "Concatenate", "TextOf", "CopyOf"];
+pub(crate) const REGION_METHODS: [&str; 5] =
+    ["NewArray", "Concatenate", "TextOf", "CopyOf", "NewAtomic"];
+
+/// Атомарные операции над `Atomic<T>` (ячейка в регионе, общая для задач). Без суффикса —
+/// полный порядок памяти; суффиксы `Acquire`, `Release`, `Relaxed` — ручной порядок,
+/// только с разрешением `concurrency_primitives` в манифесте модуля.
+pub(crate) const ATOMIC_METHODS: [&str; 12] = [
+    "Load",
+    "Store",
+    "Exchange",
+    "CompareExchange",
+    "WrappingAdd",
+    "WrappingSubtract",
+    "LoadAcquire",
+    "StoreRelease",
+    "LoadRelaxed",
+    "StoreRelaxed",
+    "WrappingAddRelaxed",
+    "WrappingSubtractRelaxed",
+];
 
 /// Встроенные функции процессора: `Processor.ReadTimestampCounter()` — счётчик тактов,
 /// `Processor.Pause()` — подсказка процессору внутри цикла ожидания.
@@ -69,7 +89,8 @@ pub(crate) const WAIT_ERROR_VARIANTS: [&str; 1] = ["TimedOut"];
 pub(crate) const REGISTERS_AT_METHOD: &str = "At";
 
 /// Разрешения для `hardware_permissions` (документ `hardware-access-v1.md`).
-pub(crate) const HARDWARE_PERMISSIONS: [&str; 6] = [
+pub(crate) const HARDWARE_PERMISSIONS: [&str; 7] = [
+    "concurrency_primitives",
     "map_device_registers",
     "dma_memory",
     "port_io",

@@ -462,3 +462,26 @@ fn calls_through_a_contract_keep_the_promises_of_every_implementation() {
         ]
     );
 }
+
+#[test]
+fn atomic_cells_live_in_their_region() {
+    assert_eq!(
+        messages(&[
+            "function Result<Atomic<uint64>, MemoryError> Leak()",
+            "{",
+            "    region frame capacity 64",
+            "    {",
+            "        let counter = try frame.NewAtomic(uint64.From(0))",
+            "        return ok(counter)",
+            "    }",
+            "}",
+            "",
+            "function Result<Atomic<uint64>, MemoryError> Keep(shared Region level)",
+            "{",
+            "    let counter = try level.NewAtomic(uint64.From(0))",
+            "    return ok(counter)",
+            "}",
+        ]),
+        vec!["8: data of region `frame` cannot be returned: the region ends with its block"]
+    );
+}

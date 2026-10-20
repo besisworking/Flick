@@ -343,6 +343,30 @@ pub enum Operation {
         initial: ValueId,
         result: EnumId,
     },
+    /// Чтение атомарной ячейки (`Atomic<T>` — указатель на неё в регионе).
+    AtomicLoad {
+        pointer: ValueId,
+        ordering: MemoryOrdering,
+    },
+    AtomicStore {
+        pointer: ValueId,
+        value: ValueId,
+        ordering: MemoryOrdering,
+    },
+    /// Чтение, изменение и запись одной неделимой операцией; результат — прежнее значение.
+    AtomicUpdate {
+        pointer: ValueId,
+        operation: AtomicOperation,
+        value: ValueId,
+        ordering: MemoryOrdering,
+    },
+    /// Записывает `desired`, если в ячейке `expected`; результат — прежнее значение
+    /// (равно `expected` — запись удалась).
+    AtomicCompareExchange {
+        pointer: ValueId,
+        expected: ValueId,
+        desired: ValueId,
+    },
     /// Копия элементов массива в регионе: `Result<Array<T>, MemoryError>`.
     RegionCopyArray {
         region: ValueId,
@@ -524,6 +548,21 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
             visit(end);
         }
         Operation::ConstantArray { elements } => elements.iter_mut().for_each(visit),
+        Operation::AtomicLoad { pointer, .. } => visit(pointer),
+        Operation::AtomicStore { pointer, value, .. }
+        | Operation::AtomicUpdate { pointer, value, .. } => {
+            visit(pointer);
+            visit(value);
+        }
+        Operation::AtomicCompareExchange {
+            pointer,
+            expected,
+            desired,
+        } => {
+            visit(pointer);
+            visit(expected);
+            visit(desired);
+        }
         Operation::RegionCopyArray { region, array, .. } => {
             visit(region);
             visit(array);
@@ -753,6 +792,25 @@ impl Function {
             block.terminator.visit_operands_mut(resolve);
         }
     }
+}
+
+/// Порядок памяти атомарной операции. Без особого указания — полный
+/// (`SequentiallyConsistent`); остальные пишет только код с разрешением
+/// `concurrency_primitives`. Генератор кода вправе дать более сильный порядок.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemoryOrdering {
+    SequentiallyConsistent,
+    Acquire,
+    Release,
+    Relaxed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AtomicOperation {
+    /// Сложение по модулю 2ⁿ.
+    WrappingAdd,
+    WrappingSubtract,
+    Exchange,
 }
 
 /// Почему программа останавливается командой `trap`.

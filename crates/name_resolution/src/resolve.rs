@@ -287,7 +287,14 @@ impl Resolver<'_> {
                 if let Some(declared_type) = &for_statement.variable.declared_type {
                     self.resolve_type(declared_type);
                 }
-                self.declare_local(&for_statement.variable.name, SymbolKind::LoopVariable, true);
+                // `for (let _ in 0..times)`: номер шага не нужен, имени нет.
+                if for_statement.variable.name.text != "_" {
+                    self.declare_local(
+                        &for_statement.variable.name,
+                        SymbolKind::LoopVariable,
+                        true,
+                    );
+                }
                 self.resolve_loop_body(&for_statement.body);
                 self.pop_scope();
             }

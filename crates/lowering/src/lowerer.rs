@@ -77,10 +77,11 @@ pub(crate) struct Lowerer<'a> {
     pending: Vec<PendingFunction>,
     struct_instances: HashMap<(SymbolId, Vec<Type>), StructId>,
     enum_instances: HashMap<(SymbolId, Vec<Type>), EnumId>,
-    result_symbol: Option<SymbolId>,
+    pub(crate) result_symbol: Option<SymbolId>,
     region_symbol: Option<SymbolId>,
     pub(crate) device_registers_symbol: Option<SymbolId>,
-    array_symbol: Option<SymbolId>,
+    pub(crate) array_symbol: Option<SymbolId>,
+    atomic_symbol: Option<SymbolId>,
     pub(crate) text_symbol: Option<SymbolId>,
     diagnostics: Vec<Vec<Diagnostic>>,
     tests: Vec<FunctionId>,
@@ -118,6 +119,7 @@ impl<'a> Lowerer<'a> {
             region_symbol: builtin("Region"),
             device_registers_symbol: builtin("DeviceRegisters"),
             array_symbol: builtin("Array"),
+            atomic_symbol: builtin("Atomic"),
             text_symbol: builtin("Text"),
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
             tests: Vec::new(),
@@ -544,6 +546,11 @@ impl<'a> Lowerer<'a> {
         if Some(symbol) == self.array_symbol {
             let element = self.lower_type(&arguments[0], span)?;
             return Ok(IrType::Array(Box::new(element)));
+        }
+        // `Atomic<T>` — адрес ячейки в регионе.
+        if Some(symbol) == self.atomic_symbol {
+            let element = self.lower_type(&arguments[0], span)?;
+            return Ok(IrType::pointer_to(element));
         }
         if self.typed.struct_fields.contains_key(&symbol) {
             return Ok(IrType::Struct(

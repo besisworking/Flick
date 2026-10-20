@@ -315,6 +315,15 @@ impl Checker<'_> {
         }
     }
 
+    /// `counter.WrappingAdd(1)`: прежнее значение атомарной ячейки часто не нужно.
+    fn is_atomic_update(&self, expression: &Expression) -> bool {
+        let location = self.location(expression.span);
+        self.call_targets.get(&location).is_some_and(|target| {
+            matches!(self.symbol_kind(*target), SymbolKind::Method { owner }
+                if Some(owner) == self.library.atomic)
+        })
+    }
+
     /// Выражение, значение которого отбрасывается: `Tick()`, `match` без присваивания.
     /// Потерять ошибку нельзя, поэтому отброшенный `Result` — ошибка компиляции.
     fn check_discarded_expression(&mut self, expression: &Expression) {
@@ -329,7 +338,10 @@ impl Checker<'_> {
                 "the `Result` of this expression is ignored".to_string(),
                 Some("handle the error with `try` or `match`".to_string()),
             );
-        } else if !value_type.is_void() && !value_type.is_error() {
+        } else if !value_type.is_void()
+            && !value_type.is_error()
+            && !self.is_atomic_update(expression)
+        {
             let message = format!(
                 "the value of this expression (`{}`) is not used",
                 self.describe(&value_type)

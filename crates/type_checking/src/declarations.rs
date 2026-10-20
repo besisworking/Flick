@@ -669,6 +669,24 @@ impl<'a> Checker<'a> {
             })
             .collect();
         self.check_contracts(&values, span, name);
+        // `Atomic<T>`: процессор меняет атомарно только целые и `boolean`.
+        if Some(symbol) == self.library.atomic
+            && let Some(element) = arguments.first()
+            && !element.is_error()
+            && !matches!(self.underlying_primitive(element), Some(primitive)
+                if primitive.is_integer() || primitive == Primitive::Boolean)
+        {
+            let message = format!(
+                "`Atomic` holds an integer or `boolean`, not `{}`",
+                self.describe(element)
+            );
+            self.error(
+                span,
+                message,
+                Some("share bigger data between tasks through a queue".to_string()),
+            );
+            return Type::Error;
+        }
         if kind == SymbolKind::TypeAlias {
             return self.alias_target(symbol).substitute(symbol, &arguments);
         }

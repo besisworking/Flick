@@ -274,7 +274,10 @@ impl<'a> FunctionChecker<'a> {
             Type::Named { symbol, arguments } => {
                 let name = self.name_of(*symbol);
                 if self.program.symbol(*symbol).location.is_none()
-                    && (name == "Array" || name == "Region" || (counts_text && name == "Text"))
+                    && (name == "Array"
+                        || name == "Region"
+                        || name == "Atomic"
+                        || (counts_text && name == "Text"))
                 {
                     return true;
                 }
@@ -866,7 +869,7 @@ impl<'a> FunctionChecker<'a> {
 
         if let Some(target) = target
             && self.program.symbol(target).location.is_none()
-            && self.name_of(target) == "NewArray"
+            && matches!(self.name_of(target), "NewArray" | "NewAtomic")
         {
             return self.new_array_origins(receiver, arguments, span, regions);
         }

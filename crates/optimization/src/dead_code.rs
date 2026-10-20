@@ -93,6 +93,10 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         Operation::ArrayElementAddress { .. }
         | Operation::ArraySlice { .. }
         | Operation::RegionCopyArray { .. }
+        | Operation::AtomicLoad { .. }
+        | Operation::AtomicStore { .. }
+        | Operation::AtomicUpdate { .. }
+        | Operation::AtomicCompareExchange { .. }
         | Operation::Store { .. }
         | Operation::Call { .. }
         | Operation::RegionCreate { .. }

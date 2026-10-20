@@ -1139,6 +1139,225 @@ impl Lowerer<'_> {
         ))
     }
 
+    /// `frame.NewAtomic(initial)`: ячейка — массив из одного элемента в регионе; значение
+    /// `Atomic<T>` — адрес этого элемента.
+    fn lower_new_atomic(
+        &mut self,
+        state: &mut FunctionState,
+        callee: &Expression,
+        arguments: &[Argument],
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let (ExpressionKind::Member { object, .. }, [initial]) = (&callee.kind, arguments) else {
+            return unsupported(callee.span, "`NewAtomic` without a region or a value");
+        };
+        let IrType::Enum(atomic_result) = result_type else {
+            return unsupported(expression.span, "`NewAtomic` without a `Result`");
+        };
+        let Type::Named {
+            arguments: result_arguments,
+            ..
+        } = self.expression_type(state, expression)
+        else {
+            return unsupported(expression.span, "`NewAtomic` without a `Result`");
+        };
+        let (
+            Some(Type::Named {
+                arguments: cell_arguments,
+                ..
+            }),
+            Some(memory_error),
+            Some(array_symbol),
+            Some(result_symbol),
+        ) = (
+            result_arguments.first().cloned(),
+            result_arguments.get(1).cloned(),
+            self.array_symbol,
+            self.result_symbol,
+        )
+        else {
+            return unsupported(expression.span, "`NewAtomic` of an unknown type");
+        };
+        let array_result = Type::Named {
+            symbol: result_symbol,
+            arguments: vec![
+                Type::Named {
+                    symbol: array_symbol,
+                    arguments: cell_arguments.clone(),
+                },
+                memory_error,
+            ],
+        };
+        let array_layout = self.enum_layout(&array_result, expression.span)?;
+        let cell_type = self.lower_type(&cell_arguments[0], expression.span)?;
+
+        let region = self.lower_expression(state, object)?;
+        let initial = self.lower_expression(state, &initial.value)?;
+        let one = self.constant(
+            state,
+            Constant::Integer(1),
+            IrType::Integer(IntegerType::INDEX),
+        );
+        let allocated = self.append(
+            state,
+            Operation::RegionAllocateArray {
+                region,
+                count: one,
+                initial,
+                result: array_layout,
+            },
+            IrType::Enum(array_layout),
+        );
+        let array_ok = self.result_variant(array_layout, "Ok");
+        let array_error = self.result_variant(array_layout, "Error");
+        let cell_ok = self.result_variant(atomic_result, "Ok");
+        let cell_error = self.result_variant(atomic_result, "Error");
+        let tag = self.append(
+            state,
+            Operation::VariantTag { value: allocated },
+            IrType::Integer(IntegerType::TAG),
+        );
+        let ok_number = self.constant(
+            state,
+            Constant::Integer(array_ok as i128),
+            IrType::Integer(IntegerType::TAG),
+        );
+        let is_ok = self.append(
+            state,
+            Operation::Compare {
+                comparison: Comparison::Equal,
+                left: tag,
+                right: ok_number,
+            },
+            IrType::Boolean,
+        );
+        let ok_block = state.builder.create_block();
+        let error_block = state.builder.create_block();
+        let join = state.builder.create_block();
+        let result = state
+            .builder
+            .add_block_parameter(join, IrType::Enum(atomic_result));
+        state.builder.terminate(Terminator::Branch {
+            condition: is_ok,
+            if_true: ok_block,
+            if_false: error_block,
+        });
+
+        state.builder.switch_to(ok_block);
+        let array = self.append(
+            state,
+            Operation::ExtractVariantField {
+                value: allocated,
+                variant: array_ok,
+                field: 0,
+            },
+            IrType::Array(Box::new(cell_type.clone())),
+        );
+        let zero = self.constant(
+            state,
+            Constant::Integer(0),
+            IrType::Integer(IntegerType::INDEX),
+        );
+        let cell = self.append(
+            state,
+            Operation::ArrayElementAddress { array, index: zero },
+            IrType::pointer_to(cell_type),
+        );
+        let made = self.append(
+            state,
+            Operation::MakeVariant {
+                layout: atomic_result,
+                variant: cell_ok,
+                payload: vec![cell],
+            },
+            IrType::Enum(atomic_result),
+        );
+        state.builder.jump(join, vec![made]);
+
+        state.builder.switch_to(error_block);
+        let error_type = self.module.enums[array_layout.0].variants[array_error].payload[0].clone();
+        let reason = self.append(
+            state,
+            Operation::ExtractVariantField {
+                value: allocated,
+                variant: array_error,
+                field: 0,
+            },
+            error_type,
+        );
+        let failed = self.append(
+            state,
+            Operation::MakeVariant {
+                layout: atomic_result,
+                variant: cell_error,
+                payload: vec![reason],
+            },
+            IrType::Enum(atomic_result),
+        );
+        state.builder.jump(join, vec![failed]);
+        state.builder.switch_to(join);
+        Ok(result)
+    }
+
+    /// `counter.Load()`, `counter.WrappingAdd(1)`, `flag.CompareExchange(false, true)`.
+    fn lower_atomic_method(
+        &mut self,
+        state: &mut FunctionState,
+        name: &str,
+        callee: &Expression,
+        arguments: &[Argument],
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        use intermediate_representation::{AtomicOperation, MemoryOrdering};
+        let ExpressionKind::Member { object, .. } = &callee.kind else {
+            return unsupported(callee.span, "an atomic operation without a cell");
+        };
+        let pointer = self.lower_expression(state, object)?;
+        let mut values = Vec::new();
+        for argument in arguments {
+            values.push(self.lower_expression(state, &argument.value)?);
+        }
+        let ordering = if name.ends_with("Acquire") {
+            MemoryOrdering::Acquire
+        } else if name.ends_with("Release") {
+            MemoryOrdering::Release
+        } else if name.ends_with("Relaxed") {
+            MemoryOrdering::Relaxed
+        } else {
+            MemoryOrdering::SequentiallyConsistent
+        };
+        let base = name
+            .trim_end_matches("Acquire")
+            .trim_end_matches("Release")
+            .trim_end_matches("Relaxed");
+        let operation = match (base, values.as_slice()) {
+            ("Load", []) => Operation::AtomicLoad { pointer, ordering },
+            ("Store", [value]) => Operation::AtomicStore {
+                pointer,
+                value: *value,
+                ordering,
+            },
+            ("Exchange" | "WrappingAdd" | "WrappingSubtract", [value]) => Operation::AtomicUpdate {
+                pointer,
+                operation: match base {
+                    "Exchange" => AtomicOperation::Exchange,
+                    "WrappingAdd" => AtomicOperation::WrappingAdd,
+                    _ => AtomicOperation::WrappingSubtract,
+                },
+                value: *value,
+                ordering,
+            },
+            ("CompareExchange", [expected, desired]) => Operation::AtomicCompareExchange {
+                pointer,
+                expected: *expected,
+                desired: *desired,
+            },
+            _ => return unsupported(callee.span, format!("`{name}` with wrong values")),
+        };
+        Ok(self.append(state, operation, result_type))
+    }
+
     /// `Test.Expect(condition)` и `Test.ExpectEqual(actual, expected)`: если ожидание не
     /// сбылось — строка «файл:строка: ...» в вывод и `trap ExpectationFailed`.
     fn lower_expectation(
@@ -1255,6 +1474,14 @@ impl Lowerer<'_> {
         }
         if name == "NewArray" {
             return self.lower_new_array(state, callee, arguments, expression, result_type);
+        }
+        if name == "NewAtomic" {
+            return self.lower_new_atomic(state, callee, arguments, expression, result_type);
+        }
+        if let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).name == "Atomic"
+        {
+            return self.lower_atomic_method(state, &name, callee, arguments, result_type);
         }
         if name == "CopyOf" {
             let (ExpressionKind::Member { object, .. }, [source]) = (&callee.kind, arguments)

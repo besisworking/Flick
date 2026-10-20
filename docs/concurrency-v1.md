@@ -105,6 +105,44 @@ parallel
 
 Сырые атомарные операции с ручным порядком памяти (`LoadAcquire`, `StoreRelease` и т. п.) требуют разрешения `concurrency_primitives` в манифесте модуля. Обычный код использует готовые очереди и счётчики стандартной библиотеки.
 
+### Как это записано в языке (реализовано)
+
+```flick
+task void Count(shared Atomic<uint64> counter, uint64 times)
+{
+    for (let _ in 0..times)
+    {
+        counter.WrappingAdd(1)
+    }
+}
+
+region frame capacity 1024
+{
+    let counter = try frame.NewAtomic(uint64.From(0))
+    parallel
+    {
+        Count(counter, 1000)
+        Count(counter, 1000)
+    }
+    // counter.Load() == 2000
+}
+```
+
+- **`Atomic<T>`** — ручка ячейки в регионе (как массив — ручка элементов), `T` — целое или
+  `boolean`. `frame.NewAtomic(initial)` даёт `Result<Atomic<T>, MemoryError>`. Ручку можно
+  передать нескольким задачам как `shared`: это единственный способ менять одни данные из
+  нескольких задач, и он без гонок — каждая операция неделима.
+- Операции: `Load()`, `Store(value)`, `Exchange(value)` (прежнее значение),
+  `CompareExchange(expected, desired)` (прежнее значение; запись удалась, если оно равно
+  `expected`), `WrappingAdd(value)`, `WrappingSubtract(value)` (прежнее значение, по модулю
+  2ⁿ). Все — с полным порядком памяти и разрешены в `realtime` (без блокировок).
+- С ручным порядком: `LoadAcquire`, `StoreRelease`, `LoadRelaxed`, `StoreRelaxed`,
+  `WrappingAddRelaxed`, `WrappingSubtractRelaxed` — только если модуль перечисляет
+  `concurrency_primitives` в `hardware_permissions`.
+- Прежнее значение атомарной операции можно не использовать — это не предупреждение.
+- Машинный код: `lock xadd`, `xchg`, `lock cmpxchg` на x86-64. Замер на 4 задачах:
+  4 × 100 000 прибавлений дают ровно 400 000.
+
 ## 6. Путь ввода с «поздней фиксацией»
 
 Опрос USB-устройств идёт на системном ядре. События попадают в кольцевую очередь в разделяемой памяти (выдача из правила H модели памяти). Игра читает очередь без вызова ядра и берёт самое свежее состояние ввода как можно позже перед кадром. Цель проверяется измерениями.
