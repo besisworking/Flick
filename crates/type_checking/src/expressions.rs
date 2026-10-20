@@ -159,7 +159,7 @@ impl Checker<'_> {
                     element.span,
                     "an element of `[...]` must be known at compile time".to_string(),
                     Some(
-                        "use literals and constants; for changing data use `frame.NewArray(count, initial)`"
+                        "use literals and constants, or declare a `constant` that calls `compile_time` functions; for changing data use `frame.NewArray(count, initial)`"
                             .to_string(),
                     ),
                 );
@@ -218,11 +218,16 @@ impl Checker<'_> {
                     ExpressionKind::Member { member, .. } => Some(member.span),
                     _ => None,
                 };
+                // Вызов функции — только в константе: её значение считает компилятор.
+                let callable = |kind: SymbolKind| {
+                    matches!(kind, SymbolKind::EnumVariant { .. })
+                        || (self.is_in_constant
+                            && matches!(kind, SymbolKind::Function | SymbolKind::Method { .. }))
+                };
                 constructor.is_some_and(|span| {
                     matches!(
                         self.resolution(span),
-                        Some(Resolution::Reference(symbol))
-                            if matches!(self.symbol_kind(*symbol), SymbolKind::EnumVariant { .. })
+                        Some(Resolution::Reference(symbol)) if callable(self.symbol_kind(*symbol))
                     )
                 }) && arguments
                     .iter()

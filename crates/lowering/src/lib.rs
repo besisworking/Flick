@@ -9,9 +9,12 @@
 //! - **Изменяемое живёт в памяти.** Переменные `var` и `mutable`, параметры `owned` получают
 //!   место в памяти функции (`stack_slot`). Параметр `exclusive` и `exclusive this`
 //!   передаются указателем: изменения видит вызывающий. Остальное — значения SSA.
+//! - **Константы считает компилятор** (`constants.rs`): выражение константы выполняется
+//!   интерпретатором один раз, а в код подставляется готовое значение.
 //! - **После перевода граф блоков упрощается** (`simplify_module`): пустые и недостижимые
 //!   блоки убираются, цепочки склеиваются.
 
+mod constants;
 mod expressions;
 mod lowerer;
 mod patterns;
@@ -29,6 +32,8 @@ use type_checking::TypedProgram;
 #[derive(Debug)]
 pub struct LoweredProgram {
     pub module: Module,
+    /// Функции констант (уже вычисленных): их вызовы заменены значениями.
+    pub constants: Vec<ConstantFunction>,
     /// Проверки (`test Name { ... }`) в порядке объявления: их запускает `flick test`.
     pub tests: Vec<intermediate_representation::FunctionId>,
     pub diagnostics: Vec<Vec<Diagnostic>>,
@@ -45,5 +50,18 @@ pub fn lower_program(
     lowerer.lower_all();
     let mut lowered = lowerer.finish();
     intermediate_representation::simplify_module(&mut lowered.module);
+    if lowered.diagnostics.iter().all(Vec::is_empty) {
+        constants::evaluate_constants(&mut lowered);
+    }
     lowered
+}
+
+/// Функция IR, которая вычисляет константу.
+#[derive(Debug, Clone)]
+pub struct ConstantFunction {
+    pub function: intermediate_representation::FunctionId,
+    pub file: source_files::FileId,
+    /// Имя константы в объявлении: сюда указывает ошибка вычисления.
+    pub span: source_files::Span,
+    pub name: String,
 }

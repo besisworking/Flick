@@ -248,24 +248,33 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Значение константы: её выражение вычисляется на месте (в нём только `compile_time`-вызовы,
-    /// а свёртка констант превращает его в готовое число).
+    /// Значение константы. Его считает компилятор (`constants.rs`): здесь — вызов функции
+    /// константы, который после вычисления заменяется готовым значением.
     pub(crate) fn lower_constant(
         &mut self,
         state: &mut FunctionState,
         symbol: SymbolId,
         span: Span,
     ) -> LoweringResult<ValueId> {
-        let Some(&(file, declaration)) = self.constants.get(&symbol) else {
+        if !self.constants.contains_key(&symbol) {
             return unsupported(span, "an unknown constant");
-        };
-        let saved_file = state.file;
-        let saved_substitution = std::mem::take(&mut state.substitution);
-        state.file = file;
-        let result = self.lower_expression(state, &declaration.value);
-        state.file = saved_file;
-        state.substitution = saved_substitution;
-        result
+        }
+        let constant_type = self
+            .typed
+            .constant_types
+            .get(&symbol)
+            .cloned()
+            .unwrap_or(Type::Error);
+        let value_type = self.lower_type(&constant_type, span)?;
+        let function = self.request_constant(symbol);
+        Ok(self.append(
+            state,
+            Operation::Call {
+                function,
+                arguments: Vec::new(),
+            },
+            value_type,
+        ))
     }
 
     pub(crate) fn enum_layout(

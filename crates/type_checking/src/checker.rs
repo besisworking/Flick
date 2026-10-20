@@ -132,6 +132,9 @@ pub(crate) struct Checker<'a> {
     pub(crate) struct_fields: HashMap<SymbolId, Vec<FieldInfo>>,
     /// Закрытые поля структур (без `public`): видны только модулю структуры.
     pub(crate) private_fields: HashSet<(SymbolId, String)>,
+    /// Проверяется выражение константы: его считает компилятор, поэтому в таблицах `[...]`
+    /// можно вызывать функции (`compile_time` — это проверяют эффекты).
+    pub(crate) is_in_constant: bool,
     pub(crate) enum_variants: HashMap<SymbolId, Vec<VariantInfo>>,
     pub(crate) functions: HashMap<SymbolId, Signature>,
     pub(crate) distinct_bases: HashMap<SymbolId, Type>,
@@ -174,6 +177,7 @@ impl<'a> Checker<'a> {
             items: HashMap::new(),
             struct_fields: HashMap::new(),
             private_fields: HashSet::new(),
+            is_in_constant: false,
             enum_variants: HashMap::new(),
             functions: HashMap::new(),
             distinct_bases: HashMap::new(),

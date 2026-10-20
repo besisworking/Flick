@@ -84,6 +84,10 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) text_symbol: Option<SymbolId>,
     diagnostics: Vec<Vec<Diagnostic>>,
     tests: Vec<FunctionId>,
+    /// Функция IR для каждой константы: её значение считает компилятор (`constants.rs`).
+    constant_functions: HashMap<SymbolId, FunctionId>,
+    pending_constants: Vec<(SymbolId, FunctionId)>,
+    constants_to_evaluate: Vec<crate::ConstantFunction>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -117,6 +121,9 @@ impl<'a> Lowerer<'a> {
             text_symbol: builtin("Text"),
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
             tests: Vec::new(),
+            constant_functions: HashMap::new(),
+            pending_constants: Vec::new(),
+            constants_to_evaluate: Vec::new(),
         }
     }
 
@@ -127,6 +134,7 @@ impl<'a> Lowerer<'a> {
         crate::LoweredProgram {
             module: self.module,
             tests: self.tests,
+            constants: self.constants_to_evaluate,
             diagnostics: self.diagnostics,
         }
     }
@@ -199,8 +207,80 @@ impl<'a> Lowerer<'a> {
                 self.tests.push(id);
             }
         }
-        while let Some(pending) = self.pending.pop() {
-            self.lower_function(pending);
+        // Константа может вызывать функции, а функция — упоминать константы.
+        loop {
+            if let Some(pending) = self.pending.pop() {
+                self.lower_function(pending);
+            } else if let Some((symbol, id)) = self.pending_constants.pop() {
+                self.lower_constant_function(symbol, id);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Функция IR константы: без параметров, возвращает значение константы.
+    pub(crate) fn request_constant(&mut self, symbol: SymbolId) -> FunctionId {
+        if let Some(&id) = self.constant_functions.get(&symbol) {
+            return id;
+        }
+        let id = FunctionId(self.module.functions.len());
+        self.module.functions.push(Function {
+            name: format!("{}.constant", self.function_name(symbol, &[])),
+            parameters: Vec::new(),
+            return_type: IrType::Unit,
+            blocks: Vec::new(),
+            value_types: Vec::new(),
+        });
+        self.constant_functions.insert(symbol, id);
+        self.pending_constants.push((symbol, id));
+        id
+    }
+
+    fn lower_constant_function(&mut self, symbol: SymbolId, id: FunctionId) {
+        let Some(&(file, declaration)) = self.constants.get(&symbol) else {
+            return;
+        };
+        let name = self.module.functions[id.0].name.clone();
+        let constant_type = self
+            .typed
+            .constant_types
+            .get(&symbol)
+            .cloned()
+            .unwrap_or(Type::Error);
+        let result = (|| -> LoweringResult<Function> {
+            let return_type = self.lower_type(&constant_type, declaration.name.span)?;
+            let builder = FunctionBuilder::new(name.clone(), Vec::new(), return_type.clone());
+            let mut state = FunctionState {
+                builder,
+                file,
+                substitution: Substitution::new(),
+                locals: HashMap::new(),
+                loops: Vec::new(),
+                regions: Vec::new(),
+                return_type: constant_type.clone(),
+            };
+            let value = self.lower_expression(&mut state, &declaration.value)?;
+            let returned = (return_type != IrType::Unit).then_some(value);
+            state.builder.terminate(Terminator::Return(returned));
+            Ok(state.builder.finish())
+        })();
+        match result {
+            Ok(function) => {
+                self.module.functions[id.0] = function;
+                self.constants_to_evaluate.push(crate::ConstantFunction {
+                    function: id,
+                    file,
+                    span: declaration.name.span,
+                    name: declaration.name.text.clone(),
+                });
+            }
+            Err(unsupported) => {
+                self.report(file, unsupported);
+                let mut builder = FunctionBuilder::new(name, Vec::new(), IrType::Unit);
+                builder.terminate(Terminator::Unreachable);
+                self.module.functions[id.0] = builder.finish();
+            }
         }
     }
 

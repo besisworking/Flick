@@ -36,7 +36,9 @@ impl Checker<'_> {
                             .and_then(|symbol| self.constant_types.get(&symbol).cloned())
                             .unwrap_or(Type::Error);
                         self.current_return_type = Type::void();
+                        self.is_in_constant = true;
                         self.check_expression_against(&declaration.value, &constant_type);
+                        self.is_in_constant = false;
                     }
                     ItemKind::Registers(declaration) => self.check_registers(declaration),
                     _ => {}

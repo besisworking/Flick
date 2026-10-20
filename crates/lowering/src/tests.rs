@@ -803,3 +803,78 @@ fn temporary_structs_dissolve_into_numbers() {
         Ok(Value::Float(21.0))
     );
 }
+
+/// Сообщения перевода (без остановки теста): для ошибок вычисления констант.
+fn lowering_messages(text: &str) -> Vec<String> {
+    let source_file = SourceFile::new("main.flick", format!("module game\n\n{text}"));
+    let parsed = parser::parse(&source_file);
+    let program_files = [ProgramFile {
+        source_file: &source_file,
+        tree: &parsed.tree,
+    }];
+    let program = resolve_names(&program_files);
+    let typed = check_types(&program_files, &program);
+    lower_program(&program_files, &program, &typed)
+        .diagnostics
+        .into_iter()
+        .flatten()
+        .map(|diagnostic| diagnostic.message)
+        .collect()
+}
+
+#[test]
+fn constants_are_computed_by_the_compiler() {
+    let compiled = lower(&[(
+        "main.flick",
+        &[
+            "module game",
+            "",
+            "compile_time function int64 Factorial(int64 value)",
+            "{",
+            "    mutable int64 result = 1",
+            "    for (let factor in 2..value + 1)",
+            "    {",
+            "        result = result * factor",
+            "    }",
+            "    return result",
+            "}",
+            "",
+            "compile_time function int32 Square(int32 value)",
+            "{",
+            "    return value * value",
+            "}",
+            "",
+            "constant int64 Twenty = Factorial(20)",
+            "constant Array<int32> Squares = [Square(1), Square(2), Square(3), Square(Size)]",
+            "constant int32 Size = 4",
+            "",
+            "function int64 Use(index position)",
+            "{",
+            "    return Twenty + int64.From(Squares[position])",
+            "}",
+        ]
+        .join("\n"),
+    )]);
+    for module in compiled.versions() {
+        let id = module.function_by_name("game.Use").unwrap();
+        assert_eq!(
+            Machine::new(module).call(id, vec![Value::Integer(3)]),
+            Ok(Value::Integer(2_432_902_008_176_640_000 + 16))
+        );
+        // В коде функции — готовое число, а не вызов `Factorial`.
+        let text = render_module(module);
+        let body = &text[text.find("function game.Use").unwrap()..];
+        let body = &body[..body.find("\n\n").unwrap_or(body.len())];
+        assert!(!body.contains("call"), "{body}");
+    }
+}
+
+#[test]
+fn a_constant_that_fails_is_a_compile_error() {
+    assert_eq!(
+        lowering_messages(
+            "compile_time function int32 Grow(int32 value)\n{\n    return value * 1000000\n}\n\nconstant int32 Huge = Grow(5000)\n\nfunction int32 Use()\n{\n    return Huge\n}\n"
+        ),
+        vec!["constant `Huge` cannot be computed at compile time: integer overflow in `*`"]
+    );
+}

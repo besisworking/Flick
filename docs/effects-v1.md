@@ -44,7 +44,7 @@ interrupt_handler touches_hardware function void OnDevice()
    требуют `touches_hardware`. Блок `hardware` требует ещё и манифеста `hardware_permissions`
    в модуле.
 6. **`compile_time`** вызывает только `compile_time`-функции. Значение константы вычисляет
-   компилятор, поэтому константа тоже может вызывать только их. Функцию `compile_time` можно
+   компилятор (интерпретатором, один раз), поэтому константа тоже может вызывать только их. Функцию `compile_time` можно
    вызывать и во время работы программы.
 7. **Несовместимые пары:** `realtime` + `may_block`, `interrupt_handler` + `may_block`,
    `compile_time` + `may_block` / `touches_hardware` / `interrupt_handler`.
