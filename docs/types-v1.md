@@ -154,6 +154,56 @@
 Структуру показывают по полям. Вывод может ждать (терминал, файл), поэтому функция с
 выводом помечается `may_block` и не может быть `realtime`.
 
+### Текст
+
+`Text` — неизменяемые байты UTF-8. Константы лежат в данных программы; новый текст
+создаётся только **в регионе** — так нет ни сборщика мусора, ни скрытых выделений памяти,
+а проверка памяти не даёт тексту пережить свой регион.
+
+| Запись | Что делает |
+|---|---|
+| `name.byteCount` | число байтов (`index`), не символов: `"ёж".byteCount == 4` |
+| `frame.Concatenate(first, second)` | `Result<Text, MemoryError>`: склейка в регионе `frame` |
+| `frame.TextOf(value)` | `Result<Text, MemoryError>`: число, `boolean`, `Text` или вектор текстом — так же, как его показывает `Console.Print` |
+| `int32.Parse(text)` | `Option<int32>`: число из текста; `None`, если это не число или оно не помещается в тип |
+
+`Parse` есть у всех числовых примитивов. Если в регионе нет места, результат —
+`Error(MemoryError.RegionFull)`, регион при этом не меняется.
+
+```flick
+region frame capacity 256
+{
+    let digits = try frame.TextOf(score)
+    let line = try frame.Concatenate("Счёт: ", digits)
+    Console.PrintLine(line)
+}
+```
+
+### Текст
+
+`Text` — неизменяемые байты UTF-8. Константы лежат в данных программы; новый текст
+создаётся только **в регионе** — так нет ни сборщика мусора, ни скрытых выделений памяти,
+а проверка памяти не даёт тексту пережить свой регион.
+
+| Запись | Что делает |
+|---|---|
+| `name.byteCount` | число байтов (`index`), не символов: `"ёж".byteCount == 4` |
+| `frame.Concatenate(first, second)` | `Result<Text, MemoryError>`: склейка в регионе `frame` |
+| `frame.TextOf(value)` | `Result<Text, MemoryError>`: число, `boolean`, `Text` или вектор текстом — так же, как его показывает `Console.Print` |
+| `int32.Parse(text)` | `Option<int32>`: число из текста; `None`, если это не число или оно не помещается в тип |
+
+`Parse` есть у всех числовых примитивов. Если в регионе нет места, результат —
+`Error(MemoryError.RegionFull)`, регион при этом не меняется.
+
+```flick
+region frame capacity 256
+{
+    let digits = try frame.TextOf(score)
+    let line = try frame.Concatenate("Счёт: ", digits)
+    Console.PrintLine(line)
+}
+```
+
 ### Математика дробных чисел
 
 | Метод | Что делает |

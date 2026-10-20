@@ -1810,3 +1810,35 @@ fn console_prints_simple_values() {
         ]
     );
 }
+
+#[test]
+fn texts_are_measured_joined_shown_and_parsed() {
+    let analysis = analyze_one(&[
+        "struct Point",
+        "{",
+        "    int32 x",
+        "}",
+        "",
+        "function void Test(shared Region frame, Text name, Point point)",
+        "{",
+        "    index size = name.byteCount",
+        "    Result<Text, MemoryError> joined = frame.Concatenate(name, \"!\")",
+        "    Result<Text, MemoryError> shown = frame.TextOf(size)",
+        "    Option<int32> number = int32.Parse(name)",
+        "    Option<float32> real = float32.Parse(name)",
+        "    let wrong = frame.Concatenate(name, 1)",
+        "    let structure = frame.TextOf(point)",
+        "    let truth = boolean.Parse(name)",
+        "    let fromNumber = int32.Parse(5)",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: expected `Text`, found `int32`",
+            "error: `TextOf` shows numbers, `boolean`, `Text` and vectors, found `Point`",
+            "error: `boolean` has no method `Parse`",
+            "error: expected `Text`, found `int32`",
+        ]
+    );
+}

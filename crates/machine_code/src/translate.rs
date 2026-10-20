@@ -32,6 +32,8 @@ struct ExternalFunctions {
     region_create: Option<FuncRef>,
     region_release: Option<FuncRef>,
     read_timestamp_counter: Option<FuncRef>,
+    /// Функции текста: склейка, значение текстом, число из текста.
+    text_functions: Option<[FuncRef; 3]>,
     /// Функции вывода: целое, дробное, `boolean`, текст, вектор, перевод строки.
     print: Option<[FuncRef; 6]>,
     /// Переходники задач `parallel` и функция среды выполнения, которая их запускает.
@@ -187,6 +189,62 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let text_functions = if uses(|operation| {
+        matches!(
+            operation,
+            Operation::TextConcatenate { .. }
+                | Operation::TextFormat { .. }
+                | Operation::TextParse { .. }
+        )
+    }) {
+        let pointer = target.target_config().pointer_type();
+        let signatures: [(&str, Vec<types::Type>); 3] = [
+            (
+                crate::TEXT_CONCATENATE_NAME,
+                vec![pointer, pointer, types::I64, pointer, types::I64, pointer],
+            ),
+            (
+                crate::TEXT_FORMAT_NAME,
+                vec![
+                    pointer,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::F64,
+                    types::F64,
+                    types::F64,
+                    types::F64,
+                    pointer,
+                ],
+            ),
+            (
+                crate::TEXT_PARSE_NAME,
+                vec![
+                    pointer,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    pointer,
+                    pointer,
+                ],
+            ),
+        ];
+        let mut references = Vec::new();
+        for (name, parameters) in signatures {
+            let mut signature = target.make_signature();
+            for parameter in parameters {
+                signature.params.push(AbiParam::new(parameter));
+            }
+            signature.returns.push(AbiParam::new(types::I8));
+            let id = target
+                .declare_function(name, Linkage::Import, &signature)
+                .map_err(|error| error.to_string())?;
+            references.push(target.declare_func_in_func(id, &mut context.func));
+        }
+        references.try_into().ok()
+    } else {
+        None
+    };
     let print = if uses(|operation| matches!(operation, Operation::Print { .. })) {
         let pointer = target.target_config().pointer_type();
         let signatures: [(&str, Vec<types::Type>); 6] = [
@@ -297,6 +355,7 @@ fn declare_external_functions<M: CodeModule>(
         task_thunks,
         run_parallel,
         print,
+        text_functions,
         timestamp_counter_frequency,
         pause_processor,
         texts,
@@ -778,6 +837,54 @@ impl Translator<'_, '_> {
                 self.translate_print(*value, *newline)?;
                 None
             }
+            Operation::TextByteCount { text } => {
+                let handle = self.value(*text)?;
+                Some(
+                    self.builder
+                        .ins()
+                        .load(types::I64, memory_flags(), handle, 8),
+                )
+            }
+            Operation::TextConcatenate {
+                region,
+                first,
+                second,
+                result,
+            } => {
+                let [concatenate, _, _] = self
+                    .external
+                    .text_functions
+                    .ok_or("the text functions are not declared")?;
+                let region = self.value(*region)?;
+                let mut arguments = vec![region];
+                for text in [*first, *second] {
+                    let handle = self.value(text)?;
+                    arguments.push(self.builder.ins().load(
+                        self.pointer,
+                        memory_flags(),
+                        handle,
+                        0,
+                    ));
+                    arguments.push(
+                        self.builder
+                            .ins()
+                            .load(types::I64, memory_flags(), handle, 8),
+                    );
+                }
+                let new_text = self.new_slot(&IrType::Text);
+                arguments.push(new_text);
+                let call = self.builder.ins().call(concatenate, &arguments);
+                let succeeded = self.builder.inst_results(call)[0];
+                Some(self.text_result(*result, succeeded, new_text)?)
+            }
+            Operation::TextFormat {
+                region,
+                value,
+                result,
+            } => Some(self.translate_text_format(*region, *value, *result)?),
+            Operation::TextParse { text, result } => {
+                Some(self.translate_text_parse(*text, *result)?)
+            }
             // Регистры устройств: атомарные обращения. Cranelift не склеивает, не убирает и
             // не переставляет их (обычные загрузки он вправе объединить), а на x86-64 чтение —
             // обычная команда `mov`.
@@ -1145,6 +1252,170 @@ impl Translator<'_, '_> {
             .builder
             .ins()
             .select(is_present, some_value, none_value))
+    }
+
+    /// `Result<Text, MemoryError>`: `Ok(текст)`, если `succeeded`, иначе `Error(RegionFull)`.
+    fn text_result(
+        &mut self,
+        result: EnumId,
+        succeeded: Value,
+        text: Value,
+    ) -> TranslationResult<Value> {
+        let ok_index = self.variant_index(result, "Ok")?;
+        let error_index = self.variant_index(result, "Error")?;
+        let IrType::Enum(memory_error) =
+            self.module.enums[result.0].variants[error_index].payload[0]
+        else {
+            return Err("`MemoryError` is missing".to_string());
+        };
+        let region_full_index = self.variant_index(memory_error, "RegionFull")?;
+        let region_full = self.make_variant(memory_error, region_full_index, &[]);
+        let ok_value = self.make_variant(result, ok_index, &[text]);
+        let error_value = self.make_variant(result, error_index, &[region_full]);
+        Ok(self.builder.ins().select(succeeded, ok_value, error_value))
+    }
+
+    /// `frame.TextOf(value)`: значение и его вид — функции среды выполнения.
+    fn translate_text_format(
+        &mut self,
+        region: ValueId,
+        value: ValueId,
+        result: EnumId,
+    ) -> TranslationResult<Value> {
+        let [_, format, _] = self
+            .external
+            .text_functions
+            .ok_or("the text functions are not declared")?;
+        let region = self.value(region)?;
+        let value_type = self.ir_type(value).clone();
+        let machine_value = self.value(value)?;
+        let zero_integer = self.integer_constant(types::I64, 0);
+        let zero_float = self.builder.ins().f64const(0.0);
+        let mut floats = [zero_float; 4];
+        let (kind, extra, integer) = match &value_type {
+            IrType::Integer(integer_type) => {
+                let wide = if integer_type.bits == 64 {
+                    machine_value
+                } else if integer_type.is_signed {
+                    self.builder.ins().sextend(types::I64, machine_value)
+                } else {
+                    self.builder.ins().uextend(types::I64, machine_value)
+                };
+                (if integer_type.is_signed { 0 } else { 1 }, 0, wide)
+            }
+            IrType::Float32 => {
+                floats[0] = self.builder.ins().fpromote(types::F64, machine_value);
+                (2, 0, zero_integer)
+            }
+            IrType::Float64 => {
+                floats[0] = machine_value;
+                (3, 0, zero_integer)
+            }
+            IrType::Boolean => (4, 0, self.builder.ins().uextend(types::I64, machine_value)),
+            IrType::Text => {
+                let address = self
+                    .builder
+                    .ins()
+                    .load(types::I64, memory_flags(), machine_value, 0);
+                let count = self
+                    .builder
+                    .ins()
+                    .load(types::I64, memory_flags(), machine_value, 8);
+                let kind = self.integer_constant(types::I64, 5);
+                return self.call_text_format(format, region, kind, count, address, floats, result);
+            }
+            IrType::Vector(lanes) => {
+                for (lane, slot) in floats.iter_mut().enumerate() {
+                    let number = self.builder.ins().extractlane(machine_value, lane as u8);
+                    *slot = self.builder.ins().fpromote(types::F64, number);
+                }
+                (6, i128::from(*lanes), zero_integer)
+            }
+            other => return Err(format!("showing `{other:?}` as text")),
+        };
+        let kind = self.integer_constant(types::I64, kind);
+        let extra = self.integer_constant(types::I64, extra);
+        self.call_text_format(format, region, kind, extra, integer, floats, result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_text_format(
+        &mut self,
+        format: FuncRef,
+        region: Value,
+        kind: Value,
+        extra: Value,
+        integer: Value,
+        floats: [Value; 4],
+        result: EnumId,
+    ) -> TranslationResult<Value> {
+        let new_text = self.new_slot(&IrType::Text);
+        let arguments = [
+            region, kind, extra, integer, floats[0], floats[1], floats[2], floats[3], new_text,
+        ];
+        let call = self.builder.ins().call(format, &arguments);
+        let succeeded = self.builder.inst_results(call)[0];
+        self.text_result(result, succeeded, new_text)
+    }
+
+    /// `int32.Parse(text)`: функция среды выполнения пишет число в место памяти функции.
+    fn translate_text_parse(&mut self, text: ValueId, result: EnumId) -> TranslationResult<Value> {
+        let [_, _, parse] = self
+            .external
+            .text_functions
+            .ok_or("the text functions are not declared")?;
+        let some = self.variant_index(result, "Some")?;
+        let number_type = self.module.enums[result.0].variants[some].payload[0].clone();
+        let (kind, bits) = match &number_type {
+            IrType::Integer(integer) => (if integer.is_signed { 0 } else { 1 }, integer.bits),
+            IrType::Float32 => (2, 32),
+            IrType::Float64 => (3, 64),
+            other => return Err(format!("parsing `{other:?}`")),
+        };
+        let handle = self.value(text)?;
+        let address = self
+            .builder
+            .ins()
+            .load(self.pointer, memory_flags(), handle, 0);
+        let count = self
+            .builder
+            .ins()
+            .load(types::I64, memory_flags(), handle, 8);
+        let integer_slot = self.new_slot(&IrType::Integer(IntegerType::INDEX));
+        let float_slot = self.new_slot(&IrType::Float64);
+        let kind = self.integer_constant(types::I64, kind);
+        let bits = self.integer_constant(types::I64, i128::from(bits));
+        let call = self.builder.ins().call(
+            parse,
+            &[address, count, kind, bits, integer_slot, float_slot],
+        );
+        let succeeded = self.builder.inst_results(call)[0];
+        let number = match &number_type {
+            IrType::Integer(integer) => {
+                let wide = self
+                    .builder
+                    .ins()
+                    .load(types::I64, memory_flags(), integer_slot, 0);
+                let machine = self.machine_type_of(&number_type)?;
+                if integer.bits == 64 {
+                    wide
+                } else {
+                    self.builder.ins().ireduce(machine, wide)
+                }
+            }
+            IrType::Float32 => {
+                let wide = self
+                    .builder
+                    .ins()
+                    .load(types::F64, memory_flags(), float_slot, 0);
+                self.builder.ins().fdemote(types::F32, wide)
+            }
+            _ => self
+                .builder
+                .ins()
+                .load(types::F64, memory_flags(), float_slot, 0),
+        };
+        self.make_option(result, succeeded, number)
     }
 
     /// `Console.Print`: вызов функции среды выполнения для вида значения.

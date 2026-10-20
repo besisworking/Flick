@@ -81,7 +81,7 @@ pub(crate) struct Lowerer<'a> {
     region_symbol: Option<SymbolId>,
     pub(crate) device_registers_symbol: Option<SymbolId>,
     array_symbol: Option<SymbolId>,
-    text_symbol: Option<SymbolId>,
+    pub(crate) text_symbol: Option<SymbolId>,
     diagnostics: Vec<Vec<Diagnostic>>,
 }
 

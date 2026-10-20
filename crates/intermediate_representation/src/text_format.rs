@@ -26,3 +26,22 @@ pub fn format_vector(lanes: &[f64]) -> String {
     let lanes: Vec<String> = lanes.iter().map(|lane| format_float(*lane, true)).collect();
     format!("<{}>", lanes.join(", "))
 }
+
+/// Число из текста (`int32.Parse`). Целое — десятичное, со знаком `-` или `+` или без
+/// него, без пробелов; не помещается в тип — `None`. Дробное — как в коде (`2.5`, `-1e3`,
+/// `inf`, `NaN`); `float32` читается сразу с точностью `float32`.
+pub fn parse_number(text: &str, target: &crate::IrType) -> Option<crate::arithmetic::Number> {
+    use crate::arithmetic::Number;
+    match target {
+        crate::IrType::Integer(integer) => {
+            let value: i128 = text.parse().ok()?;
+            integer.contains(value).then_some(Number::Integer(value))
+        }
+        crate::IrType::Float32 => text
+            .parse::<f32>()
+            .ok()
+            .map(|value| Number::Float(f64::from(value))),
+        crate::IrType::Float64 => text.parse::<f64>().ok().map(Number::Float),
+        _ => None,
+    }
+}

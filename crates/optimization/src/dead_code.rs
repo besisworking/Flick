@@ -55,6 +55,8 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::FieldAddress { .. }
         | Operation::ArrayCount { .. }
         | Operation::TimestampCounterFrequency
+        | Operation::TextByteCount { .. }
+        | Operation::TextParse { .. }
         | Operation::Math { .. }
         | Operation::MakeVector { .. }
         | Operation::VectorLane { .. }
@@ -97,6 +99,8 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::PauseProcessor
         | Operation::Parallel { .. }
         | Operation::Print { .. }
+        | Operation::TextConcatenate { .. }
+        | Operation::TextFormat { .. }
         | Operation::DeviceRead { .. }
         | Operation::DeviceWrite { .. } => false,
     }

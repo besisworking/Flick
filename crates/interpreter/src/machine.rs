@@ -515,21 +515,51 @@ impl<'module> Machine<'module> {
                 }
                 Ok(Value::Unit)
             }
+            Operation::TextByteCount { text } => match get(values, *text)? {
+                Value::Text(text) => Ok(Value::Integer(text.len() as i128)),
+                other => Err(Trap::MalformedProgram(format!("{other} is not a text"))),
+            },
+            Operation::TextConcatenate {
+                region,
+                first,
+                second,
+                result,
+            } => {
+                let (Value::Text(first), Value::Text(second)) =
+                    (get(values, *first)?, get(values, *second)?)
+                else {
+                    return Err(Trap::MalformedProgram(
+                        "concatenating non-texts".to_string(),
+                    ));
+                };
+                let joined = format!("{first}{second}");
+                self.text_in_region(&get(values, *region)?, joined, *result)
+            }
+            Operation::TextFormat {
+                region,
+                value,
+                result,
+            } => {
+                let value_type = function.value_type(*value).clone();
+                let shown = show_value(get(values, *value)?, &value_type)?;
+                self.text_in_region(&get(values, *region)?, shown, *result)
+            }
+            Operation::TextParse { text, result } => {
+                let Value::Text(text) = get(values, *text)? else {
+                    return Err(Trap::MalformedProgram("parsing a non-text".to_string()));
+                };
+                let some = self.variant_index(*result, "Some")?;
+                let number_type = self.module.enums[result.0].variants[some].payload[0].clone();
+                match text_format::parse_number(&text, &number_type) {
+                    Some(Number::Integer(value)) => self.some(*result, Value::Integer(value)),
+                    Some(Number::Float(value)) => self.some(*result, Value::Float(value)),
+                    None => self.none(*result),
+                }
+            }
             Operation::Print { value, newline } => {
                 if let Some(value) = value {
                     let value_type = function.value_type(*value).clone();
-                    let shown = match get(values, *value)? {
-                        Value::Integer(number) => text_format::format_integer(number),
-                        Value::Float(number) => {
-                            text_format::format_float(number, value_type == IrType::Float32)
-                        }
-                        Value::Boolean(flag) => text_format::format_boolean(flag),
-                        Value::Text(text) => text.to_string(),
-                        Value::Vector(lanes) => text_format::format_vector(&lanes),
-                        other => {
-                            return Err(Trap::MalformedProgram(format!("cannot print {other}")));
-                        }
-                    };
+                    let shown = show_value(get(values, *value)?, &value_type)?;
                     self.output.push_str(&shown);
                 }
                 if *newline {
@@ -739,6 +769,47 @@ impl<'module> Machine<'module> {
         }
     }
 
+    /// Новый текст в регионе: те же правила, что у машинного кода — байты текста подряд
+    /// (выравнивание 1); не помещается — `Error(RegionFull)`.
+    fn text_in_region(
+        &mut self,
+        region: &Value,
+        text: String,
+        result: EnumId,
+    ) -> Result<Value, Trap> {
+        let (address, used, capacity) = self.region_counters(region)?;
+        let end = used + text.len() as i128;
+        if end > capacity {
+            return self.region_full(result);
+        }
+        *self.at_mut(&address)? =
+            Value::Struct(vec![Value::Integer(end), Value::Integer(capacity)]);
+        Ok(Value::Variant {
+            tag: self.variant_index(result, "Ok")?,
+            payload: vec![Value::Text(Rc::from(text.as_str()))],
+        })
+    }
+
+    /// `Error(MemoryError.RegionFull)` с раскладкой `result`.
+    fn region_full(&self, result: EnumId) -> Result<Value, Trap> {
+        let error_tag = self.variant_index(result, "Error")?;
+        let Some(IrType::Enum(memory_error)) = self.module.enums[result.0].variants[error_tag]
+            .payload
+            .first()
+        else {
+            return Err(Trap::MalformedProgram(
+                "`MemoryError` is missing".to_string(),
+            ));
+        };
+        Ok(Value::Variant {
+            tag: error_tag,
+            payload: vec![Value::Variant {
+                tag: self.variant_index(*memory_error, "RegionFull")?,
+                payload: Vec::new(),
+            }],
+        })
+    }
+
     fn variant_index(&self, layout: EnumId, name: &str) -> Result<usize, Trap> {
         self.module
             .enums
@@ -829,6 +900,18 @@ fn unary(operator: UnaryOperator, operand: Value, result_type: &IrType) -> Resul
             "unary operation on {operand}"
         ))),
     }
+}
+
+/// Значение видом, как его показывает `Console.Print` (`text_format`).
+fn show_value(value: Value, value_type: &IrType) -> Result<String, Trap> {
+    Ok(match value {
+        Value::Integer(number) => text_format::format_integer(number),
+        Value::Float(number) => text_format::format_float(number, *value_type == IrType::Float32),
+        Value::Boolean(flag) => text_format::format_boolean(flag),
+        Value::Text(text) => text.to_string(),
+        Value::Vector(lanes) => text_format::format_vector(&lanes),
+        other => return Err(Trap::MalformedProgram(format!("cannot show {other}"))),
+    })
 }
 
 /// Адрес регистра устройства: начало блока (`u64`) плюс смещение регистра.

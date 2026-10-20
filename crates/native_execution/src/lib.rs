@@ -4,9 +4,10 @@
 //! размещается в памяти и вызывается через «переходник» с одним простым видом:
 //! `extern "C" fn(аргументы: *const u64, результат: *mut u64)`.
 //!
-//! **Небезопасный код** — только в `call_trampoline` (решение 23): вызов функции по адресу,
-//! который компилятор Rust проверить не может, и чтение байтов текста, который вернула
-//! программа. Всё остальное — обычный безопасный Rust.
+//! **Небезопасный код** (решение 23) — только в этом крейте и только в маленьких функциях
+//! с объяснением `SAFETY`: вызов функции по адресу, который компилятор Rust проверить не
+//! может, и чтение или запись памяти, адрес которой дала программа (текст, регионы, задачи
+//! `parallel`). Всё остальное — обычный безопасный Rust.
 //!
 //! **Остановка программы** (переполнение, выход за границы...) вызывает
 //! `flick_runtime_trap`: она печатает причину и завершает процесс с кодом 101. Вернуться в
@@ -21,8 +22,9 @@ use machine_code::{
     CodeGenerationError, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, PAUSE_PROCESSOR_NAME,
     PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME,
     PRINT_VECTOR_NAME, READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_RELEASE_NAME,
-    RUN_PARALLEL_NAME, RuntimeTrap, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME,
-    compile_functions, define_entry_trampoline, reachable_functions,
+    RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_PARSE_NAME,
+    TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
+    define_entry_trampoline, reachable_functions,
 };
 
 use std::collections::VecDeque;
@@ -209,6 +211,128 @@ extern "C" fn flick_runtime_print_vector(lanes: u64, x: f64, y: f64, z: f64, w: 
 
 extern "C" fn flick_runtime_print_newline() {
     write_output("\n");
+}
+
+// ----- Текст в регионе -----
+
+/// Кладёт байты в регион (выравнивание 1) и пишет ручку текста `[адрес, число байтов]` по
+/// адресу `out`. Возвращает 1, или 0, если места нет — тогда регион не меняется.
+#[allow(unsafe_code)]
+fn place_text_in_region(header: *mut u64, bytes: &[u8], out: *mut u64) -> i8 {
+    // SAFETY: `header` — заголовок `[начало, занято, ёмкость]` живого региона: машинный код
+    // получает его только от `flick_runtime_region_create`, а проверка памяти не даёт
+    // использовать регион после освобождения. Регион принадлежит одному потоку (правило C
+    // для `parallel`), поэтому одновременной записи в заголовок нет.
+    let header = unsafe { &mut *header.cast::<[u64; 3]>() };
+    let [start, used, capacity] = *header;
+    let count = bytes.len() as u64;
+    let Some(end) = used.checked_add(count).filter(|end| *end <= capacity) else {
+        return 0;
+    };
+    let address = start + used;
+    if count != 0 {
+        // SAFETY: `[address, address + count)` лежит внутри памяти региона (`end <= capacity`,
+        // память выделена на `capacity` байтов от `start`) и ещё никем не занята.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len());
+        }
+    }
+    header[1] = end;
+    // SAFETY: `out` — место в памяти вызывающей функции под ручку текста (16 байтов,
+    // выравнивание 8), созданное перед вызовом.
+    unsafe {
+        out.write(address);
+        out.add(1).write(count);
+    }
+    1
+}
+
+/// Байты текста по ручке. Текст живёт в данных модуля, в регионе или в аргументах.
+#[allow(unsafe_code)]
+fn text_bytes<'a>(address: u64, count: u64) -> &'a [u8] {
+    if count == 0 {
+        return &[];
+    }
+    // SAFETY: как в `read_returned_text`: ручка текста всегда указывает на `count` живых
+    // байтов; проверка памяти не даёт тексту пережить свой регион. Срез используется только
+    // во время вызова функции среды выполнения.
+    unsafe { std::slice::from_raw_parts(address as *const u8, count as usize) }
+}
+
+extern "C" fn flick_runtime_text_concatenate(
+    header: *mut u64,
+    first_address: u64,
+    first_count: u64,
+    second_address: u64,
+    second_count: u64,
+    out: *mut u64,
+) -> i8 {
+    let first = text_bytes(first_address, first_count);
+    let second = text_bytes(second_address, second_count);
+    let mut joined = Vec::with_capacity(first.len() + second.len());
+    joined.extend_from_slice(first);
+    joined.extend_from_slice(second);
+    place_text_in_region(header, &joined, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn flick_runtime_text_format(
+    header: *mut u64,
+    kind: u64,
+    extra: u64,
+    integer: i64,
+    x: f64,
+    y: f64,
+    z: f64,
+    w: f64,
+    out: *mut u64,
+) -> i8 {
+    let text = match kind {
+        0 => text_format::format_integer(i128::from(integer)),
+        1 => text_format::format_integer(i128::from(integer as u64)),
+        2 => text_format::format_float(x, true),
+        3 => text_format::format_float(x, false),
+        4 => text_format::format_boolean(integer != 0),
+        5 => return place_text_in_region(header, text_bytes(integer as u64, extra), out),
+        _ => {
+            let count = usize::try_from(extra).unwrap_or(4).min(4);
+            text_format::format_vector(&[x, y, z, w][..count])
+        }
+    };
+    place_text_in_region(header, text.as_bytes(), out)
+}
+
+#[allow(unsafe_code)]
+extern "C" fn flick_runtime_text_parse(
+    address: u64,
+    count: u64,
+    kind: u64,
+    bits: u64,
+    out_integer: *mut i64,
+    out_float: *mut f64,
+) -> i8 {
+    use intermediate_representation::{IntegerType, arithmetic::Number};
+    let text = String::from_utf8_lossy(text_bytes(address, count));
+    let target = match kind {
+        0 | 1 => IrType::Integer(IntegerType {
+            bits: u32::try_from(bits).unwrap_or(64),
+            is_signed: kind == 0,
+        }),
+        2 => IrType::Float32,
+        _ => IrType::Float64,
+    };
+    let Some(number) = text_format::parse_number(&text, &target) else {
+        return 0;
+    };
+    // SAFETY: `out_integer` и `out_float` — места в памяти вызывающей функции по 8 байтов
+    // с выравниванием 8, созданные перед вызовом.
+    unsafe {
+        match number {
+            Number::Integer(value) => out_integer.write(value as i64),
+            Number::Float(value) => out_float.write(value),
+        }
+    }
+    1
 }
 
 // ----- Задачи `parallel` -----
@@ -518,6 +642,12 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     builder.symbol(PRINT_VECTOR_NAME, flick_runtime_print_vector as *const u8);
     builder.symbol(PRINT_NEWLINE_NAME, flick_runtime_print_newline as *const u8);
     builder.symbol(
+        TEXT_CONCATENATE_NAME,
+        flick_runtime_text_concatenate as *const u8,
+    );
+    builder.symbol(TEXT_FORMAT_NAME, flick_runtime_text_format as *const u8);
+    builder.symbol(TEXT_PARSE_NAME, flick_runtime_text_parse as *const u8);
+    builder.symbol(
         TIMESTAMP_COUNTER_FREQUENCY_NAME,
         flick_runtime_timestamp_counter_frequency as *const u8,
     );
@@ -582,9 +712,10 @@ fn read_returned_text(address: u64, count: u64) -> String {
     if count == 0 {
         return String::new();
     }
-    // SAFETY: во Flick текст создаётся только из констант (данные модуля JIT, который живёт
-    // в `CompiledProgram`) или приходит параметром (строки аргументов, живые до конца `run`),
-    // поэтому `address` указывает на `count` байтов, которые ещё не освобождены. Байты
+    // SAFETY: во Flick текст создаётся из констант (данные модуля JIT, который живёт
+    // в `CompiledProgram`), в регионах (проверка памяти не даёт тексту пережить регион; в
+    // переходник текст из региона не возвращается — регион не может пережить `run`) или
+    // приходит параметром (строки аргументов, живые до конца `run`), поэтому `address` указывает на `count` байтов, которые ещё не освобождены. Байты
     // копируются в `String` сразу: до возврата из `run` или из функции вывода.
     let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, count as usize) };
     String::from_utf8_lossy(bytes).into_owned()

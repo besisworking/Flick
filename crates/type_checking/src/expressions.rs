@@ -412,6 +412,10 @@ impl Checker<'_> {
                 if Some(*symbol) == self.library.array && member.text == "count" {
                     return Type::index();
                 }
+                // Длина текста — в байтах UTF-8 (русская буква — 2 байта), поэтому имя прямое.
+                if Some(*symbol) == self.library.text && member.text == "byteCount" {
+                    return Type::index();
+                }
             }
             Type::Primitive(primitive)
                 if primitive

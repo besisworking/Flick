@@ -94,6 +94,8 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::ExtractVariantField { .. }
         | Operation::FieldAddress { .. }
         | Operation::TimestampCounterFrequency
+        | Operation::TextByteCount { .. }
+        | Operation::TextParse { .. }
         | Operation::Math { .. }
         | Operation::MakeVector { .. }
         | Operation::VectorLane { .. }
@@ -113,6 +115,8 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::PauseProcessor
         | Operation::Parallel { .. }
         | Operation::Print { .. }
+        | Operation::TextConcatenate { .. }
+        | Operation::TextFormat { .. }
         | Operation::DeviceRead { .. }
         | Operation::DeviceWrite { .. } => false,
     }

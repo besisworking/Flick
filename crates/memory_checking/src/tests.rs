@@ -295,3 +295,33 @@ fn parallel_tasks_get_their_own_regions() {
         vec!["22: the same region is passed to `Fill` and `Fill` in one `parallel` block"]
     );
 }
+
+#[test]
+fn texts_built_in_a_region_stay_in_it() {
+    assert_eq!(
+        messages(&[
+            "function Result<Text, MemoryError> Label(shared Region level, int32 score)",
+            "{",
+            "    let kept = try level.TextOf(score)",
+            "    mutable Text outer = \"нет\"",
+            "    region frame capacity 64",
+            "    {",
+            "        let digits = try frame.TextOf(score)",
+            "        let line = try frame.Concatenate(\"Счёт: \", digits)",
+            "        outer = line",
+            "        return ok(line)",
+            "    }",
+            "}",
+            "",
+            "function Result<Text, MemoryError> Constant(shared Region level)",
+            "{",
+            "    let joined = try level.Concatenate(\"a\", \"b\")",
+            "    return ok(joined)",
+            "}",
+        ]),
+        vec![
+            "11: data of region `frame` cannot be stored in `outer`: `outer` lives longer than the region",
+            "12: data of region `frame` cannot be returned: the region ends with its block",
+        ]
+    );
+}

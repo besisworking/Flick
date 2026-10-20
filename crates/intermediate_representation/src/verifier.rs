@@ -678,6 +678,51 @@ impl FunctionVerifier<'_> {
                 self.expect_type(*value, &IrType::Float32, "the new number");
                 self.expect_result(&result_type, &vector_type);
             }
+            Operation::TextByteCount { text } => {
+                self.expect_type(*text, &IrType::Text, "the text");
+                self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
+            }
+            Operation::TextConcatenate {
+                region,
+                first,
+                second,
+                result,
+            } => {
+                self.expect_type(*region, &IrType::Region, "the region");
+                self.expect_type(*first, &IrType::Text, "the first text");
+                self.expect_type(*second, &IrType::Text, "the second text");
+                self.expect_result(&result_type, &IrType::Enum(*result));
+            }
+            Operation::TextFormat {
+                region,
+                value,
+                result,
+            } => {
+                self.expect_type(*region, &IrType::Region, "the region");
+                if !matches!(
+                    self.value_type(*value),
+                    IrType::Boolean
+                        | IrType::Integer(_)
+                        | IrType::Float32
+                        | IrType::Float64
+                        | IrType::Text
+                        | IrType::Vector(_)
+                ) {
+                    self.error(format!("v{} cannot be shown as text", value.0));
+                }
+                self.expect_result(&result_type, &IrType::Enum(*result));
+            }
+            Operation::TextParse { text, result } => {
+                self.expect_type(*text, &IrType::Text, "the text");
+                let is_number = matches!(
+                    self.option_payload(*result),
+                    Some(IrType::Integer(_) | IrType::Float32 | IrType::Float64)
+                );
+                if !is_number {
+                    self.error("`text_parse` must give `Option` of a number".to_string());
+                }
+                self.expect_result(&result_type, &IrType::Enum(*result));
+            }
             Operation::Print { value, newline } => {
                 match value {
                     Some(value) => {

@@ -1394,3 +1394,97 @@ fn printing_matches_character_for_character() {
         "Привет, Flick!\nnumber = -42\n18446744073709551615\n-128\n2.5e-7\n0.1\n1.0\nfalse\n<1.0, -2.5, 0.1>\n<3.0, 3.0>\n\ninf -inf\n"
     );
 }
+
+#[test]
+fn texts_are_built_in_regions_and_parsed() {
+    let module = compile_one(&[
+        "may_block function void Report(int32 score, index capacity)",
+        "{",
+        "    region frame capacity capacity",
+        "    {",
+        "        match (frame.TextOf(score))",
+        "        {",
+        "            Ok(digits) =>",
+        "            {",
+        "                match (frame.Concatenate(\"Счёт: \", digits))",
+        "                {",
+        "                    Ok(line) =>",
+        "                    {",
+        "                        Console.PrintLine(line)",
+        "                        Console.PrintLine(line.byteCount)",
+        "                    }",
+        "                    Error(_) => Console.PrintLine(\"нет места для строки\")",
+        "                }",
+        "                match (int32.Parse(digits))",
+        "                {",
+        "                    Some(back) => Console.PrintLine(back == score)",
+        "                    None => Console.PrintLine(\"не число\")",
+        "                }",
+        "            }",
+        "            Error(_) => Console.PrintLine(\"нет места для числа\")",
+        "        }",
+        "        float32 tenth = 0.1",
+        "        match (frame.TextOf(tenth))",
+        "        {",
+        "            Ok(text) => Console.PrintLine(text)",
+        "            Error(_) => Console.PrintLine(\"-\")",
+        "        }",
+        "        match (frame.TextOf(vector2_float32{x: 1.5, y: -2.0}))",
+        "        {",
+        "            Ok(text) => Console.PrintLine(text)",
+        "            Error(_) => Console.PrintLine(\"-\")",
+        "        }",
+        "        match (frame.TextOf(score > 0))",
+        "        {",
+        "            Ok(text) => Console.PrintLine(text)",
+        "            Error(_) => Console.PrintLine(\"-\")",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "may_block function void Numbers()",
+        "{",
+        "    match (uint8.Parse(\"255\"))",
+        "    {",
+        "        Some(value) => Console.PrintLine(value)",
+        "        None => Console.PrintLine(\"нет\")",
+        "    }",
+        "    match (uint8.Parse(\"256\"))",
+        "    {",
+        "        Some(value) => Console.PrintLine(value)",
+        "        None => Console.PrintLine(\"нет\")",
+        "    }",
+        "    match (int64.Parse(\"-9223372036854775808\"))",
+        "    {",
+        "        Some(value) => Console.PrintLine(value)",
+        "        None => Console.PrintLine(\"нет\")",
+        "    }",
+        "    match (float64.Parse(\"2.5e3\"))",
+        "    {",
+        "        Some(value) => Console.PrintLine(value)",
+        "        None => Console.PrintLine(\"нет\")",
+        "    }",
+        "    match (float32.Parse(\"abc\"))",
+        "    {",
+        "        Some(value) => Console.PrintLine(value)",
+        "        None => Console.PrintLine(\"нет\")",
+        "    }",
+        "    Console.PrintLine(\"ёж\".byteCount)",
+        "}",
+    ]);
+    let roomy = assert_same_output(
+        &module,
+        "game.Report",
+        &[Value::Integer(-1234), Value::Integer(256)],
+    );
+    assert_eq!(roomy, "Счёт: -1234\n15\ntrue\n0.1\n<1.5, -2.0>\nfalse\n");
+    // 5 байтов числа помещаются, строке (ещё 15) места нет, «0.1» (3) занимает остаток.
+    let tight = assert_same_output(
+        &module,
+        "game.Report",
+        &[Value::Integer(-1234), Value::Integer(8)],
+    );
+    assert_eq!(tight, "нет места для строки\ntrue\n0.1\n-\n-\n");
+    let numbers = assert_same_output(&module, "game.Numbers", &[]);
+    assert_eq!(numbers, "255\nнет\n-9223372036854775808\n2500.0\nнет\n4\n");
+}

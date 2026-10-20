@@ -47,7 +47,7 @@ pub(crate) const MEMORY_ERROR_TYPE: &str = "MemoryError";
 pub(crate) const MEMORY_ERROR_VARIANTS: [&str; 1] = ["RegionFull"];
 
 /// Методы региона: `frame.NewArray(count, initial)` — массив в регионе.
-pub(crate) const REGION_METHODS: [&str; 1] = ["NewArray"];
+pub(crate) const REGION_METHODS: [&str; 3] = ["NewArray", "Concatenate", "TextOf"];
 
 /// Встроенные функции процессора: `Processor.ReadTimestampCounter()` — счётчик тактов,
 /// `Processor.Pause()` — подсказка процессору внутри цикла ожидания.
@@ -78,7 +78,7 @@ pub(crate) const NUMERIC_TYPES: [&str; 11] = [
     "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "index", "float32",
     "float64",
 ];
-pub(crate) const CONVERSION_METHODS: [&str; 2] = ["From", "TryFrom"];
+pub(crate) const CONVERSION_METHODS: [&str; 3] = ["From", "TryFrom", "Parse"];
 
 /// Целые примитивы: у каждого есть явные варианты арифметики при переполнении.
 pub(crate) const INTEGER_TYPES: [&str; 9] = [

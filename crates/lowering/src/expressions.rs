@@ -314,6 +314,13 @@ impl Lowerer<'_> {
             let array = self.lower_expression(state, object)?;
             return Ok(self.append(state, Operation::ArrayCount { array }, value_type));
         }
+        if let Type::Named { symbol, .. } = &object_type
+            && Some(*symbol) == self.text_symbol
+            && member.text == "byteCount"
+        {
+            let text = self.lower_expression(state, object)?;
+            return Ok(self.append(state, Operation::TextByteCount { text }, value_type));
+        }
         if let Type::RegisterValue { block, register } = &object_type {
             let value = self.lower_expression(state, object)?;
             return self.lower_register_value_field(state, *block, *register, value, member);
@@ -884,6 +891,44 @@ impl Lowerer<'_> {
         let name = self.program.symbol(method).name.clone();
         if name == "NewArray" {
             return self.lower_new_array(state, callee, arguments, expression, result_type);
+        }
+        if name == "Concatenate" || name == "TextOf" {
+            let ExpressionKind::Member { object, .. } = &callee.kind else {
+                return unsupported(callee.span, format!("`{name}` without a region"));
+            };
+            let IrType::Enum(result) = result_type else {
+                return unsupported(expression.span, format!("`{name}` without a `Result`"));
+            };
+            let region = self.lower_expression(state, object)?;
+            let mut values = Vec::new();
+            for argument in arguments {
+                values.push(self.lower_expression(state, &argument.value)?);
+            }
+            let operation = match (name.as_str(), values.as_slice()) {
+                ("Concatenate", [first, second]) => Operation::TextConcatenate {
+                    region,
+                    first: *first,
+                    second: *second,
+                    result,
+                },
+                ("TextOf", [value]) => Operation::TextFormat {
+                    region,
+                    value: *value,
+                    result,
+                },
+                _ => return unsupported(expression.span, format!("`{name}` with wrong values")),
+            };
+            return Ok(self.append(state, operation, result_type));
+        }
+        if name == "Parse" {
+            let Some(argument) = arguments.first() else {
+                return unsupported(expression.span, "`Parse` without a text");
+            };
+            let IrType::Enum(result) = result_type else {
+                return unsupported(expression.span, "`Parse` without an `Option`");
+            };
+            let text = self.lower_expression(state, &argument.value)?;
+            return Ok(self.append(state, Operation::TextParse { text, result }, result_type));
         }
         if name == "Print" || name == "PrintLine" {
             let value = match arguments.first() {

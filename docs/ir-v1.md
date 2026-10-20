@@ -120,6 +120,9 @@ function engine.math.SumOfSquares(v0: i64) -> i64
 | `dot a, b` | скалярное произведение векторов: `((x·x′ + y·y′) + z·z′) + w·w′` — порядок задан, ответ не зависит от процессора |
 | `vector a, b, …`, `lane v.N`, `replace_lane v.N, x` | создать вектор, прочитать число, заменить число |
 | `device_read a + смещение`, `device_write a + смещение, v` | регистр устройства: ровно одно обращение нужной ширины, без перестановок и склеек |
+| `text_byte_count t` | число байтов текста |
+| `text_concatenate r in a, b`, `text_format v in r` | новый текст в регионе `r`: `Result<Text, MemoryError>` |
+| `text_parse t` | число из текста: `Option<T>` |
 
 **Режимы арифметики** (только для целых):
 

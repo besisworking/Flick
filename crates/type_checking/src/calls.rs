@@ -197,6 +197,11 @@ impl Checker<'_> {
     ) -> Type {
         let method_name = self.symbol_name(method);
         if let Some(primitive) = self.primitive_of_symbol(owner)
+            && method_name == "Parse"
+        {
+            return self.parse_call(primitive, arguments, span);
+        }
+        if let Some(primitive) = self.primitive_of_symbol(owner)
             && CONVERSION_METHODS.contains(&method_name)
         {
             return self.conversion_call(primitive, method_name, arguments, span);
@@ -296,6 +301,12 @@ impl Checker<'_> {
         self.call_targets.insert(location, method);
         let method_name = &member.text;
         let type_name = self.symbol_name(owner);
+        if Some(owner) == self.library.region && method_name == "TextOf" {
+            self.check_text_of_argument(arguments, span);
+            return self
+                .method_signature(method, owner)
+                .map_or(Type::Error, |signature| signature.return_type);
+        }
         let signature = if CONVERSION_METHODS.contains(&method_name.as_str()) {
             None
         } else {
@@ -457,8 +468,47 @@ impl Checker<'_> {
     /// `frame.NewArray(count, initial)`: массив из `count` копий `initial` в регионе.
     /// Результат — `Result<Array<T>, MemoryError>`: регион может быть заполнен (правило B).
     fn region_method_signature(&self, method: SymbolId) -> Option<Signature> {
-        if self.symbol_name(method) != "NewArray" {
-            return None;
+        let text = Type::Named {
+            symbol: self.library.text?,
+            arguments: Vec::new(),
+        };
+        let text_result = Type::Named {
+            symbol: self.library.result?,
+            arguments: vec![
+                text.clone(),
+                Type::Named {
+                    symbol: self.library.memory_error?,
+                    arguments: Vec::new(),
+                },
+            ],
+        };
+        match self.symbol_name(method) {
+            // `frame.Concatenate(first, second)`: новый текст в регионе — байты обоих подряд.
+            "Concatenate" => {
+                return Some(Signature {
+                    inferred_parameters: Vec::new(),
+                    explicit_parameters: Vec::new(),
+                    receiver: Some((None, self.region_type())),
+                    parameters: vec![
+                        FieldInfo::new(Some("first".to_string()), text.clone()),
+                        FieldInfo::new(Some("second".to_string()), text),
+                    ],
+                    return_type: text_result,
+                });
+            }
+            // `frame.TextOf(value)`: значение видом, как его показывает `Console.Print`.
+            // Принимает разные типы, поэтому проверяется отдельно (`text_of_call`).
+            "TextOf" => {
+                return Some(Signature {
+                    inferred_parameters: Vec::new(),
+                    explicit_parameters: Vec::new(),
+                    receiver: Some((None, self.region_type())),
+                    parameters: vec![FieldInfo::new(Some("value".to_string()), Type::Error)],
+                    return_type: text_result,
+                });
+            }
+            "NewArray" => {}
+            _ => return None,
         }
         let element_parameter = TypeParameter {
             owner: method,
@@ -569,13 +619,7 @@ impl Checker<'_> {
                     );
                 }
                 let value_type = self.check_expression(&argument.value, None);
-                let is_printable = value_type.is_error()
-                    || Some(&self.underlying(&value_type)).is_some_and(|underlying| {
-                        matches!(underlying, Type::Primitive(primitive) if *primitive != Primitive::Void)
-                            || matches!(underlying, Type::Named { symbol, .. }
-                                if Some(*symbol) == self.library.text)
-                    });
-                if !is_printable {
+                if !self.is_printable(&value_type) {
                     let message = format!(
                         "`{callee}` shows numbers, `boolean`, `Text` and vectors, found `{}`",
                         self.describe(&value_type)
@@ -598,6 +642,60 @@ impl Checker<'_> {
             }
         }
         Type::void()
+    }
+
+    /// Можно ли показать значение человеку: число, `boolean`, текст, вектор (и `distinct`
+    /// над ними).
+    pub(crate) fn is_printable(&self, value_type: &Type) -> bool {
+        if value_type.is_error() {
+            return true;
+        }
+        match self.underlying(value_type) {
+            Type::Primitive(primitive) => primitive != Primitive::Void,
+            Type::Named { symbol, .. } => Some(symbol) == self.library.text,
+            _ => false,
+        }
+    }
+
+    /// `frame.TextOf(value)`: проверка значения (тип результата — из подписи).
+    fn check_text_of_argument(&mut self, arguments: &[Argument], span: Span) {
+        let [argument] = arguments else {
+            self.error(span, "`TextOf` takes one value".to_string(), None);
+            self.check_loose_arguments(arguments);
+            return;
+        };
+        let value_type = self.check_expression(&argument.value, None);
+        if !self.is_printable(&value_type) {
+            let message = format!(
+                "`TextOf` shows numbers, `boolean`, `Text` and vectors, found `{}`",
+                self.describe(&value_type)
+            );
+            self.error(argument.value.span, message, None);
+        }
+    }
+
+    /// `int32.Parse(text)`: число из текста, `Option` — `None`, если текст не число или
+    /// число не помещается в тип. Целые — десятичные, со знаком `-` или `+`; дробные —
+    /// как в коде (`2.5`, `-1e3`), а также `inf`, `NaN`.
+    fn parse_call(&mut self, target: Primitive, arguments: &[Argument], span: Span) -> Type {
+        let result = self.option_of(Type::Primitive(target));
+        let callee = format!("{}.Parse", target.name());
+        if !(target.is_integer() || target.is_float()) {
+            self.error(span, format!("`{callee}` reads only numbers"), None);
+            self.check_loose_arguments(arguments);
+            return result;
+        }
+        let [argument] = arguments else {
+            self.error(span, format!("`{callee}` takes one text"), None);
+            self.check_loose_arguments(arguments);
+            return result;
+        };
+        let text = self.library.text.map_or(Type::Error, |symbol| Type::Named {
+            symbol,
+            arguments: Vec::new(),
+        });
+        self.check_expression_against(&argument.value, &text);
+        result
     }
 
     // ----- Преобразования чисел -----

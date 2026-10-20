@@ -236,7 +236,7 @@ impl<'a> FunctionChecker<'a> {
             Type::Named { symbol, arguments } => {
                 let name = self.name_of(*symbol);
                 if self.program.symbol(*symbol).location.is_none()
-                    && (name == "Array" || name == "Region")
+                    && (name == "Array" || name == "Region" || name == "Text")
                 {
                     return true;
                 }
@@ -764,6 +764,33 @@ impl<'a> FunctionChecker<'a> {
             && self.name_of(target) == "NewArray"
         {
             return self.new_array_origins(receiver, arguments, span, regions);
+        }
+        // `frame.Concatenate(a, b)`, `frame.TextOf(x)`: новый текст в регионе. Байты
+        // копируются, поэтому откуда были аргументы, неважно; данные результата — региона.
+        if let Some(target) = target
+            && self.program.symbol(target).location.is_none()
+            && matches!(self.name_of(target), "Concatenate" | "TextOf")
+        {
+            for argument in arguments {
+                self.origins_of(&argument.value, regions);
+            }
+            let Some(receiver) = receiver else {
+                return BTreeSet::new();
+            };
+            return match self.region_of(receiver) {
+                Some(Origin::Allocation { region, .. }) => {
+                    BTreeSet::from([Origin::Allocation { region, site: span }])
+                }
+                Some(other) => BTreeSet::from([other]),
+                None => {
+                    self.error(
+                        receiver.span,
+                        "a new text needs a region by its name".to_string(),
+                        "write `frame.Concatenate(first, second)`",
+                    );
+                    BTreeSet::new()
+                }
+            };
         }
 
         // Аргументы в порядке записи и их способы передачи.

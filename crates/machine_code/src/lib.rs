@@ -70,6 +70,18 @@ pub const PRINT_TEXT_NAME: &str = "flick_runtime_print_text";
 pub const PRINT_VECTOR_NAME: &str = "flick_runtime_print_vector";
 pub const PRINT_NEWLINE_NAME: &str = "flick_runtime_print_newline";
 
+/// Текст в регионе. Обе функции пишут ручку нового текста (адрес байтов, число байтов) по
+/// адресу `out` и возвращают 1, или 0, если в регионе нет места.
+/// `concatenate(регион, адрес₁, число₁, адрес₂, число₂, out)`;
+/// `format(регион, вид, доп, целое, x, y, z, w, out)` — вид: 0 целое со знаком, 1 без знака,
+/// 2 `float32` (в `x`), 3 `float64`, 4 `boolean` (в `целое`), 5 текст (адрес в `целое`,
+/// число байтов в `доп`), 6 вектор (число мест в `доп`, числа в `x..w`).
+pub const TEXT_CONCATENATE_NAME: &str = "flick_runtime_text_concatenate";
+pub const TEXT_FORMAT_NAME: &str = "flick_runtime_text_format";
+/// Число из текста: `parse(адрес, число байтов, вид, бит, out_целое, out_дробное)` → 1 или 0;
+/// вид: 0 целое со знаком, 1 без знака, 2 `float32`, 3 `float64`.
+pub const TEXT_PARSE_NAME: &str = "flick_runtime_text_parse";
+
 /// Причина остановки программы в машинном коде; коды совпадают с аргументом
 /// `flick_runtime_trap`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

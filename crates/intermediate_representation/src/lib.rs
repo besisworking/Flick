@@ -352,6 +352,30 @@ pub enum Operation {
         offset: u64,
         value: ValueId,
     },
+    /// Число байтов текста (`index`).
+    TextByteCount {
+        text: ValueId,
+    },
+    /// Новый текст в регионе: байты `first`, затем `second`. `Result<Text, MemoryError>` с
+    /// раскладкой `result` (`Error(RegionFull)`, если в регионе нет места).
+    TextConcatenate {
+        region: ValueId,
+        first: ValueId,
+        second: ValueId,
+        result: EnumId,
+    },
+    /// Значение текстом в регионе (вид — как у `Console.Print`, `text_format`).
+    TextFormat {
+        region: ValueId,
+        value: ValueId,
+        result: EnumId,
+    },
+    /// Число из текста: `Option` с раскладкой `result`, `None`, если не число или не
+    /// помещается в тип.
+    TextParse {
+        text: ValueId,
+        result: EnumId,
+    },
     /// Вывод на экран: значение (число, `boolean`, текст, вектор) и/или перевод строки.
     Print {
         value: Option<ValueId>,
@@ -425,6 +449,21 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         | Operation::MakeVector { lanes: values } => values.iter_mut().for_each(visit),
         Operation::VectorLane { vector, .. } => visit(vector),
         Operation::Print { value, .. } => value.iter_mut().for_each(visit),
+        Operation::TextByteCount { text } | Operation::TextParse { text, .. } => visit(text),
+        Operation::TextConcatenate {
+            region,
+            first,
+            second,
+            ..
+        } => {
+            visit(region);
+            visit(first);
+            visit(second);
+        }
+        Operation::TextFormat { region, value, .. } => {
+            visit(region);
+            visit(value);
+        }
         Operation::Parallel { calls } => calls
             .iter_mut()
             .flat_map(|call| call.arguments.iter_mut())
