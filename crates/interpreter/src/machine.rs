@@ -94,6 +94,103 @@ impl fmt::Display for Trap {
     }
 }
 
+/// Вызов функции, который ещё идёт: где он остановился и куда отдать ответ.
+struct Frame<'module> {
+    function: &'module Function,
+    values: Vec<Option<Value>>,
+    block: BlockId,
+    /// Номер следующей команды блока.
+    position: usize,
+    /// Куда вызывающий кладёт ответ (у первого вызова задачи — некуда).
+    result: Option<ValueId>,
+}
+
+impl<'module> Frame<'module> {
+    fn new(function: &'module Function, arguments: Vec<Value>, result: Option<ValueId>) -> Self {
+        let mut values = vec![None; function.value_types.len()];
+        if let Some(entry) = function.blocks.first() {
+            for (parameter, argument) in entry.parameters.iter().zip(arguments) {
+                values[parameter.0] = Some(argument);
+            }
+        }
+        Frame {
+            function,
+            values,
+            block: BlockId(0),
+            position: 0,
+            result,
+        }
+    }
+
+    /// Переход в блок `target` с его параметрами.
+    fn enter(&mut self, target: BlockId, arguments: Vec<Value>) -> Result<(), Trap> {
+        let block = self
+            .function
+            .blocks
+            .get(target.0)
+            .ok_or_else(|| Trap::MalformedProgram("no such block".to_string()))?;
+        for (parameter, argument) in block.parameters.iter().zip(arguments) {
+            self.values[parameter.0] = Some(argument);
+        }
+        self.block = target;
+        self.position = 0;
+        Ok(())
+    }
+}
+
+/// Задача `parallel` (или сам первый вызов): свой стек вызовов.
+struct Task<'module> {
+    frames: Vec<Frame<'module>>,
+    /// Задача, чей `parallel` ждёт эту.
+    parent: Option<usize>,
+    /// Сколько задач её собственного `parallel` ещё идут: пока они идут, она ждёт.
+    unfinished_children: usize,
+    is_finished: bool,
+}
+
+impl<'module> Task<'module> {
+    fn new(frame: Frame<'module>, parent: Option<usize>) -> Self {
+        Task {
+            frames: vec![frame],
+            parent,
+            unfinished_children: 0,
+            is_finished: false,
+        }
+    }
+
+    fn is_runnable(&self) -> bool {
+        !self.is_finished && self.unfinished_children == 0
+    }
+}
+
+/// Чем кончился отрезок выполнения задачи.
+enum Step {
+    Yield,
+    Finished(Value),
+    Spawn(Vec<(FunctionId, Vec<Value>)>),
+}
+
+/// Следующая задача по кругу, которая может идти. Такая есть всегда: задачи без своих
+/// `parallel` не ждут никого.
+fn next_runnable(tasks: &[Task<'_>], current: usize) -> usize {
+    (1..=tasks.len())
+        .map(|offset| (current + offset) % tasks.len())
+        .find(|index| tasks[*index].is_runnable())
+        .unwrap_or(current)
+}
+
+/// После этих команд задача уступает место: на настоящих ядрах здесь она ждала бы другую.
+fn yields(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::PauseProcessor
+            | Operation::AtomicLoad { .. }
+            | Operation::AtomicStore { .. }
+            | Operation::AtomicUpdate { .. }
+            | Operation::AtomicCompareExchange { .. }
+    )
+}
+
 /// Предел шагов и глубины вызовов, чтобы зациклившаяся программа не повесила проверку.
 const STEP_LIMIT: u64 = 50_000_000;
 const CALL_DEPTH_LIMIT: usize = 2_000;
@@ -110,7 +207,6 @@ pub struct Machine<'module> {
     /// Всё, что программа вывела (`Console.Print`).
     output: String,
     steps: u64,
-    call_depth: usize,
 }
 
 impl<'module> Machine<'module> {
@@ -122,7 +218,6 @@ impl<'module> Machine<'module> {
             device_memory: std::collections::HashMap::new(),
             output: String::new(),
             steps: 0,
-            call_depth: 0,
         }
     }
 
@@ -196,52 +291,137 @@ impl<'module> Machine<'module> {
                 other => other,
             })
             .collect();
-        self.call_depth += 1;
-        if self.call_depth > CALL_DEPTH_LIMIT {
-            self.call_depth -= 1;
-            return Err(Trap::TooDeepRecursion);
-        }
-        let result = self.run(function, arguments);
-        self.call_depth -= 1;
-        result
+        self.run_tasks(function, arguments)
     }
 
-    fn run(&mut self, function: &'module Function, arguments: Vec<Value>) -> Result<Value, Trap> {
-        let mut values: Vec<Option<Value>> = vec![None; function.value_types.len()];
-        let mut block = BlockId(0);
-        let mut block_arguments = arguments;
+    /// Выполняет вызов до конца. Задачи `parallel` идут по очереди на одном потоке, но не
+    /// целиком: задача уступает место следующей на `Processor.Pause()` и атомарных
+    /// операциях — там, где на настоящих ядрах она ждала бы другую задачу (канал, флаг).
+    /// Поэтому задачи, которые общаются через атомарные ячейки, не зависают, а ответ
+    /// по-прежнему один и тот же при каждом запуске.
+    fn run_tasks(
+        &mut self,
+        function: &'module Function,
+        arguments: Vec<Value>,
+    ) -> Result<Value, Trap> {
+        let mut tasks = vec![Task::new(Frame::new(function, arguments, None), None)];
+        let mut current = 0;
         loop {
-            let current = &function.blocks[block.0];
-            for (parameter, argument) in current.parameters.iter().zip(block_arguments.drain(..)) {
-                values[parameter.0] = Some(argument);
+            match self.advance(&mut tasks[current])? {
+                Step::Yield => current = next_runnable(&tasks, current),
+                Step::Finished(value) => {
+                    tasks[current].is_finished = true;
+                    let Some(parent) = tasks[current].parent else {
+                        return Ok(value);
+                    };
+                    tasks[parent].unfinished_children -= 1;
+                    // Закончившиеся задачи в конце списка больше не нужны (родитель всегда
+                    // раньше своих задач, поэтому номера остальных не меняются).
+                    while tasks.len() > 1 && tasks.last().is_some_and(|task| task.is_finished) {
+                        tasks.pop();
+                    }
+                    current = next_runnable(&tasks, current.min(tasks.len() - 1));
+                }
+                Step::Spawn(calls) => {
+                    if calls.is_empty() {
+                        continue;
+                    }
+                    tasks[current].unfinished_children = calls.len();
+                    let first = tasks.len();
+                    for (callee, arguments) in calls {
+                        let callee = self.function(callee)?;
+                        tasks.push(Task::new(
+                            Frame::new(callee, arguments, None),
+                            Some(current),
+                        ));
+                    }
+                    current = first;
+                }
             }
-            for instruction in &current.instructions {
+        }
+    }
+
+    fn function(&self, function_id: FunctionId) -> Result<&'module Function, Trap> {
+        let module = self.module;
+        module.functions.get(function_id.0).ok_or_else(|| {
+            Trap::MalformedProgram(format!("function {} does not exist", function_id.0))
+        })
+    }
+
+    /// Выполняет задачу, пока она не уступит место, не закончится или не запустит
+    /// задачи `parallel`.
+    fn advance(&mut self, task: &mut Task<'module>) -> Result<Step, Trap> {
+        loop {
+            let Some(frame) = task.frames.last_mut() else {
+                return Err(Trap::MalformedProgram("a task without calls".to_string()));
+            };
+            let function = frame.function;
+            let block = function
+                .blocks
+                .get(frame.block.0)
+                .ok_or_else(|| Trap::MalformedProgram("no such block".to_string()))?;
+            if let Some(instruction) = block.instructions.get(frame.position) {
+                frame.position += 1;
                 self.steps += 1;
                 if self.steps > STEP_LIMIT {
                     return Err(Trap::TooManySteps);
                 }
-                let result = self.execute(
-                    function,
-                    &values,
-                    &instruction.operation,
-                    instruction.result,
-                )?;
-                values[instruction.result.0] = Some(result);
+                match &instruction.operation {
+                    Operation::Call {
+                        function: callee,
+                        arguments,
+                    } => {
+                        let arguments = arguments
+                            .iter()
+                            .map(|value| get(&frame.values, *value))
+                            .collect::<Result<Vec<Value>, Trap>>()?;
+                        let callee = self.function(*callee)?;
+                        if task.frames.len() >= CALL_DEPTH_LIMIT {
+                            return Err(Trap::TooDeepRecursion);
+                        }
+                        task.frames
+                            .push(Frame::new(callee, arguments, Some(instruction.result)));
+                    }
+                    Operation::Parallel { calls } => {
+                        let calls = calls
+                            .iter()
+                            .map(|call| {
+                                let arguments = call
+                                    .arguments
+                                    .iter()
+                                    .map(|value| get(&frame.values, *value))
+                                    .collect::<Result<Vec<Value>, Trap>>()?;
+                                Ok((call.function, arguments))
+                            })
+                            .collect::<Result<Vec<_>, Trap>>()?;
+                        frame.values[instruction.result.0] = Some(Value::Unit);
+                        return Ok(Step::Spawn(calls));
+                    }
+                    operation => {
+                        let value =
+                            self.execute(function, &frame.values, operation, instruction.result)?;
+                        frame.values[instruction.result.0] = Some(value);
+                        if yields(operation) {
+                            return Ok(Step::Yield);
+                        }
+                    }
+                }
+                continue;
             }
-            match &current.terminator {
+            match &block.terminator {
                 Terminator::Jump { target, arguments } => {
-                    block_arguments = arguments
+                    let arguments = arguments
                         .iter()
-                        .map(|value| get(&values, *value))
+                        .map(|value| get(&frame.values, *value))
                         .collect::<Result<Vec<Value>, Trap>>()?;
-                    block = *target;
+                    frame.enter(*target, arguments)?;
                 }
                 Terminator::Branch {
                     condition,
                     if_true,
                     if_false,
                 } => {
-                    block = match get(&values, *condition)? {
+                    let target = match get(&frame.values, *condition)? {
                         Value::Boolean(true) => *if_true,
                         Value::Boolean(false) => *if_false,
                         other => {
@@ -250,13 +430,19 @@ impl<'module> Machine<'module> {
                             )));
                         }
                     };
-                    block_arguments = Vec::new();
+                    frame.enter(target, Vec::new())?;
                 }
                 Terminator::Return(value) => {
-                    return match value {
-                        Some(value) => get(&values, *value),
-                        None => Ok(Value::Unit),
+                    let value = match value {
+                        Some(value) => get(&frame.values, *value)?,
+                        None => Value::Unit,
                     };
+                    let result = frame.result;
+                    task.frames.pop();
+                    match (task.frames.last_mut(), result) {
+                        (Some(caller), Some(result)) => caller.values[result.0] = Some(value),
+                        _ => return Ok(Step::Finished(value)),
+                    }
                 }
                 Terminator::Unreachable => {
                     return Err(Trap::UnreachableReached {
@@ -589,16 +775,10 @@ impl<'module> Machine<'module> {
                 let elements = vec![initial; usize::try_from(count).unwrap_or(0)];
                 self.allocate_in_region(&region, elements, &element_type, *result)
             }
-            Operation::Call {
-                function,
-                arguments,
-            } => {
-                let arguments = arguments
-                    .iter()
-                    .map(|value| get(values, *value))
-                    .collect::<Result<Vec<Value>, Trap>>()?;
-                self.call(*function, arguments)
-            }
+            // Вызовы и `parallel` выполняет `advance`: у них свой стек.
+            Operation::Call { .. } | Operation::Parallel { .. } => Err(Trap::MalformedProgram(
+                "calls are run by the task loop".to_string(),
+            )),
             // У интерпретатора нет настоящих тактов: счётчик — число выполненных шагов.
             // Он, как и настоящий, только растёт.
             Operation::ReadTimestampCounter => Ok(Value::Integer(i128::from(self.steps))),
@@ -734,17 +914,6 @@ impl<'module> Machine<'module> {
                 Ok(Value::Unit)
             }
             // Задачи не мешают друг другу, поэтому по очереди — тот же результат.
-            Operation::Parallel { calls } => {
-                for call in calls {
-                    let arguments = call
-                        .arguments
-                        .iter()
-                        .map(|value| get(values, *value))
-                        .collect::<Result<Vec<Value>, Trap>>()?;
-                    self.call(call.function, arguments)?;
-                }
-                Ok(Value::Unit)
-            }
             Operation::Math {
                 function: math,
                 arguments,

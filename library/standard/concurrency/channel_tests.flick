@@ -1,0 +1,112 @@
+module standard.concurrency
+
+test ChannelKeepsOrderAndReportsFullAndEmpty
+{
+    region frame capacity 1024
+    {
+        match (Channel.Create(frame, 3, 0))
+        {
+            Ok(created) =>
+            {
+                var channel = created
+                Test.ExpectEqual(channel.sender.Capacity(), 4)
+                for (int32 round in 0..3)
+                {
+                    for (int32 value in 0..4)
+                    {
+                        Test.Expect(channel.sender.Send(round * 10 + value))
+                    }
+                    Test.Expect(!channel.sender.Send(99))
+                    for (int32 value in 0..4)
+                    {
+                        match (channel.receiver.Receive())
+                        {
+                            Some(received) => Test.ExpectEqual(received, round * 10 + value)
+                            None => Test.Expect(false)
+                        }
+                    }
+                    match (channel.receiver.Receive())
+                    {
+                        Some(_) => Test.Expect(false)
+                        None => Test.Expect(true)
+                    }
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+realtime task void SendNumbers(exclusive ChannelSender<uint64> sender, uint64 count)
+{
+    mutable uint64 next = 1
+    while (next <= count) maximum_iterations 100000000
+    {
+        if (sender.Send(next))
+        {
+            next = next + 1
+        }
+        else
+        {
+            Processor.Pause()
+        }
+    }
+}
+
+realtime task void SumNumbers(exclusive ChannelReceiver<uint64> receiver, uint64 count, exclusive Array<uint64> answer)
+{
+    mutable uint64 received = 0
+    mutable uint64 sum = 0
+    mutable boolean inOrder = true
+    while (received < count) maximum_iterations 100000000
+    {
+        match (receiver.Receive())
+        {
+            Some(value) =>
+            {
+                received = received + 1
+                sum = sum + value
+                if (value != received)
+                {
+                    inOrder = false
+                }
+            }
+            None => Processor.Pause()
+        }
+    }
+    answer[0] = sum
+    if (!inOrder)
+    {
+        answer[0] = 0
+    }
+}
+
+test ChannelCarriesNumbersBetweenCores
+{
+    region frame capacity 4096
+    {
+        uint64 zero = 0
+        match (Channel.Create(frame, 64, zero))
+        {
+            Ok(created) =>
+            {
+                var channel = created
+                match (frame.NewArray(1, zero))
+                {
+                    Ok(made) =>
+                    {
+                        var answer = made
+                        parallel
+                        {
+                            SendNumbers(channel.sender, 20000)
+                            SumNumbers(channel.receiver, 20000, answer)
+                        }
+                        Test.ExpectEqual(answer[0], 200010000)
+                    }
+                    Error(_) => Test.Expect(false)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

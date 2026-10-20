@@ -267,6 +267,11 @@ impl Resolver<'_> {
                 // Значение разбирается до объявления: в `let count = count + 1` справа
                 // может стоять только другое, уже объявленное имя.
                 self.resolve_expression(&declaration.initializer);
+                // `let _ = try frame.NewArray(64, padding)`: значение вычисляется, но имени
+                // ему не нужно.
+                if declaration.name.text == "_" && !declaration.is_mutable {
+                    return;
+                }
                 self.declare_local(
                     &declaration.name,
                     SymbolKind::Variable {

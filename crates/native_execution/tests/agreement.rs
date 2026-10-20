@@ -2154,3 +2154,55 @@ fn texts_are_ordered_split_into_characters_and_built_from_bytes() {
     assert_eq!(rebuild(8, 12, 64), "🦔\n");
     assert_eq!(rebuild(0, 12, 4), "full\n");
 }
+
+/// Задача ждёт флаг, который ставит задача, идущая после неё: интерпретатор переключает
+/// задачи на `Processor.Pause()` и атомарных операциях, поэтому не зависает.
+#[test]
+fn tasks_wait_for_each_other_through_atomic_cells() {
+    let module = compile_one(&[
+        "task void WaitThenAnswer(shared Atomic<boolean> ready, shared Atomic<uint64> answer)",
+        "{",
+        "    while (!ready.Load()) maximum_iterations 1000000000",
+        "    {",
+        "        Processor.Pause()",
+        "    }",
+        "    let _ = answer.WrappingAdd(40)",
+        "}",
+        "",
+        "task void Prepare(shared Atomic<boolean> ready, shared Atomic<uint64> answer)",
+        "{",
+        "    let _ = answer.WrappingAdd(2)",
+        "    ready.Store(true)",
+        "}",
+        "",
+        "function Result<uint64, MemoryError> Together()",
+        "{",
+        "    region frame capacity 1024",
+        "    {",
+        "        let ready = try frame.NewAtomic(false)",
+        "        let answer = try frame.NewAtomic(uint64.From(0))",
+        "        parallel",
+        "        {",
+        "            WaitThenAnswer(ready, answer)",
+        "            Prepare(ready, answer)",
+        "        }",
+        "        return ok(answer.Load())",
+        "    }",
+        "}",
+        "",
+        "function uint64 Run()",
+        "{",
+        "    return match (Together())",
+        "    {",
+        "        Ok(total) => total",
+        "        Error(_) => 0",
+        "    }",
+        "}",
+    ]);
+    let id = module.function_by_name("game.Run").unwrap();
+    assert_eq!(
+        Machine::new(&module).call(id, Vec::new()).unwrap(),
+        Value::Integer(42)
+    );
+    assert_eq!(assert_agreement(&module, "game.Run", &[Vec::new()]), 1);
+}

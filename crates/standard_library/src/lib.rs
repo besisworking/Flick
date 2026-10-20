@@ -14,6 +14,10 @@ pub struct LibraryFile {
 /// Все файлы библиотеки.
 pub const FILES: &[LibraryFile] = &[
     LibraryFile {
+        name: "<standard>/concurrency/channel.flick",
+        text: include_str!("../../../library/standard/concurrency/channel.flick"),
+    },
+    LibraryFile {
         name: "<standard>/text/text_builder.flick",
         text: include_str!("../../../library/standard/text/text_builder.flick"),
     },

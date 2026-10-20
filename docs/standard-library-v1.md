@@ -132,6 +132,14 @@ match (line.ToText(frame)) { ... }
 `EndsWith(text, suffix)`, `Contains(text, part)`, `FindByte(text, part)` → `Option<index>`
 (номер байта), `CharacterByteCount(code)` (сколько байтов UTF-8 у символа).
 
+## `standard.concurrency`
+
+`Channel<T>` — канал между ядрами: один отправитель (`channel.sender`, `ChannelSender<T>`),
+один получатель (`channel.receiver`, `ChannelReceiver<T>`). `Channel.Create(frame,
+capacity, filler)`, `sender.Send(value)` → `boolean` (`false` — полон),
+`receiver.Receive()` → `Option<T>` (`None` — пуст), `Capacity()`. Всё `realtime`.
+Подробно — `concurrency-v1.md`, «Канал между ядрами».
+
 ## Как библиотека проверяется памятью
 
 Коллекция кладёт элементы в свой массив. Компилятор не знает заранее, откуда эти элементы
@@ -141,4 +149,4 @@ match (line.ToText(frame)) { ... }
 
 ## Что дальше
 
-- Атомарные счётчики и очередь между ядрами (один производитель, один потребитель).
+- Файлы и аргументы программы (после того как они появятся в языке).

@@ -1,0 +1,133 @@
+module standard.concurrency
+
+hardware_permissions
+{
+    concurrency_primitives
+}
+
+/// Канал между двумя ядрами: один отправитель, один получатель, очередь по кругу постоянной
+/// ёмкости. Без блокировок и без выделения памяти после создания, поэтому `realtime`.
+/// Отправитель и получатель — разные концы: задача, которая шлёт, получает
+/// `exclusive ChannelSender<T>`, задача, которая читает, — `exclusive ChannelReceiver<T>`.
+/// Правило C не даёт двум задачам одного `parallel` взять один конец, поэтому у канала
+/// всегда ровно один отправитель и один получатель.
+///
+/// ```flick
+/// var channel = try Channel.Create(frame, 1024, 0)
+/// parallel
+/// {
+///     ReadInput(channel.sender)
+///     UpdateGame(channel.receiver)
+/// }
+/// ```
+public struct Channel<T>
+{
+    public ChannelSender<T> sender
+    public ChannelReceiver<T> receiver
+}
+
+/// Конец канала, в который пишут.
+public struct ChannelSender<T>
+{
+    Array<T> slots
+    /// Сколько значений записано и сколько прочитано за всё время (по модулю 2⁶⁴).
+    Atomic<index> written
+    Atomic<index> read
+    /// Своя копия `written` и последнее увиденное `read`: атомарное чтение чужого счётчика
+    /// нужно, только когда канал кажется полным.
+    index ownWritten
+    index seenRead
+}
+
+/// Конец канала, из которого читают.
+public struct ChannelReceiver<T>
+{
+    Array<T> slots
+    Atomic<index> written
+    Atomic<index> read
+    index ownRead
+    index seenWritten
+}
+
+extend Channel<T>
+{
+    /// Канал на `capacity` значений (округляется вверх до степени двойки) в регионе `frame`.
+    /// `filler` заполняет пустые места (его никто не прочитает).
+    public function Result<Channel<T>, MemoryError> Create(shared Region frame, index capacity, T filler)
+    {
+        mutable index size = 1
+        while (size < capacity) maximum_iterations 64
+        {
+            size = size * 2
+        }
+        let slots = try frame.NewArray(size, filler)
+        // Счётчики пишут разные ядра: каждый — в своей строке кэша (64 байта), иначе
+        // строка металась бы между ядрами на каждом значении. Между ними и вокруг —
+        // пустые байты.
+        uint8 padding = 0
+        let _ = try frame.NewArray(64, padding)
+        index zero = 0
+        let written = try frame.NewAtomic(zero)
+        let _ = try frame.NewArray(64, padding)
+        let read = try frame.NewAtomic(zero)
+        let _ = try frame.NewArray(64, padding)
+        return ok(Channel<T>{
+            sender: ChannelSender<T>{slots: slots, written: written, read: read, ownWritten: 0, seenRead: 0},
+            receiver: ChannelReceiver<T>{slots: slots, written: written, read: read, ownRead: 0, seenWritten: 0}
+        })
+    }
+}
+
+extend ChannelSender<T>
+{
+    public realtime function index Capacity(this)
+    {
+        return this.slots.count
+    }
+
+    /// Кладёт значение в канал. `false` — канал полон (получатель не успевает); значение
+    /// не положено.
+    public realtime function boolean Send(exclusive this, T value)
+    {
+        let capacity = this.slots.count
+        if (this.ownWritten.WrappingSubtract(this.seenRead) == capacity)
+        {
+            this.seenRead = this.read.LoadAcquire()
+            if (this.ownWritten.WrappingSubtract(this.seenRead) == capacity)
+            {
+                return false
+            }
+        }
+        this.slots[this.ownWritten & (capacity - 1)] = value
+        this.ownWritten = this.ownWritten.WrappingAdd(1)
+        // Сначала значение, потом счётчик: получатель, увидевший счётчик, увидит и значение.
+        this.written.StoreRelease(this.ownWritten)
+        return true
+    }
+}
+
+extend ChannelReceiver<T>
+{
+    public realtime function index Capacity(this)
+    {
+        return this.slots.count
+    }
+
+    /// Берёт самое старое значение; `None`, если канал пуст.
+    public realtime function Option<T> Receive(exclusive this)
+    {
+        if (this.ownRead == this.seenWritten)
+        {
+            this.seenWritten = this.written.LoadAcquire()
+            if (this.ownRead == this.seenWritten)
+            {
+                return Option.None
+            }
+        }
+        let value = this.slots[this.ownRead & (this.slots.count - 1)]
+        this.ownRead = this.ownRead.WrappingAdd(1)
+        // Место свободно для отправителя только после того, как значение прочитано.
+        this.read.StoreRelease(this.ownRead)
+        return Option.Some(value)
+    }
+}
