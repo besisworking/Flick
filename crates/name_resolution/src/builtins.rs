@@ -27,8 +27,9 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 10] = [
+pub(crate) const LIBRARY_TYPES: [&str; 11] = [
     "Console",
+    "Hash",
     "Atomic",
     "Test",
     "Processor",
@@ -152,4 +153,8 @@ pub(crate) const VECTOR_METHODS: [&str; 8] = [
 
 /// Встроенные контракты для параметров типа (`<Comparable T>`). Каждый следующий включает
 /// предыдущий: `Number` умеет всё, что `Comparable`, а `Comparable` — всё, что `Equatable`.
-pub(crate) const CONTRACTS: [&str; 3] = ["Equatable", "Comparable", "Number"];
+/// `Hashable` — отдельная ветвь: включает `Equatable` (для таблиц нужны и `==`, и `Hash.Of`).
+pub(crate) const CONTRACTS: [&str; 4] = ["Equatable", "Comparable", "Number", "Hashable"];
+
+/// `Hash.Of(value)`: 64-битный отпечаток значения для хеш-таблиц.
+pub(crate) const HASH_METHODS: [&str; 1] = ["Of"];

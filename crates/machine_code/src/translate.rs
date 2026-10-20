@@ -34,6 +34,8 @@ struct ExternalFunctions {
     read_timestamp_counter: Option<FuncRef>,
     /// Функции текста: склейка, значение текстом, число из текста.
     text_functions: Option<[FuncRef; 3]>,
+    /// Отпечаток текста.
+    text_hash: Option<FuncRef>,
     /// Функции вывода: целое, дробное, `boolean`, текст, вектор, перевод строки.
     print: Option<[FuncRef; 6]>,
     /// Переходники задач `parallel` и функция среды выполнения, которая их запускает.
@@ -262,6 +264,19 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let text_hash = if uses(|operation| matches!(operation, Operation::TextHash { .. })) {
+        let pointer = target.target_config().pointer_type();
+        let mut signature = target.make_signature();
+        signature.params.push(AbiParam::new(pointer));
+        signature.params.push(AbiParam::new(types::I64));
+        signature.returns.push(AbiParam::new(types::I64));
+        let id = target
+            .declare_function(crate::TEXT_HASH_NAME, Linkage::Import, &signature)
+            .map_err(|error| error.to_string())?;
+        Some(target.declare_func_in_func(id, &mut context.func))
+    } else {
+        None
+    };
     let print = if uses(|operation| matches!(operation, Operation::Print { .. })) {
         let pointer = target.target_config().pointer_type();
         let signatures: [(&str, Vec<types::Type>); 6] = [
@@ -373,6 +388,7 @@ fn declare_external_functions<M: CodeModule>(
         run_parallel,
         print,
         text_functions,
+        text_hash,
         timestamp_counter_frequency,
         pause_processor,
         texts,
@@ -865,6 +881,23 @@ impl Translator<'_, '_> {
                         .ins()
                         .load(types::I64, memory_flags(), handle, 8),
                 )
+            }
+            Operation::TextHash { text } => {
+                let hash = self
+                    .external
+                    .text_hash
+                    .ok_or("the text hash is not declared")?;
+                let handle = self.value(*text)?;
+                let address = self
+                    .builder
+                    .ins()
+                    .load(self.pointer, memory_flags(), handle, 0);
+                let count = self
+                    .builder
+                    .ins()
+                    .load(types::I64, memory_flags(), handle, 8);
+                let call = self.builder.ins().call(hash, &[address, count]);
+                Some(self.builder.inst_results(call)[0])
             }
             Operation::TextConcatenate {
                 region,

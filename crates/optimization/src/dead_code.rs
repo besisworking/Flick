@@ -57,6 +57,7 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::ConstantArray { .. }
         | Operation::TimestampCounterFrequency
         | Operation::TextByteCount { .. }
+        | Operation::TextHash { .. }
         | Operation::TextParse { .. }
         | Operation::Math { .. }
         | Operation::MakeVector { .. }

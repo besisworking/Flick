@@ -294,6 +294,7 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
             values(arguments)
         ),
         Operation::TextByteCount { text } => format!("text_byte_count v{}", text.0),
+        Operation::TextHash { text } => format!("text_hash v{}", text.0),
         Operation::TextConcatenate {
             region,
             first,

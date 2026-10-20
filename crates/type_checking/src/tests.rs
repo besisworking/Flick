@@ -2123,3 +2123,43 @@ fn wrapping_and_nearest_conversions_take_suitable_types() {
         ]
     );
 }
+
+#[test]
+fn hash_takes_integers_text_and_their_combinations() {
+    let analysis = analyze_one(&[
+        "struct Key",
+        "{",
+        "    int32 x",
+        "    Text name",
+        "}",
+        "",
+        "struct Spot",
+        "{",
+        "    float32 x",
+        "}",
+        "",
+        "function uint64 Code<Hashable K>(K key)",
+        "{",
+        "    if (key == key)",
+        "    {",
+        "        return Hash.Of(key)",
+        "    }",
+        "    return 0",
+        "}",
+        "",
+        "function void Test(Key key, Spot spot, float64 real)",
+        "{",
+        "    uint64 first = Hash.Of(key)",
+        "    uint64 second = Code(key)",
+        "    let third = Hash.Of(spot)",
+        "    let fourth = Code(real)",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: `Hash.Of` takes integers, `boolean`, `Text` and structs and enums made of them, found `Spot`",
+            "error: `float64` is not `Hashable`, which `K` of `Code` requires",
+        ]
+    );
+}

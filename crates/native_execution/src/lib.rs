@@ -22,8 +22,8 @@ use machine_code::{
     CodeGenerationError, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, PAUSE_PROCESSOR_NAME,
     PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME,
     PRINT_VECTOR_NAME, READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_RELEASE_NAME,
-    RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_PARSE_NAME,
-    TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
+    RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_HASH_NAME,
+    TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
     define_entry_trampoline, reachable_functions,
 };
 
@@ -257,6 +257,10 @@ fn text_bytes<'a>(address: u64, count: u64) -> &'a [u8] {
     // байтов; проверка памяти не даёт тексту пережить свой регион. Срез используется только
     // во время вызова функции среды выполнения.
     unsafe { std::slice::from_raw_parts(address as *const u8, count as usize) }
+}
+
+extern "C" fn flick_runtime_text_hash(address: u64, count: u64) -> u64 {
+    text_format::text_hash(text_bytes(address, count))
 }
 
 extern "C" fn flick_runtime_text_concatenate(
@@ -647,6 +651,7 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     );
     builder.symbol(TEXT_FORMAT_NAME, flick_runtime_text_format as *const u8);
     builder.symbol(TEXT_PARSE_NAME, flick_runtime_text_parse as *const u8);
+    builder.symbol(TEXT_HASH_NAME, flick_runtime_text_hash as *const u8);
     builder.symbol(
         TIMESTAMP_COUNTER_FREQUENCY_NAME,
         flick_runtime_timestamp_counter_frequency as *const u8,

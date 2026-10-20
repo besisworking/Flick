@@ -123,6 +123,7 @@ pub(crate) struct LibraryTypes {
     pub(crate) console: Option<SymbolId>,
     pub(crate) test: Option<SymbolId>,
     pub(crate) atomic: Option<SymbolId>,
+    pub(crate) hash: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -265,6 +266,10 @@ impl<'a> Checker<'a> {
                 }
                 "Console" => {
                     self.library.console = Some(symbol_id);
+                    0
+                }
+                "Hash" => {
+                    self.library.hash = Some(symbol_id);
                     0
                 }
                 "Test" => {
@@ -567,6 +572,7 @@ impl<'a> Checker<'a> {
                 Contract::Equatable => self.supports_equality(value_type),
                 Contract::Comparable => self.supports_ordering(value_type),
                 Contract::Number => self.is_numeric(value_type),
+                Contract::Hashable => self.supports_hashing(value_type),
                 Contract::User(contract) => match value_type {
                     Type::Named { symbol, .. } => self.fulfillments.contains(&(*symbol, contract)),
                     _ => false,
@@ -649,6 +655,44 @@ impl<'a> Checker<'a> {
     /// не сравниваются: неясно, что сравнивать — ручки или элементы.
     pub(crate) fn supports_equality(&self, value_type: &Type) -> bool {
         self.supports_equality_within(value_type, 0)
+    }
+
+    /// Есть ли у значения отпечаток `Hash.Of`: целые, `boolean`, `Text`, `distinct` над
+    /// ними, структуры и перечисления из таких частей. Дробных нет: `0.0 == -0.0`, но биты
+    /// разные, а `NaN != NaN`.
+    pub(crate) fn supports_hashing(&self, value_type: &Type) -> bool {
+        self.supports_hashing_within(value_type, 0)
+    }
+
+    fn supports_hashing_within(&self, value_type: &Type, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match self.underlying(value_type) {
+            Type::Error => true,
+            parameter @ Type::Parameter(_) => self.parameter_has(&parameter, Contract::Hashable),
+            Type::Primitive(primitive) => primitive.is_integer() || primitive == Primitive::Boolean,
+            Type::Named { symbol, arguments } => {
+                if Some(symbol) == self.library.text {
+                    return true;
+                }
+                if let Some(fields) = self.struct_fields.get(&symbol) {
+                    return fields.iter().all(|field| {
+                        let field_type = field.field_type.substitute(symbol, &arguments);
+                        self.supports_hashing_within(&field_type, depth + 1)
+                    });
+                }
+                self.enum_variants.get(&symbol).is_some_and(|variants| {
+                    variants.iter().all(|variant| {
+                        variant.payload.iter().all(|field| {
+                            let field_type = field.field_type.substitute(symbol, &arguments);
+                            self.supports_hashing_within(&field_type, depth + 1)
+                        })
+                    })
+                })
+            }
+            _ => false,
+        }
     }
 
     fn supports_equality_within(&self, value_type: &Type, depth: usize) -> bool {

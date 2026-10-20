@@ -225,6 +225,9 @@ impl Checker<'_> {
         if Some(owner) == self.library.test {
             return self.test_call(method_name, arguments, span);
         }
+        if Some(owner) == self.library.hash {
+            return self.hash_call(arguments, span);
+        }
         let Some(signature) = self.method_signature(method, owner) else {
             self.check_loose_arguments(arguments);
             return Type::Error;
@@ -803,6 +806,28 @@ impl Checker<'_> {
             }
         }
         Type::void()
+    }
+
+    /// `Hash.Of(value)` → `uint64`: равные значения дают равные отпечатки.
+    fn hash_call(&mut self, arguments: &[Argument], span: Span) -> Type {
+        let [argument] = arguments else {
+            self.error(span, "`Hash.Of` takes one value".to_string(), None);
+            self.check_loose_arguments(arguments);
+            return Type::Primitive(Primitive::UInt64);
+        };
+        let value_type = self.check_expression(&argument.value, None);
+        if !self.supports_hashing(&value_type) {
+            let message = format!(
+                "`Hash.Of` takes integers, `boolean`, `Text` and structs and enums made of them, found `{}`",
+                self.describe(&value_type)
+            );
+            self.error(
+                argument.value.span,
+                message,
+                Some("a fraction is not a good key: `0.0 == -0.0`, but `NaN != NaN`".to_string()),
+            );
+        }
+        Type::Primitive(Primitive::UInt64)
     }
 
     /// Можно ли показать значение человеку: число, `boolean`, текст, вектор (и `distinct`

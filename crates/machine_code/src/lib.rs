@@ -83,6 +83,8 @@ pub const TEXT_FORMAT_NAME: &str = "flick_runtime_text_format";
 /// Число из текста: `parse(адрес, число байтов, вид, бит, out_целое, out_дробное)` → 1 или 0;
 /// вид: 0 целое со знаком, 1 без знака, 2 `float32`, 3 `float64`.
 pub const TEXT_PARSE_NAME: &str = "flick_runtime_text_parse";
+/// Отпечаток текста: `hash(адрес, число байтов) → u64`.
+pub const TEXT_HASH_NAME: &str = "flick_runtime_text_hash";
 
 /// Причина остановки программы в машинном коде; коды совпадают с аргументом
 /// `flick_runtime_trap`.

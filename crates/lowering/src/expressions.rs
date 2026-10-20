@@ -1139,6 +1139,197 @@ impl Lowerer<'_> {
         ))
     }
 
+    /// `Hash.Of(value)`: отпечаток `u64`. Целое перемешивается (финал splitmix64), текст —
+    /// FNV-1a по байтам, структура — поля по очереди, вариант — номер и его данные. Только
+    /// сложения, сдвиги и умножения — ответ одинаков в интерпретаторе и машинном коде.
+    fn lower_hash(
+        &mut self,
+        state: &mut FunctionState,
+        value: ValueId,
+        value_type: &IrType,
+        span: Span,
+    ) -> LoweringResult<ValueId> {
+        let word = IrType::Integer(IntegerType::INDEX);
+        match value_type {
+            IrType::Integer(integer) => {
+                let wide = if *integer == IntegerType::INDEX {
+                    value
+                } else {
+                    self.append(
+                        state,
+                        Operation::Convert {
+                            value,
+                            mode: ConversionMode::Wrapping,
+                        },
+                        word.clone(),
+                    )
+                };
+                Ok(self.mix_hash(state, wide))
+            }
+            IrType::Boolean => {
+                let join = state.builder.create_block();
+                let result = state.builder.add_block_parameter(join, word.clone());
+                let when_true = state.builder.create_block();
+                let when_false = state.builder.create_block();
+                state.builder.terminate(Terminator::Branch {
+                    condition: value,
+                    if_true: when_true,
+                    if_false: when_false,
+                });
+                for (block, number) in [(when_true, 1), (when_false, 2)] {
+                    state.builder.switch_to(block);
+                    let constant = self.constant(state, Constant::Integer(number), word.clone());
+                    let mixed = self.mix_hash(state, constant);
+                    state.builder.jump(join, vec![mixed]);
+                }
+                state.builder.switch_to(join);
+                Ok(result)
+            }
+            IrType::Text => Ok(self.append(state, Operation::TextHash { text: value }, word)),
+            IrType::Struct(layout) => {
+                let field_types: Vec<IrType> = self.module.structs[layout.0]
+                    .fields
+                    .iter()
+                    .map(|(_, field_type)| field_type.clone())
+                    .collect();
+                let mut hash = self.constant(state, Constant::Integer(0x5175_0f1c), word.clone());
+                for (field, field_type) in field_types.iter().enumerate() {
+                    let part = self.append(
+                        state,
+                        Operation::ExtractField { value, field },
+                        field_type.clone(),
+                    );
+                    let part_hash = self.lower_hash(state, part, field_type, span)?;
+                    hash = self.combine_hashes(state, hash, part_hash);
+                }
+                Ok(hash)
+            }
+            IrType::Enum(layout) => {
+                let tag = self.append(
+                    state,
+                    Operation::VariantTag { value },
+                    IrType::Integer(IntegerType::TAG),
+                );
+                let tag_hash =
+                    self.lower_hash(state, tag, &IrType::Integer(IntegerType::TAG), span)?;
+                let variants: Vec<Vec<IrType>> = self.module.enums[layout.0]
+                    .variants
+                    .iter()
+                    .map(|variant| variant.payload.clone())
+                    .collect();
+                if variants.iter().all(Vec::is_empty) {
+                    return Ok(tag_hash);
+                }
+                let join = state.builder.create_block();
+                let result = state.builder.add_block_parameter(join, word.clone());
+                for (variant, payload) in variants.iter().enumerate() {
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    let number = self.constant(
+                        state,
+                        Constant::Integer(variant as i128),
+                        IrType::Integer(IntegerType::TAG),
+                    );
+                    let is_this = self.append(
+                        state,
+                        Operation::Compare {
+                            comparison: Comparison::Equal,
+                            left: tag,
+                            right: number,
+                        },
+                        IrType::Boolean,
+                    );
+                    let this_block = state.builder.create_block();
+                    let next_block = state.builder.create_block();
+                    state.builder.terminate(Terminator::Branch {
+                        condition: is_this,
+                        if_true: this_block,
+                        if_false: next_block,
+                    });
+                    state.builder.switch_to(this_block);
+                    let mut hash = tag_hash;
+                    for (field, field_type) in payload.iter().enumerate() {
+                        let part = self.append(
+                            state,
+                            Operation::ExtractVariantField {
+                                value,
+                                variant,
+                                field,
+                            },
+                            field_type.clone(),
+                        );
+                        let part_hash = self.lower_hash(state, part, field_type, span)?;
+                        hash = self.combine_hashes(state, hash, part_hash);
+                    }
+                    state.builder.jump(join, vec![hash]);
+                    state.builder.switch_to(next_block);
+                }
+                state.builder.jump(join, vec![tag_hash]);
+                state.builder.switch_to(join);
+                Ok(result)
+            }
+            _ => unsupported(span, "`Hash.Of` of this type"),
+        }
+    }
+
+    /// Следующий отпечаток цепочки: `mix(previous · 31 + part)` по модулю 2⁶⁴.
+    fn combine_hashes(
+        &mut self,
+        state: &mut FunctionState,
+        previous: ValueId,
+        part: ValueId,
+    ) -> ValueId {
+        let word = IrType::Integer(IntegerType::INDEX);
+        let factor = self.constant(state, Constant::Integer(31), word.clone());
+        let scaled = self.wrapping(state, BinaryOperator::Multiply, previous, factor);
+        let sum = self.wrapping(state, BinaryOperator::Add, scaled, part);
+        self.mix_hash(state, sum)
+    }
+
+    /// Финал splitmix64: каждый бит входа влияет на все биты выхода.
+    fn mix_hash(&mut self, state: &mut FunctionState, value: ValueId) -> ValueId {
+        let word = IrType::Integer(IntegerType::INDEX);
+        let mut current = value;
+        for (shift, multiplier) in [
+            (30, Some(0xbf58_476d_1ce4_e5b9_u64)),
+            (27, Some(0x94d0_49bb_1331_11eb_u64)),
+            (31, None),
+        ] {
+            let amount = self.constant(state, Constant::Integer(shift), word.clone());
+            let shifted = self.wrapping(state, BinaryOperator::ShiftRight, current, amount);
+            current = self.wrapping(state, BinaryOperator::BitwiseXor, current, shifted);
+            if let Some(multiplier) = multiplier {
+                let factor = self.constant(
+                    state,
+                    Constant::Integer(i128::from(multiplier)),
+                    word.clone(),
+                );
+                current = self.wrapping(state, BinaryOperator::Multiply, current, factor);
+            }
+        }
+        current
+    }
+
+    fn wrapping(
+        &mut self,
+        state: &mut FunctionState,
+        operator: BinaryOperator,
+        left: ValueId,
+        right: ValueId,
+    ) -> ValueId {
+        self.append(
+            state,
+            Operation::Binary {
+                operator,
+                mode: ArithmeticMode::Wrapping,
+                left,
+                right,
+            },
+            IrType::Integer(IntegerType::INDEX),
+        )
+    }
+
     /// `frame.NewAtomic(initial)`: ячейка — массив из одного элемента в регионе; значение
     /// `Atomic<T>` — адрес этого элемента.
     fn lower_new_atomic(
@@ -1474,6 +1665,17 @@ impl Lowerer<'_> {
         }
         if name == "NewArray" {
             return self.lower_new_array(state, callee, arguments, expression, result_type);
+        }
+        if let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).location.is_none()
+            && self.program.symbol(owner).name == "Hash"
+        {
+            let [argument] = arguments else {
+                return unsupported(expression.span, "`Hash.Of` without a value");
+            };
+            let value = self.lower_expression(state, &argument.value)?;
+            let value_type = state.builder.value_type(value).clone();
+            return self.lower_hash(state, value, &value_type, expression.span);
         }
         if name == "NewAtomic" {
             return self.lower_new_atomic(state, callee, arguments, expression, result_type);

@@ -227,3 +227,78 @@ test SlotPoolHandlesNeverFindAStrangersObject
         }
     }
 }
+
+test HashMapFindsWhatWasInserted
+{
+    region frame capacity 65536
+    {
+        match (HashMap.Create(frame, 100, 0, 0))
+        {
+            Ok(created) =>
+            {
+                var squares = created
+                Test.ExpectEqual(squares.Capacity(), 128)
+                for (int32 number in 0..100)
+                {
+                    Test.Expect(squares.Insert(number, number * number))
+                }
+                Test.ExpectEqual(squares.Count(), 100)
+                Test.Expect(squares.Get(7) == Option.Some(49))
+                Test.Expect(squares.Get(1000) == Option.None)
+                Test.Expect(squares.Insert(7, -1))
+                Test.Expect(squares.Get(7) == Option.Some(-1))
+                Test.ExpectEqual(squares.Count(), 100)
+                for (int32 number in 0..50)
+                {
+                    Test.Expect(squares.Remove(number * 2))
+                }
+                Test.Expect(!squares.Remove(0))
+                Test.ExpectEqual(squares.Count(), 50)
+                Test.Expect(!squares.Contains(10))
+                Test.Expect(squares.Get(11) == Option.Some(121))
+                // Удалённые места снова в деле.
+                for (int32 number in 1000..1050)
+                {
+                    Test.Expect(squares.Insert(number, 1))
+                }
+                Test.Expect(squares.Get(1049) == Option.Some(1))
+                Test.Expect(squares.Get(99) == Option.Some(9801))
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test HashMapTakesTextKeys
+{
+    region frame capacity 8192
+    {
+        match (HashMap.Create(frame, 4, "", 0))
+        {
+            Ok(created) =>
+            {
+                var ages = created
+                Test.Expect(ages.Insert("ёж", 3))
+                Test.Expect(ages.Insert("кот", 7))
+                Test.Expect(ages.Get("ёж") == Option.Some(3))
+                Test.Expect(ages.Get("ёжик") == Option.None)
+                Test.Expect(ages.Insert("пёс", 5))
+                Test.Expect(ages.Insert("сыч", 1))
+                Test.Expect(!ages.Insert("лис", 2))
+                ages.Clear()
+                Test.ExpectEqual(ages.Count(), 0)
+                Test.Expect(ages.Get("кот") == Option.None)
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test HashOfEqualValuesIsEqual
+{
+    Test.ExpectEqual(Hash.Of(42), Hash.Of(42))
+    Test.Expect(Hash.Of(42) != Hash.Of(43))
+    Test.ExpectEqual(Hash.Of("ёж"), Hash.Of("ёж"))
+    Test.Expect(Hash.Of(true) != Hash.Of(false))
+    Test.Expect(Hash.Of(Option.Some(1)) != Hash.Of(Option.Some(2)))
+}

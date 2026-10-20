@@ -404,6 +404,10 @@ pub enum Operation {
     TextByteCount {
         text: ValueId,
     },
+    /// Отпечаток байтов текста (`u64`, FNV-1a): для `Hash.Of(text)`.
+    TextHash {
+        text: ValueId,
+    },
     /// Новый текст в регионе: байты `first`, затем `second`. `Result<Text, MemoryError>` с
     /// раскладкой `result` (`Error(RegionFull)`, если в регионе нет места).
     TextConcatenate {
@@ -497,7 +501,9 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         | Operation::MakeVector { lanes: values } => values.iter_mut().for_each(visit),
         Operation::VectorLane { vector, .. } => visit(vector),
         Operation::Print { value, .. } => value.iter_mut().for_each(visit),
-        Operation::TextByteCount { text } | Operation::TextParse { text, .. } => visit(text),
+        Operation::TextByteCount { text }
+        | Operation::TextHash { text }
+        | Operation::TextParse { text, .. } => visit(text),
         Operation::TextConcatenate {
             region,
             first,

@@ -45,3 +45,14 @@ pub fn parse_number(text: &str, target: &crate::IrType) -> Option<crate::arithme
         _ => None,
     }
 }
+
+/// Отпечаток байтов текста: FNV-1a, 64 бита. Одна функция для интерпретатора и машинного
+/// кода, поэтому `Hash.Of(text)` совпадает до бита.
+pub fn text_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}

@@ -756,7 +756,7 @@ impl FunctionVerifier<'_> {
                 self.expect_type(*value, &IrType::Float32, "the new number");
                 self.expect_result(&result_type, &vector_type);
             }
-            Operation::TextByteCount { text } => {
+            Operation::TextByteCount { text } | Operation::TextHash { text } => {
                 self.expect_type(*text, &IrType::Text, "the text");
                 self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
             }

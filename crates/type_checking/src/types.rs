@@ -449,6 +449,9 @@ pub enum Contract {
     Comparable,
     /// Ещё `+`, `-`, `*`, `/`, `%`.
     Number,
+    /// `==` и `Hash.Of(value)`: ключ хеш-таблицы. Отдельная ветвь: дробные — `Number`,
+    /// но не `Hashable` (у `0.0` и `-0.0` разные биты при равенстве).
+    Hashable,
     /// Контракт программы: его методы.
     User(name_resolution::SymbolId),
 }
@@ -459,6 +462,7 @@ impl Contract {
             "Equatable" => Some(Contract::Equatable),
             "Comparable" => Some(Contract::Comparable),
             "Number" => Some(Contract::Number),
+            "Hashable" => Some(Contract::Hashable),
             _ => None,
         }
     }
@@ -469,6 +473,7 @@ impl Contract {
             Contract::Equatable => Some("Equatable"),
             Contract::Comparable => Some("Comparable"),
             Contract::Number => Some("Number"),
+            Contract::Hashable => Some("Hashable"),
             Contract::User(_) => None,
         }
     }
@@ -481,6 +486,9 @@ impl Contract {
             }
             Contract::Comparable | Contract::Number => "numbers and distinct types over numbers",
             Contract::User(_) => "types whose `extend` block says it fulfills it",
+            Contract::Hashable => {
+                "integers, `boolean`, `Text`, distinct types over them, and structs and enums made of such parts"
+            }
         }
     }
 
@@ -488,6 +496,8 @@ impl Contract {
     pub(crate) fn includes(self, other: Contract) -> bool {
         match (self, other) {
             (Contract::User(own), Contract::User(wanted)) => own == wanted,
+            (Contract::Hashable, Contract::Hashable | Contract::Equatable) => true,
+            (Contract::Hashable, _) | (_, Contract::Hashable) => false,
             (Contract::User(_), _) | (_, Contract::User(_)) => false,
             (own, wanted) => own >= wanted,
         }

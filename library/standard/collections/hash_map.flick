@@ -1,0 +1,143 @@
+module standard.collections
+
+/// Хеш-таблица «ключ → значение» с постоянной ёмкостью: поиск, вставка и удаление — в
+/// среднем за постоянное время, без выделения памяти после создания. Места заняты не
+/// больше чем наполовину, поэтому цепочки поиска короткие. Ключ — любой `Hashable` тип:
+/// целые, `Text`, структуры из них.
+public struct HashMap<Hashable K, V>
+{
+    Array<K> keys
+    Array<V> values
+    /// Состояние места: 0 — пусто, 1 — занято, 2 — удалено (поиск идёт дальше, вставка
+    /// может занять).
+    Array<uint8> states
+    index count
+}
+
+extend HashMap<K, V>
+{
+    /// Пустая таблица на `capacity` пар в регионе `frame` (мест вдвое больше, степень
+    /// двойки). `keyFiller` и `valueFiller` заполняют свободные места.
+    public function Result<HashMap<K, V>, MemoryError> Create(shared Region frame, index capacity, K keyFiller, V valueFiller)
+    {
+        mutable index slots = 2
+        while (slots < capacity * 2) maximum_iterations 64
+        {
+            slots = slots * 2
+        }
+        let keys = try frame.NewArray(slots, keyFiller)
+        let values = try frame.NewArray(slots, valueFiller)
+        uint8 empty = 0
+        let states = try frame.NewArray(slots, empty)
+        return ok(HashMap<K, V>{keys: keys, values: values, states: states, count: 0})
+    }
+
+    /// Сколько пар можно положить.
+    public realtime function index Capacity(this)
+    {
+        return this.states.count / 2
+    }
+
+    public realtime function index Count(this)
+    {
+        return this.count
+    }
+
+    /// Место ключа или `None`.
+    realtime function Option<index> Find(this, K key)
+    {
+        let mask = this.states.count - 1
+        mutable index slot = index.WrappingFrom(Hash.Of(key)) & mask
+        for (let _ in 0..this.states.count)
+        {
+            let state = this.states[slot]
+            if (state == 0)
+            {
+                return Option.None
+            }
+            if (state == 1 && this.keys[slot] == key)
+            {
+                return Option.Some(slot)
+            }
+            slot = (slot + 1) & mask
+        }
+        return Option.None
+    }
+
+    /// Значение ключа или `None`.
+    public realtime function Option<V> Get(this, K key)
+    {
+        return match (this.Find(key))
+        {
+            Some(slot) => Option.Some(this.values[slot])
+            None => Option.None
+        }
+    }
+
+    public realtime function boolean Contains(this, K key)
+    {
+        return this.Find(key) != Option.None
+    }
+
+    /// Кладёт пару (или заменяет значение ключа). `false` — таблица полна.
+    public realtime function boolean Insert(exclusive this, K key, V value)
+    {
+        match (this.Find(key))
+        {
+            Some(slot) =>
+            {
+                this.values[slot] = value
+                return true
+            }
+            None =>
+            {
+            }
+        }
+        if (this.count == this.Capacity())
+        {
+            return false
+        }
+        let mask = this.states.count - 1
+        mutable index slot = index.WrappingFrom(Hash.Of(key)) & mask
+        // Место есть всегда: занято не больше половины.
+        for (let _ in 0..this.states.count)
+        {
+            if (this.states[slot] != 1)
+            {
+                this.keys[slot] = key
+                this.values[slot] = value
+                this.states[slot] = 1
+                this.count = this.count + 1
+                return true
+            }
+            slot = (slot + 1) & mask
+        }
+        return false
+    }
+
+    /// Убирает ключ. `false` — его не было.
+    public realtime function boolean Remove(exclusive this, K key)
+    {
+        return match (this.Find(key))
+        {
+            Some(slot) => this.MarkRemoved(slot)
+            None => false
+        }
+    }
+
+    realtime function boolean MarkRemoved(exclusive this, index slot)
+    {
+        this.states[slot] = 2
+        this.count = this.count - 1
+        return true
+    }
+
+    public realtime function void Clear(exclusive this)
+    {
+        for (exclusive uint8 state in this.states)
+        {
+            state = 0
+        }
+        this.count = 0
+    }
+}

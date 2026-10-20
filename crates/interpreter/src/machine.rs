@@ -650,6 +650,12 @@ impl<'module> Machine<'module> {
                 Value::Text(text) => Ok(Value::Integer(text.len() as i128)),
                 other => Err(Trap::MalformedProgram(format!("{other} is not a text"))),
             },
+            Operation::TextHash { text } => match get(values, *text)? {
+                Value::Text(text) => Ok(Value::Integer(i128::from(text_format::text_hash(
+                    text.as_bytes(),
+                )))),
+                other => Err(Trap::MalformedProgram(format!("{other} is not a text"))),
+            },
             Operation::TextConcatenate {
                 region,
                 first,

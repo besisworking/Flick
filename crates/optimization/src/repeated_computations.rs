@@ -95,6 +95,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::FieldAddress { .. }
         | Operation::TimestampCounterFrequency
         | Operation::TextByteCount { .. }
+        | Operation::TextHash { .. }
         | Operation::TextParse { .. }
         | Operation::Math { .. }
         | Operation::MakeVector { .. }
