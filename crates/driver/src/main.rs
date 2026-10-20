@@ -9,7 +9,8 @@
 //! `flick run [--interpreter] [--time] <путь> <функция> [аргументы]` переводит функцию в
 //! машинный код и выполняет её (или выполняет интерпретатором IR),
 //! `flick test [--interpreter] <путь> [часть имени]` запускает проверки (`test Name { ... }`),
-//! `flick benchmark <путь> [часть имени]` замеряет `benchmark Name { ... }`.
+//! `flick benchmark <путь> [часть имени]` замеряет `benchmark Name { ... }`,
+//! `flick format [--check] <путь>` приводит файлы к одному виду.
 //! Остальные команды появятся вместе с генератором машинного кода.
 
 use std::io::{BufWriter, ErrorKind, Write};
@@ -51,6 +52,9 @@ Usage:
                          machine code; the answers must agree
                          name: only tests whose full name contains it
                          --interpreter runs the tests with the interpreter only
+  flick format [--check] <path>
+                         bring the files to one style (indentation, spaces, blank lines);
+                         --check only lists the files that would change
   flick benchmark <path> [name]
                          compile every `benchmark` of the program to machine code and
                          report its best and median time
@@ -82,6 +86,10 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        [command, path] if command == "format" => format_files(path, false),
+        [command, flag, path] if command == "format" && flag == "--check" => {
+            format_files(path, true)
+        }
         [command, path] if command == "benchmark" => {
             run_on_program(path, &ProgramOutput::Benchmark { name_filter: None })
         }
@@ -794,6 +802,71 @@ fn module_of_text(text: &str) -> Option<&str> {
         .find(|line| !line.is_empty() && !line.starts_with("//"))
         .and_then(|line| line.strip_prefix("module "))
         .map(str::trim)
+}
+
+/// `flick format [--check] <путь>`: приводит файлы к одному виду (`formatter`). С
+/// `--check` ничего не пишет, а перечисляет файлы, которые изменились бы (код 1, если такие
+/// есть) — для проверки перед отправкой кода.
+fn format_files(path: &str, only_check: bool) -> ExitCode {
+    let file_paths = match collect_source_paths(Path::new(path)) {
+        Ok(file_paths) => file_paths,
+        Err(error) => {
+            eprintln!("error: cannot read `{path}`: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut changed = Vec::new();
+    let mut failed = false;
+    for file_path in &file_paths {
+        let name = file_path.display().to_string();
+        let text = match std::fs::read_to_string(file_path) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("error: cannot read `{name}`: {error}");
+                failed = true;
+                continue;
+            }
+        };
+        let formatted = match formatter::format_source(&name, &text) {
+            Ok(formatted) => formatted,
+            Err(message) => {
+                eprintln!("error: {message}");
+                failed = true;
+                continue;
+            }
+        };
+        if formatted == text {
+            continue;
+        }
+        if !only_check && let Err(error) = std::fs::write(file_path, &formatted) {
+            eprintln!("error: cannot write `{name}`: {error}");
+            failed = true;
+            continue;
+        }
+        changed.push(name);
+    }
+    let mut report = String::new();
+    for name in &changed {
+        report.push_str(&format!("{name}\n"));
+    }
+    let verb = if only_check {
+        "would change"
+    } else {
+        "changed"
+    };
+    report.push_str(&format!(
+        "{} of {} file(s) {verb}\n",
+        changed.len(),
+        file_paths.len()
+    ));
+    if let Some(exit_code) = print_to_standard_output(&report) {
+        return exit_code;
+    }
+    if failed || (only_check && !changed.is_empty()) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// Файл `.flick` или все файлы `.flick` в папке и её подпапках, в алфавитном порядке.

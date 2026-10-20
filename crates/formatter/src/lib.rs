@@ -1,0 +1,382 @@
+//! `flick format`: один вид кода для всех. Форматер меняет только пробелы и пустые
+//! строки — сами токены и переводы строк остаются на месте (во Flick конец строки —
+//! конец команды, поэтому строки не склеиваются и не разбиваются).
+//!
+//! Правила:
+//! - отступ — 4 пробела на каждый уровень; уровень открывает строка, в которой осталась
+//!   незакрытой скобка `{`, `(` или `[` (сколько бы их ни было в строке — один уровень);
+//!   строка, которая начинается с закрывающих скобок, стоит на уровне открывшей их строки;
+//! - вокруг `=`, `==`, `!=`, `<=`, `>=`, `=>`, `&&`, `||`, `^` — по пробелу; после `,` и `:`
+//!   — пробел, перед ними — нет; внутри `( )` и `[ ]`, вокруг `.` и `..` — без пробелов;
+//!   после `if`, `while`, `for`, `match` перед `(` — пробел, после имени (вызов,
+//!   `values[0]`) — нет; перед комментарием в конце строки — один пробел;
+//! - между остальными токенами пробел остаётся, если он был (несколько — один): `-x` и
+//!   `a - b`, `Array<T>` и `a < b` форматер не различает и не трогает;
+//! - пустых строк подряд — не больше одной; после `{` в конце строки и перед строкой,
+//!   которая начинается с `}`, — ни одной; в конце файла — ровно один перевод строки.
+//!
+//! Перед ответом форматер проверяет себя: дерево программы до и после одинаковое.
+
+use lexer::{Keyword, Token, TokenKind};
+use source_files::SourceFile;
+use syntax_tree::render_tree;
+
+/// Отформатированный текст файла. Ошибка — если в файле есть ошибки разбора (такой файл
+/// форматер не трогает) или если форматирование изменило бы смысл (ошибка форматера).
+pub fn format_source(name: &str, text: &str) -> Result<String, String> {
+    let source_file = SourceFile::new(name, text);
+    let parsed = parser::parse(&source_file);
+    if diagnostics::has_errors(&parsed.diagnostics) {
+        return Err(format!(
+            "`{name}` has syntax errors; fix them first (`flick check`)"
+        ));
+    }
+    let lexed = lexer::tokenize(&source_file);
+    let formatted = format_tokens(source_file.text(), &lexed.tokens);
+
+    let formatted_file = SourceFile::new(name, formatted.as_str());
+    let reparsed = parser::parse(&formatted_file);
+    if diagnostics::has_errors(&reparsed.diagnostics)
+        || render_tree(&reparsed.tree) != render_tree(&parsed.tree)
+    {
+        return Err(format!(
+            "formatting would change the meaning of `{name}` (a formatter bug); the file is left as it is"
+        ));
+    }
+    Ok(formatted)
+}
+
+/// Строка исходного текста: её токены (без перевода строки) и сколько пустых строк
+/// было после неё.
+struct Line {
+    tokens: Vec<Token>,
+    blank_lines_after: usize,
+}
+
+fn split_into_lines(text: &str, tokens: &[Token]) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut current = Vec::new();
+    for token in tokens {
+        match token.kind {
+            TokenKind::Newline => {
+                let breaks = text[token.span.start..token.span.end]
+                    .bytes()
+                    .filter(|byte| *byte == b'\n')
+                    .count();
+                lines.push(Line {
+                    tokens: std::mem::take(&mut current),
+                    blank_lines_after: breaks.saturating_sub(1),
+                });
+            }
+            TokenKind::EndOfFile => {}
+            _ => current.push(*token),
+        }
+    }
+    if !current.is_empty() {
+        lines.push(Line {
+            tokens: current,
+            blank_lines_after: 0,
+        });
+    }
+    lines
+}
+
+fn is_opening(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::LeftBrace | TokenKind::LeftParenthesis | TokenKind::LeftBracket
+    )
+}
+
+fn is_closing(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::RightBrace | TokenKind::RightParenthesis | TokenKind::RightBracket
+    )
+}
+
+fn format_tokens(text: &str, tokens: &[Token]) -> String {
+    let lines = split_into_lines(text, tokens);
+    // Уровни отступа: у каждого — сколько его скобок ещё не закрыто.
+    let mut levels: Vec<usize> = Vec::new();
+    let mut output = String::new();
+    let mut pending_blank_lines = 0;
+    let mut previous_opens_block = true; // начало файла: пустые строки не нужны
+    for line in &lines {
+        if line.tokens.is_empty() {
+            continue;
+        }
+        let starts_with_closing = is_closing(line.tokens[0].kind);
+        // Ведущие закрывающие скобки закрывают уровни до того, как строка получит отступ.
+        let mut position = 0;
+        while position < line.tokens.len() && is_closing(line.tokens[position].kind) {
+            close_bracket(&mut levels);
+            position += 1;
+        }
+        let depth = levels.len();
+        let mut opened_here = false;
+        for token in &line.tokens[position..] {
+            if is_opening(token.kind) {
+                if opened_here {
+                    if let Some(top) = levels.last_mut() {
+                        *top += 1;
+                    }
+                } else {
+                    levels.push(1);
+                    opened_here = true;
+                }
+            } else if is_closing(token.kind) {
+                close_bracket(&mut levels);
+                if levels.len() < depth + usize::from(opened_here) {
+                    opened_here = false;
+                }
+            }
+        }
+
+        if pending_blank_lines > 0 && !previous_opens_block && !starts_with_closing {
+            output.push('\n');
+        }
+        for _ in 0..depth {
+            output.push_str("    ");
+        }
+        output.push_str(&render_line(text, &line.tokens));
+        output.push('\n');
+        pending_blank_lines = line.blank_lines_after;
+        previous_opens_block = line
+            .tokens
+            .iter()
+            .rev()
+            .find(|token| !is_comment(token.kind))
+            .is_some_and(|token| token.kind == TokenKind::LeftBrace);
+    }
+    output
+}
+
+fn close_bracket(levels: &mut Vec<usize>) {
+    if let Some(top) = levels.last_mut() {
+        *top = top.saturating_sub(1);
+        if *top == 0 {
+            levels.pop();
+        }
+    }
+}
+
+fn is_comment(kind: TokenKind) -> bool {
+    matches!(kind, TokenKind::Comment | TokenKind::DocumentationComment)
+}
+
+fn render_line(text: &str, tokens: &[Token]) -> String {
+    let mut rendered = String::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if index > 0 {
+            let previous = tokens[index - 1];
+            let had_space = previous.span.end < token.span.start;
+            if needs_space(previous.kind, token.kind, had_space) {
+                rendered.push(' ');
+            }
+        }
+        rendered.push_str(&text[token.span.start..token.span.end]);
+    }
+    rendered
+}
+
+/// Нужен ли пробел между соседними токенами одной строки.
+fn needs_space(left: TokenKind, right: TokenKind, had_space: bool) -> bool {
+    use TokenKind as K;
+    if is_comment(right) {
+        return true;
+    }
+    // Без пробела: перед `,` `:` `)` `]` `.` `..`, после `(` `[` `.` `..`.
+    if matches!(
+        right,
+        K::Comma | K::Colon | K::RightParenthesis | K::RightBracket | K::Dot | K::DotDot
+    ) || matches!(
+        left,
+        K::LeftParenthesis | K::LeftBracket | K::Dot | K::DotDot
+    ) {
+        return false;
+    }
+    if matches!(left, K::Comma | K::Colon) {
+        return true;
+    }
+    let spaced = |kind: TokenKind| {
+        matches!(
+            kind,
+            K::Assign
+                | K::EqualTo
+                | K::NotEqualTo
+                | K::LessThanOrEqualTo
+                | K::GreaterThanOrEqualTo
+                | K::FatArrow
+                | K::LogicalAnd
+                | K::LogicalOr
+                | K::BitwiseXor
+        )
+    };
+    if spaced(left) || spaced(right) {
+        return true;
+    }
+    // Вызов и обращение по номеру: `Sum(a)`, `values[0]`, `Make()(...)`.
+    if matches!(right, K::LeftParenthesis | K::LeftBracket)
+        && matches!(left, K::Identifier | K::RightParenthesis | K::RightBracket)
+    {
+        return false;
+    }
+    if right == K::LeftParenthesis
+        && matches!(
+            left,
+            K::Keyword(Keyword::If | Keyword::While | Keyword::For | Keyword::Match)
+        )
+    {
+        return true;
+    }
+    had_space
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_source;
+
+    fn format(lines: &[&str]) -> String {
+        format_source("test.flick", &lines.join("\n")).expect("форматируется")
+    }
+
+    #[test]
+    fn indentation_and_spaces_become_uniform() {
+        assert_eq!(
+            format(&[
+                "module   game",
+                "",
+                "",
+                "",
+                "function int32 Sum( Array<int32>  values ,int32 start)",
+                "{",
+                "",
+                "  mutable int32 total=start   // начало",
+                "\tfor(let value in values [ 0 .. 2 ])",
+                "        {",
+                "    total = total+value",
+                "            }",
+                "",
+                "    return total",
+                "",
+                "}",
+            ]),
+            [
+                "module game",
+                "",
+                "function int32 Sum(Array<int32> values, int32 start)",
+                "{",
+                "    mutable int32 total = start // начало",
+                "    for (let value in values[0..2])",
+                "    {",
+                "        total = total+value",
+                "    }",
+                "",
+                "    return total",
+                "}",
+                "",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_line_opening_several_brackets_indents_once() {
+        assert_eq!(
+            format(&[
+                "module game",
+                "struct Pair",
+                "{",
+                "    int32 first",
+                "    int32 second",
+                "}",
+                "function Pair Make()",
+                "{",
+                "return Pair{",
+                "first: 1,",
+                "second: Add(2,",
+                "3)",
+                "}",
+                "}",
+                "function int32 Add(int32 a, int32 b)",
+                "{",
+                "    return a + b",
+                "}",
+            ]),
+            [
+                "module game",
+                "struct Pair",
+                "{",
+                "    int32 first",
+                "    int32 second",
+                "}",
+                "function Pair Make()",
+                "{",
+                "    return Pair{",
+                "        first: 1,",
+                "        second: Add(2,",
+                "            3)",
+                "    }",
+                "}",
+                "function int32 Add(int32 a, int32 b)",
+                "{",
+                "    return a + b",
+                "}",
+                "",
+            ]
+            .join("\n")
+        );
+    }
+
+    /// Вся библиотека и все примеры уже в одном виде: форматер их не меняет.
+    #[test]
+    fn library_and_examples_are_formatted() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let mut folders = vec![
+            std::path::PathBuf::from(root).join("library"),
+            std::path::PathBuf::from(root).join("examples"),
+        ];
+        let mut checked = 0;
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).expect("папка читается") {
+                let path = entry.expect("запись папки").path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == "flick")
+                {
+                    let text = std::fs::read_to_string(&path).expect("файл читается");
+                    let name = path.display().to_string();
+                    assert_eq!(
+                        format_source(&name, &text).expect("форматируется"),
+                        text,
+                        "`{name}` is not formatted: run `flick format`"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 20, "{checked}");
+    }
+
+    #[test]
+    fn files_with_syntax_errors_are_left_alone() {
+        assert!(format_source("broken.flick", "module game\nfunction (").is_err());
+    }
+
+    #[test]
+    fn formatting_twice_changes_nothing() {
+        let once = format(&[
+            "module game",
+            "/// Описание.",
+            "function boolean Check(int32 a , int32 b)",
+            "{",
+            "    // Комментарий на своей строке.",
+            "    return a>=b&&a!=0 // и в конце",
+            "}",
+        ]);
+        assert_eq!(format_source("again.flick", &once).unwrap(), once);
+    }
+}

@@ -18,9 +18,9 @@ function Text DescribeInput(InputEvent event)
 {
     return match (event)
     {
-        KeyPressed(keyCode)         => DescribeKey(keyCode)
-        MouseMoved(deltaX, deltaY)  => DescribeMouse(deltaX, deltaY)
-        WindowLostFocus             => "focus lost"
+        KeyPressed(keyCode) => DescribeKey(keyCode)
+        MouseMoved(deltaX, deltaY) => DescribeMouse(deltaX, deltaY)
+        WindowLostFocus => "focus lost"
     }
 }
 

@@ -316,3 +316,41 @@ fn benchmarks_report_their_times() {
     assert!(report.contains("median"), "{report}");
     assert!(!report.contains("Nothing"), "{report}");
 }
+
+/// `flick format`: файл приводится к одному виду, `--check` только сообщает.
+#[test]
+fn format_rewrites_files_and_check_reports_them() {
+    let folder: PathBuf = std::env::temp_dir().join(format!("flick-format-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("временная папка создаётся");
+    let file = folder.join("main.flick");
+    std::fs::write(
+        &file,
+        "module game\n\n\nfunction int32 One( )\n{\n  return 1 // один\n}",
+    )
+    .expect("файл программы пишется");
+    let check = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .args(["format", "--check"])
+        .arg(&folder)
+        .output()
+        .expect("flick запускается");
+    assert!(!check.status.success());
+    assert!(standard_output(&check).ends_with("1 of 1 file(s) would change"));
+    let format = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .arg("format")
+        .arg(&folder)
+        .output()
+        .expect("flick запускается");
+    assert!(format.status.success(), "{}", standard_error(&format));
+    let formatted = std::fs::read_to_string(&file).expect("файл читается");
+    let again = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .args(["format", "--check"])
+        .arg(&folder)
+        .output()
+        .expect("flick запускается");
+    let _ = std::fs::remove_dir_all(&folder);
+    assert_eq!(
+        formatted,
+        "module game\n\nfunction int32 One()\n{\n    return 1 // один\n}\n"
+    );
+    assert!(again.status.success());
+}

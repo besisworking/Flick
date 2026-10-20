@@ -6,6 +6,7 @@ members = [
     "crates/lexer",
     "crates/syntax_tree",
     "crates/parser",
+    "crates/formatter",
     "crates/name_resolution",
     "crates/type_checking",
     "crates/effect_checking",

@@ -72,7 +72,7 @@ public function boolean IsFocusEvent(InputEvent event)
     return match (event)
     {
         WindowLostFocus => true
-        _               => false
+        _ => false
     }
 }
 
@@ -87,8 +87,8 @@ realtime function void PressKey(exclusive ControllerState state, KeyCode key)
     // Без указания типа литералы стали бы `int32`, и `|` с `uint32` не сошёлся бы.
     uint32 pressedMask = match (key)
     {
-        Jump     => 0b01
-        Fire     => 0b10
+        Jump => 0b01
+        Fire => 0b10
         Other(_) => 0
     }
     state.Press(pressedMask)

@@ -1,0 +1,14 @@
+[package]
+name = "formatter"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+source_files = { path = "../source_files" }
+diagnostics = { path = "../diagnostics" }
+lexer = { path = "../lexer" }
+syntax_tree = { path = "../syntax_tree" }
+parser = { path = "../parser" }
+
+[lints]
+workspace = true

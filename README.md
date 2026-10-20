@@ -101,6 +101,8 @@ flick test examples/program
 flick test examples/program math.Adding     # только проверки с этой частью имени
 ```
 
+`flick format [--check] <путь>` приводит код к одному виду (`docs/formatting-v1.md`).
+
 `flick benchmark <путь> [часть имени]` замеряет `benchmark Имя { ... }` в машинном коде:
 лучшее время и медиана.
 

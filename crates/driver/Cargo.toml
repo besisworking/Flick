@@ -14,6 +14,7 @@ diagnostics = { path = "../diagnostics" }
 lexer = { path = "../lexer" }
 syntax_tree = { path = "../syntax_tree" }
 parser = { path = "../parser" }
+formatter = { path = "../formatter" }
 name_resolution = { path = "../name_resolution" }
 type_checking = { path = "../type_checking" }
 effect_checking = { path = "../effect_checking" }
