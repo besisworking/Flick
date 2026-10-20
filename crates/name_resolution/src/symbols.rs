@@ -47,6 +47,8 @@ pub enum SymbolKind {
     Task,
     /// `test Name { ... }`: только для `flick test`.
     Test,
+    /// `benchmark Name { ... }`: только для `flick benchmark`.
+    Benchmark,
     /// `T` в `struct Box<T>`.
     TypeParameter,
     Parameter,
@@ -80,6 +82,7 @@ impl SymbolKind {
             SymbolKind::Function => "function",
             SymbolKind::Task => "task",
             SymbolKind::Test => "test",
+            SymbolKind::Benchmark => "benchmark",
             SymbolKind::TypeParameter => "type parameter",
             SymbolKind::Parameter => "parameter",
             SymbolKind::Variable { .. } => "variable",

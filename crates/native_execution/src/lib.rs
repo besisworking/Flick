@@ -19,12 +19,13 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::default_libcall_names;
 use intermediate_representation::{FunctionId, IrType, Module, text_format};
 use machine_code::{
-    CodeGenerationError, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, PAUSE_PROCESSOR_NAME,
-    PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME,
-    PRINT_VECTOR_NAME, READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_RELEASE_NAME,
-    RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME,
-    TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME,
-    TRAP_HANDLER_NAME, compile_functions, define_entry_trampoline, reachable_functions,
+    CodeGenerationError, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, KEEP_VALUE_NAME,
+    PAUSE_PROCESSOR_NAME, PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME,
+    PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME, READ_TIMESTAMP_COUNTER_NAME,
+    REGION_CREATE_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME,
+    TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME,
+    TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
+    define_entry_trampoline, reachable_functions,
 };
 
 use std::collections::VecDeque;
@@ -537,6 +538,10 @@ extern "C" fn flick_runtime_timestamp_counter_frequency() -> u64 {
     })
 }
 
+extern "C" fn flick_runtime_keep_value(value: u64) {
+    std::hint::black_box(value);
+}
+
 extern "C" fn flick_runtime_pause_processor() {
     std::hint::spin_loop();
 }
@@ -691,6 +696,7 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
         TIMESTAMP_COUNTER_FREQUENCY_NAME,
         flick_runtime_timestamp_counter_frequency as *const u8,
     );
+    builder.symbol(KEEP_VALUE_NAME, flick_runtime_keep_value as *const u8);
     builder.symbol(
         PAUSE_PROCESSOR_NAME,
         flick_runtime_pause_processor as *const u8,

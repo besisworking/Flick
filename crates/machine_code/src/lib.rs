@@ -55,6 +55,8 @@ pub const REGION_RELEASE_NAME: &str = "flick_runtime_region_release";
 /// ожидания. В ядре Clutch OS это будут команды `rdtsc` и `pause` прямо в коде.
 pub const READ_TIMESTAMP_COUNTER_NAME: &str = "flick_runtime_read_timestamp_counter";
 pub const PAUSE_PROCESSOR_NAME: &str = "flick_runtime_pause_processor";
+/// `Benchmark.Keep(value)`: пустая функция, через которую значение «уходит» из кода.
+pub const KEEP_VALUE_NAME: &str = "flick_runtime_keep_value";
 pub const TIMESTAMP_COUNTER_FREQUENCY_NAME: &str = "flick_runtime_timestamp_counter_frequency";
 
 /// Запуск задач `parallel`: `flick_runtime_run_parallel(записи, число)`. Каждая запись —

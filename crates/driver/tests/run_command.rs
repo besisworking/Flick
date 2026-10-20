@@ -272,3 +272,47 @@ fn programs_use_the_standard_library() {
         assert_eq!(standard_output(&output), "65");
     }
 }
+
+/// `flick benchmark`: каждый замер переводится в машинный код и выполняется много раз.
+#[test]
+fn benchmarks_report_their_times() {
+    let folder: PathBuf =
+        std::env::temp_dir().join(format!("flick-benchmark-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("временная папка создаётся");
+    let text = [
+        "module game",
+        "",
+        "benchmark SumOfSquares",
+        "{",
+        "    mutable uint64 sum = 0",
+        "    for (uint64 value in 0..1000)",
+        "    {",
+        "        sum = sum.WrappingAdd(value * value)",
+        "    }",
+        "    Benchmark.Keep(sum)",
+        "}",
+        "",
+        "benchmark Nothing",
+        "{",
+        "    Benchmark.Keep(true)",
+        "}",
+        "",
+    ]
+    .join("\n");
+    std::fs::write(folder.join("main.flick"), text).expect("файл программы пишется");
+    let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .args(["benchmark"])
+        .arg(&folder)
+        .arg("Squares")
+        .output()
+        .expect("flick запускается");
+    let _ = std::fs::remove_dir_all(&folder);
+    let report = standard_output(&output);
+    assert!(output.status.success(), "{}", standard_error(&output));
+    assert!(
+        report.starts_with("benchmark game.SumOfSquares ... best "),
+        "{report}"
+    );
+    assert!(report.contains("median"), "{report}");
+    assert!(!report.contains("Nothing"), "{report}");
+}

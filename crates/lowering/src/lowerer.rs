@@ -87,6 +87,7 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) text_characters_symbol: Option<SymbolId>,
     diagnostics: Vec<Vec<Diagnostic>>,
     tests: Vec<FunctionId>,
+    benchmarks: Vec<FunctionId>,
     /// Функция IR для каждой константы: её значение считает компилятор (`constants.rs`).
     constant_functions: HashMap<SymbolId, FunctionId>,
     pending_constants: Vec<(SymbolId, FunctionId)>,
@@ -126,6 +127,7 @@ impl<'a> Lowerer<'a> {
             text_characters_symbol: builtin("TextCharacters"),
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
             tests: Vec::new(),
+            benchmarks: Vec::new(),
             constant_functions: HashMap::new(),
             pending_constants: Vec::new(),
             constants_to_evaluate: Vec::new(),
@@ -139,6 +141,7 @@ impl<'a> Lowerer<'a> {
         crate::LoweredProgram {
             module: self.module,
             tests: self.tests,
+            benchmarks: self.benchmarks,
             constants: self.constants_to_evaluate,
             diagnostics: self.diagnostics,
         }
@@ -208,8 +211,10 @@ impl<'a> Lowerer<'a> {
         roots.sort_by_key(|(file, span, _)| (*file, span.start));
         for (_, _, symbol) in roots {
             let id = self.request_function(symbol, &Substitution::new());
-            if self.program.symbol(symbol).kind == SymbolKind::Test {
-                self.tests.push(id);
+            match self.program.symbol(symbol).kind {
+                SymbolKind::Test => self.tests.push(id),
+                SymbolKind::Benchmark => self.benchmarks.push(id),
+                _ => {}
             }
         }
         // Константа может вызывать функции, а функция — упоминать константы.

@@ -8,7 +8,8 @@
 //! `flick ir [--unoptimized] <путь>` показывает программу в промежуточном представлении (IR),
 //! `flick run [--interpreter] [--time] <путь> <функция> [аргументы]` переводит функцию в
 //! машинный код и выполняет её (или выполняет интерпретатором IR),
-//! `flick test [--interpreter] <путь> [часть имени]` запускает проверки (`test Name { ... }`).
+//! `flick test [--interpreter] <путь> [часть имени]` запускает проверки (`test Name { ... }`),
+//! `flick benchmark <путь> [часть имени]` замеряет `benchmark Name { ... }`.
 //! Остальные команды появятся вместе с генератором машинного кода.
 
 use std::io::{BufWriter, ErrorKind, Write};
@@ -49,7 +50,11 @@ Usage:
                          run every `test` of the program with the interpreter and as
                          machine code; the answers must agree
                          name: only tests whose full name contains it
-                         --interpreter runs the tests with the interpreter only";
+                         --interpreter runs the tests with the interpreter only
+  flick benchmark <path> [name]
+                         compile every `benchmark` of the program to machine code and
+                         report its best and median time
+                         name: only benchmarks whose full name contains it";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -77,6 +82,15 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        [command, path] if command == "benchmark" => {
+            run_on_program(path, &ProgramOutput::Benchmark { name_filter: None })
+        }
+        [command, path, filter] if command == "benchmark" => run_on_program(
+            path,
+            &ProgramOutput::Benchmark {
+                name_filter: Some(filter.clone()),
+            },
+        ),
         [command, rest @ ..] if command == "run" => match parse_run_options(rest) {
             Some((path, run)) => run_on_program(path, &ProgramOutput::Run(run)),
             None => {
@@ -165,6 +179,10 @@ enum ProgramOutput {
         /// Только проверки, в полном имени которых есть этот текст.
         name_filter: Option<String>,
     },
+    /// Перевести в IR и в машинный код и замерить все `benchmark`.
+    Benchmark {
+        name_filter: Option<String>,
+    },
 }
 
 /// `flick test [--interpreter] <путь> [часть имени]`.
@@ -192,7 +210,10 @@ impl ProgramOutput {
     fn needs_ir(&self) -> bool {
         matches!(
             self,
-            ProgramOutput::Ir { .. } | ProgramOutput::Run(_) | ProgramOutput::Test { .. }
+            ProgramOutput::Ir { .. }
+                | ProgramOutput::Run(_)
+                | ProgramOutput::Test { .. }
+                | ProgramOutput::Benchmark { .. }
         )
     }
 }
@@ -265,7 +286,8 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         ProgramOutput::DiagnosticsOnly
         | ProgramOutput::Ir { .. }
         | ProgramOutput::Run(_)
-        | ProgramOutput::Test { .. } => String::new(),
+        | ProgramOutput::Test { .. }
+        | ProgramOutput::Benchmark { .. } => String::new(),
         ProgramOutput::Names => render_resolutions(&program, &program_files),
         ProgramOutput::Types => render_types(&typed_program, &program, &program_files),
     };
@@ -344,6 +366,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         return ExitCode::from(3);
     }
     let tests = lowered.tests;
+    let benchmarks = lowered.benchmarks;
     let mut module = lowered.module;
     if !matches!(
         output_kind,
@@ -385,7 +408,90 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
                 .collect();
             run_tests(&module, &own_tests, path, *use_interpreter_only)
         }
+        ProgramOutput::Benchmark { name_filter } => {
+            let chosen: Vec<_> = benchmarks
+                .iter()
+                .copied()
+                .filter(|benchmark| {
+                    let name = &module.functions[benchmark.0].name;
+                    name.rsplit_once('.')
+                        .is_some_and(|(module_path, _)| user_modules.contains(module_path))
+                        && name_filter
+                            .as_ref()
+                            .is_none_or(|filter| name.contains(filter.as_str()))
+                })
+                .collect();
+            run_benchmarks(&module, &chosen)
+        }
         _ => print_to_standard_output(&render_module(&module)).unwrap_or(ExitCode::SUCCESS),
+    }
+}
+
+/// Замеряет каждый `benchmark` в машинном коде: один прогон для разогрева (кэши, страницы
+/// памяти), затем повторы, пока не наберётся секунда (не меньше 5 и не больше 1000
+/// прогонов). Лучшее время показывает, сколько работа стоит без помех системы, медиана —
+/// сколько обычно.
+fn run_benchmarks(
+    module: &Module,
+    benchmarks: &[intermediate_representation::FunctionId],
+) -> ExitCode {
+    const MINIMUM_RUNS: usize = 5;
+    const MAXIMUM_RUNS: usize = 1000;
+    const TIME_BUDGET: Duration = Duration::from_secs(1);
+    for benchmark in benchmarks {
+        let name = &module.functions[benchmark.0].name;
+        let program = match CompiledProgram::compile(module, *benchmark) {
+            Ok(program) => program,
+            Err(error) => {
+                eprintln!("error: `{name}` cannot be compiled: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(error) = program.run(&[]) {
+            eprintln!("error: `{name}` failed: {error}");
+            return ExitCode::FAILURE;
+        }
+        let mut times = Vec::new();
+        let started = Instant::now();
+        while times.len() < MINIMUM_RUNS
+            || (times.len() < MAXIMUM_RUNS && started.elapsed() < TIME_BUDGET)
+        {
+            let run_started = Instant::now();
+            if let Err(error) = program.run(&[]) {
+                eprintln!("error: `{name}` failed: {error}");
+                return ExitCode::FAILURE;
+            }
+            times.push(run_started.elapsed());
+        }
+        times.sort_unstable();
+        let line = format!(
+            "benchmark {name} ... best {}, median {}, {} runs\n",
+            show_duration(times[0]),
+            show_duration(times[times.len() / 2]),
+            times.len()
+        );
+        // Строка сразу: замеры долгие, человек видит, что идёт работа.
+        if let Some(exit_code) = print_to_standard_output(&line) {
+            return exit_code;
+        }
+    }
+    if benchmarks.is_empty() {
+        let _ = print_to_standard_output("no benchmarks\n");
+    }
+    ExitCode::SUCCESS
+}
+
+/// Время в удобных единицах: `850 ns`, `12.4 µs`, `3.21 ms`, `1.50 s`.
+fn show_duration(duration: Duration) -> String {
+    let nanoseconds = duration.as_secs_f64() * 1e9;
+    if nanoseconds < 1e3 {
+        format!("{nanoseconds:.0} ns")
+    } else if nanoseconds < 1e6 {
+        format!("{:.3} µs", nanoseconds / 1e3)
+    } else if nanoseconds < 1e9 {
+        format!("{:.3} ms", nanoseconds / 1e6)
+    } else {
+        format!("{:.3} s", nanoseconds / 1e9)
     }
 }
 

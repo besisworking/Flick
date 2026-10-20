@@ -1789,6 +1789,17 @@ impl Lowerer<'_> {
                 IrType::Unit,
             ));
         }
+        if let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).location.is_none()
+            && self.program.symbol(owner).name == "Benchmark"
+        {
+            let [argument] = arguments else {
+                return unsupported(expression.span, "`Benchmark.Keep` without a value");
+            };
+            let value = self.lower_expression(state, &argument.value)?;
+            self.append(state, Operation::KeepValue { value }, IrType::Unit);
+            return Ok(self.constant(state, Constant::Unit, IrType::Unit));
+        }
         if name == "WaitUntil" {
             return self.lower_wait_until(state, arguments, expression, result_type);
         }

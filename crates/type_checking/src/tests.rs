@@ -2210,3 +2210,26 @@ fn texts_have_bytes_characters_and_order() {
         ]
     );
 }
+
+#[test]
+fn benchmarks_keep_numbers_and_cannot_be_called() {
+    assert_eq!(
+        analyze_one(&[
+            "benchmark Work",
+            "{",
+            "    Benchmark.Keep(1.5)",
+            "    Benchmark.Keep(\"text\")",
+            "}",
+            "",
+            "function void Use()",
+            "{",
+            "    Work()",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `Benchmark.Keep` takes a number or a `boolean`, found `Text`",
+            "error: `Work` is a benchmark, so it cannot be called",
+        ]
+    );
+}

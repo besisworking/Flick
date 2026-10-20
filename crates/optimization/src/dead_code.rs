@@ -106,6 +106,7 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::RegionAllocateArray { .. }
         | Operation::ReadTimestampCounter
         | Operation::PauseProcessor
+        | Operation::KeepValue { .. }
         | Operation::Parallel { .. }
         | Operation::Print { .. }
         | Operation::TextConcatenate { .. }

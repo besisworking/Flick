@@ -27,8 +27,9 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 12] = [
+pub(crate) const LIBRARY_TYPES: [&str; 13] = [
     "Console",
+    "Benchmark",
     "Hash",
     "Atomic",
     "Test",
@@ -173,3 +174,7 @@ pub(crate) const CONTRACTS: [&str; 4] = ["Equatable", "Comparable", "Number", "H
 
 /// `Hash.Of(value)`: 64-битный отпечаток значения для хеш-таблиц.
 pub(crate) const HASH_METHODS: [&str; 1] = ["Of"];
+
+/// Замеры: `Benchmark.Keep(value)` — значение считается нужным, и оптимизатор не убирает
+/// работу, которая его дала.
+pub(crate) const BENCHMARK_METHODS: [&str; 1] = ["Keep"];

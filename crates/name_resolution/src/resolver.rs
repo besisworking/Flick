@@ -8,11 +8,12 @@ use source_files::{FileId, Span};
 use syntax_tree::Name;
 
 use crate::builtins::{
-    ATOMIC_METHODS, CONSOLE_METHODS, CONTRACTS, CONVERSION_METHODS, FLOAT_METHODS, FLOAT_TYPES,
-    HASH_METHODS, INTEGER_METHODS, INTEGER_TYPES, LIBRARY_TYPES, MEMORY_ERROR_TYPE,
-    MEMORY_ERROR_VARIANTS, NUMERIC_TYPES, OPTION_TYPE, OPTION_VARIANTS, PRIMITIVE_TYPES,
-    PROCESSOR_METHODS, REGION_METHODS, TEST_METHODS, TEXT_ERROR_TYPE, TEXT_ERROR_VARIANTS,
-    TEXT_METHODS, VECTOR_METHODS, VECTOR_TYPES, WAIT_ERROR_TYPE, WAIT_ERROR_VARIANTS,
+    ATOMIC_METHODS, BENCHMARK_METHODS, CONSOLE_METHODS, CONTRACTS, CONVERSION_METHODS,
+    FLOAT_METHODS, FLOAT_TYPES, HASH_METHODS, INTEGER_METHODS, INTEGER_TYPES, LIBRARY_TYPES,
+    MEMORY_ERROR_TYPE, MEMORY_ERROR_VARIANTS, NUMERIC_TYPES, OPTION_TYPE, OPTION_VARIANTS,
+    PRIMITIVE_TYPES, PROCESSOR_METHODS, REGION_METHODS, TEST_METHODS, TEXT_ERROR_TYPE,
+    TEXT_ERROR_VARIANTS, TEXT_METHODS, VECTOR_METHODS, VECTOR_TYPES, WAIT_ERROR_TYPE,
+    WAIT_ERROR_VARIANTS,
 };
 use crate::naming::{NamingStyle, most_similar_name};
 use crate::symbols::{Module, ModuleId, Symbol, SymbolId, SymbolKind};
@@ -166,6 +167,7 @@ impl<'a> Resolver<'a> {
             (["Atomic"].as_slice(), ATOMIC_METHODS.as_slice()),
             (["Hash"].as_slice(), HASH_METHODS.as_slice()),
             (["Text"].as_slice(), TEXT_METHODS.as_slice()),
+            (["Benchmark"].as_slice(), BENCHMARK_METHODS.as_slice()),
         ];
         for (type_names, method_names) in method_groups {
             for type_name in type_names {

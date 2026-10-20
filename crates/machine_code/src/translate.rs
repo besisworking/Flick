@@ -36,6 +36,8 @@ struct ExternalFunctions {
     text_functions: Option<[FuncRef; 3]>,
     /// Отпечаток текста.
     text_hash: Option<FuncRef>,
+    /// `Benchmark.Keep`: пустая функция среды выполнения, которой отдаётся значение.
+    keep_value: Option<FuncRef>,
     /// Порядок двух текстов (−1, 0, 1) и текст из байтов в регионе.
     text_order: Option<FuncRef>,
     text_from_bytes: Option<FuncRef>,
@@ -348,6 +350,16 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let keep_value = if uses(|operation| matches!(operation, Operation::KeepValue { .. })) {
+        let mut signature = target.make_signature();
+        signature.params.push(AbiParam::new(types::I64));
+        let id = target
+            .declare_function(crate::KEEP_VALUE_NAME, Linkage::Import, &signature)
+            .map_err(|error| error.to_string())?;
+        Some(target.declare_func_in_func(id, &mut context.func))
+    } else {
+        None
+    };
     let mut declare_runtime =
         |name: &str, returns: Option<types::Type>| -> TranslationResult<FuncRef> {
             let mut signature = target.make_signature();
@@ -434,6 +446,7 @@ fn declare_external_functions<M: CodeModule>(
         text_hash,
         text_order,
         text_from_bytes,
+        keep_value,
         timestamp_counter_frequency,
         pause_processor,
         texts,
@@ -1023,6 +1036,33 @@ impl Translator<'_, '_> {
                     .ok_or("the counter frequency is not declared")?;
                 let call = self.builder.ins().call(function, &[]);
                 Some(self.builder.inst_results(call)[0])
+            }
+            // Вызов, которого генератор кода не видит насквозь: значение должно быть вычислено.
+            Operation::KeepValue { value } => {
+                let function = self
+                    .external
+                    .keep_value
+                    .ok_or("`Benchmark.Keep` is not declared")?;
+                let machine_value = self.value(*value)?;
+                let word = match self.ir_type(*value) {
+                    IrType::Float32 => {
+                        let bits = self.builder.ins().bitcast(
+                            types::I32,
+                            MemFlagsData::new(),
+                            machine_value,
+                        );
+                        self.builder.ins().uextend(types::I64, bits)
+                    }
+                    IrType::Float64 => {
+                        self.builder
+                            .ins()
+                            .bitcast(types::I64, MemFlagsData::new(), machine_value)
+                    }
+                    IrType::Integer(integer) if integer.bits == 64 => machine_value,
+                    _ => self.builder.ins().uextend(types::I64, machine_value),
+                };
+                self.builder.ins().call(function, &[word]);
+                None
             }
             Operation::PauseProcessor => {
                 let function = self

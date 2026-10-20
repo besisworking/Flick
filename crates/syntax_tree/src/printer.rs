@@ -509,6 +509,7 @@ fn render_function_signature(declaration: &FunctionDeclaration) -> String {
         FunctionKind::Function => "function",
         FunctionKind::Task => "task",
         FunctionKind::Test => return format!("test {}", declaration.name.text),
+        FunctionKind::Benchmark => return format!("benchmark {}", declaration.name.text),
     };
     let receiver = declaration.receiver.map(|receiver| {
         let passing = receiver

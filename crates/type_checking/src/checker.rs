@@ -126,6 +126,7 @@ pub(crate) struct LibraryTypes {
     pub(crate) hash: Option<SymbolId>,
     pub(crate) text_characters: Option<SymbolId>,
     pub(crate) text_error: Option<SymbolId>,
+    pub(crate) benchmark: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -280,6 +281,10 @@ impl<'a> Checker<'a> {
                 }
                 "Hash" => {
                     self.library.hash = Some(symbol_id);
+                    0
+                }
+                "Benchmark" => {
+                    self.library.benchmark = Some(symbol_id);
                     0
                 }
                 "Test" => {

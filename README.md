@@ -98,7 +98,11 @@ cargo run --release --bin flick -- run --time examples/program engine.math.SumOf
 
 ```
 flick test examples/program
+flick test examples/program math.Adding     # только проверки с этой частью имени
 ```
+
+`flick benchmark <путь> [часть имени]` замеряет `benchmark Имя { ... }` в машинном коде:
+лучшее время и медиана.
 
 Сравнение структур и векторов SIMD на одной задаче (60 кадров по 1000 снарядов, у каждого
 кадра свой регион):

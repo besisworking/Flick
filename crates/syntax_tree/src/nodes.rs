@@ -210,6 +210,9 @@ pub enum FunctionKind {
     /// `test Name { ... }`: проверка, которую запускает `flick test`. Без параметров и
     /// результата (тип результата — `void`), вызывать её из кода нельзя.
     Test,
+    /// `benchmark Name { ... }`: замер, который запускает `flick benchmark`. Устроен как
+    /// проверка: без параметров, `void`, вызывать из кода нельзя.
+    Benchmark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

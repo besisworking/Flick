@@ -54,7 +54,14 @@ impl Parser<'_> {
             TokenKind::Identifier
                 if self.text_of(token) == "test" && self.nth(1).kind == TokenKind::Identifier =>
             {
-                ItemKind::Function(self.parse_test()?)
+                ItemKind::Function(self.parse_test(FunctionKind::Test)?)
+            }
+            // `benchmark` — так же: слово только перед именем замера.
+            TokenKind::Identifier
+                if self.text_of(token) == "benchmark"
+                    && self.nth(1).kind == TokenKind::Identifier =>
+            {
+                ItemKind::Function(self.parse_test(FunctionKind::Benchmark)?)
             }
             _ => return Err(self.error_expected("a declaration")),
         };
@@ -269,9 +276,10 @@ impl Parser<'_> {
         })
     }
 
-    /// `test SumOfSquaresIsCorrect { ... }`: функция без параметров с результатом `void`.
-    fn parse_test(&mut self) -> ParseResult<FunctionDeclaration> {
-        let test_token = self.advance(); // `test`
+    /// `test SumOfSquaresIsCorrect { ... }` или `benchmark SortingTenThousand { ... }`:
+    /// функция без параметров с результатом `void`.
+    fn parse_test(&mut self, kind: FunctionKind) -> ParseResult<FunctionDeclaration> {
+        let test_token = self.advance(); // `test` или `benchmark`
         let name = self.expect_identifier()?;
         let body = self.parse_block()?;
         let void = Name {
@@ -280,7 +288,7 @@ impl Parser<'_> {
         };
         Ok(FunctionDeclaration {
             effects: Vec::new(),
-            kind: FunctionKind::Test,
+            kind,
             return_type: TypeReference {
                 path: Path {
                     segments: vec![void],

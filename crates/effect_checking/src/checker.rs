@@ -155,7 +155,10 @@ impl<'a> EffectChecker<'a> {
         }
         let mut effects = EffectSet::from_declaration(&declaration.effects);
         // Проверка может готовить данные как угодно, в том числе ждать (вывод, файлы).
-        if declaration.kind == syntax_tree::FunctionKind::Test {
+        if matches!(
+            declaration.kind,
+            syntax_tree::FunctionKind::Test | syntax_tree::FunctionKind::Benchmark
+        ) {
             effects.may_block = true;
         }
         self.functions.push(FunctionEntry {

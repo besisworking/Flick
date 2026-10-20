@@ -122,6 +122,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::RegionAllocateArray { .. }
         | Operation::ReadTimestampCounter
         | Operation::PauseProcessor
+        | Operation::KeepValue { .. }
         | Operation::Parallel { .. }
         | Operation::Print { .. }
         | Operation::TextConcatenate { .. }

@@ -33,6 +33,7 @@
 | регистры | `registers Name { [доступ] Type name at 0x.. [{ bit/bits ... }] }` |
 | функция | `[эффекты] function\|task ReturnType Name[<T, ...>](параметры) { ... }` |
 | проверка | `test Name { ... }` — без параметров и результата; `test` — слово только здесь |
+| замер | `benchmark Name { ... }` — так же, запускает `flick benchmark` |
 | контракт | `contract Name { [эффекты] function ReturnType Method(this, параметры) ... }` — одна подпись на строку, без тела |
 | выполнение контракта | `extend Type[<T>] fulfills Contract[, Contract] { ... }` |
 

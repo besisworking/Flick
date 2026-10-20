@@ -66,15 +66,17 @@ impl Checker<'_> {
                 expected,
                 span,
             ),
-            Some((symbol, SymbolKind::Test)) => {
+            Some((symbol, kind @ (SymbolKind::Test | SymbolKind::Benchmark))) => {
                 let name = self.symbol_name(symbol);
+                let (what, command) = if kind == SymbolKind::Test {
+                    ("a test", "tests are run by `flick test`")
+                } else {
+                    ("a benchmark", "benchmarks are run by `flick benchmark`")
+                };
                 self.error(
                     callee.span,
-                    format!("`{name}` is a test, so it cannot be called"),
-                    Some(
-                        "tests are run by `flick test`; move shared code into a function"
-                            .to_string(),
-                    ),
+                    format!("`{name}` is {what}, so it cannot be called"),
+                    Some(format!("{command}; move shared code into a function")),
                 );
                 self.check_loose_arguments(arguments);
                 Type::Error
@@ -227,6 +229,9 @@ impl Checker<'_> {
         }
         if Some(owner) == self.library.hash {
             return self.hash_call(arguments, span);
+        }
+        if Some(owner) == self.library.benchmark {
+            return self.keep_call(arguments, span);
         }
         let Some(signature) = self.method_signature(method, owner) else {
             self.check_loose_arguments(arguments);
@@ -883,6 +888,39 @@ impl Checker<'_> {
             );
         }
         Type::Primitive(Primitive::UInt64)
+    }
+
+    /// `Benchmark.Keep(value)`: число или `boolean`, которые замер «использует».
+    fn keep_call(&mut self, arguments: &[Argument], span: Span) -> Type {
+        let [argument] = arguments else {
+            self.error(span, "`Benchmark.Keep` takes one value".to_string(), None);
+            self.check_loose_arguments(arguments);
+            return Type::void();
+        };
+        let value_type = self.check_expression(&argument.value, None);
+        let is_simple = value_type.is_error()
+            || self
+                .underlying_primitive(&value_type)
+                .is_some_and(|primitive| {
+                    primitive.is_integer()
+                        || primitive.is_float()
+                        || primitive == Primitive::Boolean
+                });
+        if !is_simple {
+            let message = format!(
+                "`Benchmark.Keep` takes a number or a `boolean`, found `{}`",
+                self.describe(&value_type)
+            );
+            self.error(
+                argument.value.span,
+                message,
+                Some(
+                    "keep a number computed from the result, for example a sum or a field"
+                        .to_string(),
+                ),
+            );
+        }
+        Type::void()
     }
 
     /// Можно ли показать значение человеку: число, `boolean`, текст, вектор (и `distinct`

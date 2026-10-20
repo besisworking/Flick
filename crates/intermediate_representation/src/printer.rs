@@ -341,6 +341,7 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::ReadTimestampCounter => "read_timestamp_counter".to_string(),
         Operation::TimestampCounterFrequency => "timestamp_counter_frequency".to_string(),
         Operation::PauseProcessor => "pause_processor".to_string(),
+        Operation::KeepValue { value } => format!("keep v{}", value.0),
         Operation::DeviceRead { address, offset } => {
             format!("device_read v{} + {offset:#x}", address.0)
         }

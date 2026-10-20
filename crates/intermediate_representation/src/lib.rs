@@ -386,6 +386,11 @@ pub enum Operation {
     /// Подсказка процессору, что код ждёт в цикле (`pause` на x86-64): меньше энергии и
     /// помех соседнему потоку ядра. Ничего не вычисляет.
     PauseProcessor,
+    /// `Benchmark.Keep(value)`: значение считается использованным — ни оптимизатор, ни
+    /// генератор кода не убирают вычисления, которые его дали. Само по себе ничего не делает.
+    KeepValue {
+        value: ValueId,
+    },
     /// Чтение регистра устройства по адресу `address + offset` (`address` — `u64`): ровно
     /// одно обращение к памяти шириной результата. Оптимизатор его не убирает, не повторяет
     /// и не переставляет относительно других обращений к памяти.
@@ -492,6 +497,7 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         | Operation::TimestampCounterFrequency
         | Operation::PauseProcessor => {}
         Operation::Unary { operand, .. } => visit(operand),
+        Operation::KeepValue { value } => visit(value),
         Operation::Binary { left, right, .. } | Operation::Compare { left, right, .. } => {
             visit(left);
             visit(right);

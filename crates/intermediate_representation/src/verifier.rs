@@ -722,6 +722,15 @@ impl FunctionVerifier<'_> {
                 self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
             }
             Operation::PauseProcessor => self.expect_result(&result_type, &IrType::Unit),
+            Operation::KeepValue { value } => {
+                if !matches!(
+                    self.value_type(*value),
+                    IrType::Boolean | IrType::Integer(_) | IrType::Float32 | IrType::Float64
+                ) {
+                    self.error(format!("v{} cannot be kept: not a number", value.0));
+                }
+                self.expect_result(&result_type, &IrType::Unit);
+            }
             Operation::MakeVector { lanes } => {
                 let is_valid_shape = matches!(result_type, IrType::Vector(count)
                     if (2..=4).contains(&count) && usize::from(count) == lanes.len());
