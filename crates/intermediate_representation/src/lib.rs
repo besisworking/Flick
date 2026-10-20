@@ -236,6 +236,11 @@ pub enum ConversionMode {
     Exact,
     /// С проверкой: `Option` с этой раскладкой, `None`, если не помещается (`int8.TryFrom`).
     Checked(EnumId),
+    /// Целое → целое: младшие биты (`uint8.WrappingFrom`), по модулю 2ⁿ.
+    Wrapping,
+    /// Число → дробное: ближайшее представимое (`float32.NearestFrom`); слишком большое —
+    /// бесконечность.
+    Nearest,
 }
 
 #[derive(Debug, Clone)]

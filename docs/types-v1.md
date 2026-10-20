@@ -211,6 +211,8 @@ public struct RingQueue<T>
 |---|---|
 | `int64.From(value)` | Преобразование **без потерь**: проверяется при компиляции, что любое значение помещается. `int32.From(int64)` — ошибка |
 | `int8.TryFrom(value)` | Любое число → `Option<int8>`: `None`, если значение не помещается. У дробных отбрасывается дробная часть, `NaN` не помещается никуда |
+| `uint8.WrappingFrom(value)` | Целое → целое: младшие биты, по модулю 2ⁿ (`uint8.WrappingFrom(-1) == 255`) |
+| `float32.NearestFrom(value)` | Любое число → дробное: ближайшее представимое, одно округление (как команда процессора); слишком большое — бесконечность |
 | `count.WrappingAdd(other)`, `WrappingSubtract`, `WrappingMultiply` | Заворачивание при переполнении |
 | `SaturatingAdd`, `SaturatingSubtract` | Насыщение: остановка на границе типа |
 | `CheckedAdd`, `CheckedSubtract`, `CheckedMultiply` | `Option`: `None` при переполнении |

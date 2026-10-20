@@ -1573,7 +1573,10 @@ impl Lowerer<'_> {
             };
             return self.lower_expression(state, &address.value);
         }
-        if name == "From" || name == "TryFrom" || name == "Filled" {
+        if matches!(
+            name.as_str(),
+            "From" | "TryFrom" | "Filled" | "WrappingFrom" | "NearestFrom"
+        ) {
             // Методы, вызванные через тип: `int64.From(x)`, `vector3_float32.Filled(0.0)`.
             let Some(argument) = arguments.first() else {
                 return unsupported(expression.span, format!("`{name}` without a value"));
@@ -1583,6 +1586,14 @@ impl Lowerer<'_> {
                 ("From", _) => Operation::Convert {
                     value: argument,
                     mode: ConversionMode::Exact,
+                },
+                ("WrappingFrom", _) => Operation::Convert {
+                    value: argument,
+                    mode: ConversionMode::Wrapping,
+                },
+                ("NearestFrom", _) => Operation::Convert {
+                    value: argument,
+                    mode: ConversionMode::Nearest,
                 },
                 ("TryFrom", IrType::Enum(layout)) => Operation::Convert {
                     value: argument,

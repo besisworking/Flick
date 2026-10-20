@@ -2199,15 +2199,21 @@ impl Translator<'_, '_> {
         let source_type = self.ir_type(value).clone();
         let source = self.value(value)?;
         let target_type = match mode {
-            ConversionMode::Exact => result_type.clone(),
+            ConversionMode::Exact | ConversionMode::Wrapping | ConversionMode::Nearest => {
+                result_type.clone()
+            }
             ConversionMode::Checked(layout) => {
                 let some = self.variant_index(layout, "Some")?;
                 self.module.enums[layout.0].variants[some].payload[0].clone()
             }
         };
+        // Команды процессора и так берут младшие биты целого и округляют до ближайшего
+        // дробного: `Wrapping` и `Nearest` — это они же, без проверки «помещается».
         let (converted, fits) = self.convert_number(source, &source_type, &target_type)?;
         match mode {
-            ConversionMode::Exact => Ok(converted),
+            ConversionMode::Exact | ConversionMode::Wrapping | ConversionMode::Nearest => {
+                Ok(converted)
+            }
             ConversionMode::Checked(layout) => {
                 let fits = match fits {
                     Some(fits) => fits,

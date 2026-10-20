@@ -985,7 +985,9 @@ impl<'module> Machine<'module> {
     ) -> Result<Value, Trap> {
         // Для `TryFrom` результат — `Option`, а нужный числовой тип — его значение `Some`.
         let numeric_target = match mode {
-            ConversionMode::Exact => target_type.clone(),
+            ConversionMode::Exact | ConversionMode::Wrapping | ConversionMode::Nearest => {
+                target_type.clone()
+            }
             ConversionMode::Checked(layout) => {
                 let some = self.variant_index(layout, "Some")?;
                 self.module.enums[layout.0].variants[some].payload[0].clone()
@@ -996,15 +998,40 @@ impl<'module> Machine<'module> {
             Value::Float(value) => Number::Float(value),
             other => return Err(Trap::MalformedProgram(format!("cannot convert {other}"))),
         };
+        // Одно округление, как у команды процессора: `as f32` прямо из исходного числа.
+        match (mode, number, &numeric_target) {
+            (ConversionMode::Wrapping, Number::Integer(value), IrType::Integer(target)) => {
+                return Ok(Value::Integer(target.wrap(value)));
+            }
+            (ConversionMode::Nearest, Number::Integer(value), IrType::Float32) => {
+                return Ok(Value::Float(f64::from(value as f32)));
+            }
+            (ConversionMode::Nearest, Number::Integer(value), IrType::Float64) => {
+                return Ok(Value::Float(value as f64));
+            }
+            (ConversionMode::Nearest, Number::Float(value), IrType::Float32) => {
+                return Ok(Value::Float(f64::from(value as f32)));
+            }
+            (ConversionMode::Nearest, Number::Float(value), IrType::Float64) => {
+                return Ok(Value::Float(value));
+            }
+            (ConversionMode::Wrapping | ConversionMode::Nearest, _, _) => {
+                return Err(Trap::MalformedProgram(
+                    "a conversion between unsuitable types".to_string(),
+                ));
+            }
+            _ => {}
+        }
         let converted =
             convert_number(number, source_type, &numeric_target).map(|number| match number {
                 Number::Integer(value) => Value::Integer(value),
                 Number::Float(value) => Value::Float(value),
             });
         match mode {
-            ConversionMode::Exact => converted.ok_or_else(|| {
-                Trap::MalformedProgram("an exact conversion lost the value".to_string())
-            }),
+            ConversionMode::Exact | ConversionMode::Wrapping | ConversionMode::Nearest => converted
+                .ok_or_else(|| {
+                    Trap::MalformedProgram("an exact conversion lost the value".to_string())
+                }),
             ConversionMode::Checked(layout) => match converted {
                 Some(value) => self.some(layout, value),
                 None => self.none(layout),

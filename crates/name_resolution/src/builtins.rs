@@ -104,7 +104,8 @@ pub(crate) const NUMERIC_TYPES: [&str; 11] = [
     "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "index", "float32",
     "float64",
 ];
-pub(crate) const CONVERSION_METHODS: [&str; 3] = ["From", "TryFrom", "Parse"];
+pub(crate) const CONVERSION_METHODS: [&str; 5] =
+    ["From", "TryFrom", "Parse", "WrappingFrom", "NearestFrom"];
 
 /// Целые примитивы: у каждого есть явные варианты арифметики при переполнении.
 pub(crate) const INTEGER_TYPES: [&str; 9] = [

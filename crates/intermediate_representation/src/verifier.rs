@@ -412,7 +412,9 @@ impl FunctionVerifier<'_> {
             }
             Operation::Convert { value, mode } => {
                 let target = match mode {
-                    ConversionMode::Exact => Some(result_type.clone()),
+                    ConversionMode::Exact | ConversionMode::Wrapping | ConversionMode::Nearest => {
+                        Some(result_type.clone())
+                    }
                     ConversionMode::Checked(layout) => {
                         if result_type != IrType::Enum(*layout) {
                             self.error(

@@ -2102,3 +2102,24 @@ fn atomic_cells_hold_integers_and_flags() {
         ]
     );
 }
+
+#[test]
+fn wrapping_and_nearest_conversions_take_suitable_types() {
+    let analysis = analyze_one(&[
+        "function void Test(int64 big, float64 real, index count)",
+        "{",
+        "    uint8 low = uint8.WrappingFrom(big)",
+        "    float32 position = float32.NearestFrom(count)",
+        "    float32 narrowed = float32.NearestFrom(real)",
+        "    let wrong = uint8.WrappingFrom(real)",
+        "    let notFloat = int32.NearestFrom(real)",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: `uint8.WrappingFrom` converts an integer to an integer",
+            "error: `int32.NearestFrom` makes a `float32` or `float64`",
+        ]
+    );
+}

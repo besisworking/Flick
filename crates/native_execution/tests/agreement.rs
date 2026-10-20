@@ -1987,3 +1987,66 @@ fn atomic_cells_are_shared_by_parallel_tasks() {
         Value::Integer(1111)
     );
 }
+
+#[test]
+fn wrapping_and_nearest_conversions() {
+    let module = compile_one(&[
+        "function int64 Wrap(int64 value)",
+        "{",
+        "    let small = uint8.WrappingFrom(value)",
+        "    let signed = int8.WrappingFrom(value)",
+        "    let wide = uint64.WrappingFrom(value)",
+        "    let middle = int16.WrappingFrom(wide)",
+        "    return int64.From(small) * 1000000 + int64.From(signed) * 1000 + int64.From(middle)",
+        "}",
+        "",
+        "function float64 Near(int64 value, float64 fraction)",
+        "{",
+        "    let single = float32.NearestFrom(value)",
+        "    let narrowed = float32.NearestFrom(fraction)",
+        "    let huge = float32.NearestFrom(uint64.WrappingFrom(value))",
+        "    let back = float64.NearestFrom(single)",
+        "    return back + float64.From(narrowed) + float64.From(huge) / 1000000000000.0",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(
+            &module,
+            "game.Wrap",
+            &integers(&[
+                0,
+                1,
+                -1,
+                127,
+                128,
+                255,
+                256,
+                -129,
+                65535,
+                65536,
+                i64::MAX as i128,
+                i64::MIN as i128
+            ])
+        ),
+        12
+    );
+    let id = module.function_by_name("game.Wrap").unwrap();
+    assert_eq!(
+        Machine::new(&module)
+            .call(id, vec![Value::Integer(-1)])
+            .unwrap(),
+        Value::Integer(255 * 1_000_000 - 1000 - 1)
+    );
+    let inputs: Vec<Vec<Value>> = [
+        (0, 0.1),
+        (16_777_217, 1e40),
+        (-3, -2.5e-30),
+        (i64::MAX as i128, std::f64::consts::PI),
+        (i64::MIN as i128, f64::NAN),
+        (123_456_789_012_345, -0.0),
+    ]
+    .iter()
+    .map(|(integer, float)| vec![Value::Integer(*integer), Value::Float(*float)])
+    .collect();
+    assert_eq!(assert_agreement(&module, "game.Near", &inputs), 6);
+}

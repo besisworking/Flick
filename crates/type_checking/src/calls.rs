@@ -9,7 +9,7 @@ use crate::expressions::{is_untyped_literal, most_similar, quote_list};
 use crate::types::{Inference, Primitive, Type, TypeParameter};
 
 /// Встроенные методы преобразования чисел: `int64.From(x)` и `int8.TryFrom(x)`.
-const CONVERSION_METHODS: [&str; 2] = ["From", "TryFrom"];
+const CONVERSION_METHODS: [&str; 4] = ["From", "TryFrom", "WrappingFrom", "NearestFrom"];
 
 impl Checker<'_> {
     pub(crate) fn call(
@@ -873,10 +873,10 @@ impl Checker<'_> {
         span: Span,
     ) -> Type {
         let target_type = Type::Primitive(target);
-        let result = if method_name == "From" {
-            target_type.clone()
-        } else {
+        let result = if method_name == "TryFrom" {
             self.option_of(target_type.clone())
+        } else {
+            target_type.clone()
         };
         let callee = format!("{}.{method_name}", target.name());
         let [argument] = arguments else {
@@ -911,6 +911,26 @@ impl Checker<'_> {
                 return result;
             }
         };
+        // `uint8.WrappingFrom(x)` — младшие биты целого; `float32.NearestFrom(x)` — ближайшее
+        // дробное к любому числу.
+        if method_name == "WrappingFrom" && !(source_primitive.is_integer() && target.is_integer())
+        {
+            self.error(
+                span,
+                format!("`{callee}` converts an integer to an integer"),
+                Some("for a fraction use `TryFrom`, which drops the fractional part".to_string()),
+            );
+        }
+        if method_name == "NearestFrom" && !target.is_float() {
+            self.error(
+                span,
+                format!("`{callee}` makes a `float32` or `float64`"),
+                Some(format!(
+                    "use `{}.TryFrom(value)` for an integer",
+                    target.name()
+                )),
+            );
+        }
         if method_name == "From" && !source_primitive.converts_losslessly_to(target) {
             let source_name = source_primitive.name();
             let target_name = target.name();
