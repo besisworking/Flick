@@ -38,6 +38,9 @@ struct ExternalFunctions {
     text_hash: Option<FuncRef>,
     /// Раздел региона: функция среды выполнения.
     region_partition: Option<FuncRef>,
+    /// Память устройства: выдать и вернуть.
+    dma_allocate: Option<FuncRef>,
+    dma_release: Option<FuncRef>,
     /// `Benchmark.Keep`: пустая функция среды выполнения, которой отдаётся значение.
     keep_value: Option<FuncRef>,
     /// Порядок двух текстов (−1, 0, 1) и текст из байтов в регионе.
@@ -368,6 +371,27 @@ fn declare_external_functions<M: CodeModule>(
         } else {
             None
         };
+    let dma_allocate = if uses(|operation| matches!(operation, Operation::DmaAllocate { .. })) {
+        let mut signature = target.make_signature();
+        signature.params.push(AbiParam::new(types::I64));
+        signature.returns.push(AbiParam::new(types::I64));
+        let id = target
+            .declare_function(crate::DMA_ALLOCATE_NAME, Linkage::Import, &signature)
+            .map_err(|error| error.to_string())?;
+        Some(target.declare_func_in_func(id, &mut context.func))
+    } else {
+        None
+    };
+    let dma_release = if uses(|operation| matches!(operation, Operation::DmaRelease { .. })) {
+        let mut signature = target.make_signature();
+        signature.params.push(AbiParam::new(types::I64));
+        let id = target
+            .declare_function(crate::DMA_RELEASE_NAME, Linkage::Import, &signature)
+            .map_err(|error| error.to_string())?;
+        Some(target.declare_func_in_func(id, &mut context.func))
+    } else {
+        None
+    };
     let keep_value = if uses(|operation| matches!(operation, Operation::KeepValue { .. })) {
         let mut signature = target.make_signature();
         signature.params.push(AbiParam::new(types::I64));
@@ -466,6 +490,8 @@ fn declare_external_functions<M: CodeModule>(
         text_from_bytes,
         keep_value,
         region_partition,
+        dma_allocate,
+        dma_release,
         timestamp_counter_frequency,
         pause_processor,
         texts,
@@ -780,6 +806,9 @@ impl Translator<'_, '_> {
             Terminator::Trap(IrTrapCode::ExpectationFailed) => {
                 self.emit_trap(RuntimeTrap::ExpectationFailed);
             }
+            Terminator::Trap(IrTrapCode::DeviceAccessOutOfBounds) => {
+                self.emit_trap(RuntimeTrap::DeviceAccessOutOfBounds);
+            }
         }
         Ok(())
     }
@@ -950,6 +979,37 @@ impl Translator<'_, '_> {
                 self.translate_call(Callee::Indirect(*callee), arguments, &result_type)?
             }
             Operation::PointerCast { pointer } => Some(self.value(*pointer)?),
+            Operation::DmaAllocate { byte_count, result } => {
+                let allocate = self
+                    .external
+                    .dma_allocate
+                    .ok_or("the device memory is not declared")?;
+                let byte_count = self.value(*byte_count)?;
+                let call = self.builder.ins().call(allocate, &[byte_count]);
+                let address = self.builder.inst_results(call)[0];
+                let succeeded = self.builder.ins().icmp_imm_u(IntCC::NotEqual, address, 0);
+                let ok_index = self.variant_index(*result, "Ok")?;
+                let error_index = self.variant_index(*result, "Error")?;
+                let IrType::Enum(memory_error) =
+                    self.module.enums[result.0].variants[error_index].payload[0]
+                else {
+                    return Err("`MemoryError` is missing".to_string());
+                };
+                let region_full_index = self.variant_index(memory_error, "RegionFull")?;
+                let region_full = self.make_variant(memory_error, region_full_index, &[]);
+                let ok_value = self.make_variant(*result, ok_index, &[address]);
+                let error_value = self.make_variant(*result, error_index, &[region_full]);
+                Some(self.builder.ins().select(succeeded, ok_value, error_value))
+            }
+            Operation::DmaRelease { address } => {
+                let release = self
+                    .external
+                    .dma_release
+                    .ok_or("the device memory is not declared")?;
+                let address = self.value(*address)?;
+                self.builder.ins().call(release, &[address]);
+                None
+            }
             Operation::RegionPartition {
                 region,
                 capacity,

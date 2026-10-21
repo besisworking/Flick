@@ -180,3 +180,15 @@ pub(crate) const HASH_METHODS: [&str; 1] = ["Of"];
 /// Замеры: `Benchmark.Keep(value)` — значение считается нужным, и оптимизатор не убирает
 /// работу, которая его дала.
 pub(crate) const BENCHMARK_METHODS: [&str; 1] = ["Keep"];
+
+/// Память, видимая устройствам (правило F): `DmaRegion.Allocate(byteCount)`,
+/// `buffer.Read<uint32>(offset)`, `buffer.Write(offset, value)` — чтение и запись по
+/// значению, `buffer.DeviceAddress()` — адрес для устройства, `buffer.Release()`.
+pub(crate) const DMA_METHODS: [&str; 6] = [
+    "Allocate",
+    "ByteCount",
+    "DeviceAddress",
+    "Read",
+    "Write",
+    "Release",
+];

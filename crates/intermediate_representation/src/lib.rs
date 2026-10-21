@@ -354,6 +354,17 @@ pub enum Operation {
     RegionRelease {
         region: ValueId,
     },
+    /// Память, видимая устройствам (правило F): `byte_count` байт, заполненных нулями,
+    /// выровненных по странице. Результат — `Result<index, MemoryError>` с раскладкой
+    /// `result`: адрес памяти или `Error(RegionFull)`, если система её не дала.
+    DmaAllocate {
+        byte_count: ValueId,
+        result: EnumId,
+    },
+    /// Возвращает память устройства системе.
+    DmaRelease {
+        address: ValueId,
+    },
     /// Раздел региона (правило E): кусок `capacity` байт со своим счётчиком занятого.
     /// `Result<Region, MemoryError>` с раскладкой `result`. Заголовок раздела (24 байта,
     /// выравнивание 8) и его память (выравнивание 64) лежат в самом регионе.
@@ -602,6 +613,8 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::ArrayCount { array } => visit(array),
         Operation::RegionCreate { capacity } => visit(capacity),
         Operation::RegionRelease { region } => visit(region),
+        Operation::DmaAllocate { byte_count, .. } => visit(byte_count),
+        Operation::DmaRelease { address } => visit(address),
         Operation::RegionPartition {
             region, capacity, ..
         } => {
@@ -902,4 +915,6 @@ pub enum TrapCode {
     BitFieldOverflow,
     /// Не сбылось ожидание проверки (`Test.Expect`); сообщение уже выведено.
     ExpectationFailed,
+    /// Чтение или запись за пределами памяти устройства (`DmaRegion`).
+    DeviceAccessOutOfBounds,
 }

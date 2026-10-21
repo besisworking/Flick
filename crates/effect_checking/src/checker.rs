@@ -590,6 +590,13 @@ impl<'a> EffectChecker<'a> {
                     ..EffectSet::default()
                 };
             }
+            // Память устройства выдаёт система: как создание региона, это не `realtime`.
+            if owner.location.is_none()
+                && owner.name == "DmaRegion"
+                && matches!(symbol.name.as_str(), "Allocate" | "Release")
+            {
+                return EffectSet::default();
+            }
         }
         EffectSet::builtin()
     }
@@ -610,6 +617,20 @@ impl<'a> EffectChecker<'a> {
 
     fn check_call(&mut self, span: Span, target: SymbolId, context: Context) {
         self.check_memory_ordering_permission(span, target);
+        if let SymbolKind::Method { owner } = self.program.symbol(target).kind
+            && self.program.symbol(owner).kind == SymbolKind::Registers
+        {
+            self.require_permission(span, "map_device_registers", "device registers");
+        }
+        if let SymbolKind::Method { owner } = self.program.symbol(target).kind
+            && self.program.symbol(owner).location.is_none()
+        {
+            match self.program.symbol(owner).name.as_str() {
+                "DmaRegion" => self.require_permission(span, "dma_memory", "device memory"),
+                "Port" => self.require_permission(span, "port_io", "an I/O port"),
+                _ => {}
+            }
+        }
         let callee_index = self.function_by_symbol.get(&target).copied();
         let callee = callee_index.map_or_else(
             || self.builtin_effects(target),
@@ -732,6 +753,26 @@ impl<'a> EffectChecker<'a> {
                     "list what the module may do: `hardware_permissions { map_device_registers }`"
                         .to_string(),
                 ),
+            );
+        }
+    }
+
+    /// Операция железа, которую модуль должен перечислить в `hardware_permissions`.
+    fn require_permission(&mut self, span: Span, permission: &str, what: &str) {
+        let module = self.module_of_file(self.current_file);
+        let permitted = module
+            .and_then(|module| self.module_permissions.get(&module))
+            .is_some_and(|permissions| permissions.iter().any(|listed| listed == permission));
+        if !permitted {
+            let module_path = module.map_or(String::new(), |module| {
+                self.program.modules[module.0].path.clone()
+            });
+            self.error(
+                span,
+                format!(
+                    "using {what} needs the permission `{permission}`, but module `{module_path}` does not list it"
+                ),
+                Some(format!("add `hardware_permissions {{ {permission} }}` to the module")),
             );
         }
     }

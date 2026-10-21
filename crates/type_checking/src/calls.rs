@@ -354,7 +354,9 @@ impl Checker<'_> {
             self.check_loose_arguments(arguments);
             return Type::Error;
         };
-        if self.symbol_kind(owner) == SymbolKind::Registers {
+        if self.symbol_kind(owner) == SymbolKind::Registers
+            || Some(owner) == self.library.dma_region
+        {
             self.require_hardware_block(span);
         }
         let display_name = format!("{}.{method_name}", self.symbol_name(owner));
@@ -533,6 +535,10 @@ impl Checker<'_> {
             }
         }
         let display_name = format!("{type_name}.{method_name}");
+        let is_device_memory = Some(owner) == self.library.dma_region;
+        if is_device_memory {
+            self.require_hardware_block(span);
+        }
         let result = self.check_call_arguments(
             &signature,
             &display_name,
@@ -542,6 +548,32 @@ impl Checker<'_> {
             span,
             inference,
         );
+        // `buffer.Read<uint32>(offset)`: устройство видит память байтами, поэтому читать и
+        // писать можно только целые.
+        if is_device_memory && matches!(method_name.as_str(), "Read" | "Write") {
+            let element = self
+                .call_type_arguments
+                .get(&self.location(span))
+                .and_then(|values| values.first())
+                .map(|(_, value)| value.clone());
+            if let Some(element) = element
+                && !element.is_error()
+                && !self
+                    .underlying_primitive(&element)
+                    .is_some_and(Primitive::is_integer)
+            {
+                let message = format!(
+                    "device memory holds integers, not `{}`",
+                    self.describe(&element)
+                );
+                self.error(
+                    span,
+                    message,
+                    Some("write the type: `buffer.Read<uint32>(offset)`".to_string()),
+                );
+                return Type::Error;
+            }
+        }
         // `frame.NewAtomic(1.5)`: тип ячейки выводится из значения — проверяем его здесь.
         if Some(owner) == self.library.region
             && method_name == "NewAtomic"
@@ -605,6 +637,9 @@ impl Checker<'_> {
         }
         if Some(owner) == self.library.text {
             return self.text_method_signature(method);
+        }
+        if Some(owner) == self.library.dma_region {
+            return self.dma_method_signature(method, owner);
         }
         if Some(owner) == self.library.processor {
             let (parameters, return_type) = match self.symbol_name(method) {
@@ -692,6 +727,84 @@ impl Checker<'_> {
             inferred_parameters: Vec::new(),
             explicit_parameters: Vec::new(),
             receiver: takes_this.then(|| (None, value.clone())),
+            parameters,
+            return_type,
+        })
+    }
+
+    /// Память устройства (правило F): только чтение и запись чисел по значению.
+    fn dma_method_signature(&self, method: SymbolId, owner: SymbolId) -> Option<Signature> {
+        let region = Type::Named {
+            symbol: owner,
+            arguments: Vec::new(),
+        };
+        let element = TypeParameter {
+            owner: method,
+            index: 0,
+        };
+        let offset = || FieldInfo::new(Some("offset".to_string()), Type::index());
+        let (receiver, inferred, explicit, parameters, return_type) = match self.symbol_name(method)
+        {
+            "Allocate" => (
+                None,
+                Vec::new(),
+                Vec::new(),
+                vec![FieldInfo::new(Some("byteCount".to_string()), Type::index())],
+                Type::Named {
+                    symbol: self.library.result?,
+                    arguments: vec![
+                        region.clone(),
+                        Type::Named {
+                            symbol: self.library.memory_error?,
+                            arguments: Vec::new(),
+                        },
+                    ],
+                },
+            ),
+            "ByteCount" => (
+                Some(None),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Type::index(),
+            ),
+            "DeviceAddress" => (
+                Some(None),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Type::Primitive(Primitive::UInt64),
+            ),
+            "Read" => (
+                Some(None),
+                vec![element],
+                vec![element],
+                vec![offset()],
+                Type::Parameter(element),
+            ),
+            "Write" => (
+                Some(None),
+                vec![element],
+                vec![element],
+                vec![
+                    offset(),
+                    FieldInfo::new(Some("value".to_string()), Type::Parameter(element)),
+                ],
+                Type::void(),
+            ),
+            "Release" => (
+                Some(Some(PassingMode::Owned)),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Type::void(),
+            ),
+            _ => return None,
+        };
+        Some(Signature {
+            inferred_parameters: inferred,
+            explicit_parameters: explicit,
+            receiver: receiver.map(|passing| (passing, region)),
             parameters,
             return_type,
         })

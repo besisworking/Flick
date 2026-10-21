@@ -46,6 +46,8 @@ pub enum Trap {
     TooManySteps,
     /// Цикл прошёл больше раз, чем обещал `maximum_iterations`.
     IterationLimitExceeded,
+    /// Чтение или запись за пределами памяти устройства.
+    DeviceAccessOutOfBounds,
     /// Число не помещается в битовое поле регистра устройства.
     BitFieldOverflow,
     /// Не сбылось ожидание проверки (`Test.Expect`).
@@ -85,6 +87,9 @@ impl fmt::Display for Trap {
                 "a text part starts or ends inside a character (byte {position})"
             ),
             Trap::TooManySteps => write!(formatter, "the program ran for too many steps"),
+            Trap::DeviceAccessOutOfBounds => {
+                write!(formatter, "an access outside the device memory")
+            }
             Trap::IterationLimitExceeded => {
                 write!(
                     formatter,
@@ -214,6 +219,9 @@ pub struct Machine<'module> {
     device_memory: std::collections::HashMap<u64, u8>,
     /// Всё, что программа вывела (`Console.Print`).
     output: String,
+    /// Где начнётся следующая память устройства (`DmaRegion.Allocate`): адреса
+    /// придуманы, байты лежат в `device_memory`.
+    next_device_memory: u64,
     steps: u64,
 }
 
@@ -225,6 +233,7 @@ impl<'module> Machine<'module> {
             memory: Vec::new(),
             device_memory: std::collections::HashMap::new(),
             output: String::new(),
+            next_device_memory: 0x7000_0000_0000,
             steps: 0,
         }
     }
@@ -480,6 +489,9 @@ impl<'module> Machine<'module> {
                 }
                 Terminator::Trap(TrapCode::ExpectationFailed) => {
                     return Err(Trap::ExpectationFailed);
+                }
+                Terminator::Trap(TrapCode::DeviceAccessOutOfBounds) => {
+                    return Err(Trap::DeviceAccessOutOfBounds);
                 }
             }
         }
@@ -781,6 +793,22 @@ impl<'module> Machine<'module> {
                     Value::Struct(vec![Value::Integer(-1), Value::Integer(capacity)]);
                 Ok(Value::Unit)
             }
+            Operation::DmaAllocate { byte_count, result } => {
+                let Value::Integer(byte_count) = get(values, *byte_count)? else {
+                    return Err(Trap::MalformedProgram(
+                        "the byte count is not a number".to_string(),
+                    ));
+                };
+                // Новые адреса: байты памяти устройства, которых ещё не касались, — нули.
+                let address = self.next_device_memory;
+                let pages = (byte_count as u64).div_ceil(4096).max(1);
+                self.next_device_memory += pages * 4096;
+                Ok(Value::Variant {
+                    tag: self.variant_index(*result, "Ok")?,
+                    payload: vec![Value::Integer(i128::from(address))],
+                })
+            }
+            Operation::DmaRelease { .. } => Ok(Value::Unit),
             Operation::RegionPartition {
                 region,
                 capacity,

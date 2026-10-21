@@ -8,7 +8,7 @@ use source_files::{FileId, Span};
 use syntax_tree::Name;
 
 use crate::builtins::{
-    ATOMIC_METHODS, BENCHMARK_METHODS, CONSOLE_METHODS, CONTRACTS, CONVERSION_METHODS,
+    ATOMIC_METHODS, BENCHMARK_METHODS, CONSOLE_METHODS, CONTRACTS, CONVERSION_METHODS, DMA_METHODS,
     FLOAT_METHODS, FLOAT_TYPES, HASH_METHODS, INTEGER_METHODS, INTEGER_TYPES, LIBRARY_TYPES,
     MEMORY_ERROR_TYPE, MEMORY_ERROR_VARIANTS, NUMERIC_TYPES, OPTION_TYPE, OPTION_VARIANTS,
     PRIMITIVE_TYPES, PROCESSOR_METHODS, REGION_METHODS, TEST_METHODS, TEXT_ERROR_TYPE,
@@ -168,6 +168,7 @@ impl<'a> Resolver<'a> {
             (["Hash"].as_slice(), HASH_METHODS.as_slice()),
             (["Text"].as_slice(), TEXT_METHODS.as_slice()),
             (["Benchmark"].as_slice(), BENCHMARK_METHODS.as_slice()),
+            (["DmaRegion"].as_slice(), DMA_METHODS.as_slice()),
         ];
         for (type_names, method_names) in method_groups {
             for type_name in type_names {

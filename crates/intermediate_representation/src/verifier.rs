@@ -634,6 +634,22 @@ impl FunctionVerifier<'_> {
                 self.expect_type(*region, &IrType::Region, "the region");
                 self.expect_result(&result_type, &IrType::Unit);
             }
+            Operation::DmaAllocate { byte_count, result } => {
+                self.expect_type(
+                    *byte_count,
+                    &IrType::Integer(crate::IntegerType::INDEX),
+                    "the byte count",
+                );
+                self.expect_result(&result_type, &IrType::Enum(*result));
+            }
+            Operation::DmaRelease { address } => {
+                self.expect_type(
+                    *address,
+                    &IrType::Integer(crate::IntegerType::INDEX),
+                    "the address",
+                );
+                self.expect_result(&result_type, &IrType::Unit);
+            }
             Operation::RegionPartition {
                 region,
                 capacity,

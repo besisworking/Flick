@@ -91,6 +91,59 @@ touches_hardware function Result<void, DriverError> EnableController(exclusive D
 кода не склеивает, не убирает и не переставляет их. Тесты сверяют интерпретатор (он хранит
 «память устройства» сам) с машинным кодом, который пишет в настоящую память.
 
+## Память устройств: `DmaRegion` (правило F, реализовано)
+
+```flick
+module drivers.nvme
+
+hardware_permissions
+{
+    map_device_registers
+    dma_memory
+}
+
+touches_hardware function Result<void, MemoryError> SetUpQueue(...)
+{
+    hardware
+    {
+        let queue = try DmaRegion.Allocate(4096)
+        queue.Write<uint32>(0, command)              // запись числа по значению
+        let status = queue.Read<uint16>(14)          // чтение числа по значению
+        controller.submissionQueueBase.WriteValue(queue.DeviceAddress())
+        ...
+        queue.Release()
+    }
+    return ok()
+}
+```
+
+- **`DmaRegion.Allocate(byteCount)`** — память, которую видит устройство: страницы,
+  заполненные нулями. `Result<DmaRegion, MemoryError>`; создание — не `realtime`.
+- Обычных ссылок на неё нет: только **`Read<T>(offset)`** и **`Write<T>(offset, value)`**
+  чисел (`T` — целое) — каждое ровно одно обращение нужной ширины, оптимизатор их не
+  склеивает, не убирает и не переставляет (как регистры). Выход за границы — остановка
+  **до** обращения (`an access outside the device memory`).
+- **`DeviceAddress()`** — адрес, который сообщают устройству; **`ByteCount()`** — размер.
+- `DmaRegion` — **ресурс**: у него один владелец, **`Release()`** забирает его и
+  возвращает память; пользоваться после этого нельзя (проверяет компилятор).
+- Всё это — только внутри `hardware` и только если модуль перечисляет `dma_memory`.
+- Сейчас память выдаёт среда выполнения процесса, и адрес для устройства совпадает с
+  обычным; в Clutch OS её выдаст ядро, а устройство увидит её через IOMMU. Интерпретатор
+  хранит байты сам (адреса придуманы), тесты сверки сравнивают его с машинным кодом.
+
+## Разрешения манифеста (реализовано)
+
+| Разрешение | Что открывает |
+|---|---|
+| `map_device_registers` | `Registers.At(address)` — регистры устройства по адресу |
+| `dma_memory` | `DmaRegion` — память устройств |
+| `port_io` | порты ввода-вывода (`Port`) |
+| `concurrency_primitives` | атомарные операции с ручным порядком памяти |
+| `inline_assembly`, `cpu_special_registers`, `raw_memory_access` | зарезервированы для ассемблерных вставок, особых регистров процессора и сырых адресов |
+
+Операция без разрешения в манифесте модуля — ошибка компиляции:
+`` using device memory needs the permission `dma_memory`, but module `drivers.bad` does not list it ``.
+
 ## Прерывания
 
 - Функция-обработчик помечается `interrupt_handler`. Компилятор накладывает на неё ограничения `realtime`: без выделений в куче и блокировок.

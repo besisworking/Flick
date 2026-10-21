@@ -85,6 +85,8 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) text_symbol: Option<SymbolId>,
     /// `text.Characters()`: тот же текст, по которому `for` идёт символами.
     pub(crate) text_characters_symbol: Option<SymbolId>,
+    dma_region_symbol: Option<SymbolId>,
+    pub(crate) dma_layout_id: Option<intermediate_representation::StructId>,
     diagnostics: Vec<Vec<Diagnostic>>,
     tests: Vec<FunctionId>,
     benchmarks: Vec<FunctionId>,
@@ -130,6 +132,8 @@ impl<'a> Lowerer<'a> {
             atomic_symbol: builtin("Atomic"),
             text_symbol: builtin("Text"),
             text_characters_symbol: builtin("TextCharacters"),
+            dma_region_symbol: builtin("DmaRegion"),
+            dma_layout_id: None,
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
             tests: Vec::new(),
             benchmarks: Vec::new(),
@@ -577,6 +581,9 @@ impl<'a> Lowerer<'a> {
         }
         if Some(symbol) == self.region_symbol {
             return Ok(IrType::Region);
+        }
+        if Some(symbol) == self.dma_region_symbol {
+            return Ok(IrType::Struct(self.dma_layout()));
         }
         // Регистры устройства — адрес начала их блока.
         if Some(symbol) == self.device_registers_symbol {

@@ -19,13 +19,13 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::default_libcall_names;
 use intermediate_representation::{FunctionId, IrType, Module, text_format};
 use machine_code::{
-    CodeGenerationError, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, KEEP_VALUE_NAME,
-    PAUSE_PROCESSOR_NAME, PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME,
-    PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME, READ_TIMESTAMP_COUNTER_NAME,
-    REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap,
-    TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME,
-    TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
-    define_entry_trampoline, reachable_functions,
+    CodeGenerationError, DMA_ALLOCATE_NAME, DMA_RELEASE_NAME, FLOAT32_REMAINDER_NAME,
+    FLOAT64_REMAINDER_NAME, KEEP_VALUE_NAME, PAUSE_PROCESSOR_NAME, PRINT_BOOLEAN_NAME,
+    PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME,
+    READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME,
+    RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME,
+    TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME,
+    TRAP_HANDLER_NAME, compile_functions, define_entry_trampoline, reachable_functions,
 };
 
 use std::collections::VecDeque;
@@ -173,6 +173,50 @@ extern "C" fn flick_runtime_region_partition(header: *mut u64, capacity: u64, ou
         out.write(partition as u64);
     }
     1
+}
+
+/// Выданная память устройств: адрес → размер (для возврата). Общая для всех потоков:
+/// память могут вернуть в другой задаче.
+fn device_memory() -> &'static Mutex<std::collections::HashMap<u64, usize>> {
+    static DEVICE_MEMORY: OnceLock<Mutex<std::collections::HashMap<u64, usize>>> = OnceLock::new();
+    DEVICE_MEMORY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Память устройства: страницы, заполненные нулями, выровненные по 4096. В Clutch OS её
+/// выдаст ядро (с адресом для устройства через IOMMU); здесь адрес для устройства совпадает
+/// с обычным. 0 — памяти нет.
+#[allow(unsafe_code)]
+extern "C" fn flick_runtime_dma_allocate(byte_count: u64) -> u64 {
+    let size = usize::try_from(byte_count).unwrap_or(usize::MAX).max(1);
+    let Ok(layout) = std::alloc::Layout::from_size_align(size, 4096) else {
+        return 0;
+    };
+    // SAFETY: размер не нулевой; память возвращается `flick_runtime_dma_release` с той же
+    // раскладкой.
+    let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+    if memory.is_null() {
+        return 0;
+    }
+    device_memory()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(memory as u64, size);
+    memory as u64
+}
+
+#[allow(unsafe_code)]
+extern "C" fn flick_runtime_dma_release(address: u64) {
+    let size = device_memory()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&address);
+    if let Some(size) = size
+        && let Ok(layout) = std::alloc::Layout::from_size_align(size, 4096)
+    {
+        // SAFETY: память выдана `flick_runtime_dma_allocate` с этой раскладкой и ещё не
+        // возвращена (запись удалена из таблицы только сейчас).
+        unsafe { std::alloc::dealloc(address as *mut u8, layout) };
+    }
 }
 
 extern "C" fn flick_runtime_region_release(header: *mut u64) {
@@ -698,6 +742,8 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
         flick_runtime_float64_remainder as *const u8,
     );
     builder.symbol(REGION_CREATE_NAME, flick_runtime_region_create as *const u8);
+    builder.symbol(DMA_ALLOCATE_NAME, flick_runtime_dma_allocate as *const u8);
+    builder.symbol(DMA_RELEASE_NAME, flick_runtime_dma_release as *const u8);
     builder.symbol(
         REGION_PARTITION_NAME,
         flick_runtime_region_partition as *const u8,

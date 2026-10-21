@@ -127,6 +127,7 @@ pub(crate) struct LibraryTypes {
     pub(crate) text_characters: Option<SymbolId>,
     pub(crate) text_error: Option<SymbolId>,
     pub(crate) benchmark: Option<SymbolId>,
+    pub(crate) dma_region: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -294,6 +295,12 @@ impl<'a> Checker<'a> {
                 }
                 "Benchmark" => {
                     self.library.benchmark = Some(symbol_id);
+                    0
+                }
+                // Память устройства — ресурс: один владелец, `Release` забирает её.
+                "DmaRegion" => {
+                    self.library.dma_region = Some(symbol_id);
+                    self.resource_types.insert(symbol_id);
                     0
                 }
                 "Test" => {

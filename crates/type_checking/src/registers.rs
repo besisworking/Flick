@@ -178,7 +178,7 @@ impl Checker<'_> {
         if self.hardware_depth == 0 {
             self.error(
                 span,
-                "device registers can only be used inside `hardware`".to_string(),
+                "device registers and device memory can only be used inside `hardware`".to_string(),
                 Some("wrap the access: `hardware { ... }`".to_string()),
             );
         }

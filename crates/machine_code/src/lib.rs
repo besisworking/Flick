@@ -50,6 +50,8 @@ pub const FLOAT64_REMAINDER_NAME: &str = "flick_runtime_float64_remainder";
 /// `release(*mut Header)` возвращает память системе.
 pub const REGION_CREATE_NAME: &str = "flick_runtime_region_create";
 pub const REGION_PARTITION_NAME: &str = "flick_runtime_region_partition";
+pub const DMA_ALLOCATE_NAME: &str = "flick_runtime_dma_allocate";
+pub const DMA_RELEASE_NAME: &str = "flick_runtime_dma_release";
 pub const REGION_RELEASE_NAME: &str = "flick_runtime_region_release";
 
 /// Функции среды выполнения для `Processor`: счётчик тактов (`u64`) и пауза в цикле
@@ -107,6 +109,7 @@ pub enum RuntimeTrap {
     SliceOutOfBounds = 9,
     ExpectationFailed = 10,
     TextSplitsCharacter = 11,
+    DeviceAccessOutOfBounds = 12,
 }
 
 impl RuntimeTrap {
@@ -123,6 +126,7 @@ impl RuntimeTrap {
             9 => RuntimeTrap::SliceOutOfBounds,
             10 => RuntimeTrap::ExpectationFailed,
             11 => RuntimeTrap::TextSplitsCharacter,
+            12 => RuntimeTrap::DeviceAccessOutOfBounds,
             _ => return None,
         })
     }
@@ -144,6 +148,7 @@ impl RuntimeTrap {
             RuntimeTrap::SliceOutOfBounds => "a slice outside its array",
             RuntimeTrap::ExpectationFailed => "an expectation of a test failed",
             RuntimeTrap::TextSplitsCharacter => "a text part starts or ends inside a character",
+            RuntimeTrap::DeviceAccessOutOfBounds => "an access outside the device memory",
         }
     }
 }

@@ -2521,3 +2521,25 @@ fn partitions_allocate_in_parallel() {
         3
     );
 }
+
+/// Память устройства (правило F): запись и чтение чисел по значению, проверка границ до
+/// обращения; интерпретатор хранит байты сам, машинный код пишет в настоящую память.
+#[test]
+fn device_memory_is_read_and_written_by_value() {
+    let module = compile(&[(
+        "ring.flick",
+        "module drivers.ring\n\nhardware_permissions\n{\n    dma_memory\n}\n\ntouches_hardware function Result<uint64, MemoryError> Exercise(index readAt)\n{\n    hardware\n    {\n        let buffer = try DmaRegion.Allocate(64)\n        buffer.Write<uint32>(0, 0x12345678)\n        buffer.Write<uint8>(8, 255)\n        buffer.Write<uint64>(56, 7)\n        let low = buffer.Read<uint16>(0)\n        let byte = buffer.Read<uint8>(3)\n        let far = buffer.Read<uint64>(readAt)\n        let size = buffer.ByteCount()\n        let device = buffer.DeviceAddress()\n        buffer.Release()\n        return ok(uint64.From(low) + uint64.From(byte) * 100000 + far + uint64.From(size) * 1000000 + (device & 0))\n    }\n}\n\ntouches_hardware function uint64 Go(index readAt)\n{\n    return match (Exercise(readAt))\n    {\n        Ok(value) => value\n        Error(_) => 0\n    }\n}\n",
+    )]);
+    // 57: восемь байт с 57-го выходят за 64 — остановка, этот набор пропускается.
+    assert_eq!(
+        assert_agreement(&module, "drivers.ring.Go", &integers(&[56, 0, 8, 57])),
+        3
+    );
+    let id = module.function_by_name("drivers.ring.Go").unwrap();
+    assert_eq!(
+        Machine::new(&module)
+            .call(id, vec![Value::Integer(56)])
+            .unwrap(),
+        Value::Integer(65_822_143)
+    );
+}

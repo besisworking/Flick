@@ -339,7 +339,16 @@ impl Checker<'_> {
         arguments: &[Argument],
     ) {
         let target = self.call_targets.get(&self.location(call.span)).copied();
-        let signature = target.and_then(|target| self.functions.get(&target).cloned());
+        // Свои функции — из `functions`, встроенные методы (`buffer.Release()`) — по владельцу.
+        let signature = target.and_then(|target| {
+            self.functions
+                .get(&target)
+                .cloned()
+                .or_else(|| match self.symbol_kind(target) {
+                    SymbolKind::Method { owner } => self.method_signature(target, owner),
+                    _ => None,
+                })
+        });
         // Получатель метода: `owned this` забирает значение.
         if let ExpressionKind::Member { object, .. } = &callee.kind
             && self.referenced_type(object).is_none()

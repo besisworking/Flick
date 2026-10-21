@@ -36,7 +36,7 @@ impl Lowerer<'_> {
     }
 
     /// IR-тип выражения.
-    fn expression_ir_type(
+    pub(crate) fn expression_ir_type(
         &mut self,
         state: &FunctionState,
         expression: &Expression,
@@ -1693,6 +1693,12 @@ impl Lowerer<'_> {
                 },
                 result_type,
             ));
+        }
+        if let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).location.is_none()
+            && self.program.symbol(owner).name == "DmaRegion"
+        {
+            return self.lower_dma_method(state, &name, callee, arguments, expression, result_type);
         }
         if name == "NewDynamic" {
             return self.lower_new_dynamic(state, callee, arguments, expression, result_type);

@@ -512,3 +512,41 @@ fn realtime_loops_over_cursors_are_bounded() {
         vec!["error: a loop over a cursor in `realtime` code needs `maximum_iterations`"]
     );
 }
+
+#[test]
+fn hardware_operations_need_their_permissions() {
+    let text = lines(&[
+        "module drivers.disk",
+        "",
+        "hardware_permissions",
+        "{",
+        "    port_io",
+        "}",
+        "",
+        "registers Controller",
+        "{",
+        "    uint32 status at 0x0",
+        "}",
+        "",
+        "touches_hardware function Result<index, MemoryError> Start(uint64 address)",
+        "{",
+        "    hardware",
+        "    {",
+        "        let controller = Controller.At(address)",
+        "        let buffer = try DmaRegion.Allocate(4096)",
+        "        let size = buffer.ByteCount()",
+        "        buffer.Release()",
+        "        return ok(size)",
+        "    }",
+        "}",
+    ]);
+    assert_eq!(
+        short(effect_messages(&[("disk.flick", &text)])),
+        vec![
+            "error: using device registers needs the permission `map_device_registers`, but module `drivers.disk` does not list it",
+            "error: using device memory needs the permission `dma_memory`, but module `drivers.disk` does not list it",
+            "error: using device memory needs the permission `dma_memory`, but module `drivers.disk` does not list it",
+            "error: using device memory needs the permission `dma_memory`, but module `drivers.disk` does not list it",
+        ]
+    );
+}

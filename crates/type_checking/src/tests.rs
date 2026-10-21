@@ -1672,7 +1672,7 @@ fn device_registers_are_read_and_written_by_bit_fields() {
             "error: `status` is a device register, not a value",
             "error: `Controller` has no register `stauts`",
             "error: register `status` has no bit field `reddy`",
-            "error: device registers can only be used inside `hardware`",
+            "error: device registers and device memory can only be used inside `hardware`",
         ]
     );
 }
@@ -2508,5 +2508,34 @@ fn distinct_numbers_have_the_methods_of_their_base() {
     assert_eq!(
         analysis.messages(),
         vec!["error: expected `Nanoseconds`, found `uint64`"]
+    );
+}
+
+#[test]
+fn device_memory_holds_integers_inside_hardware_blocks() {
+    assert_eq!(
+        analyze_one(&[
+            "touches_hardware function Result<uint64, MemoryError> Bad()",
+            "{",
+            "    hardware",
+            "    {",
+            "        let buffer = try DmaRegion.Allocate(64)",
+            "        let fraction = buffer.Read<float32>(0)",
+            "        buffer.Release()",
+            "        return ok(uint64.From(buffer.ByteCount()))",
+            "    }",
+            "}",
+            "",
+            "function index Outside(DmaRegion buffer)",
+            "{",
+            "    return buffer.ByteCount()",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: device memory holds integers, not `float32`",
+            "error: `buffer` was given away, so it is empty here",
+            "error: device registers and device memory can only be used inside `hardware`",
+        ]
     );
 }
