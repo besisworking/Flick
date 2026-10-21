@@ -32,6 +32,11 @@ impl<'a> Checker<'a> {
                     continue;
                 };
                 self.items.insert(symbol, (FileId(index), item));
+                if matches!(&item.kind, ItemKind::Struct(declaration) if declaration.is_resource)
+                    || matches!(&item.kind, ItemKind::Enum(declaration) if declaration.is_resource)
+                {
+                    self.resource_types.insert(symbol);
+                }
                 self.type_parameter_counts
                     .insert(symbol, type_parameters.len());
                 self.register_type_parameters(symbol, type_parameters, false);
@@ -63,8 +68,78 @@ impl<'a> Checker<'a> {
         }
 
         self.check_fulfillments(files);
+        self.check_resource_declarations(files);
         self.reject_distinct_cycles();
         self.reject_infinite_types();
+    }
+
+    /// Тип, который держит ресурс, сам ресурс: иначе копия держателя скопировала бы ресурс.
+    /// Поэтому `resource` пишется явно и у держателя — цена видна в объявлении.
+    fn check_resource_declarations(&mut self, files: &[name_resolution::ProgramFile]) {
+        for (index, file) in files.iter().enumerate() {
+            self.current_file = FileId(index);
+            if file.tree.module.is_none() {
+                continue;
+            }
+            for item in &file.tree.items {
+                let (name, type_references, what): (&Name, Vec<&syntax_tree::TypeReference>, &str) =
+                    match &item.kind {
+                        ItemKind::Struct(declaration) if !declaration.is_resource => (
+                            &declaration.name,
+                            declaration
+                                .fields
+                                .iter()
+                                .map(|field| &field.type_reference)
+                                .collect(),
+                            "struct",
+                        ),
+                        ItemKind::Enum(declaration) if !declaration.is_resource => (
+                            &declaration.name,
+                            declaration
+                                .variants
+                                .iter()
+                                .flat_map(|variant| &variant.payload)
+                                .map(|field| &field.type_reference)
+                                .collect(),
+                            "enum",
+                        ),
+                        _ => continue,
+                    };
+                let Some(symbol) = self.symbol_at(name.span) else {
+                    continue;
+                };
+                // Типы полей уже переведены (`collect_signature`): повторный перевод
+                // повторил бы сообщения об ошибках в них.
+                let held_types: Vec<Type> = match self.struct_fields.get(&symbol) {
+                    Some(fields) => fields
+                        .iter()
+                        .map(|field| field.field_type.clone())
+                        .collect(),
+                    None => self
+                        .enum_variants
+                        .get(&symbol)
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|variant| variant.payload.iter())
+                        .map(|field| field.field_type.clone())
+                        .collect(),
+                };
+                for (type_reference, held) in type_references.into_iter().zip(held_types) {
+                    if self.is_resource(&held) {
+                        let message = format!(
+                            "`{}` holds `{}`, a resource, so it must be a `resource {what}` too",
+                            name.text,
+                            self.describe(&held)
+                        );
+                        self.error(
+                            type_reference.span,
+                            message,
+                            Some(format!("write `resource {what} {}`", name.text)),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// `extend Circle fulfills Shape`: у типа есть каждый метод контракта, и подписи

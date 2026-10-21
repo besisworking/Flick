@@ -131,6 +131,8 @@ pub struct ExtendDeclaration {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDeclaration {
+    /// `resource struct File`: значение-ресурс — у него один владелец, копий нет.
+    pub is_resource: bool,
     pub name: Name,
     /// Параметры типа обобщённого объявления: `T` в `struct Box<T>`. Пусто у обычных.
     pub type_parameters: Vec<TypeParameterDeclaration>,
@@ -148,6 +150,8 @@ pub struct FieldDeclaration {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumDeclaration {
+    /// `resource enum`: вариант несёт ресурс, поэтому и само значение — ресурс.
+    pub is_resource: bool,
     pub name: Name,
     pub type_parameters: Vec<TypeParameterDeclaration>,
     pub variants: Vec<EnumVariant>,

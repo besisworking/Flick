@@ -137,6 +137,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) struct_fields: HashMap<SymbolId, Vec<FieldInfo>>,
     /// Закрытые поля структур (без `public`): видны только модулю структуры.
     pub(crate) private_fields: HashSet<(SymbolId, String)>,
+    /// Типы-ресурсы (`resource struct`, `resource enum`): у значения один владелец.
+    pub(crate) resource_types: HashSet<SymbolId>,
     /// Проверяется выражение константы: его считает компилятор, поэтому в таблицах `[...]`
     /// можно вызывать функции (`compile_time` — это проверяют эффекты).
     pub(crate) is_in_constant: bool,
@@ -186,6 +188,7 @@ impl<'a> Checker<'a> {
             items: HashMap::new(),
             struct_fields: HashMap::new(),
             private_fields: HashSet::new(),
+            resource_types: HashSet::new(),
             is_in_constant: false,
             fulfillments: HashSet::new(),
             contract_implementations: HashMap::new(),
@@ -608,6 +611,27 @@ impl<'a> Checker<'a> {
         owner_name: &str,
     ) {
         for (parameter, value) in values {
+            // Обобщённый код копирует свои значения (`let x = values[i]`), поэтому ресурс
+            // в него не попадает. Исключение — `Option` и `Result`: они только несут
+            // значение, а владельца проверяет проверка ресурсов.
+            if self.is_resource(value)
+                && Some(parameter.owner) != self.library.option
+                && Some(parameter.owner) != self.library.result
+            {
+                let message = format!(
+                    "`{}` is a resource, so it cannot be a type argument of `{owner_name}`",
+                    self.describe(value),
+                );
+                self.error(
+                    span,
+                    message,
+                    Some(
+                        "generic code may copy its values, and a resource has one owner; only `Option` and `Result` can carry a resource"
+                            .to_string(),
+                    ),
+                );
+                continue;
+            }
             let Some(contract) = self.type_parameter_contracts.get(parameter).copied() else {
                 continue;
             };
@@ -668,6 +692,20 @@ impl<'a> Checker<'a> {
         }
         // Текст упорядочен по байтам UTF-8 — это и порядок кодов Unicode.
         self.is_numeric(value_type) || self.is_text(value_type)
+    }
+
+    /// Ресурс ли значение этого типа: `resource`-тип, `distinct` над ним или `Option` и
+    /// `Result`, которые несут ресурс.
+    pub(crate) fn is_resource(&self, value_type: &Type) -> bool {
+        match self.underlying(value_type) {
+            Type::Named { symbol, arguments } => {
+                self.resource_types.contains(&symbol)
+                    || ((Some(symbol) == self.library.option
+                        || Some(symbol) == self.library.result)
+                        && arguments.iter().any(|argument| self.is_resource(argument)))
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn is_text(&self, value_type: &Type) -> bool {

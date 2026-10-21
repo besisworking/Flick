@@ -25,8 +25,23 @@ impl Parser<'_> {
                 self.advance();
                 ItemKind::Import(self.parse_path()?)
             }
-            TokenKind::Keyword(Keyword::Struct) => ItemKind::Struct(self.parse_struct()?),
-            TokenKind::Keyword(Keyword::Enum) => ItemKind::Enum(self.parse_enum()?),
+            TokenKind::Keyword(Keyword::Struct) => ItemKind::Struct(self.parse_struct(false)?),
+            TokenKind::Keyword(Keyword::Enum) => ItemKind::Enum(self.parse_enum(false)?),
+            // `resource` — слово только перед `struct` и `enum`.
+            TokenKind::Identifier
+                if self.text_of(token) == "resource"
+                    && matches!(
+                        self.nth(1).kind,
+                        TokenKind::Keyword(Keyword::Struct | Keyword::Enum)
+                    ) =>
+            {
+                self.advance(); // `resource`
+                if self.current().kind == TokenKind::Keyword(Keyword::Struct) {
+                    ItemKind::Struct(self.parse_struct(true)?)
+                } else {
+                    ItemKind::Enum(self.parse_enum(true)?)
+                }
+            }
             TokenKind::Keyword(Keyword::Type | Keyword::Distinct) => {
                 ItemKind::TypeAlias(self.parse_type_alias()?)
             }
@@ -93,12 +108,13 @@ impl Parser<'_> {
 
     // ----- Структуры и перечисления -----
 
-    fn parse_struct(&mut self) -> ParseResult<StructDeclaration> {
+    fn parse_struct(&mut self, is_resource: bool) -> ParseResult<StructDeclaration> {
         self.advance(); // `struct`
         let name = self.expect_identifier()?;
         let type_parameters = self.parse_type_parameters()?;
         let (fields, _) = self.parse_braced_lines(Self::parse_field)?;
         Ok(StructDeclaration {
+            is_resource,
             name,
             type_parameters,
             fields,
@@ -118,12 +134,13 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_enum(&mut self) -> ParseResult<EnumDeclaration> {
+    fn parse_enum(&mut self, is_resource: bool) -> ParseResult<EnumDeclaration> {
         self.advance(); // `enum`
         let name = self.expect_identifier()?;
         let type_parameters = self.parse_type_parameters()?;
         let (variants, _) = self.parse_braced_lines(Self::parse_enum_variant)?;
         Ok(EnumDeclaration {
+            is_resource,
             name,
             type_parameters,
             variants,

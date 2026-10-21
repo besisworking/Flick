@@ -15,6 +15,7 @@ mod declarations;
 mod expressions;
 mod flow;
 mod literals;
+mod ownership;
 mod places;
 mod registers;
 mod render;
@@ -80,5 +81,6 @@ pub fn check_types(files: &[ProgramFile], program: &ResolvedProgram) -> TypedPro
     let mut checker = checker::Checker::new(files, program);
     checker.collect_declarations();
     checker.check_bodies();
+    checker.check_ownership();
     checker.finish()
 }

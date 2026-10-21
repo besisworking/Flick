@@ -20,14 +20,14 @@ hardware_permissions
 ///     UpdateGame(channel.receiver)
 /// }
 /// ```
-public struct Channel<T>
+public resource struct Channel<T>
 {
     public ChannelSender<T> sender
     public ChannelReceiver<T> receiver
 }
 
 /// Конец канала, в который пишут.
-public struct ChannelSender<T>
+public resource struct ChannelSender<T>
 {
     Array<T> slots
     /// Сколько значений записано и сколько прочитано за всё время (по модулю 2⁶⁴).
@@ -40,7 +40,7 @@ public struct ChannelSender<T>
 }
 
 /// Конец канала, из которого читают.
-public struct ChannelReceiver<T>
+public resource struct ChannelReceiver<T>
 {
     Array<T> slots
     Atomic<index> written

@@ -218,7 +218,12 @@ impl Printer {
             }
             ItemKind::Struct(declaration) => {
                 self.line(&format!(
-                    "{public}struct {}{}{documented}",
+                    "{public}{}struct {}{}{documented}",
+                    if declaration.is_resource {
+                        "resource "
+                    } else {
+                        ""
+                    },
                     declaration.name.text,
                     render_type_parameters(&declaration.type_parameters)
                 ));
@@ -235,7 +240,12 @@ impl Printer {
             }
             ItemKind::Enum(declaration) => {
                 self.line(&format!(
-                    "{public}enum {}{}{documented}",
+                    "{public}{}enum {}{}{documented}",
+                    if declaration.is_resource {
+                        "resource "
+                    } else {
+                        ""
+                    },
                     declaration.name.text,
                     render_type_parameters(&declaration.type_parameters)
                 ));
