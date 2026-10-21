@@ -760,6 +760,19 @@ impl Checker<'_> {
                     _ => {}
                 }
                 let operand_type = self.check_expression(operand, expected);
+                // `-rotation`: знак математического типа.
+                if let Some(methods) = self.operator_candidates(
+                    &operand_type,
+                    syntax_tree::OverloadedOperator::Subtract,
+                    true,
+                ) {
+                    let method = methods[0];
+                    self.call_targets.insert(self.location(span), method);
+                    return self
+                        .functions
+                        .get(&method)
+                        .map_or(Type::Error, |signature| signature.return_type.clone());
+                }
                 if !operand_type.is_error() && !self.supports_negation(&operand_type) {
                     self.report_operator_not_supported("-", &operand_type, span);
                     return Type::Error;
@@ -817,7 +830,27 @@ impl Checker<'_> {
             | Operator::BitwiseAnd
             | Operator::BitwiseOr
             | Operator::BitwiseXor => {
-                let (left_type, right_type) = self.check_operands(left, right, expected);
+                let (left_type, right_type) = if is_untyped_literal(left) {
+                    self.check_operands(left, right, expected)
+                } else {
+                    let left_type = self.check_expression(left, expected);
+                    // `a * b` у математического типа — вызов его метода-знака.
+                    let overloaded = match operator {
+                        Operator::Add => Some(syntax_tree::OverloadedOperator::Add),
+                        Operator::Subtract => Some(syntax_tree::OverloadedOperator::Subtract),
+                        Operator::Multiply => Some(syntax_tree::OverloadedOperator::Multiply),
+                        Operator::Divide => Some(syntax_tree::OverloadedOperator::Divide),
+                        _ => None,
+                    };
+                    if let Some(overloaded) = overloaded
+                        && let Some(methods) =
+                            self.operator_candidates(&left_type, overloaded, false)
+                    {
+                        return self.operator_call(&methods, &left_type, symbol, right, span);
+                    }
+                    let right_type = self.check_expression(right, Some(&left_type));
+                    (left_type, right_type)
+                };
                 let Some(operand_type) =
                     self.common_operand_type(symbol, &left_type, &right_type, span)
                 else {
@@ -878,6 +911,69 @@ impl Checker<'_> {
                 Type::Range(Box::new(bound))
             }
         }
+    }
+
+    /// Методы-знаки типа значения (`None`, если их нет).
+    pub(crate) fn operator_candidates(
+        &self,
+        value_type: &Type,
+        operator: syntax_tree::OverloadedOperator,
+        unary: bool,
+    ) -> Option<Vec<SymbolId>> {
+        let Type::Named { symbol, .. } = self.underlying(value_type) else {
+            return None;
+        };
+        self.operator_methods
+            .get(&(symbol, operator, unary))
+            .filter(|methods| !methods.is_empty())
+            .cloned()
+    }
+
+    /// `a * b` через метод-знак: метод выбирается по типу правой части.
+    fn operator_call(
+        &mut self,
+        methods: &[SymbolId],
+        left_type: &Type,
+        symbol: &str,
+        right: &Expression,
+        span: Span,
+    ) -> Type {
+        let parameter_of = |checker: &Self, method: SymbolId| {
+            checker
+                .functions
+                .get(&method)
+                .and_then(|signature| signature.parameters.first())
+                .map(|info| info.field_type.clone())
+                .unwrap_or(Type::Error)
+        };
+        let method = if let [method] = methods {
+            let parameter = parameter_of(self, *method);
+            self.check_expression_against(right, &parameter);
+            *method
+        } else {
+            let right_type = self.check_expression(right, None);
+            let found = methods.iter().copied().find(|method| {
+                self.underlying(&parameter_of(self, *method)) == self.underlying(&right_type)
+            });
+            match found {
+                Some(method) => method,
+                None => {
+                    if !right_type.is_error() {
+                        let message = format!(
+                            "`{}` has no `operator({symbol})` that takes `{}`",
+                            self.describe(left_type),
+                            self.describe(&right_type)
+                        );
+                        self.error(span, message, None);
+                    }
+                    return Type::Error;
+                }
+            }
+        };
+        self.call_targets.insert(self.location(span), method);
+        self.functions
+            .get(&method)
+            .map_or(Type::Error, |signature| signature.return_type.clone())
     }
 
     /// Типы двух операндов. Литерал подстраивается под другую сторону: в `count + 1`

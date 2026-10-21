@@ -72,6 +72,7 @@ impl<'a> Checker<'a> {
         self.check_fulfillments(files);
         self.check_resource_declarations(files);
         self.register_cleanup_declarations(files);
+        self.register_operator_methods(files);
         self.check_kernel_declarations(files);
         self.reject_distinct_cycles();
         self.reject_infinite_types();
@@ -393,6 +394,152 @@ impl<'a> Checker<'a> {
 
     /// `cleanup function void Close(owned this)`: один на тип-ресурс, забирает `this`, без
     /// параметров и результата — его вызывает компилятор, когда владелец кончается.
+    /// `operator(*) function Matrix4 Multiply(this, Matrix4 other)`: знак для метода
+    /// математического типа — структуры из чисел и векторов (перегрузка операторов — только
+    /// для них, `charter.md`).
+    fn register_operator_methods(&mut self, files: &[name_resolution::ProgramFile]) {
+        for (index, file) in files.iter().enumerate() {
+            self.current_file = FileId(index);
+            if file.tree.module.is_none() {
+                continue;
+            }
+            for item in &file.tree.items {
+                match &item.kind {
+                    ItemKind::Function(function) => {
+                        if let Some(operator) = function.operator {
+                            self.error(
+                                operator.span,
+                                "only a method of a math type can be an operator".to_string(),
+                                Some(
+                                    "declare it inside `extend` of a struct of numbers and vectors"
+                                        .to_string(),
+                                ),
+                            );
+                        }
+                    }
+                    ItemKind::Extend(declaration) => {
+                        let Some(Resolution::Reference(owner)) =
+                            self.resolution(declaration.type_name.span).cloned()
+                        else {
+                            continue;
+                        };
+                        for method in &declaration.methods {
+                            if let ItemKind::Function(function) = &method.kind
+                                && let Some(operator) = function.operator
+                            {
+                                self.register_operator_method(owner, function, operator);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn register_operator_method(
+        &mut self,
+        owner: SymbolId,
+        function: &syntax_tree::FunctionDeclaration,
+        operator: syntax_tree::OperatorDeclaration,
+    ) {
+        let Some(method) = self.symbol_at(function.name.span) else {
+            return;
+        };
+        let Some(signature) = self.functions.get(&method).cloned() else {
+            return;
+        };
+        let symbol = operator.operator.symbol();
+        let type_name = self.program.symbol(owner).name.clone();
+        let owner_type = Type::Named {
+            symbol: owner,
+            arguments: Vec::new(),
+        };
+        if !self.is_math_type(&owner_type, 0) {
+            self.error(
+                operator.span,
+                format!("`{type_name}` is not a math type, so it has no operators"),
+                Some(
+                    "operators are for structs of numbers and vectors (vectors, matrices, quaternions); use a named method"
+                        .to_string(),
+                ),
+            );
+            return;
+        }
+        let takes_this = function.receiver.is_some_and(|receiver| {
+            receiver
+                .passing
+                .is_none_or(|passing| passing == syntax_tree::PassingMode::Shared)
+        });
+        let unary = function.parameters.is_empty();
+        let shape_fits = takes_this
+            && function.type_parameters.is_empty()
+            && !signature.return_type.is_void()
+            && function.parameters.len() <= 1
+            && (!unary || operator.operator == syntax_tree::OverloadedOperator::Subtract)
+            && function.parameters.iter().all(|parameter| {
+                parameter
+                    .passing
+                    .is_none_or(|passing| passing == syntax_tree::PassingMode::Shared)
+            });
+        if !shape_fits {
+            self.error(
+                operator.span,
+                format!("`operator({symbol})` is a method `(this, other)` that returns the result"),
+                Some(
+                    "`operator(-)` with only `this` is negation `-a`; nothing is changed in place"
+                        .to_string(),
+                ),
+            );
+            return;
+        }
+        let key = (owner, operator.operator, unary);
+        let parameter_type = signature
+            .parameters
+            .first()
+            .map(|info| info.field_type.clone());
+        let duplicate = self.operator_methods.get(&key).is_some_and(|methods| {
+            methods.iter().any(|other| {
+                self.functions
+                    .get(other)
+                    .map(|other| other.parameters.first().map(|info| info.field_type.clone()))
+                    == Some(parameter_type.clone())
+            })
+        });
+        if duplicate {
+            self.error(
+                operator.span,
+                format!("`{type_name}` already has `operator({symbol})` for this kind of value"),
+                None,
+            );
+            return;
+        }
+        self.operator_methods.entry(key).or_default().push(method);
+    }
+
+    /// Структура из чисел, векторов и таких же структур (не ресурс и без параметров типа).
+    pub(crate) fn is_math_type(&self, value_type: &Type, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match self.underlying(value_type) {
+            Type::Primitive(primitive) => {
+                primitive.is_integer() || primitive.is_float() || primitive.is_vector()
+            }
+            Type::Named { symbol, arguments } => {
+                arguments.is_empty()
+                    && !self.resource_types.contains(&symbol)
+                    && self.struct_fields.get(&symbol).is_some_and(|fields| {
+                        !fields.is_empty()
+                            && fields
+                                .iter()
+                                .all(|field| self.is_math_type(&field.field_type, depth + 1))
+                    })
+            }
+            _ => false,
+        }
+    }
+
     fn register_cleanup_declarations(&mut self, files: &[name_resolution::ProgramFile]) {
         for (index, file) in files.iter().enumerate() {
             self.current_file = FileId(index);

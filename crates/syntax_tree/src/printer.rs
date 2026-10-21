@@ -572,8 +572,12 @@ fn render_function_signature(declaration: &FunctionDeclaration) -> String {
     let shader = declaration.shader.map_or(String::new(), |shader| {
         format!("{} ", shader.stage.keyword())
     });
+    let operator = declaration.operator.map_or(String::new(), |operator| {
+        format!("operator({}) ", operator.operator.symbol())
+    });
     let effects: String = std::iter::once(kernel)
         .chain(std::iter::once(shader))
+        .chain(std::iter::once(operator))
         .chain(std::iter::once(cleanup.to_string()))
         .chain(
             declaration

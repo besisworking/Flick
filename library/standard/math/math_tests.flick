@@ -50,8 +50,9 @@ test MatricesMoveRotateAndScalePoints
     let scaled = Matrix4.Scaling(2.0, 1.0, 1.0).Transform(point)
     Test.ExpectEqual(scaled.x, 2.0)
     // Сначала сдвиг на (1, 0, 0), потом поворот на 90° вокруг Z: (1,0,0) → (2,0,0) → (0,2,0).
-    let combined = Matrix4.RotationAroundZ(HalfPi).Multiply(Matrix4.Translation(1.0, 0.0, 0.0))
-    let result = combined.Transform(point)
+    let combined = Matrix4.RotationAroundZ(HalfPi) * Matrix4.Translation(1.0, 0.0, 0.0)
+    let result = combined * point
+    Test.ExpectEqual(result.x, combined.Transform(point).x)
     Test.Expect(Near(result.x, 0.0))
     Test.Expect(Near(result.y, 2.0))
     // Направление (w = 0) не сдвигается.
@@ -90,9 +91,10 @@ test QuaternionsCombineAndUndo
     let aroundZ = Quaternion.AroundAxis(vector3_float32{x: 0.0, y: 0.0, z: 1.0}, HalfPi)
     let aroundX = Quaternion.AroundAxis(vector3_float32{x: 1.0, y: 0.0, z: 0.0}, HalfPi)
     // Сначала вокруг Z: (1,0,0) → (0,1,0), потом вокруг X: (0,1,0) → (0,0,1).
-    let both = aroundX.Multiply(aroundZ)
-    Test.Expect(NearVector(both.Rotate(point), vector3_float32{x: 0.0, y: 0.0, z: 1.0}))
-    Test.Expect(NearVector(both.Rotate(point), aroundX.Rotate(aroundZ.Rotate(point))))
+    let both = aroundX * aroundZ
+    Test.Expect(NearVector(both * point, vector3_float32{x: 0.0, y: 0.0, z: 1.0}))
+    Test.Expect(NearVector(both * point, aroundX * (aroundZ * point)))
+    Test.Expect(NearVector(both.Rotate(point), aroundX.Multiply(aroundZ).Rotate(point)))
     // Обратный поворот возвращает точку на место.
     let back = both.Inverse().Rotate(both.Rotate(point))
     Test.Expect(NearVector(back, point))

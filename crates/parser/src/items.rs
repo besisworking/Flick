@@ -5,9 +5,10 @@ use source_files::Span;
 use syntax_tree::{
     BitField, BitPosition, Block, ConstantDeclaration, ContractDeclaration, Effect, EffectKind,
     EnumDeclaration, EnumVariant, ExtendDeclaration, FieldDeclaration, FunctionDeclaration,
-    FunctionKind, Item, ItemKind, KernelDeclaration, Name, NumberLiteral, Parameter, Path,
-    Receiver, RegisterAccess, RegisterDeclaration, RegistersDeclaration, ShaderDeclaration,
-    ShaderStage, StructDeclaration, TypeAliasDeclaration, TypeReference, VariantField,
+    FunctionKind, Item, ItemKind, KernelDeclaration, Name, NumberLiteral, OperatorDeclaration,
+    OverloadedOperator, Parameter, Path, Receiver, RegisterAccess, RegisterDeclaration,
+    RegistersDeclaration, ShaderDeclaration, ShaderStage, StructDeclaration, TypeAliasDeclaration,
+    TypeReference, VariantField,
 };
 
 use crate::parser::{Abort, ParseResult, Parser};
@@ -67,6 +68,7 @@ impl Parser<'_> {
             TokenKind::Identifier
                 if self.is_cleanup_word()
                     || self.is_kernel_word()
+                    || self.is_operator_word()
                     || self.shader_word().is_some() =>
             {
                 ItemKind::Function(self.parse_function()?)
@@ -247,6 +249,12 @@ impl Parser<'_> {
                 span: token.span,
             }
         });
+        // `operator(*)` — слово только перед методом математического типа.
+        let operator = if self.is_operator_word() {
+            Some(self.parse_operator_declaration()?)
+        } else {
+            None
+        };
         // `cleanup` — слово только перед `function` (или эффектами) метода.
         let mut is_cleanup = self.is_cleanup_word();
         if is_cleanup {
@@ -325,6 +333,33 @@ impl Parser<'_> {
             is_cleanup,
             kernel,
             shader,
+            operator,
+        })
+    }
+
+    fn is_operator_word(&self) -> bool {
+        let token = self.current();
+        token.kind == TokenKind::Identifier
+            && self.text_of(token) == "operator"
+            && self.nth(1).kind == TokenKind::LeftParenthesis
+    }
+
+    /// `operator(+)`, `operator(-)`, `operator(*)`, `operator(/)`.
+    fn parse_operator_declaration(&mut self) -> ParseResult<OperatorDeclaration> {
+        let start = self.advance().span.start; // `operator`
+        self.expect(TokenKind::LeftParenthesis, "`(`")?;
+        let operator = match self.current().kind {
+            TokenKind::Plus => OverloadedOperator::Add,
+            TokenKind::Minus => OverloadedOperator::Subtract,
+            TokenKind::Asterisk => OverloadedOperator::Multiply,
+            TokenKind::Slash => OverloadedOperator::Divide,
+            _ => return Err(self.error_expected("`+`, `-`, `*` or `/`")),
+        };
+        self.advance();
+        self.expect(TokenKind::RightParenthesis, "`)`")?;
+        Ok(OperatorDeclaration {
+            operator,
+            span: Span::new(start, self.previous_end()),
         })
     }
 
@@ -437,6 +472,7 @@ impl Parser<'_> {
             body,
             expects_stop,
             is_cleanup: false,
+            operator: None,
             kernel: None,
             shader: None,
         })

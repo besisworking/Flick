@@ -223,6 +223,36 @@ pub struct FunctionDeclaration {
     pub kernel: Option<KernelDeclaration>,
     /// `vertex function ...` / `fragment function ...`: шейдер видеокарты.
     pub shader: Option<ShaderDeclaration>,
+    /// `operator(*) function Matrix4 Multiply(this, Matrix4 other)`: метод математического
+    /// типа, который вызывает знак (`a * b`).
+    pub operator: Option<OperatorDeclaration>,
+}
+
+/// Знак, который можно дать методу математического типа.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverloadedOperator {
+    Add,
+    /// `a - b` или, у метода без параметров, `-a`.
+    Subtract,
+    Multiply,
+    Divide,
+}
+
+impl OverloadedOperator {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            OverloadedOperator::Add => "+",
+            OverloadedOperator::Subtract => "-",
+            OverloadedOperator::Multiply => "*",
+            OverloadedOperator::Divide => "/",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperatorDeclaration {
+    pub operator: OverloadedOperator,
+    pub span: Span,
 }
 
 /// Вид шейдера.

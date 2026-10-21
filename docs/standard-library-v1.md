@@ -102,15 +102,15 @@ import standard.math.Clamp
 
 `Matrix4` — матрица 4×4 по столбцам (`column0`…`column3` — `vector4_float32`):
 `Identity()`, `Translation(x, y, z)`, `Scaling(x, y, z)`, `RotationAroundX/Y/Z(radians)`,
-`matrix.Transform(point)` (точка — `w = 1`, направление — `w = 0`), `a.Multiply(b)`
-(сначала `b`, потом `a`). Всё `realtime` и `compile_time`: матрицы-константы считает
+`matrix * point` (`Transform`; точка — `w = 1`, направление — `w = 0`), `a * b`
+(`Multiply`: сначала `b`, потом `a`). Всё `realtime` и `compile_time`: матрицы-константы считает
 компилятор.
 
 `Quaternion` — поворот в 3D четырьмя числами (`parts`: `x, y, z` — ось × синус половины
 угла, `w` — косинус половины угла), без «складывания осей» углов Эйлера:
-`Identity()`, `AroundAxis(axis, radians)` (ось любой ненулевой длины), `a.Multiply(b)`
-(сначала `b`, потом `a`), `Inverse()`, `Normalized()` (после многих умножений),
-`Rotate(point)`, `Interpolate(target, amount)` (по кратчайшему пути; нормированное
+`Identity()`, `AroundAxis(axis, radians)` (ось любой ненулевой длины), `a * b`
+(`Multiply`: сначала `b`, потом `a`), `Inverse()`, `Normalized()` (после многих умножений),
+`rotation * point` (`Rotate`), `Interpolate(target, amount)` (по кратчайшему пути; нормированное
 смешивание — коротко и одинаково на любом процессоре), `ToMatrix()`. Там же
 `Cross(left, right)` — векторное произведение `vector3_float32`. Всё `realtime` и
 `compile_time`.

@@ -43,8 +43,8 @@ extend Quaternion
         }
     }
 
-    /// Сначала `other`, потом `this` — как у `Matrix4.Multiply`.
-    public realtime compile_time function Quaternion Multiply(this, Quaternion other)
+    /// Сначала `other`, потом `this` — как у `Matrix4`: `turn * tilt`.
+    public operator(*) realtime compile_time function Quaternion Multiply(this, Quaternion other)
     {
         let a = this.parts
         let b = other.parts
@@ -71,8 +71,8 @@ extend Quaternion
         return Quaternion{parts: this.parts.Scaled(1.0 / this.parts.Length())}
     }
 
-    /// Повёрнутая точка или направление.
-    public realtime compile_time function vector3_float32 Rotate(this, vector3_float32 point)
+    /// Повёрнутая точка или направление: `rotation * point`.
+    public operator(*) realtime compile_time function vector3_float32 Rotate(this, vector3_float32 point)
     {
         let axis = vector3_float32{x: this.parts.x, y: this.parts.y, z: this.parts.z}
         let twice = Cross(axis, point).Scaled(2.0)

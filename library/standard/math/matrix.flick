@@ -75,15 +75,15 @@ extend Matrix4
         return result
     }
 
-    /// Преобразованная точка (или направление, если `w = 0`).
-    public realtime compile_time function vector4_float32 Transform(this, vector4_float32 point)
+    /// Преобразованная точка (или направление, если `w = 0`): `matrix * point`.
+    public operator(*) realtime compile_time function vector4_float32 Transform(this, vector4_float32 point)
     {
         return this.column0.Scaled(point.x) + this.column1.Scaled(point.y) + this.column2.Scaled(point.z) + this.column3.Scaled(point.w)
     }
 
-    /// Сначала `other`, потом `this`: `rotation.Multiply(translation)` сдвигает, затем
+    /// Сначала `other`, потом `this`: `rotation * translation` сдвигает, затем
     /// поворачивает.
-    public realtime compile_time function Matrix4 Multiply(this, Matrix4 other)
+    public operator(*) realtime compile_time function Matrix4 Multiply(this, Matrix4 other)
     {
         return Matrix4{
             column0: this.Transform(other.column0),

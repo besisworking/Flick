@@ -575,8 +575,12 @@ impl<'a> EffectChecker<'a> {
                 self.walk_expression(object, context);
                 self.walk_expression(index, context);
             }
-            ExpressionKind::Unary { operand, .. } => self.walk_expression(operand, context),
+            ExpressionKind::Unary { operand, .. } => {
+                self.check_operator_call(expression.span, context);
+                self.walk_expression(operand, context);
+            }
             ExpressionKind::Binary { left, right, .. } => {
+                self.check_operator_call(expression.span, context);
                 self.walk_expression(left, context);
                 self.walk_expression(right, context);
             }
@@ -717,6 +721,17 @@ impl<'a> EffectChecker<'a> {
             if !self.taken_as_values.contains(&index) {
                 self.taken_as_values.push(index);
             }
+        }
+    }
+
+    /// `a * b` у математического типа — вызов его метода-знака.
+    fn check_operator_call(&mut self, span: Span, context: Context) {
+        let location = Location {
+            file: self.current_file,
+            span,
+        };
+        if let Some(&target) = self.typed.call_targets.get(&location) {
+            self.check_call(span, target, context);
         }
     }
 

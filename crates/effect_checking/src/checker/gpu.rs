@@ -427,9 +427,15 @@ impl EffectChecker<'_> {
                 }
             }
             ExpressionKind::Unary { operand, .. } => {
+                if let Some(&target) = self.typed.call_targets.get(&location) {
+                    self.gpu_call_target(target, expression.span, walk, name, found);
+                }
                 self.gpu_expression(file, operand, walk, name, found);
             }
             ExpressionKind::Binary { left, right, .. } => {
+                if let Some(&target) = self.typed.call_targets.get(&location) {
+                    self.gpu_call_target(target, expression.span, walk, name, found);
+                }
                 self.gpu_expression(file, left, walk, name, found);
                 self.gpu_expression(file, right, walk, name, found);
             }

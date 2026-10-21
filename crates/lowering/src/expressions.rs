@@ -106,6 +106,37 @@ impl Lowerer<'_> {
                 let value_type = self.expression_ir_type(state, expression)?;
                 Ok(self.append(state, Operation::Load { pointer }, value_type))
             }
+            // `a * b`, `-a` у математического типа — вызов его метода-знака.
+            ExpressionKind::Unary { operand, .. }
+            | ExpressionKind::Binary { left: operand, .. }
+                if self
+                    .typed
+                    .call_targets
+                    .contains_key(&name_resolution::Location {
+                        file: state.file,
+                        span: expression.span,
+                    }) =>
+            {
+                let location = name_resolution::Location {
+                    file: state.file,
+                    span: expression.span,
+                };
+                let method = self.typed.call_targets[&location];
+                let function = self.request_function(method, &crate::lowerer::Substitution::new());
+                let mut arguments = vec![self.lower_expression(state, operand)?];
+                if let ExpressionKind::Binary { right, .. } = &expression.kind {
+                    arguments.push(self.lower_expression(state, right)?);
+                }
+                let value_type = self.expression_ir_type(state, expression)?;
+                Ok(self.append(
+                    state,
+                    Operation::Call {
+                        function,
+                        arguments,
+                    },
+                    value_type,
+                ))
+            }
             ExpressionKind::Unary { operator, operand } => {
                 let value_type = self.expression_ir_type(state, expression)?;
                 match (operator, &operand.kind) {

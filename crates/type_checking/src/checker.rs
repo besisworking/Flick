@@ -199,6 +199,9 @@ pub(crate) struct Checker<'a> {
     /// Ядра видеокарты и размеры их групп потоков.
     pub(crate) kernels: HashMap<SymbolId, Vec<u32>>,
     pub(crate) group_plans: HashMap<SymbolId, crate::GroupPlan>,
+    /// Методы-знаки математических типов: (тип, знак, без второго операнда) → методы.
+    pub(crate) operator_methods:
+        HashMap<(SymbolId, syntax_tree::OverloadedOperator, bool), Vec<SymbolId>>,
     /// `Gpu.Run(ядро, ...)`: место вызова → ядро.
     pub(crate) gpu_runs: BTreeMap<Location, SymbolId>,
     /// Проверяется тело ядра видеокарты.
@@ -256,6 +259,7 @@ impl<'a> Checker<'a> {
             cleanups: crate::Cleanups::default(),
             kernels: HashMap::new(),
             group_plans: HashMap::new(),
+            operator_methods: HashMap::new(),
             gpu_runs: BTreeMap::new(),
             in_kernel: false,
             shaders: HashMap::new(),
