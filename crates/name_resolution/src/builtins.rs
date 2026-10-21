@@ -52,8 +52,9 @@ pub(crate) const MEMORY_ERROR_TYPE: &str = "MemoryError";
 pub(crate) const MEMORY_ERROR_VARIANTS: [&str; 1] = ["RegionFull"];
 
 /// Методы региона: `frame.NewArray(count, initial)` — массив в регионе.
-pub(crate) const REGION_METHODS: [&str; 7] = [
+pub(crate) const REGION_METHODS: [&str; 8] = [
     "NewArray",
+    "NewPartition",
     "NewDynamic",
     "Concatenate",
     "TextOf",

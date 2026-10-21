@@ -22,9 +22,9 @@ use machine_code::{
     CodeGenerationError, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, KEEP_VALUE_NAME,
     PAUSE_PROCESSOR_NAME, PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME,
     PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME, READ_TIMESTAMP_COUNTER_NAME,
-    REGION_CREATE_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME,
-    TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME,
-    TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
+    REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap,
+    TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME,
+    TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
     define_entry_trampoline, reachable_functions,
 };
 
@@ -144,6 +144,35 @@ extern "C" fn flick_runtime_region_create(capacity: u64) -> *mut u64 {
             .insert(address as usize, RuntimeRegion { header, memory });
     });
     address
+}
+
+/// Раздел региона: заголовок `[начало, занято, ёмкость]` (выравнивание 8) и память
+/// (выравнивание 64) — в самом регионе. 1 и адрес заголовка в `out`, или 0, если места нет.
+#[allow(unsafe_code)]
+extern "C" fn flick_runtime_region_partition(header: *mut u64, capacity: u64, out: *mut u64) -> i8 {
+    // SAFETY: `header` — заголовок живого региона (как в `place_text_in_region`); регион
+    // принадлежит одной задаче, поэтому одновременной записи нет.
+    let parent = unsafe { &mut *header.cast::<[u64; 3]>() };
+    let [start, used, parent_capacity] = *parent;
+    let header_offset = used.div_ceil(8) * 8;
+    let memory_offset = (header_offset + 24).div_ceil(64) * 64;
+    let Some(end) = memory_offset
+        .checked_add(capacity)
+        .filter(|end| *end <= parent_capacity)
+    else {
+        return 0;
+    };
+    parent[1] = end;
+    let partition = (start + header_offset) as *mut u64;
+    // SAFETY: `[start + header_offset, start + end)` лежит внутри памяти региона и только
+    // что выделен: никто другой на него не указывает. Заголовок выровнен по 8.
+    unsafe {
+        partition.write(start + memory_offset);
+        partition.add(1).write(0);
+        partition.add(2).write(capacity);
+        out.write(partition as u64);
+    }
+    1
 }
 
 extern "C" fn flick_runtime_region_release(header: *mut u64) {
@@ -669,6 +698,10 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
         flick_runtime_float64_remainder as *const u8,
     );
     builder.symbol(REGION_CREATE_NAME, flick_runtime_region_create as *const u8);
+    builder.symbol(
+        REGION_PARTITION_NAME,
+        flick_runtime_region_partition as *const u8,
+    );
     builder.symbol(
         READ_TIMESTAMP_COUNTER_NAME,
         flick_runtime_read_timestamp_counter as *const u8,

@@ -383,6 +383,9 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
             value,
         } => format!("replace_lane v{}.{lane}, v{}", vector.0, value.0),
         Operation::RegionRelease { region } => format!("region_release v{}", region.0),
+        Operation::RegionPartition {
+            region, capacity, ..
+        } => format!("region_partition v{}, capacity v{}", region.0, capacity.0),
         Operation::RegionAllocateArray {
             region,
             count,

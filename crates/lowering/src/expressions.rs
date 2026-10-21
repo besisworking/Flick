@@ -1655,6 +1655,26 @@ impl Lowerer<'_> {
                 _ => text,
             });
         }
+        if name == "NewPartition" {
+            let (ExpressionKind::Member { object, .. }, [capacity]) = (&callee.kind, arguments)
+            else {
+                return unsupported(callee.span, "`NewPartition` without a region or a capacity");
+            };
+            let IrType::Enum(result) = result_type else {
+                return unsupported(expression.span, "`NewPartition` without a `Result`");
+            };
+            let region = self.lower_expression(state, object)?;
+            let capacity = self.lower_expression(state, &capacity.value)?;
+            return Ok(self.append(
+                state,
+                Operation::RegionPartition {
+                    region,
+                    capacity,
+                    result,
+                },
+                result_type,
+            ));
+        }
         if name == "TextFromBytes" {
             let (ExpressionKind::Member { object, .. }, [bytes]) = (&callee.kind, arguments) else {
                 return unsupported(callee.span, "`TextFromBytes` without a region or bytes");

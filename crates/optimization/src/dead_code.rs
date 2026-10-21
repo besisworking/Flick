@@ -108,6 +108,7 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::RegionCreate { .. }
         | Operation::RegionRelease { .. }
         | Operation::RegionAllocateArray { .. }
+        | Operation::RegionPartition { .. }
         | Operation::ReadTimestampCounter
         | Operation::PauseProcessor
         | Operation::KeepValue { .. }

@@ -634,6 +634,19 @@ impl FunctionVerifier<'_> {
                 self.expect_type(*region, &IrType::Region, "the region");
                 self.expect_result(&result_type, &IrType::Unit);
             }
+            Operation::RegionPartition {
+                region,
+                capacity,
+                result,
+            } => {
+                self.expect_type(*region, &IrType::Region, "the region");
+                self.expect_type(
+                    *capacity,
+                    &IrType::Integer(crate::IntegerType::INDEX),
+                    "the capacity",
+                );
+                self.expect_result(&result_type, &IrType::Enum(*result));
+            }
             Operation::RegionAllocateArray {
                 region,
                 count,

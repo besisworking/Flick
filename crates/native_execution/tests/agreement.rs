@@ -2453,3 +2453,71 @@ fn text_parts_share_the_bytes() {
     assert_eq!(show(8, 12), "🦔\n4\n");
     assert_eq!(show(5, 5), "\n0\n");
 }
+
+/// Разделы региона (правило E): две задачи выделяют память одновременно, каждая в своём
+/// разделе; непересекающиеся срезы одного массива — разным задачам.
+#[test]
+fn partitions_allocate_in_parallel() {
+    let module = compile_one(&[
+        "task void Fill(shared Region part, int32 seed, exclusive Array<int64> answer, index slot)",
+        "{",
+        "    match (part.NewArray(100, seed))",
+        "    {",
+        "        Ok(created) =>",
+        "        {",
+        "            var values = created",
+        "            mutable int64 sum = 0",
+        "            mutable int32 next = seed",
+        "            for (exclusive int32 value in values)",
+        "            {",
+        "                value = next",
+        "                next = next + 1",
+        "            }",
+        "            for (let value in values)",
+        "            {",
+        "                sum = sum + int64.From(value)",
+        "            }",
+        "            answer[slot] = sum",
+        "        }",
+        "        Error(_) => { answer[slot] = -1 }",
+        "    }",
+        "}",
+        "",
+        "function Result<int64, MemoryError> Run(index partitionSize)",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        let first = try frame.NewPartition(partitionSize)",
+        "        let second = try frame.NewPartition(partitionSize)",
+        "        int64 zero = 0",
+        "        var answer = try frame.NewArray(2, zero)",
+        "        parallel",
+        "        {",
+        "            Fill(first, 1, answer[0..1], 0)",
+        "            Fill(second, 1000, answer[1..2], 0)",
+        "        }",
+        "        return ok(answer[0] + answer[1])",
+        "    }",
+        "}",
+        "",
+        "function int64 Go(index partitionSize)",
+        "{",
+        "    return match (Run(partitionSize))",
+        "    {",
+        "        Ok(total) => total",
+        "        Error(_) => -2",
+        "    }",
+        "}",
+    ]);
+    let id = module.function_by_name("game.Go").unwrap();
+    assert_eq!(
+        Machine::new(&module)
+            .call(id, vec![Value::Integer(512)])
+            .unwrap(),
+        Value::Integer(110000)
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.Go", &integers(&[512, 300, 100_000])),
+        3
+    );
+}

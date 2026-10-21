@@ -354,6 +354,14 @@ pub enum Operation {
     RegionRelease {
         region: ValueId,
     },
+    /// Раздел региона (правило E): кусок `capacity` байт со своим счётчиком занятого.
+    /// `Result<Region, MemoryError>` с раскладкой `result`. Заголовок раздела (24 байта,
+    /// выравнивание 8) и его память (выравнивание 64) лежат в самом регионе.
+    RegionPartition {
+        region: ValueId,
+        capacity: ValueId,
+        result: EnumId,
+    },
     /// Массив из `count` копий `initial` в регионе: `Result<Array<T>, MemoryError>` с
     /// раскладкой `result` (`Error(RegionFull)`, если в регионе не хватает места).
     RegionAllocateArray {
@@ -594,6 +602,12 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::ArrayCount { array } => visit(array),
         Operation::RegionCreate { capacity } => visit(capacity),
         Operation::RegionRelease { region } => visit(region),
+        Operation::RegionPartition {
+            region, capacity, ..
+        } => {
+            visit(region);
+            visit(capacity);
+        }
         Operation::RegionAllocateArray {
             region,
             count,

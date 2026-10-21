@@ -49,6 +49,7 @@ pub const FLOAT64_REMAINDER_NAME: &str = "flick_runtime_float64_remainder";
 /// при нехватке памяти у системы программа останавливается (`OutOfMemory`).
 /// `release(*mut Header)` возвращает память системе.
 pub const REGION_CREATE_NAME: &str = "flick_runtime_region_create";
+pub const REGION_PARTITION_NAME: &str = "flick_runtime_region_partition";
 pub const REGION_RELEASE_NAME: &str = "flick_runtime_region_release";
 
 /// Функции среды выполнения для `Processor`: счётчик тактов (`u64`) и пауза в цикле

@@ -36,6 +36,8 @@ struct ExternalFunctions {
     text_functions: Option<[FuncRef; 3]>,
     /// Отпечаток текста.
     text_hash: Option<FuncRef>,
+    /// Раздел региона: функция среды выполнения.
+    region_partition: Option<FuncRef>,
     /// `Benchmark.Keep`: пустая функция среды выполнения, которой отдаётся значение.
     keep_value: Option<FuncRef>,
     /// Порядок двух текстов (−1, 0, 1) и текст из байтов в регионе.
@@ -351,6 +353,21 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let region_partition =
+        if uses(|operation| matches!(operation, Operation::RegionPartition { .. })) {
+            let pointer = target.target_config().pointer_type();
+            let mut signature = target.make_signature();
+            for parameter in [pointer, types::I64, pointer] {
+                signature.params.push(AbiParam::new(parameter));
+            }
+            signature.returns.push(AbiParam::new(types::I8));
+            let id = target
+                .declare_function(crate::REGION_PARTITION_NAME, Linkage::Import, &signature)
+                .map_err(|error| error.to_string())?;
+            Some(target.declare_func_in_func(id, &mut context.func))
+        } else {
+            None
+        };
     let keep_value = if uses(|operation| matches!(operation, Operation::KeepValue { .. })) {
         let mut signature = target.make_signature();
         signature.params.push(AbiParam::new(types::I64));
@@ -448,6 +465,7 @@ fn declare_external_functions<M: CodeModule>(
         text_order,
         text_from_bytes,
         keep_value,
+        region_partition,
         timestamp_counter_frequency,
         pause_processor,
         texts,
@@ -932,6 +950,41 @@ impl Translator<'_, '_> {
                 self.translate_call(Callee::Indirect(*callee), arguments, &result_type)?
             }
             Operation::PointerCast { pointer } => Some(self.value(*pointer)?),
+            Operation::RegionPartition {
+                region,
+                capacity,
+                result,
+            } => {
+                let partition = self
+                    .external
+                    .region_partition
+                    .ok_or("the region partition is not declared")?;
+                let region = self.value(*region)?;
+                let capacity = self.value(*capacity)?;
+                // Адрес заголовка раздела пишется в место функции.
+                let handle = self.new_slot(&IrType::Pointer(Box::new(IrType::Unit)));
+                let call = self
+                    .builder
+                    .ins()
+                    .call(partition, &[region, capacity, handle]);
+                let succeeded = self.builder.inst_results(call)[0];
+                let header = self
+                    .builder
+                    .ins()
+                    .load(self.pointer, memory_flags(), handle, 0);
+                let ok_index = self.variant_index(*result, "Ok")?;
+                let error_index = self.variant_index(*result, "Error")?;
+                let IrType::Enum(memory_error) =
+                    self.module.enums[result.0].variants[error_index].payload[0]
+                else {
+                    return Err("`MemoryError` is missing".to_string());
+                };
+                let region_full_index = self.variant_index(memory_error, "RegionFull")?;
+                let region_full = self.make_variant(memory_error, region_full_index, &[]);
+                let ok_value = self.make_variant(*result, ok_index, &[header]);
+                let error_value = self.make_variant(*result, error_index, &[region_full]);
+                Some(self.builder.ins().select(succeeded, ok_value, error_value))
+            }
             Operation::FunctionAddress { function } => {
                 let reference = self.external.callees[function];
                 Some(self.builder.ins().func_addr(self.pointer, reference))

@@ -781,6 +781,37 @@ impl<'module> Machine<'module> {
                     Value::Struct(vec![Value::Integer(-1), Value::Integer(capacity)]);
                 Ok(Value::Unit)
             }
+            Operation::RegionPartition {
+                region,
+                capacity,
+                result,
+            } => {
+                let Value::Integer(capacity) = get(values, *capacity)? else {
+                    return Err(Trap::MalformedProgram(
+                        "the capacity is not a number".to_string(),
+                    ));
+                };
+                let (address, used, parent_capacity) =
+                    self.region_counters(&get(values, *region)?)?;
+                // Как в машинном коде: заголовок (24 байта) с выравниванием 8, память
+                // раздела — с выравниванием 64.
+                let header = (used + 7) / 8 * 8;
+                let start = (header + 24 + 63) / 64 * 64;
+                let end = start + capacity;
+                if end > parent_capacity {
+                    return self.region_full(*result);
+                }
+                *self.at_mut(&address)? =
+                    Value::Struct(vec![Value::Integer(end), Value::Integer(parent_capacity)]);
+                let partition = self.allocate(Value::Struct(vec![
+                    Value::Integer(0),
+                    Value::Integer(capacity),
+                ]));
+                Ok(Value::Variant {
+                    tag: self.variant_index(*result, "Ok")?,
+                    payload: vec![partition],
+                })
+            }
             Operation::RegionAllocateArray {
                 region,
                 count,

@@ -522,3 +522,42 @@ fn atomic_cells_live_in_their_region() {
         vec!["8: data of region `frame` cannot be returned: the region ends with its block"]
     );
 }
+
+#[test]
+fn partitions_and_disjoint_slices_follow_rule_c() {
+    assert_eq!(
+        messages(&[
+            "task void Use(shared Region part, exclusive Array<int32> values)",
+            "{",
+            "}",
+            "",
+            "function Result<int32, MemoryError> Bad(index half, index count)",
+            "{",
+            "    region frame capacity 4096",
+            "    {",
+            "        let first = try frame.NewPartition(512)",
+            "        let copy = first",
+            "        int32 zero = 0",
+            "        var values = try frame.NewArray(count, zero)",
+            "        parallel",
+            "        {",
+            "            Use(first, values[0..half])",
+            "            Use(first, values[half..count])",
+            "        }",
+            "        parallel",
+            "        {",
+            "            Use(frame, values[0..2])",
+            "            Use(first, values[1..3])",
+            "        }",
+            "        return ok(0)",
+            "    }",
+            "}",
+        ]),
+        vec![
+            "12: a region cannot be copied, stored or returned",
+            "17: the same region is passed to `Use` and `Use` in one `parallel` block",
+            "22: `values` is changed by `Use` and also used by `Use` in the same `parallel` block",
+            "23: `values` is changed by `Use` and also used by `Use` in the same `parallel` block",
+        ]
+    );
+}

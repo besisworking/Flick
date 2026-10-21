@@ -775,6 +775,26 @@ impl Checker<'_> {
                     return_type: text_result,
                 });
             }
+            // `frame.NewPartition(capacity)`: раздел — кусок региона со своим счётчиком
+            // занятого (правило E): разделы разных задач выделяют память параллельно.
+            "NewPartition" => {
+                return Some(Signature {
+                    inferred_parameters: Vec::new(),
+                    explicit_parameters: Vec::new(),
+                    receiver: Some((None, self.region_type())),
+                    parameters: vec![FieldInfo::new(Some("capacity".to_string()), Type::index())],
+                    return_type: Type::Named {
+                        symbol: self.library.result?,
+                        arguments: vec![
+                            self.region_type(),
+                            Type::Named {
+                                symbol: self.library.memory_error?,
+                                arguments: Vec::new(),
+                            },
+                        ],
+                    },
+                });
+            }
             // `frame.TextFromBytes(bytes)`: копия байтов в регионе, если это UTF-8.
             "TextFromBytes" => {
                 return Some(Signature {

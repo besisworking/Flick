@@ -124,6 +124,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::RegionCreate { .. }
         | Operation::RegionRelease { .. }
         | Operation::RegionAllocateArray { .. }
+        | Operation::RegionPartition { .. }
         | Operation::ReadTimestampCounter
         | Operation::PauseProcessor
         | Operation::KeepValue { .. }

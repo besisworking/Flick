@@ -52,12 +52,57 @@ struct LocalInfo {
     is_parameter: bool,
 }
 
-/// Место, переданное в вызов: корень и путь полей (`state.cursor.x`). Индекс — `None`
-/// (любой элемент).
+/// Место, переданное в вызов: корень и путь полей и элементов (`state.cursor.x`,
+/// `values[0..half]`).
 #[derive(Debug, Clone)]
 struct Place {
     root: SymbolId,
-    path: Vec<Option<String>>,
+    path: Vec<Step>,
+}
+
+/// Шаг пути к месту.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Step {
+    Field(String),
+    /// Элементы массива: известный промежуток `начало..конец` или любые (`None`).
+    Elements(Option<(Bound, Bound)>),
+}
+
+/// Граница промежутка элементов: число или имя переменной (имена в функции не
+/// повторяются, поэтому одно имя — одно значение в пределах одного выражения).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Bound {
+    Constant(i128),
+    Name(String),
+}
+
+impl Step {
+    /// Могут ли два шага дойти до одних данных.
+    fn may_meet(&self, other: &Step) -> bool {
+        match (self, other) {
+            (Step::Field(first), Step::Field(second)) => first == second,
+            (
+                Step::Elements(Some((first_start, first_end))),
+                Step::Elements(Some((second_start, second_end))),
+            ) => {
+                // `values[0..half]` и `values[half..count]`: одна граница у обоих — не
+                // пересекаются (срез с неверными границами остановил бы программу).
+                if first_end == second_start || second_end == first_start {
+                    return false;
+                }
+                match (first_start, first_end, second_start, second_end) {
+                    (
+                        Bound::Constant(first_start),
+                        Bound::Constant(first_end),
+                        Bound::Constant(second_start),
+                        Bound::Constant(second_end),
+                    ) => first_start < second_end && second_start < first_end,
+                    _ => true,
+                }
+            }
+            _ => true,
+        }
+    }
 }
 
 impl Place {
@@ -67,7 +112,37 @@ impl Place {
                 .path
                 .iter()
                 .zip(&other.path)
-                .all(|(first, second)| first.is_none() || second.is_none() || first == second)
+                .all(|(first, second)| first.may_meet(second))
+    }
+}
+
+/// Промежуток элементов, который называет индекс: `3` — `3..4`, `a..b` — `a..b`.
+fn index_range(index: &Expression) -> Option<(Bound, Bound)> {
+    let bound = |expression: &Expression| match &expression.kind {
+        ExpressionKind::IntegerLiteral(text) => {
+            let digits: String = text.chars().filter(|character| *character != '_').collect();
+            digits.parse::<i128>().ok().map(Bound::Constant)
+        }
+        ExpressionKind::Name(name) => Some(Bound::Name(name.text.clone())),
+        ExpressionKind::Parenthesized(inner) => match &inner.kind {
+            ExpressionKind::Name(name) => Some(Bound::Name(name.text.clone())),
+            _ => None,
+        },
+        _ => None,
+    };
+    match &index.kind {
+        ExpressionKind::Binary {
+            operator: syntax_tree::BinaryOperator::Range,
+            left,
+            right,
+        } => Some((bound(left)?, bound(right)?)),
+        ExpressionKind::IntegerLiteral(_) => {
+            let Some(Bound::Constant(value)) = bound(index) else {
+                return None;
+            };
+            Some((Bound::Constant(value), Bound::Constant(value + 1)))
+        }
+        _ => None,
     }
 }
 
@@ -89,6 +164,9 @@ pub(crate) struct FunctionChecker<'a> {
     regions: HashMap<SymbolId, Vec<SymbolId>>,
     /// Параметры типа `Region`.
     region_parameters: HashSet<SymbolId>,
+    /// Разделы региона (`let part = try frame.NewPartition(n)`): переменная → регион, из
+    /// которого вырезан раздел. Раздел живёт столько же, сколько его регион.
+    partitions: HashMap<SymbolId, SymbolId>,
     origins: HashMap<SymbolId, BTreeSet<Origin>>,
     is_changed: bool,
     /// Переменные `for (exclusive ...)` и массивы, элементы которых они меняют.
@@ -128,6 +206,7 @@ impl<'a> FunctionChecker<'a> {
             locals: HashMap::new(),
             regions: HashMap::new(),
             region_parameters: HashSet::new(),
+            partitions: HashMap::new(),
             origins: HashMap::new(),
             is_changed: false,
             last_call_arguments: None,
@@ -325,6 +404,11 @@ impl<'a> FunctionChecker<'a> {
     /// параметром), живут как данные этого параметра.
     fn lifetime(&self, origin: Origin) -> Origin {
         match origin {
+            Origin::Allocation { region, site } if self.partitions.contains_key(&region) => self
+                .lifetime(Origin::Allocation {
+                    region: self.partitions[&region],
+                    site,
+                }),
             Origin::Allocation { region, .. } if self.region_parameters.contains(&region) => {
                 Origin::Parameter(region)
             }
@@ -518,6 +602,14 @@ impl<'a> FunctionChecker<'a> {
     fn walk_statement(&mut self, statement: &Statement, regions: &mut Vec<SymbolId>) {
         match &statement.kind {
             StatementKind::VariableDeclaration(declaration) => {
+                // `let part = try frame.NewPartition(n)`: новый раздел, а не копия региона.
+                if let Some(parent) = self.partition_parent(&declaration.initializer) {
+                    if let Some(symbol) = self.declared_at(declaration.name.span) {
+                        self.declare_local(symbol, regions);
+                        self.partitions.insert(symbol, parent);
+                    }
+                    return;
+                }
                 let origins = self.origins_of(&declaration.initializer, regions);
                 self.reject_region_copy(&declaration.initializer);
                 if let Some(symbol) = self.declared_at(declaration.name.span) {
@@ -1091,6 +1183,32 @@ impl<'a> FunctionChecker<'a> {
         all_origins
     }
 
+    /// Регион, из которого `try frame.NewPartition(n)` вырезает раздел.
+    fn partition_parent(&mut self, value: &Expression) -> Option<SymbolId> {
+        let ExpressionKind::Try(inner) = &value.kind else {
+            return None;
+        };
+        let ExpressionKind::Call { callee, .. } = &inner.kind else {
+            return None;
+        };
+        let target = self
+            .typed
+            .call_targets
+            .get(&self.location(inner.span))
+            .copied()?;
+        if self.program.symbol(target).location.is_some() || self.name_of(target) != "NewPartition"
+        {
+            return None;
+        }
+        let ExpressionKind::Member { object, .. } = &callee.kind else {
+            return None;
+        };
+        match self.region_of(object)? {
+            Origin::Allocation { region, .. } => Some(region),
+            _ => None,
+        }
+    }
+
     /// Регион как аргумент: допустим, только если это сам регион по имени.
     fn region_argument_origins(&mut self, value: &Expression) -> BTreeSet<Origin> {
         match self.region_of(value) {
@@ -1117,7 +1235,8 @@ impl<'a> FunctionChecker<'a> {
                 region: symbol,
                 site: value.span,
             })
-        } else if self.region_parameters.contains(&symbol) {
+        } else if self.region_parameters.contains(&symbol) || self.partitions.contains_key(&symbol)
+        {
             // Регион вызывающего: каждое выделение в нём — свои данные (для правила C),
             // а живут они как данные параметра (см. `lifetime`).
             Some(Origin::Allocation {
@@ -1231,7 +1350,7 @@ struct PassedArgument {
 /// Место в тексте: корень (`state`, `this`) и путь полей и индексов.
 struct PlaceSyntax {
     root_span: Span,
-    path: Vec<Option<String>>,
+    path: Vec<Step>,
 }
 
 fn place_of(expression: &Expression) -> Option<PlaceSyntax> {
@@ -1247,12 +1366,12 @@ fn place_of(expression: &Expression) -> Option<PlaceSyntax> {
         ExpressionKind::Parenthesized(inner) => place_of(inner),
         ExpressionKind::Member { object, member } => {
             let mut place = place_of(object)?;
-            place.path.push(Some(member.text.clone()));
+            place.path.push(Step::Field(member.text.clone()));
             Some(place)
         }
-        ExpressionKind::Index { object, .. } => {
+        ExpressionKind::Index { object, index } => {
             let mut place = place_of(object)?;
-            place.path.push(None);
+            place.path.push(Step::Elements(index_range(index)));
             Some(place)
         }
         _ => None,
