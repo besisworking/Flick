@@ -43,6 +43,8 @@ struct ExternalFunctions {
     dma_release: Option<FuncRef>,
     port_read: Option<FuncRef>,
     port_write: Option<FuncRef>,
+    /// Файлы и время: чтение, запись, есть ли, удаление, наносекунды, сон.
+    system_functions: Option<[FuncRef; 6]>,
     /// `Benchmark.Keep`: пустая функция среды выполнения, которой отдаётся значение.
     keep_value: Option<FuncRef>,
     /// Порядок двух текстов (−1, 0, 1) и текст из байтов в регионе.
@@ -416,6 +418,60 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let system_functions = if uses(|operation| {
+        matches!(
+            operation,
+            Operation::FileRead { .. }
+                | Operation::FileWrite { .. }
+                | Operation::FileExists { .. }
+                | Operation::FileDelete { .. }
+                | Operation::ClockNanoseconds
+                | Operation::ClockSleep { .. }
+        )
+    }) {
+        let pointer = target.target_config().pointer_type();
+        let signatures: [(&str, Vec<types::Type>, Option<types::Type>); 6] = [
+            (
+                crate::FILE_READ_NAME,
+                vec![pointer, pointer, types::I64, types::I8, pointer],
+                Some(types::I8),
+            ),
+            (
+                crate::FILE_WRITE_NAME,
+                vec![pointer, types::I64, pointer, types::I64],
+                Some(types::I8),
+            ),
+            (
+                crate::FILE_EXISTS_NAME,
+                vec![pointer, types::I64],
+                Some(types::I8),
+            ),
+            (
+                crate::FILE_DELETE_NAME,
+                vec![pointer, types::I64],
+                Some(types::I8),
+            ),
+            (crate::CLOCK_NANOSECONDS_NAME, Vec::new(), Some(types::I64)),
+            (crate::CLOCK_SLEEP_NAME, vec![types::I64], None),
+        ];
+        let mut references = Vec::new();
+        for (name, parameters, returned) in signatures {
+            let mut signature = target.make_signature();
+            for parameter in parameters {
+                signature.params.push(AbiParam::new(parameter));
+            }
+            if let Some(returned) = returned {
+                signature.returns.push(AbiParam::new(returned));
+            }
+            let id = target
+                .declare_function(name, Linkage::Import, &signature)
+                .map_err(|error| error.to_string())?;
+            references.push(target.declare_func_in_func(id, &mut context.func));
+        }
+        references.try_into().ok()
+    } else {
+        None
+    };
     let keep_value = if uses(|operation| matches!(operation, Operation::KeepValue { .. })) {
         let mut signature = target.make_signature();
         signature.params.push(AbiParam::new(types::I64));
@@ -518,6 +574,7 @@ fn declare_external_functions<M: CodeModule>(
         dma_release,
         port_read,
         port_write,
+        system_functions,
         timestamp_counter_frequency,
         pause_processor,
         texts,
@@ -1041,6 +1098,59 @@ impl Translator<'_, '_> {
                 } else {
                     self.builder.ins().ireduce(machine, wide)
                 })
+            }
+            Operation::FileRead {
+                region,
+                path,
+                as_text,
+                result,
+            } => {
+                let [read, ..] = self.system_functions()?;
+                let region = self.value(*region)?;
+                let (path_address, path_count) = self.array_parts_of(*path)?;
+                let as_text = self.integer_constant(types::I8, i128::from(*as_text));
+                let contents = self.new_slot(&IrType::Text);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(read, &[region, path_address, path_count, as_text, contents]);
+                let status = self.builder.inst_results(call)[0];
+                Some(self.file_result(*result, status, Some(contents))?)
+            }
+            Operation::FileWrite { path, data, result } => {
+                let [_, write, ..] = self.system_functions()?;
+                let (path_address, path_count) = self.array_parts_of(*path)?;
+                let (data_address, data_count) = self.array_parts_of(*data)?;
+                let call = self
+                    .builder
+                    .ins()
+                    .call(write, &[path_address, path_count, data_address, data_count]);
+                let status = self.builder.inst_results(call)[0];
+                Some(self.file_result(*result, status, None)?)
+            }
+            Operation::FileExists { path } => {
+                let [_, _, exists, ..] = self.system_functions()?;
+                let (path_address, path_count) = self.array_parts_of(*path)?;
+                let call = self.builder.ins().call(exists, &[path_address, path_count]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Operation::FileDelete { path, result } => {
+                let [_, _, _, delete, ..] = self.system_functions()?;
+                let (path_address, path_count) = self.array_parts_of(*path)?;
+                let call = self.builder.ins().call(delete, &[path_address, path_count]);
+                let status = self.builder.inst_results(call)[0];
+                Some(self.file_result(*result, status, None)?)
+            }
+            Operation::ClockNanoseconds => {
+                let [.., nanoseconds, _] = self.system_functions()?;
+                let call = self.builder.ins().call(nanoseconds, &[]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Operation::ClockSleep { microseconds } => {
+                let [.., sleep] = self.system_functions()?;
+                let microseconds = self.value(*microseconds)?;
+                self.builder.ins().call(sleep, &[microseconds]);
+                None
             }
             Operation::PortWrite { port, value } => {
                 let write = self
@@ -1808,6 +1918,47 @@ impl Translator<'_, '_> {
             .ins()
             .store(memory_flags(), part_count, part, 8);
         Ok(part)
+    }
+
+    fn system_functions(&self) -> TranslationResult<[FuncRef; 6]> {
+        self.external
+            .system_functions
+            .ok_or_else(|| "the file and clock functions are not declared".to_string())
+    }
+
+    /// `Result<…, FileError>` по состоянию функции файлов (см. `FILE_READ_NAME`):
+    /// 1 — `Ok(contents)` (или `Ok` без данных), иначе вариант `FileError`.
+    fn file_result(
+        &mut self,
+        result: EnumId,
+        status: Value,
+        contents: Option<Value>,
+    ) -> TranslationResult<Value> {
+        let ok_index = self.variant_index(result, "Ok")?;
+        let error_index = self.variant_index(result, "Error")?;
+        let IrType::Enum(file_error) = self.module.enums[result.0].variants[error_index].payload[0]
+        else {
+            return Err("`FileError` is missing".to_string());
+        };
+        let failed_index = self.variant_index(file_error, "Failed")?;
+        let failed = self.make_variant(file_error, failed_index, &[]);
+        let mut chosen = self.make_variant(result, error_index, &[failed]);
+        for (code, name) in [
+            (0, "RegionFull"),
+            (2, "InvalidUtf8"),
+            (3, "NotFound"),
+            (4, "AccessDenied"),
+        ] {
+            let index = self.variant_index(file_error, name)?;
+            let reason = self.make_variant(file_error, index, &[]);
+            let error = self.make_variant(result, error_index, &[reason]);
+            let matches = self.builder.ins().icmp_imm_u(IntCC::Equal, status, code);
+            chosen = self.builder.ins().select(matches, error, chosen);
+        }
+        let payload: Vec<Value> = contents.into_iter().collect();
+        let ok_value = self.make_variant(result, ok_index, &payload);
+        let is_ok = self.builder.ins().icmp_imm_u(IntCC::Equal, status, 1);
+        Ok(self.builder.ins().select(is_ok, ok_value, chosen))
     }
 
     /// Результат `TextFromBytes`: 1 — `Ok(text)`, 0 — `Error(RegionFull)`, 2 — `Error(InvalidUtf8)`.
@@ -2897,7 +3048,7 @@ pub(crate) fn build_trampoline<M: CodeModule>(
     for parameter in &function.parameters {
         let parameter_type = function.value_type(*parameter);
         let value = match parameter_type {
-            IrType::Text => {
+            IrType::Text | IrType::Array(_) => {
                 // Ручка текста — два слова буфера аргументов подряд; передаётся их адрес.
                 let address = builder
                     .ins()

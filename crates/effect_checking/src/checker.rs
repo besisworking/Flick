@@ -601,6 +601,18 @@ impl<'a> EffectChecker<'a> {
                     ..EffectSet::default()
                 };
             }
+            // Файлы и сон — ожидание системы.
+            if owner.location.is_none()
+                && (owner.name == "File"
+                    || (owner.name == "Clock" && symbol.name == "Sleep")
+                    || (owner.name == "Region"
+                        && matches!(symbol.name.as_str(), "ReadFile" | "ReadTextFile")))
+            {
+                return EffectSet {
+                    may_block: true,
+                    ..EffectSet::default()
+                };
+            }
             // Память устройства выдаёт система: как создание региона, это не `realtime`.
             if owner.location.is_none()
                 && owner.name == "DmaRegion"

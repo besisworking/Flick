@@ -19,13 +19,14 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::default_libcall_names;
 use intermediate_representation::{FunctionId, IrType, Module, text_format};
 use machine_code::{
-    CodeGenerationError, DMA_ALLOCATE_NAME, DMA_RELEASE_NAME, FLOAT32_REMAINDER_NAME,
-    FLOAT64_REMAINDER_NAME, KEEP_VALUE_NAME, PAUSE_PROCESSOR_NAME, PORT_READ_NAME, PORT_WRITE_NAME,
-    PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME,
-    PRINT_VECTOR_NAME, READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_PARTITION_NAME,
-    REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME,
-    TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME,
-    TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
+    CLOCK_NANOSECONDS_NAME, CLOCK_SLEEP_NAME, CodeGenerationError, DMA_ALLOCATE_NAME,
+    DMA_RELEASE_NAME, FILE_DELETE_NAME, FILE_EXISTS_NAME, FILE_READ_NAME, FILE_WRITE_NAME,
+    FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, KEEP_VALUE_NAME, PAUSE_PROCESSOR_NAME,
+    PORT_READ_NAME, PORT_WRITE_NAME, PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME,
+    PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME, READ_TIMESTAMP_COUNTER_NAME,
+    REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap,
+    TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME,
+    TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
     define_entry_trampoline, reachable_functions,
 };
 
@@ -44,6 +45,8 @@ pub enum NativeValue {
     Integer(i128),
     Float(f64),
     Text(String),
+    /// `Array<Text>` — аргументы командной строки для `Main`.
+    Texts(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,6 +436,76 @@ extern "C" fn flick_runtime_text_order(
     }
 }
 
+/// Состояние функции файлов для ошибки системы (см. `machine_code::FILE_READ_NAME`).
+fn file_error_status(error: &std::io::Error) -> i8 {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => 3,
+        std::io::ErrorKind::PermissionDenied => 4,
+        _ => 5,
+    }
+}
+
+/// Путь файла: байты текста — UTF-8 (так их проверил язык).
+fn file_path(address: u64, count: u64) -> &'static str {
+    std::str::from_utf8(text_bytes(address, count)).unwrap_or("")
+}
+
+/// `frame.ReadFile(path)` / `frame.ReadTextFile(path)`: байты файла в регион. Массив
+/// байтов и текст устроены одинаково (`[адрес, число]`, выравнивание 1).
+extern "C" fn flick_runtime_file_read(
+    header: *mut u64,
+    path_address: u64,
+    path_count: u64,
+    as_text: i8,
+    out: *mut u64,
+) -> i8 {
+    let bytes = match std::fs::read(file_path(path_address, path_count)) {
+        Ok(bytes) => bytes,
+        Err(error) => return file_error_status(&error),
+    };
+    if as_text != 0 && std::str::from_utf8(&bytes).is_err() {
+        return 2;
+    }
+    place_text_in_region(header, &bytes, out)
+}
+
+extern "C" fn flick_runtime_file_write(
+    path_address: u64,
+    path_count: u64,
+    data_address: u64,
+    data_count: u64,
+) -> i8 {
+    let data = text_bytes(data_address, data_count);
+    match std::fs::write(file_path(path_address, path_count), data) {
+        Ok(()) => 1,
+        Err(error) => file_error_status(&error),
+    }
+}
+
+extern "C" fn flick_runtime_file_exists(path_address: u64, path_count: u64) -> i8 {
+    i8::from(std::path::Path::new(file_path(path_address, path_count)).is_file())
+}
+
+extern "C" fn flick_runtime_file_delete(path_address: u64, path_count: u64) -> i8 {
+    match std::fs::remove_file(file_path(path_address, path_count)) {
+        Ok(()) => 1,
+        Err(error) => file_error_status(&error),
+    }
+}
+
+/// Монотонные наносекунды от первого обращения к часам.
+extern "C" fn flick_runtime_clock_nanoseconds() -> u64 {
+    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    STARTED
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
+}
+
+extern "C" fn flick_runtime_clock_sleep(microseconds: u64) {
+    std::thread::sleep(std::time::Duration::from_micros(microseconds));
+}
+
 /// `frame.TextFromBytes(bytes)`: 1 — текст в регионе, 0 — места нет, 2 — байты не UTF-8.
 extern "C" fn flick_runtime_text_from_bytes(
     header: *mut u64,
@@ -771,8 +844,10 @@ impl CompiledProgram {
             )));
         }
         let mut encoded: Vec<u64> = Vec::new();
+        // Ручки текстов массива-аргумента: живут, пока идёт вызов.
+        let mut kept: Vec<Vec<u64>> = Vec::new();
         for (argument, parameter_type) in arguments.iter().zip(&self.parameter_types) {
-            encode_argument(argument, parameter_type, &mut encoded)?;
+            encode_argument(argument, parameter_type, &mut encoded, &mut kept)?;
         }
         let mut result = [0u64; 2];
         call_trampoline(self.trampoline, &encoded, &mut result);
@@ -826,6 +901,15 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     builder.symbol(DMA_RELEASE_NAME, flick_runtime_dma_release as *const u8);
     builder.symbol(PORT_READ_NAME, flick_runtime_port_read as *const u8);
     builder.symbol(PORT_WRITE_NAME, flick_runtime_port_write as *const u8);
+    builder.symbol(FILE_READ_NAME, flick_runtime_file_read as *const u8);
+    builder.symbol(FILE_WRITE_NAME, flick_runtime_file_write as *const u8);
+    builder.symbol(FILE_EXISTS_NAME, flick_runtime_file_exists as *const u8);
+    builder.symbol(FILE_DELETE_NAME, flick_runtime_file_delete as *const u8);
+    builder.symbol(
+        CLOCK_NANOSECONDS_NAME,
+        flick_runtime_clock_nanoseconds as *const u8,
+    );
+    builder.symbol(CLOCK_SLEEP_NAME, flick_runtime_clock_sleep as *const u8);
     builder.symbol(
         REGION_PARTITION_NAME,
         flick_runtime_region_partition as *const u8,
@@ -875,6 +959,7 @@ fn encode_argument(
     argument: &NativeValue,
     parameter_type: &IrType,
     encoded: &mut Vec<u64>,
+    kept: &mut Vec<Vec<u64>>,
 ) -> Result<(), ExecutionError> {
     let mismatch = || {
         ExecutionError::Setup(format!(
@@ -893,6 +978,17 @@ fn encode_argument(
         (NativeValue::Text(text), IrType::Text) => {
             encoded.push(text.as_ptr() as u64);
             encoded.push(text.len() as u64);
+        }
+        // Массив текстов: элементы — ручки `[адрес, число байтов]` подряд, сама ручка
+        // массива — `[адрес элементов, их число]`, как у текста.
+        (NativeValue::Texts(texts), IrType::Array(element)) if **element == IrType::Text => {
+            let handles: Vec<u64> = texts
+                .iter()
+                .flat_map(|text| [text.as_ptr() as u64, text.len() as u64])
+                .collect();
+            encoded.push(handles.as_ptr() as u64);
+            encoded.push(texts.len() as u64);
+            kept.push(handles);
         }
         _ => return Err(mismatch()),
     }

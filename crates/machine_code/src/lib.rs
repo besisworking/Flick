@@ -57,6 +57,17 @@ pub const DMA_RELEASE_NAME: &str = "flick_runtime_dma_release";
 pub const PORT_READ_NAME: &str = "flick_runtime_port_read";
 pub const PORT_WRITE_NAME: &str = "flick_runtime_port_write";
 pub const REGION_RELEASE_NAME: &str = "flick_runtime_region_release";
+/// Файлы и время — службы системы. Состояние файловых функций: 1 — удалось, 0 — регион
+/// полон, 2 — не UTF-8, 3 — файла нет, 4 — нет доступа, 5 — другая ошибка.
+/// `read(заголовок, адрес пути, длина пути, текстом ли, *ручка) -> i8`,
+/// `write(адрес пути, длина, адрес байтов, число байтов) -> i8`, `exists(…) -> i8`,
+/// `delete(…) -> i8`, `nanoseconds() -> u64`, `sleep(микросекунды)`.
+pub const FILE_READ_NAME: &str = "flick_runtime_file_read";
+pub const FILE_WRITE_NAME: &str = "flick_runtime_file_write";
+pub const FILE_EXISTS_NAME: &str = "flick_runtime_file_exists";
+pub const FILE_DELETE_NAME: &str = "flick_runtime_file_delete";
+pub const CLOCK_NANOSECONDS_NAME: &str = "flick_runtime_clock_nanoseconds";
+pub const CLOCK_SLEEP_NAME: &str = "flick_runtime_clock_sleep";
 
 /// Функции среды выполнения для `Processor`: счётчик тактов (`u64`) и пауза в цикле
 /// ожидания. В ядре Clutch OS это будут команды `rdtsc` и `pause` прямо в коде.

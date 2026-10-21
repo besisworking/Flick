@@ -131,6 +131,9 @@ function engine.math.SumOfSquares(v0: i64) -> i64
 | `text_from_bytes b in r` | текст из копии байтов в регионе: `Result<Text, TextError>` (`InvalidUtf8`, `RegionFull`) |
 | `text_concatenate r in a, b`, `text_format v in r` | новый текст в регионе `r`: `Result<Text, MemoryError>` |
 | `text_parse t` | число из текста: `Option<T>` |
+| `file_read[.text] p in r` | файл целиком в регион: `Result<Array<u8> \| Text, FileError>` |
+| `file_write p, d`, `file_exists p`, `file_delete p` | службы файлов системы (`d` — байты или текст) |
+| `clock_nanoseconds`, `clock_sleep µs` | монотонное время и сон |
 
 **Режимы арифметики** (только для целых):
 

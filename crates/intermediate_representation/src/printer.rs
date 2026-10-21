@@ -386,6 +386,22 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::DmaAllocate { byte_count, .. } => format!("dma_allocate v{}", byte_count.0),
         Operation::DmaRelease { address } => format!("dma_release v{}", address.0),
         Operation::PortRead { port } => format!("port_read v{}", port.0),
+        Operation::FileRead {
+            region,
+            path,
+            as_text,
+            ..
+        } => format!(
+            "file_read{} v{} in v{}",
+            if *as_text { ".text" } else { "" },
+            path.0,
+            region.0
+        ),
+        Operation::FileWrite { path, data, .. } => format!("file_write v{}, v{}", path.0, data.0),
+        Operation::FileExists { path } => format!("file_exists v{}", path.0),
+        Operation::FileDelete { path, .. } => format!("file_delete v{}", path.0),
+        Operation::ClockNanoseconds => "clock_nanoseconds".to_string(),
+        Operation::ClockSleep { microseconds } => format!("clock_sleep v{}", microseconds.0),
         Operation::PortWrite { port, value } => format!("port_write v{}, v{}", port.0, value.0),
         Operation::RegionPartition {
             region, capacity, ..

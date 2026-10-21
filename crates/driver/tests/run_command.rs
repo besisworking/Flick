@@ -354,3 +354,32 @@ fn format_rewrites_files_and_check_reports_them() {
     );
     assert!(again.status.success());
 }
+
+/// `flick run путь -- аргументы`: единственная `Main` модуля получает аргументы
+/// командной строки, её целый ответ — код завершения процесса.
+#[test]
+fn main_receives_arguments_and_returns_the_exit_code() {
+    let program: [&str; 10] = [
+        "may_block function int32 Main(Array<Text> arguments)",
+        "{",
+        "    mutable int32 count = 0",
+        "    for (let argument in arguments)",
+        "    {",
+        "        Console.Print(argument)",
+        "        count = count + 1",
+        "    }",
+        "    return count",
+        "}",
+    ];
+    for options in [&[][..], &["--interpreter"][..]] {
+        let output = run(
+            "main_arguments",
+            &program,
+            options,
+            "--",
+            &["один", "два", "три"],
+        );
+        assert_eq!(output.status.code(), Some(3), "{}", standard_error(&output));
+        assert_eq!(standard_output(&output), "одиндватри");
+    }
+}

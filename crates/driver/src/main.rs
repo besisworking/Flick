@@ -41,6 +41,9 @@ Usage:
   flick ir [--unoptimized] <path>
                          print the program in the intermediate representation (IR),
                          after optimizations unless --unoptimized is given
+  flick run [--interpreter] [--time] [--repeat N] <path> [-- arguments...]
+                         run the program: its `Main(Array<Text> arguments)` gets the
+                         arguments; an integer result is the exit code
   flick run [--interpreter] [--time] [--repeat N] <path> <function> [arguments...]
                          compile a function to machine code and run it, for example:
                          flick run examples/program engine.math.SumOfSquares 10
@@ -513,7 +516,39 @@ fn show_duration(duration: Duration) -> String {
 /// Выполняет функцию интерпретатором. Из командной строки можно передать только числа
 /// и `true`/`false`: их тип берётся из параметров функции.
 fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
-    let function_name = options.function.as_str();
+    let main_name;
+    let function_name = match &options.function {
+        Some(function) => function.as_str(),
+        None => {
+            // Точка входа: единственная функция `Main` программы.
+            let mains: Vec<&str> = module
+                .functions
+                .iter()
+                .map(|function| function.name.as_str())
+                .filter(|name| name.rsplit('.').next() == Some("Main"))
+                .collect();
+            match mains.as_slice() {
+                [only] => {
+                    main_name = (*only).to_string();
+                    main_name.as_str()
+                }
+                [] => {
+                    eprintln!("error: the program has no `Main` function");
+                    eprintln!(
+                        "note: write `may_block function int32 Main(Array<Text> arguments)`, or name the function to run: `flick run <path> <function>`"
+                    );
+                    return ExitCode::from(2);
+                }
+                several => {
+                    eprintln!(
+                        "error: the program has several `Main` functions: {}",
+                        several.join(", ")
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    };
     let written_arguments = options.arguments.as_slice();
     let Some(function_id) = module.function_by_name(function_name) else {
         eprintln!("error: there is no function `{function_name}`");
@@ -527,6 +562,12 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
         return ExitCode::from(2);
     };
     let function = &module.functions[function_id.0];
+    // `Main(Array<Text> arguments)`: слова командной строки — тексты программы.
+    let takes_texts = function.parameters.len() == 1
+        && *function.value_type(function.parameters[0]) == IrType::Array(Box::new(IrType::Text));
+    if takes_texts {
+        return run_with_texts(module, function_id, options);
+    }
     if written_arguments.len() != function.parameters.len() {
         eprintln!(
             "error: `{function_name}` takes {} argument(s), got {}",
@@ -626,6 +667,55 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
         }
     }
     exit_code
+}
+
+/// Точка входа с аргументами командной строки: `Main(Array<Text> arguments)`. Целый
+/// результат — код завершения процесса.
+fn run_with_texts(
+    module: &Module,
+    function_id: intermediate_representation::FunctionId,
+    options: &RunOptions,
+) -> ExitCode {
+    let texts = options.arguments.clone();
+    let result = if options.use_interpreter {
+        let mut machine = Machine::new(module);
+        let arguments = machine.allocate_array(
+            texts
+                .iter()
+                .map(|text| Value::Text(text.as_str().into()))
+                .collect(),
+        );
+        let outcome = machine.call(function_id, vec![arguments]);
+        if let Some(exit_code) = print_to_standard_output(machine.output()) {
+            return exit_code;
+        }
+        match outcome {
+            Ok(value) => value,
+            Err(trap) => {
+                eprintln!("the program stopped: {trap}");
+                return ExitCode::from(TRAP_EXIT_CODE as u8);
+            }
+        }
+    } else {
+        let program = match CompiledProgram::compile(module, function_id) {
+            Ok(program) => program,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match program.run(&[NativeValue::Texts(texts)]) {
+            Ok(value) => interpreter_value(value),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    match result {
+        Value::Integer(code) => ExitCode::from((code & 0xFF) as u8),
+        _ => ExitCode::SUCCESS,
+    }
 }
 
 /// Запускает проверки по очереди. Каждая выполняется интерпретатором (эталон) и, если не
@@ -754,7 +844,8 @@ fn native_disagreement(path: &str, test_name: &str, expected_output: &str) -> Op
 /// `flick run [--interpreter] [--time] [--repeat N] <путь> <функция> [аргументы]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunOptions {
-    function: String,
+    /// `None` — точка входа программы `Main`.
+    function: Option<String>,
     arguments: Vec<String>,
     use_interpreter: bool,
     show_time: bool,
@@ -780,13 +871,18 @@ fn parse_run_options(written: &[String]) -> Option<(&str, RunOptions)> {
         }
         rest = remaining;
     }
-    let [path, function, arguments @ ..] = rest else {
-        return None;
+    // `flick run путь` и `flick run путь -- аргументы` — точка входа `Main`;
+    // `flick run путь функция аргументы` — одна функция.
+    let (path, function, arguments) = match rest {
+        [path] => (path, None, &[][..]),
+        [path, separator, arguments @ ..] if separator == "--" => (path, None, arguments),
+        [path, function, arguments @ ..] => (path, Some(function.clone()), arguments),
+        [] => return None,
     };
     Some((
         path,
         RunOptions {
-            function: function.clone(),
+            function,
             arguments: arguments.to_vec(),
             use_interpreter,
             show_time,
@@ -812,6 +908,7 @@ fn interpreter_value(value: NativeValue) -> Value {
         NativeValue::Integer(value) => Value::Integer(value),
         NativeValue::Float(value) => Value::Float(value),
         NativeValue::Text(value) => Value::Text(value.into()),
+        NativeValue::Texts(_) => Value::Unit,
     }
 }
 

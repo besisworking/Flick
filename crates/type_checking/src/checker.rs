@@ -130,6 +130,9 @@ pub(crate) struct LibraryTypes {
     pub(crate) dma_region: Option<SymbolId>,
     pub(crate) port: Option<SymbolId>,
     pub(crate) interrupt_frame: Option<SymbolId>,
+    pub(crate) file: Option<SymbolId>,
+    pub(crate) file_error: Option<SymbolId>,
+    pub(crate) clock: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -303,6 +306,18 @@ impl<'a> Checker<'a> {
                     self.library.port = Some(symbol_id);
                     0
                 }
+                "File" => {
+                    self.library.file = Some(symbol_id);
+                    0
+                }
+                "FileError" => {
+                    self.library.file_error = Some(symbol_id);
+                    0
+                }
+                "Clock" => {
+                    self.library.clock = Some(symbol_id);
+                    0
+                }
                 // Что процессор кладёт в стек при прерывании (x86-64): адрес команды,
                 // сегмент кода, флаги, указатель стека, сегмент стека.
                 "InterruptFrame" => {
@@ -423,6 +438,7 @@ impl<'a> Checker<'a> {
             self.library.memory_error,
             self.library.wait_error,
             self.library.text_error,
+            self.library.file_error,
         ]
         .into_iter()
         .flatten()

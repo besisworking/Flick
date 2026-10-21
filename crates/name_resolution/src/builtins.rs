@@ -27,8 +27,10 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 15] = [
+pub(crate) const LIBRARY_TYPES: [&str; 17] = [
     "Console",
+    "File",
+    "Clock",
     "InterruptFrame",
     "Port",
     "Benchmark",
@@ -54,8 +56,10 @@ pub(crate) const MEMORY_ERROR_TYPE: &str = "MemoryError";
 pub(crate) const MEMORY_ERROR_VARIANTS: [&str; 1] = ["RegionFull"];
 
 /// Методы региона: `frame.NewArray(count, initial)` — массив в регионе.
-pub(crate) const REGION_METHODS: [&str; 8] = [
+pub(crate) const REGION_METHODS: [&str; 10] = [
     "NewArray",
+    "ReadFile",
+    "ReadTextFile",
     "NewPartition",
     "NewDynamic",
     "Concatenate",
@@ -72,6 +76,24 @@ pub(crate) const TEXT_METHODS: [&str; 3] = ["Bytes", "Characters", "Part"];
 /// Встроенное перечисление ошибок `frame.TextFromBytes(bytes)`: места нет или байты — не UTF-8.
 pub(crate) const TEXT_ERROR_TYPE: &str = "TextError";
 pub(crate) const TEXT_ERROR_VARIANTS: [&str; 2] = ["RegionFull", "InvalidUtf8"];
+
+/// Ошибки файлов: нет файла, нет доступа, нет места в регионе, текст — не UTF-8, другое.
+pub(crate) const FILE_ERROR_TYPE: &str = "FileError";
+pub(crate) const FILE_ERROR_VARIANTS: [&str; 5] = [
+    "NotFound",
+    "AccessDenied",
+    "RegionFull",
+    "InvalidUtf8",
+    "Failed",
+];
+
+/// Файлы целиком: `File.Write(path, bytes)`, `File.WriteText(path, text)`,
+/// `File.Exists(path)`, `File.Delete(path)`; чтение — методы региона `frame.ReadFile(path)`
+/// и `frame.ReadTextFile(path)` (новые данные — в регионе).
+pub(crate) const FILE_METHODS: [&str; 4] = ["Write", "WriteText", "Exists", "Delete"];
+
+/// Время: `Clock.Nanoseconds()` — монотонное время, `Clock.Sleep(microseconds)` — ждать.
+pub(crate) const CLOCK_METHODS: [&str; 2] = ["Nanoseconds", "Sleep"];
 
 /// Атомарные операции над `Atomic<T>` (ячейка в регионе, общая для задач). Без суффикса —
 /// полный порядок памяти; суффиксы `Acquire`, `Release`, `Relaxed` — ручной порядок,

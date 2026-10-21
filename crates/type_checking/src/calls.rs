@@ -669,6 +669,9 @@ impl Checker<'_> {
         if Some(owner) == self.library.dma_region {
             return self.dma_method_signature(method, owner);
         }
+        if Some(owner) == self.library.file || Some(owner) == self.library.clock {
+            return self.system_method_signature(method, owner);
+        }
         if Some(owner) == self.library.port {
             let element = TypeParameter {
                 owner: method,
@@ -780,6 +783,70 @@ impl Checker<'_> {
             inferred_parameters: Vec::new(),
             explicit_parameters: Vec::new(),
             receiver: takes_this.then(|| (None, value.clone())),
+            parameters,
+            return_type,
+        })
+    }
+
+    /// Файлы целиком и время.
+    fn system_method_signature(&self, method: SymbolId, owner: SymbolId) -> Option<Signature> {
+        let text = || Type::Named {
+            symbol: self.library.text.expect("Text есть всегда"),
+            arguments: Vec::new(),
+        };
+        let path = || FieldInfo::new(Some("path".to_string()), text());
+        let file_result = |value: Type| -> Option<Type> {
+            Some(Type::Named {
+                symbol: self.library.result?,
+                arguments: vec![
+                    value,
+                    Type::Named {
+                        symbol: self.library.file_error?,
+                        arguments: Vec::new(),
+                    },
+                ],
+            })
+        };
+        let (parameters, return_type) = if Some(owner) == self.library.clock {
+            match self.symbol_name(method) {
+                "Nanoseconds" => (Vec::new(), Type::Primitive(Primitive::UInt64)),
+                "Sleep" => (
+                    vec![FieldInfo::new(
+                        Some("microseconds".to_string()),
+                        Type::Primitive(Primitive::UInt64),
+                    )],
+                    Type::void(),
+                ),
+                _ => return None,
+            }
+        } else {
+            match self.symbol_name(method) {
+                "Write" => (
+                    vec![
+                        path(),
+                        FieldInfo::new(
+                            Some("bytes".to_string()),
+                            Type::Named {
+                                symbol: self.library.array?,
+                                arguments: vec![Type::Primitive(Primitive::UInt8)],
+                            },
+                        ),
+                    ],
+                    file_result(Type::void())?,
+                ),
+                "WriteText" => (
+                    vec![path(), FieldInfo::new(Some("text".to_string()), text())],
+                    file_result(Type::void())?,
+                ),
+                "Exists" => (vec![path()], Type::boolean()),
+                "Delete" => (vec![path()], file_result(Type::void())?),
+                _ => return None,
+            }
+        };
+        Some(Signature {
+            inferred_parameters: Vec::new(),
+            explicit_parameters: Vec::new(),
+            receiver: None,
             parameters,
             return_type,
         })
@@ -955,6 +1022,33 @@ impl Checker<'_> {
                             self.region_type(),
                             Type::Named {
                                 symbol: self.library.memory_error?,
+                                arguments: Vec::new(),
+                            },
+                        ],
+                    },
+                });
+            }
+            // `frame.ReadFile(path)`, `frame.ReadTextFile(path)`: файл целиком в регионе.
+            "ReadFile" | "ReadTextFile" => {
+                let value = if self.symbol_name(method) == "ReadFile" {
+                    Type::Named {
+                        symbol: self.library.array?,
+                        arguments: vec![Type::Primitive(Primitive::UInt8)],
+                    }
+                } else {
+                    text.clone()
+                };
+                return Some(Signature {
+                    inferred_parameters: Vec::new(),
+                    explicit_parameters: Vec::new(),
+                    receiver: Some((None, self.region_type())),
+                    parameters: vec![FieldInfo::new(Some("path".to_string()), text)],
+                    return_type: Type::Named {
+                        symbol: self.library.result?,
+                        arguments: vec![
+                            value,
+                            Type::Named {
+                                symbol: self.library.file_error?,
                                 arguments: Vec::new(),
                             },
                         ],

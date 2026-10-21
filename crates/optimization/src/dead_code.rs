@@ -112,6 +112,12 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::DmaAllocate { .. }
         | Operation::DmaRelease { .. }
         | Operation::PortRead { .. }
+        | Operation::FileRead { .. }
+        | Operation::FileWrite { .. }
+        | Operation::FileExists { .. }
+        | Operation::FileDelete { .. }
+        | Operation::ClockNanoseconds
+        | Operation::ClockSleep { .. }
         | Operation::PortWrite { .. }
         | Operation::ReadTimestampCounter
         | Operation::PauseProcessor

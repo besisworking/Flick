@@ -1675,6 +1675,26 @@ impl Lowerer<'_> {
                 result_type,
             ));
         }
+        if name == "ReadFile" || name == "ReadTextFile" {
+            let (ExpressionKind::Member { object, .. }, [path]) = (&callee.kind, arguments) else {
+                return unsupported(callee.span, "reading a file without a region or a path");
+            };
+            let IrType::Enum(result) = result_type else {
+                return unsupported(expression.span, "reading a file without a `Result`");
+            };
+            let region = self.lower_expression(state, object)?;
+            let path = self.lower_expression(state, &path.value)?;
+            return Ok(self.append(
+                state,
+                Operation::FileRead {
+                    region,
+                    path,
+                    as_text: name == "ReadTextFile",
+                    result,
+                },
+                result_type,
+            ));
+        }
         if name == "TextFromBytes" {
             let (ExpressionKind::Member { object, .. }, [bytes]) = (&callee.kind, arguments) else {
                 return unsupported(callee.span, "`TextFromBytes` without a region or bytes");
@@ -1725,6 +1745,44 @@ impl Lowerer<'_> {
                 }
                 _ => unsupported(expression.span, format!("`Port.{name}`")),
             };
+        }
+        if let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).location.is_none()
+            && matches!(self.program.symbol(owner).name.as_str(), "File" | "Clock")
+        {
+            let mut values = Vec::new();
+            for argument in arguments {
+                values.push(self.lower_expression(state, &argument.value)?);
+            }
+            let result_layout = match &result_type {
+                IrType::Enum(layout) => Some(*layout),
+                _ => None,
+            };
+            let operation = match (name.as_str(), values.as_slice(), result_layout) {
+                ("Write" | "WriteText", [path, data], Some(result)) => Operation::FileWrite {
+                    path: *path,
+                    data: *data,
+                    result,
+                },
+                ("Exists", [path], _) => Operation::FileExists { path: *path },
+                ("Delete", [path], Some(result)) => Operation::FileDelete {
+                    path: *path,
+                    result,
+                },
+                ("Nanoseconds", [], _) => Operation::ClockNanoseconds,
+                ("Sleep", [microseconds], _) => {
+                    self.append(
+                        state,
+                        Operation::ClockSleep {
+                            microseconds: *microseconds,
+                        },
+                        IrType::Unit,
+                    );
+                    return Ok(self.constant(state, Constant::Unit, IrType::Unit));
+                }
+                _ => return unsupported(expression.span, format!("`{name}` of files or time")),
+            };
+            return Ok(self.append(state, operation, result_type));
         }
         if name == "NewDynamic" {
             return self.lower_new_dynamic(state, callee, arguments, expression, result_type);

@@ -145,13 +145,56 @@ capacity, filler)`, `sender.Send(value)` → `boolean` (`false` — полон),
 `receiver.Receive()` → `Option<T>` (`None` — пуст), `Capacity()`. Всё `realtime`.
 Подробно — `concurrency-v1.md`, «Канал между ядрами».
 
+## Встроенные службы: файлы, время, точка входа
+
+Эти типы встроены в язык (как `Console`): их делает среда выполнения, импорт не нужен.
+Всё, кроме `Clock.Nanoseconds`, ждёт систему, поэтому требует `may_block` и недоступно в
+`realtime`-коде.
+
+| Вызов | Результат |
+|---|---|
+| `frame.ReadFile(path)` | `Result<Array<uint8>, FileError>` — байты файла в регионе `frame` |
+| `frame.ReadTextFile(path)` | `Result<Text, FileError>` — то же с проверкой UTF-8 |
+| `File.Write(path, bytes)` | `Result<void, FileError>` — создаёт или заменяет файл |
+| `File.WriteText(path, text)` | `Result<void, FileError>` |
+| `File.Exists(path)` | `boolean` |
+| `File.Delete(path)` | `Result<void, FileError>` |
+| `Clock.Nanoseconds()` | `uint64` — монотонное время: только растёт, не зависит от часов системы; `realtime` можно |
+| `Clock.Sleep(microseconds)` | `void` — уступает ядро системе |
+
+`FileError`: `NotFound`, `AccessDenied`, `RegionFull` (файл не поместился в регион — память
+не берётся «втихую»), `InvalidUtf8`, `Failed` (прочие ошибки системы).
+
+Чтение файла кладёт данные **в регион вызывающего**, как `Concatenate`: размер памяти по-
+прежнему виден в коде, а прочитанное живёт ровно столько, сколько регион. Для игры это
+значит: уровень читается в регион уровня и освобождается вместе с ним.
+
+```flick
+may_block function int32 Main(Array<Text> arguments)
+{
+    region level capacity 64 * 1024 * 1024
+    {
+        for (let path in arguments)
+        {
+            match (level.ReadFile(path))
+            {
+                Ok(bytes) => Console.PrintLine(bytes.count)
+                Error(NotFound) => { return 2 }
+                Error(_) => { return 1 }
+            }
+        }
+    }
+    return 0
+}
+```
+
+**Точка входа.** `flick run <путь> [-- аргументы…]` запускает единственную функцию `Main`
+программы. `Main()` или `Main(Array<Text> arguments)`; целый результат становится кодом
+завершения процесса. В Clutch OS тот же `Main` будет точкой входа приложения.
+
 ## Как библиотека проверяется памятью
 
 Коллекция кладёт элементы в свой массив. Компилятор не знает заранее, откуда эти элементы
 у вызывающего, поэтому `Push` получает **обязательство**: «данные `value` кладутся в данные
 `this`». Каждый вызов проверяет его на своих аргументах: очередь в регионе уровня не примет
 массив из региона кадра. Подробно — `memory-v1.md`, раздел «Обязательства функций».
-
-## Что дальше
-
-- Файлы и аргументы программы (после того как они появятся в языке).

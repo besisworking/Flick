@@ -370,6 +370,36 @@ pub enum Operation {
         port: ValueId,
         value: ValueId,
     },
+    /// Файл целиком в регионе: байты (`Array<u8>`) или текст (проверка UTF-8).
+    /// `Result<…, FileError>` с раскладкой `result`.
+    FileRead {
+        region: ValueId,
+        path: ValueId,
+        as_text: bool,
+        result: EnumId,
+    },
+    /// Записывает байты массива или текста в файл (создаёт или заменяет его).
+    /// `Result<unit, FileError>`.
+    FileWrite {
+        path: ValueId,
+        data: ValueId,
+        result: EnumId,
+    },
+    /// Есть ли файл (`bool`).
+    FileExists {
+        path: ValueId,
+    },
+    /// Удаляет файл: `Result<unit, FileError>`.
+    FileDelete {
+        path: ValueId,
+        result: EnumId,
+    },
+    /// Монотонное время в наносекундах (`u64`): только растёт, не зависит от часов системы.
+    ClockNanoseconds,
+    /// Ждёт `microseconds` микросекунд.
+    ClockSleep {
+        microseconds: ValueId,
+    },
     /// Возвращает память устройства системе.
     DmaRelease {
         address: ValueId,
@@ -625,6 +655,17 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::DmaAllocate { byte_count, .. } => visit(byte_count),
         Operation::DmaRelease { address } => visit(address),
         Operation::PortRead { port } => visit(port),
+        Operation::FileRead { region, path, .. } => {
+            visit(region);
+            visit(path);
+        }
+        Operation::FileWrite { path, data, .. } => {
+            visit(path);
+            visit(data);
+        }
+        Operation::FileExists { path } | Operation::FileDelete { path, .. } => visit(path),
+        Operation::ClockNanoseconds => {}
+        Operation::ClockSleep { microseconds } => visit(microseconds),
         Operation::PortWrite { port, value } => {
             visit(port);
             visit(value);

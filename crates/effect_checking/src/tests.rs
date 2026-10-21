@@ -367,6 +367,32 @@ fn printing_may_block() {
 }
 
 #[test]
+fn files_and_sleeping_may_block() {
+    assert_eq!(
+        short(messages_of(&[
+            "function boolean Check(Text path)",
+            "{",
+            "    return File.Exists(path)",
+            "}",
+            "",
+            "realtime function void Frame()",
+            "{",
+            "    Clock.Sleep(10)",
+            "}",
+            "",
+            "realtime function uint64 Now()",
+            "{",
+            "    return Clock.Nanoseconds()",
+            "}",
+        ])),
+        vec![
+            "error: `File.Exists` may block, so `Check` must be marked `may_block`",
+            "error: `realtime` code cannot call `Clock.Sleep`: it may block",
+        ]
+    );
+}
+
+#[test]
 fn contract_methods_bound_their_implementations() {
     assert_eq!(
         short(messages_of(&[

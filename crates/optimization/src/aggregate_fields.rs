@@ -99,6 +99,12 @@ fn may_write_memory(operation: &Operation) -> bool {
             | Operation::DmaAllocate { .. }
             | Operation::DmaRelease { .. }
             | Operation::PortRead { .. }
+            | Operation::FileRead { .. }
+            | Operation::FileWrite { .. }
+            | Operation::FileExists { .. }
+            | Operation::FileDelete { .. }
+            | Operation::ClockNanoseconds
+            | Operation::ClockSleep { .. }
             | Operation::PortWrite { .. }
             | Operation::RegionCopyArray { .. }
             | Operation::AtomicStore { .. }

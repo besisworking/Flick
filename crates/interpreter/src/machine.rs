@@ -226,6 +226,8 @@ pub struct Machine<'module> {
     /// записанное ему — так проверки видят, что программа писала).
     ports: std::collections::HashMap<u16, i128>,
     steps: u64,
+    /// Начало отсчёта `Clock.Nanoseconds`.
+    started: std::time::Instant,
 }
 
 impl<'module> Machine<'module> {
@@ -239,6 +241,7 @@ impl<'module> Machine<'module> {
             next_device_memory: 0x7000_0000_0000,
             ports: std::collections::HashMap::new(),
             steps: 0,
+            started: std::time::Instant::now(),
         }
     }
 
@@ -813,6 +816,86 @@ impl<'module> Machine<'module> {
                 })
             }
             Operation::DmaRelease { .. } => Ok(Value::Unit),
+            Operation::FileRead {
+                region,
+                path,
+                as_text,
+                result,
+            } => {
+                let path = text_value(&get(values, *path)?)?;
+                let bytes = match std::fs::read(path.as_ref()) {
+                    Ok(bytes) => bytes,
+                    Err(error) => return self.error_variant(*result, file_error_name(&error)),
+                };
+                let region = get(values, *region)?;
+                if *as_text {
+                    match String::from_utf8(bytes) {
+                        Ok(text) => self.text_in_region(&region, text, *result),
+                        Err(_) => self.error_variant(*result, "InvalidUtf8"),
+                    }
+                } else {
+                    let elements = bytes
+                        .into_iter()
+                        .map(|byte| Value::Integer(i128::from(byte)))
+                        .collect();
+                    self.allocate_in_region(
+                        &region,
+                        elements,
+                        &IrType::Integer(intermediate_representation::IntegerType::UINT8),
+                        *result,
+                    )
+                }
+            }
+            Operation::FileWrite { path, data, result } => {
+                let path = text_value(&get(values, *path)?)?;
+                let bytes = match get(values, *data)? {
+                    Value::Text(text) => text.as_bytes().to_vec(),
+                    array => self
+                        .array_elements(&array)?
+                        .iter()
+                        .map(|byte| match byte {
+                            Value::Integer(byte) => Ok(*byte as u8),
+                            other => Err(Trap::MalformedProgram(format!("{other} is not a byte"))),
+                        })
+                        .collect::<Result<Vec<u8>, Trap>>()?,
+                };
+                match std::fs::write(path.as_ref(), bytes) {
+                    Ok(()) => Ok(Value::Variant {
+                        tag: self.variant_index(*result, "Ok")?,
+                        payload: Vec::new(),
+                    }),
+                    Err(error) => self.error_variant(*result, file_error_name(&error)),
+                }
+            }
+            Operation::FileExists { path } => {
+                let path = text_value(&get(values, *path)?)?;
+                Ok(Value::Boolean(
+                    std::path::Path::new(path.as_ref()).is_file(),
+                ))
+            }
+            Operation::FileDelete { path, result } => {
+                let path = text_value(&get(values, *path)?)?;
+                match std::fs::remove_file(path.as_ref()) {
+                    Ok(()) => Ok(Value::Variant {
+                        tag: self.variant_index(*result, "Ok")?,
+                        payload: Vec::new(),
+                    }),
+                    Err(error) => self.error_variant(*result, file_error_name(&error)),
+                }
+            }
+            // Время настоящее: файлы и часы — это ввод-вывод, его интерпретатор не подделывает.
+            Operation::ClockNanoseconds => {
+                Ok(Value::Integer(self.started.elapsed().as_nanos() as i128))
+            }
+            Operation::ClockSleep { microseconds } => {
+                let Value::Integer(microseconds) = get(values, *microseconds)? else {
+                    return Err(Trap::MalformedProgram(
+                        "the time is not a number".to_string(),
+                    ));
+                };
+                std::thread::sleep(std::time::Duration::from_micros(microseconds as u64));
+                Ok(Value::Unit)
+            }
             Operation::PortRead { port } => {
                 let Value::Integer(port) = get(values, *port)? else {
                     return Err(Trap::MalformedProgram(
@@ -1501,4 +1584,20 @@ fn compare(comparison: Comparison, left: &Value, right: &Value) -> Result<Value,
         },
     };
     Ok(Value::Boolean(result))
+}
+
+fn text_value(value: &Value) -> Result<Rc<str>, Trap> {
+    match value {
+        Value::Text(text) => Ok(text.clone()),
+        other => Err(Trap::MalformedProgram(format!("{other} is not a text"))),
+    }
+}
+
+/// Вариант `FileError` для ошибки системы.
+fn file_error_name(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "NotFound",
+        std::io::ErrorKind::PermissionDenied => "AccessDenied",
+        _ => "Failed",
+    }
 }

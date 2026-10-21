@@ -2557,3 +2557,111 @@ fn ports_are_read_and_written() {
         3
     );
 }
+
+/// Файлы и часы — службы системы: интерпретатор и машинный код пишут, читают и удаляют
+/// настоящий файл и получают одинаковые ответы, в том числе ошибки (`NotFound`,
+/// `RegionFull`, `InvalidUtf8`).
+#[test]
+fn files_and_clock_are_system_services() {
+    let directory = std::env::temp_dir().join(format!("flick-files-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("note.txt");
+    let path = path.to_str().unwrap();
+    let source = format!(
+        "module game\n\n\
+may_block function index Exercise(index mode)\n\
+{{\n\
+    let path = \"{path}\"\n\
+    var score = mode - mode\n\
+    match (File.WriteText(path, \"привет, файл\"))\n\
+    {{\n\
+        Ok(_) => {{ score = score + 1 }}\n\
+        Error(_) => {{ return 1 }}\n\
+    }}\n\
+    if (File.Exists(path))\n\
+    {{\n\
+        score = score + 10\n\
+    }}\n\
+    region frame capacity 64\n\
+    {{\n\
+        match (frame.ReadTextFile(path))\n\
+        {{\n\
+            Ok(text) => {{ score = score + text.byteCount * 100 }}\n\
+            Error(_) => {{ return 2 }}\n\
+        }}\n\
+    }}\n\
+    region small capacity 8\n\
+    {{\n\
+        match (small.ReadFile(path))\n\
+        {{\n\
+            Ok(_) => {{ return 3 }}\n\
+            Error(RegionFull) => {{ score = score + 10000 }}\n\
+            Error(_) => {{ return 4 }}\n\
+        }}\n\
+    }}\n\
+    if (mode == 1)\n\
+    {{\n\
+        region frame capacity 64\n\
+        {{\n\
+            uint8 filler = 0x41\n\
+            match (frame.NewArray(2, filler))\n\
+            {{\n\
+                Ok(broken) =>\n\
+                {{\n\
+                    var bytes = broken\n\
+                    bytes[0] = 0xFF\n\
+                    match (File.Write(path, bytes))\n\
+                    {{\n\
+                        Ok(_) => {{ score = score + 100000 }}\n\
+                        Error(_) => {{ return 5 }}\n\
+                    }}\n\
+                }}\n\
+                Error(_) => {{ return 13 }}\n\
+            }}\n\
+            match (frame.ReadTextFile(path))\n\
+            {{\n\
+                Ok(_) => {{ return 6 }}\n\
+                Error(InvalidUtf8) => {{ score = score + 1000000 }}\n\
+                Error(_) => {{ return 7 }}\n\
+            }}\n\
+            match (frame.ReadFile(path))\n\
+            {{\n\
+                Ok(bytes) => {{ score = score + index.From(bytes[0]) * 10000000 }}\n\
+                Error(_) => {{ return 8 }}\n\
+            }}\n\
+        }}\n\
+    }}\n\
+    match (File.Delete(path))\n\
+    {{\n\
+        Ok(_) => {{ score = score + 0 }}\n\
+        Error(_) => {{ return 9 }}\n\
+    }}\n\
+    match (File.Delete(path))\n\
+    {{\n\
+        Ok(_) => {{ return 10 }}\n\
+        Error(NotFound) => {{ score = score + 0 }}\n\
+        Error(_) => {{ return 11 }}\n\
+    }}\n\
+    let start = Clock.Nanoseconds()\n\
+    Clock.Sleep(200)\n\
+    if (Clock.Nanoseconds() - start < 200000)\n\
+    {{\n\
+        return 12\n\
+    }}\n\
+    return score\n\
+}}\n"
+    );
+    let module = compile(&[("main.flick", &source)]);
+    let id = module.function_by_name("game.Exercise").unwrap();
+    assert_eq!(
+        Machine::new(&module)
+            .call(id, vec![Value::Integer(1)])
+            .unwrap(),
+        Value::Integer(1 + 10 + 2200 + 10000 + 100000 + 1000000 + 2550000000)
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.Exercise", &integers(&[0, 1])),
+        2
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}

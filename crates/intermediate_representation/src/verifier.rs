@@ -642,6 +642,45 @@ impl FunctionVerifier<'_> {
                 );
                 self.expect_result(&result_type, &IrType::Enum(*result));
             }
+            Operation::FileRead {
+                region,
+                path,
+                result,
+                ..
+            } => {
+                self.expect_type(*region, &IrType::Region, "the region");
+                self.expect_type(*path, &IrType::Text, "the path");
+                self.expect_result(&result_type, &IrType::Enum(*result));
+            }
+            Operation::FileWrite { path, data, result } => {
+                self.expect_type(*path, &IrType::Text, "the path");
+                if !matches!(self.value_type(*data), IrType::Text)
+                    && *self.value_type(*data)
+                        != IrType::Array(Box::new(IrType::Integer(crate::IntegerType::UINT8)))
+                {
+                    self.error("a file takes bytes or a text".to_string());
+                }
+                self.expect_result(&result_type, &IrType::Enum(*result));
+            }
+            Operation::FileExists { path } => {
+                self.expect_type(*path, &IrType::Text, "the path");
+                self.expect_result(&result_type, &IrType::Boolean);
+            }
+            Operation::FileDelete { path, result } => {
+                self.expect_type(*path, &IrType::Text, "the path");
+                self.expect_result(&result_type, &IrType::Enum(*result));
+            }
+            Operation::ClockNanoseconds => {
+                self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
+            }
+            Operation::ClockSleep { microseconds } => {
+                self.expect_type(
+                    *microseconds,
+                    &IrType::Integer(crate::IntegerType::INDEX),
+                    "the time",
+                );
+                self.expect_result(&result_type, &IrType::Unit);
+            }
             Operation::PortRead { port } => {
                 self.expect_type(*port, &IrType::integer(16, false), "the port");
                 if !matches!(result_type, IrType::Integer(integer) if !integer.is_signed && integer.bits <= 32)
