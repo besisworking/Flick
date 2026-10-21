@@ -1029,3 +1029,45 @@ fn groups_reduce_on_the_gpu() {
         }
     }
 }
+
+/// Итог группы пишет один поток: `sums[thread.groupIndex]` у потока 0 группы.
+#[test]
+fn group_leaders_write_group_results() {
+    let (_, program, simulator) = compile(&[
+        "kernel(4, 2) function void GroupTotals(GpuThread thread, shared GpuArray<uint32> values, exclusive GpuArray<uint32> sums)",
+        "{",
+        "    let all = thread.ShareWithGroup(values[thread.index])",
+        "    if (thread.localIndex == 0)",
+        "    {",
+        "        mutable uint32 total = 0",
+        "        for (let i in 0..all.Count())",
+        "        {",
+        "            total = total + all[i]",
+        "        }",
+        "        sums[thread.groupIndex] = total",
+        "    }",
+        "}",
+    ]);
+    // Сетка 8×4: группы 4×2 — 2×2 = 4 группы.
+    let (width, height) = (8u32, 4u32);
+    let values: Vec<u32> = (0..width * height).map(|i| i * 3 + 1).collect();
+    let mut buffers = vec![words(&values), words(&[0; 4])];
+    let push = launch(&program, "game.GroupTotals", [width, height, 1], &[]);
+    let trap = simulator
+        .run(Dispatch {
+            kernel: "game.GroupTotals",
+            threads: [width, height, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(trap, None);
+    let mut expected = [0u32; 4];
+    for y in 0..height {
+        for x in 0..width {
+            let group = (x / 4) + (y / 2) * 2;
+            expected[group as usize] += values[(x + y * width) as usize];
+        }
+    }
+    assert_eq!(read_words(&buffers[1]), expected);
+}

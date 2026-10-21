@@ -751,3 +751,33 @@ fn group_values_stay_in_the_kernel() {
         ]
     );
 }
+
+#[test]
+fn group_results_are_written_by_one_thread() {
+    assert_eq!(
+        short(messages_of(&[
+            "kernel(64) function void Totals(GpuThread thread, exclusive GpuArray<uint32> sums, exclusive GpuArray<uint32> mixed)",
+            "{",
+            "    if (thread.localIndex == 0)",
+            "    {",
+            "        sums[thread.groupIndex] = 1",
+            "        mixed[thread.groupIndex] = 2",
+            "    }",
+            "    else",
+            "    {",
+            "        sums[thread.groupIndex] = 3",
+            "    }",
+            "    mixed[thread.index] = 4",
+            "    if (thread.localIndex == 1)",
+            "    {",
+            "        sums[thread.groupIndex] = 5",
+            "    }",
+            "}",
+        ])),
+        vec![
+            "error: kernel `Totals` writes into `sums`, so each thread uses only its own element: `sums[thread.index]`",
+            "error: kernel `Totals` writes `mixed` both by thread (`[thread.index]`) and by group (`[thread.groupIndex]`)",
+            "error: kernel `Totals` writes into `sums`, so each thread uses only its own element: `sums[thread.index]`",
+        ]
+    );
+}

@@ -29,6 +29,11 @@ struct GpuWalk {
     arrays: Vec<(SymbolId, bool)>,
     /// Массивы счётчиков (`GpuAtomicArray`): только через их неделимые операции.
     atomic_arrays: Vec<SymbolId>,
+    /// Больше нуля — внутри `if (thread.localIndex == 0)`: здесь один поток на группу.
+    leader_depth: usize,
+    /// Как ядро пишет в каждый массив: свой элемент потока или элемент группы
+    /// (`array[thread.groupIndex]` у потока 0 группы) — и где впервые.
+    write_modes: Vec<(SymbolId, bool, Span)>,
     /// Функции, которые вызывает эта функция (дальше проверяются и они).
     callees: Vec<usize>,
     /// Больше нуля — внутри выражения, о котором уже сказано.
@@ -92,6 +97,8 @@ impl EffectChecker<'_> {
             thread: None,
             arrays: Vec::new(),
             atomic_arrays: Vec::new(),
+            leader_depth: 0,
+            write_modes: Vec::new(),
             callees: Vec::new(),
             quiet: 0,
         };
@@ -220,7 +227,11 @@ impl EffectChecker<'_> {
                 let mut current = Some(if_statement);
                 while let Some(branch) = current {
                     self.gpu_expression(file, &branch.condition, walk, name, found);
+                    let is_leader =
+                        self.is_group_leader_check(file, &branch.condition, walk.thread);
+                    walk.leader_depth += usize::from(is_leader);
                     self.gpu_block(file, &branch.then_block, walk, name, found);
+                    walk.leader_depth -= usize::from(is_leader);
                     current = match &branch.else_branch {
                         Some(ElseBranch::If(next)) => Some(next),
                         Some(ElseBranch::Block(block)) => {
@@ -349,15 +360,33 @@ impl EffectChecker<'_> {
                     && let Some(&(_, writes)) =
                         walk.arrays.iter().find(|(array, _)| *array == symbol)
                 {
-                    // Массив, в который ядро пишет: каждый поток — только свой элемент.
-                    if writes && !self.is_own_element(file, index, walk.thread) {
+                    // Массив, в который ядро пишет: каждый поток — только свой элемент, или
+                    // поток 0 группы — элемент своей группы.
+                    let by_group = writes
+                        && walk.leader_depth > 0
+                        && self.is_thread_field(file, index, walk.thread, "groupIndex");
+                    if by_group || (writes && self.is_own_element(file, index, walk.thread)) {
+                        match walk.write_modes.iter().find(|(array, _, _)| *array == symbol) {
+                            Some(&(_, mode, _)) if mode != by_group => found.push((
+                                index.span,
+                                format!(
+                                    "kernel `{name}` writes `{}` both by thread (`[thread.index]`) and by group (`[thread.groupIndex]`)",
+                                    array_name.text
+                                ),
+                                "the element of group 3 is also the element of thread 3: use one way per array"
+                                    .to_string(),
+                            )),
+                            Some(_) => {}
+                            None => walk.write_modes.push((symbol, by_group, index.span)),
+                        }
+                    } else if writes {
                         found.push((
                             index.span,
                             format!(
                                 "kernel `{name}` writes into `{}`, so each thread uses only its own element: `{}[thread.index]`",
                                 array_name.text, array_name.text
                             ),
-                            "other threads change the other elements at the same time; read them from a `shared` array"
+                            "other threads change the other elements at the same time; read them from a `shared` array; one result per group is `array[thread.groupIndex]` inside `if (thread.localIndex == 0)`"
                                 .to_string(),
                         ));
                     }
@@ -487,14 +516,51 @@ impl EffectChecker<'_> {
 
     /// `thread.index`, где `thread` — первый параметр ядра.
     fn is_own_element(&self, file: FileId, index: &Expression, thread: Option<SymbolId>) -> bool {
-        match &index.kind {
-            ExpressionKind::Parenthesized(inner) => self.is_own_element(file, inner, thread),
-            ExpressionKind::Member { object, member } if member.text == "index" => {
+        self.is_thread_field(file, index, thread, "index")
+    }
+
+    /// `thread.<field>`, где `thread` — первый параметр ядра.
+    fn is_thread_field(
+        &self,
+        file: FileId,
+        expression: &Expression,
+        thread: Option<SymbolId>,
+        field: &str,
+    ) -> bool {
+        match &expression.kind {
+            ExpressionKind::Parenthesized(inner) => {
+                self.is_thread_field(file, inner, thread, field)
+            }
+            ExpressionKind::Member { object, member } if member.text == field => {
                 matches!(&object.kind, ExpressionKind::Name(name)
                     if thread.is_some() && self.referenced(file, name.span) == thread)
             }
             _ => false,
         }
+    }
+
+    /// `thread.localIndex == 0` (или `0 == thread.localIndex`): ровно один поток группы.
+    fn is_group_leader_check(
+        &self,
+        file: FileId,
+        condition: &Expression,
+        thread: Option<SymbolId>,
+    ) -> bool {
+        let condition = match &condition.kind {
+            ExpressionKind::Parenthesized(inner) => inner,
+            _ => condition,
+        };
+        let ExpressionKind::Binary {
+            operator: syntax_tree::BinaryOperator::Equal,
+            left,
+            right,
+        } = &condition.kind
+        else {
+            return false;
+        };
+        let is_zero = |expression: &Expression| matches!(&expression.kind, ExpressionKind::IntegerLiteral(text) if text == "0");
+        (self.is_thread_field(file, left, thread, "localIndex") && is_zero(right))
+            || (is_zero(left) && self.is_thread_field(file, right, thread, "localIndex"))
     }
 
     fn referenced(&self, file: FileId, span: Span) -> Option<SymbolId> {

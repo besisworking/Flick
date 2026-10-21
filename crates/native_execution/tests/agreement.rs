@@ -3165,3 +3165,60 @@ fn group_reduction_runs_on_the_processor() {
         3
     );
 }
+
+/// Итог группы пишет поток 0 группы (`sums[thread.groupIndex]`) — на процессоре, сетка 2D.
+#[test]
+fn group_leaders_write_on_the_processor() {
+    let module = compile_one(&[
+        "kernel(4, 2) function void GroupTotals(GpuThread thread, shared GpuArray<uint32> values, exclusive GpuArray<uint32> sums)",
+        "{",
+        "    let all = thread.ShareWithGroup(values[thread.index])",
+        "    if (thread.localIndex == 0)",
+        "    {",
+        "        mutable uint32 total = 0",
+        "        for (let i in 0..all.Count())",
+        "        {",
+        "            total = total + all[i]",
+        "        }",
+        "        sums[thread.groupIndex] = total",
+        "    }",
+        "}",
+        "",
+        "may_block function Result<uint64, GpuError> Run()",
+        "{",
+        "    uint32 zero = 0",
+        "    var values = try Gpu.NewArray(32, zero)",
+        "    for (let i in 0..values.Count())",
+        "    {",
+        "        values.Write(i, i * 3 + 1)",
+        "    }",
+        "    var sums = try Gpu.NewArray(4, zero)",
+        "    try Gpu.Run(GroupTotals, 8, 4, values, sums)",
+        "    return ok(uint64.From(sums.Read(0)) + 1000 * uint64.From(sums.Read(1)) + 1000000 * uint64.From(sums.Read(2)) + 1000000000 * uint64.From(sums.Read(3)))",
+        "}",
+        "",
+        "may_block function uint64 Go()",
+        "{",
+        "    return match (Run())",
+        "    {",
+        "        Ok(total) => total",
+        "        Error(_) => 0",
+        "    }",
+        "}",
+    ]);
+    let mut expected = [0u64; 4];
+    for y in 0..4u64 {
+        for x in 0..8u64 {
+            expected[((x / 4) + (y / 2) * 2) as usize] += (x + y * 8) * 3 + 1;
+        }
+    }
+    let total =
+        expected[0] + 1000 * expected[1] + 1_000_000 * expected[2] + 1_000_000_000 * expected[3];
+    assert_eq!(
+        Machine::new(&module)
+            .call_by_name("game.Go", Vec::new())
+            .unwrap(),
+        Value::Integer(total.into())
+    );
+    assert_eq!(assert_agreement(&module, "game.Go", &[Vec::new()]), 1);
+}
