@@ -20,12 +20,13 @@ use cranelift_module::default_libcall_names;
 use intermediate_representation::{FunctionId, IrType, Module, text_format};
 use machine_code::{
     CodeGenerationError, DMA_ALLOCATE_NAME, DMA_RELEASE_NAME, FLOAT32_REMAINDER_NAME,
-    FLOAT64_REMAINDER_NAME, KEEP_VALUE_NAME, PAUSE_PROCESSOR_NAME, PRINT_BOOLEAN_NAME,
-    PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME,
-    READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME,
-    RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME,
-    TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME,
-    TRAP_HANDLER_NAME, compile_functions, define_entry_trampoline, reachable_functions,
+    FLOAT64_REMAINDER_NAME, KEEP_VALUE_NAME, PAUSE_PROCESSOR_NAME, PORT_READ_NAME, PORT_WRITE_NAME,
+    PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME,
+    PRINT_VECTOR_NAME, READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_PARTITION_NAME,
+    REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME,
+    TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME,
+    TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
+    define_entry_trampoline, reachable_functions,
 };
 
 use std::collections::VecDeque;
@@ -202,6 +203,29 @@ extern "C" fn flick_runtime_dma_allocate(byte_count: u64) -> u64 {
         .unwrap_or_else(PoisonError::into_inner)
         .insert(memory as u64, size);
     memory as u64
+}
+
+/// Модель портов ввода-вывода в процессе: запись запоминается, чтение отдаёт последнее
+/// записанное. В Clutch OS вместо этих функций — команды `in` и `out`.
+fn ports() -> &'static Mutex<std::collections::HashMap<u16, u64>> {
+    static PORTS: OnceLock<Mutex<std::collections::HashMap<u16, u64>>> = OnceLock::new();
+    PORTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+extern "C" fn flick_runtime_port_read(port: u16) -> u64 {
+    ports()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&port)
+        .copied()
+        .unwrap_or(0)
+}
+
+extern "C" fn flick_runtime_port_write(port: u16, value: u64) {
+    ports()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(port, value);
 }
 
 #[allow(unsafe_code)]
@@ -744,6 +768,8 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     builder.symbol(REGION_CREATE_NAME, flick_runtime_region_create as *const u8);
     builder.symbol(DMA_ALLOCATE_NAME, flick_runtime_dma_allocate as *const u8);
     builder.symbol(DMA_RELEASE_NAME, flick_runtime_dma_release as *const u8);
+    builder.symbol(PORT_READ_NAME, flick_runtime_port_read as *const u8);
+    builder.symbol(PORT_WRITE_NAME, flick_runtime_port_write as *const u8);
     builder.symbol(
         REGION_PARTITION_NAME,
         flick_runtime_region_partition as *const u8,

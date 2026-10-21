@@ -98,6 +98,8 @@ fn may_write_memory(operation: &Operation) -> bool {
             | Operation::RegionPartition { .. }
             | Operation::DmaAllocate { .. }
             | Operation::DmaRelease { .. }
+            | Operation::PortRead { .. }
+            | Operation::PortWrite { .. }
             | Operation::RegionCopyArray { .. }
             | Operation::AtomicStore { .. }
             | Operation::AtomicUpdate { .. }

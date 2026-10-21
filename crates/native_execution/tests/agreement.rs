@@ -2543,3 +2543,17 @@ fn device_memory_is_read_and_written_by_value() {
         Value::Integer(65_822_143)
     );
 }
+
+/// Порты ввода-вывода: в процессе — модель (чтение отдаёт записанное), одинаковая у
+/// интерпретатора и машинного кода.
+#[test]
+fn ports_are_read_and_written() {
+    let module = compile(&[(
+        "serial.flick",
+        "module boot.serial\n\nhardware_permissions\n{\n    port_io\n}\n\n/// Первый последовательный порт: байт данных и состояние линии.\nconstant uint16 SerialData = 0x3F8\n\ntouches_hardware function uint32 Send(uint8 byte)\n{\n    hardware\n    {\n        Port.Write<uint8>(SerialData, byte)\n        Port.Write<uint16>(0x3FC, 0x0B03)\n        let echoed = Port.Read<uint8>(SerialData)\n        let control = Port.Read<uint16>(0x3FC)\n        let wide = Port.Read<uint32>(0x80)\n        return uint32.From(echoed) + uint32.From(control) * 1000 + wide\n    }\n}\n",
+    )]);
+    assert_eq!(
+        assert_agreement(&module, "boot.serial.Send", &integers(&[65, 0, 255])),
+        3
+    );
+}

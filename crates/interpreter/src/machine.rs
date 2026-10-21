@@ -222,6 +222,9 @@ pub struct Machine<'module> {
     /// Где начнётся следующая память устройства (`DmaRegion.Allocate`): адреса
     /// придуманы, байты лежат в `device_memory`.
     next_device_memory: u64,
+    /// Порты ввода-вывода: последнее записанное в каждый (порт без устройства отдаёт
+    /// записанное ему — так проверки видят, что программа писала).
+    ports: std::collections::HashMap<u16, i128>,
     steps: u64,
 }
 
@@ -234,6 +237,7 @@ impl<'module> Machine<'module> {
             device_memory: std::collections::HashMap::new(),
             output: String::new(),
             next_device_memory: 0x7000_0000_0000,
+            ports: std::collections::HashMap::new(),
             steps: 0,
         }
     }
@@ -809,6 +813,30 @@ impl<'module> Machine<'module> {
                 })
             }
             Operation::DmaRelease { .. } => Ok(Value::Unit),
+            Operation::PortRead { port } => {
+                let Value::Integer(port) = get(values, *port)? else {
+                    return Err(Trap::MalformedProgram(
+                        "the port is not a number".to_string(),
+                    ));
+                };
+                let IrType::Integer(integer) = result_type else {
+                    return Err(Trap::MalformedProgram(
+                        "a port gives an integer".to_string(),
+                    ));
+                };
+                let mask = (1i128 << integer.bits) - 1;
+                let stored = self.ports.get(&(port as u16)).copied().unwrap_or(0);
+                Ok(Value::Integer(stored & mask))
+            }
+            Operation::PortWrite { port, value } => {
+                let (Value::Integer(port), Value::Integer(value)) =
+                    (get(values, *port)?, get(values, *value)?)
+                else {
+                    return Err(Trap::MalformedProgram("a port takes numbers".to_string()));
+                };
+                self.ports.insert(port as u16, value);
+                Ok(Value::Unit)
+            }
             Operation::RegionPartition {
                 region,
                 capacity,

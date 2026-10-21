@@ -385,6 +385,8 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::RegionRelease { region } => format!("region_release v{}", region.0),
         Operation::DmaAllocate { byte_count, .. } => format!("dma_allocate v{}", byte_count.0),
         Operation::DmaRelease { address } => format!("dma_release v{}", address.0),
+        Operation::PortRead { port } => format!("port_read v{}", port.0),
+        Operation::PortWrite { port, value } => format!("port_write v{}, v{}", port.0, value.0),
         Operation::RegionPartition {
             region, capacity, ..
         } => format!("region_partition v{}, capacity v{}", region.0, capacity.0),

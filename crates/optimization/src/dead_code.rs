@@ -111,6 +111,8 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::RegionPartition { .. }
         | Operation::DmaAllocate { .. }
         | Operation::DmaRelease { .. }
+        | Operation::PortRead { .. }
+        | Operation::PortWrite { .. }
         | Operation::ReadTimestampCounter
         | Operation::PauseProcessor
         | Operation::KeepValue { .. }

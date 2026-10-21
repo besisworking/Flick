@@ -27,8 +27,9 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 13] = [
+pub(crate) const LIBRARY_TYPES: [&str; 14] = [
     "Console",
+    "Port",
     "Benchmark",
     "Hash",
     "Atomic",
@@ -184,6 +185,10 @@ pub(crate) const BENCHMARK_METHODS: [&str; 1] = ["Keep"];
 /// Память, видимая устройствам (правило F): `DmaRegion.Allocate(byteCount)`,
 /// `buffer.Read<uint32>(offset)`, `buffer.Write(offset, value)` — чтение и запись по
 /// значению, `buffer.DeviceAddress()` — адрес для устройства, `buffer.Release()`.
+/// Порты ввода-вывода x86 (разрешение `port_io`): `Port.Read<uint8>(0x3F8)`,
+/// `Port.Write<uint8>(0x3F8, byte)`.
+pub(crate) const PORT_METHODS: [&str; 2] = ["Read", "Write"];
+
 pub(crate) const DMA_METHODS: [&str; 6] = [
     "Allocate",
     "ByteCount",

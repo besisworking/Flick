@@ -127,6 +127,8 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::RegionPartition { .. }
         | Operation::DmaAllocate { .. }
         | Operation::DmaRelease { .. }
+        | Operation::PortRead { .. }
+        | Operation::PortWrite { .. }
         | Operation::ReadTimestampCounter
         | Operation::PauseProcessor
         | Operation::KeepValue { .. }

@@ -642,6 +642,21 @@ impl FunctionVerifier<'_> {
                 );
                 self.expect_result(&result_type, &IrType::Enum(*result));
             }
+            Operation::PortRead { port } => {
+                self.expect_type(*port, &IrType::integer(16, false), "the port");
+                if !matches!(result_type, IrType::Integer(integer) if !integer.is_signed && integer.bits <= 32)
+                {
+                    self.error("a port gives `u8`, `u16` or `u32`".to_string());
+                }
+            }
+            Operation::PortWrite { port, value } => {
+                self.expect_type(*port, &IrType::integer(16, false), "the port");
+                if !matches!(self.value_type(*value), IrType::Integer(integer) if !integer.is_signed && integer.bits <= 32)
+                {
+                    self.error("a port takes `u8`, `u16` or `u32`".to_string());
+                }
+                self.expect_result(&result_type, &IrType::Unit);
+            }
             Operation::DmaRelease { address } => {
                 self.expect_type(
                     *address,

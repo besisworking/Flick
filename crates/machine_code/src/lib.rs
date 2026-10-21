@@ -52,6 +52,10 @@ pub const REGION_CREATE_NAME: &str = "flick_runtime_region_create";
 pub const REGION_PARTITION_NAME: &str = "flick_runtime_region_partition";
 pub const DMA_ALLOCATE_NAME: &str = "flick_runtime_dma_allocate";
 pub const DMA_RELEASE_NAME: &str = "flick_runtime_dma_release";
+/// Порты ввода-вывода: в процессе — модель (запись запоминается), в Clutch OS — команды
+/// `in` и `out`.
+pub const PORT_READ_NAME: &str = "flick_runtime_port_read";
+pub const PORT_WRITE_NAME: &str = "flick_runtime_port_write";
 pub const REGION_RELEASE_NAME: &str = "flick_runtime_region_release";
 
 /// Функции среды выполнения для `Processor`: счётчик тактов (`u64`) и пауза в цикле

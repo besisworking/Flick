@@ -356,6 +356,7 @@ impl Checker<'_> {
         };
         if self.symbol_kind(owner) == SymbolKind::Registers
             || Some(owner) == self.library.dma_region
+            || Some(owner) == self.library.port
         {
             self.require_hardware_block(span);
         }
@@ -370,7 +371,7 @@ impl Checker<'_> {
             return Type::Error;
         }
         let inference = Inference::new(signature.inferred_parameters.clone());
-        self.check_call_arguments(
+        let result = self.check_call_arguments(
             &signature,
             &display_name,
             type_arguments,
@@ -378,7 +379,34 @@ impl Checker<'_> {
             expected,
             span,
             inference,
-        )
+        );
+        // Порт передаёт 8, 16 или 32 бита.
+        if Some(owner) == self.library.port {
+            let element = self
+                .call_type_arguments
+                .get(&self.location(span))
+                .and_then(|values| values.first())
+                .map(|(_, value)| value.clone());
+            if let Some(element) = element
+                && !element.is_error()
+                && !matches!(
+                    self.underlying_primitive(&element),
+                    Some(Primitive::UInt8 | Primitive::UInt16 | Primitive::UInt32)
+                )
+            {
+                let message = format!(
+                    "a port passes `uint8`, `uint16` or `uint32`, not `{}`",
+                    self.describe(&element)
+                );
+                self.error(
+                    span,
+                    message,
+                    Some("write the width: `Port.Read<uint8>(port)`".to_string()),
+                );
+                return Type::Error;
+            }
+        }
+        result
     }
 
     /// `vector.Length()`: метод, вызванный у значения.
@@ -640,6 +668,31 @@ impl Checker<'_> {
         }
         if Some(owner) == self.library.dma_region {
             return self.dma_method_signature(method, owner);
+        }
+        if Some(owner) == self.library.port {
+            let element = TypeParameter {
+                owner: method,
+                index: 0,
+            };
+            let port = FieldInfo::new(Some("port".to_string()), Type::Primitive(Primitive::UInt16));
+            let (parameters, return_type) = match self.symbol_name(method) {
+                "Read" => (vec![port], Type::Parameter(element)),
+                "Write" => (
+                    vec![
+                        port,
+                        FieldInfo::new(Some("value".to_string()), Type::Parameter(element)),
+                    ],
+                    Type::void(),
+                ),
+                _ => return None,
+            };
+            return Some(Signature {
+                inferred_parameters: vec![element],
+                explicit_parameters: vec![element],
+                receiver: None,
+                parameters,
+                return_type,
+            });
         }
         if Some(owner) == self.library.processor {
             let (parameters, return_type) = match self.symbol_name(method) {

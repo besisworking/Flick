@@ -1700,6 +1700,32 @@ impl Lowerer<'_> {
         {
             return self.lower_dma_method(state, &name, callee, arguments, expression, result_type);
         }
+        if let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).location.is_none()
+            && self.program.symbol(owner).name == "Port"
+        {
+            let mut values = Vec::new();
+            for argument in arguments {
+                values.push(self.lower_expression(state, &argument.value)?);
+            }
+            return match (name.as_str(), values.as_slice()) {
+                ("Read", [port]) => {
+                    Ok(self.append(state, Operation::PortRead { port: *port }, result_type))
+                }
+                ("Write", [port, value]) => {
+                    self.append(
+                        state,
+                        Operation::PortWrite {
+                            port: *port,
+                            value: *value,
+                        },
+                        IrType::Unit,
+                    );
+                    Ok(self.constant(state, Constant::Unit, IrType::Unit))
+                }
+                _ => unsupported(expression.span, format!("`Port.{name}`")),
+            };
+        }
         if name == "NewDynamic" {
             return self.lower_new_dynamic(state, callee, arguments, expression, result_type);
         }

@@ -41,6 +41,8 @@ struct ExternalFunctions {
     /// Память устройства: выдать и вернуть.
     dma_allocate: Option<FuncRef>,
     dma_release: Option<FuncRef>,
+    port_read: Option<FuncRef>,
+    port_write: Option<FuncRef>,
     /// `Benchmark.Keep`: пустая функция среды выполнения, которой отдаётся значение.
     keep_value: Option<FuncRef>,
     /// Порядок двух текстов (−1, 0, 1) и текст из байтов в регионе.
@@ -392,6 +394,28 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let port_read = if uses(|operation| matches!(operation, Operation::PortRead { .. })) {
+        let mut signature = target.make_signature();
+        signature.params.push(AbiParam::new(types::I16));
+        signature.returns.push(AbiParam::new(types::I64));
+        let id = target
+            .declare_function(crate::PORT_READ_NAME, Linkage::Import, &signature)
+            .map_err(|error| error.to_string())?;
+        Some(target.declare_func_in_func(id, &mut context.func))
+    } else {
+        None
+    };
+    let port_write = if uses(|operation| matches!(operation, Operation::PortWrite { .. })) {
+        let mut signature = target.make_signature();
+        signature.params.push(AbiParam::new(types::I16));
+        signature.params.push(AbiParam::new(types::I64));
+        let id = target
+            .declare_function(crate::PORT_WRITE_NAME, Linkage::Import, &signature)
+            .map_err(|error| error.to_string())?;
+        Some(target.declare_func_in_func(id, &mut context.func))
+    } else {
+        None
+    };
     let keep_value = if uses(|operation| matches!(operation, Operation::KeepValue { .. })) {
         let mut signature = target.make_signature();
         signature.params.push(AbiParam::new(types::I64));
@@ -492,6 +516,8 @@ fn declare_external_functions<M: CodeModule>(
         region_partition,
         dma_allocate,
         dma_release,
+        port_read,
+        port_write,
         timestamp_counter_frequency,
         pause_processor,
         texts,
@@ -1000,6 +1026,32 @@ impl Translator<'_, '_> {
                 let ok_value = self.make_variant(*result, ok_index, &[address]);
                 let error_value = self.make_variant(*result, error_index, &[region_full]);
                 Some(self.builder.ins().select(succeeded, ok_value, error_value))
+            }
+            Operation::PortRead { port } => {
+                let read = self
+                    .external
+                    .port_read
+                    .ok_or("the port read is not declared")?;
+                let port = self.value(*port)?;
+                let call = self.builder.ins().call(read, &[port]);
+                let wide = self.builder.inst_results(call)[0];
+                let machine = self.machine_type_of(&result_type)?;
+                Some(if machine == types::I64 {
+                    wide
+                } else {
+                    self.builder.ins().ireduce(machine, wide)
+                })
+            }
+            Operation::PortWrite { port, value } => {
+                let write = self
+                    .external
+                    .port_write
+                    .ok_or("the port write is not declared")?;
+                let port = self.value(*port)?;
+                let value = self.value(*value)?;
+                let wide = self.builder.ins().uextend(types::I64, value);
+                self.builder.ins().call(write, &[port, wide]);
+                None
             }
             Operation::DmaRelease { address } => {
                 let release = self

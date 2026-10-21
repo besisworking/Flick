@@ -361,6 +361,15 @@ pub enum Operation {
         byte_count: ValueId,
         result: EnumId,
     },
+    /// Чтение порта ввода-вывода (`in`): ширина — тип результата (8, 16 или 32 бита).
+    PortRead {
+        port: ValueId,
+    },
+    /// Запись в порт ввода-вывода (`out`).
+    PortWrite {
+        port: ValueId,
+        value: ValueId,
+    },
     /// Возвращает память устройства системе.
     DmaRelease {
         address: ValueId,
@@ -615,6 +624,11 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::RegionRelease { region } => visit(region),
         Operation::DmaAllocate { byte_count, .. } => visit(byte_count),
         Operation::DmaRelease { address } => visit(address),
+        Operation::PortRead { port } => visit(port),
+        Operation::PortWrite { port, value } => {
+            visit(port);
+            visit(value);
+        }
         Operation::RegionPartition {
             region, capacity, ..
         } => {

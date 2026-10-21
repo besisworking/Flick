@@ -1672,7 +1672,7 @@ fn device_registers_are_read_and_written_by_bit_fields() {
             "error: `status` is a device register, not a value",
             "error: `Controller` has no register `stauts`",
             "error: register `status` has no bit field `reddy`",
-            "error: device registers and device memory can only be used inside `hardware`",
+            "error: device registers, device memory and ports can only be used inside `hardware`",
         ]
     );
 }
@@ -2535,7 +2535,30 @@ fn device_memory_holds_integers_inside_hardware_blocks() {
         vec![
             "error: device memory holds integers, not `float32`",
             "error: `buffer` was given away, so it is empty here",
-            "error: device registers and device memory can only be used inside `hardware`",
+            "error: device registers, device memory and ports can only be used inside `hardware`",
+        ]
+    );
+}
+
+#[test]
+fn ports_pass_eight_sixteen_or_thirty_two_bits() {
+    assert_eq!(
+        analyze_one(&[
+            "touches_hardware function void Use()",
+            "{",
+            "    hardware",
+            "    {",
+            "        Port.Write<uint64>(0x80, 1)",
+            "        let signed = Port.Read<int8>(0x80)",
+            "    }",
+            "    let outside = Port.Read<uint8>(0x80)",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: a port passes `uint8`, `uint16` or `uint32`, not `uint64`",
+            "error: a port passes `uint8`, `uint16` or `uint32`, not `int8`",
+            "error: device registers, device memory and ports can only be used inside `hardware`",
         ]
     );
 }
