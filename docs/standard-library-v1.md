@@ -106,6 +106,15 @@ import standard.math.Clamp
 (сначала `b`, потом `a`). Всё `realtime` и `compile_time`: матрицы-константы считает
 компилятор.
 
+`Quaternion` — поворот в 3D четырьмя числами (`parts`: `x, y, z` — ось × синус половины
+угла, `w` — косинус половины угла), без «складывания осей» углов Эйлера:
+`Identity()`, `AroundAxis(axis, radians)` (ось любой ненулевой длины), `a.Multiply(b)`
+(сначала `b`, потом `a`), `Inverse()`, `Normalized()` (после многих умножений),
+`Rotate(point)`, `Interpolate(target, amount)` (по кратчайшему пути; нормированное
+смешивание — коротко и одинаково на любом процессоре), `ToMatrix()`. Там же
+`Cross(left, right)` — векторное произведение `vector3_float32`. Всё `realtime` и
+`compile_time`.
+
 ## `standard.random`
 
 `RandomNumbers` — xorshift64*, 8 байт состояния: `RandomNumbers.Seeded(seed)`,

@@ -59,3 +59,63 @@ test MatricesMoveRotateAndScalePoints
     Test.ExpectEqual(direction.y, 1.0)
     Test.ExpectEqual(direction.x, 0.0)
 }
+
+function boolean NearVector(vector3_float32 actual, vector3_float32 expected)
+{
+    return Near(actual.x, expected.x) && Near(actual.y, expected.y) && Near(actual.z, expected.z)
+}
+
+test QuaternionsRotateLikeMatrices
+{
+    let point = vector3_float32{x: 1.0, y: 2.0, z: 3.0}
+    let up = vector3_float32{x: 0.0, y: 0.0, z: 1.0}
+    let turn = Quaternion.AroundAxis(up, HalfPi)
+    // Поворот на 90° вокруг Z: (1, 2, 3) → (−2, 1, 3).
+    Test.Expect(NearVector(turn.Rotate(point), vector3_float32{x: -2.0, y: 1.0, z: 3.0}))
+    // То же, что матрица поворота вокруг Z.
+    let byMatrix = Matrix4.RotationAroundZ(HalfPi).Transform(vector4_float32{x: 1.0, y: 2.0, z: 3.0, w: 1.0})
+    let byQuaternion = turn.ToMatrix().Transform(vector4_float32{x: 1.0, y: 2.0, z: 3.0, w: 1.0})
+    Test.Expect(Near(byQuaternion.x, byMatrix.x))
+    Test.Expect(Near(byQuaternion.y, byMatrix.y))
+    Test.Expect(Near(byQuaternion.z, byMatrix.z))
+    Test.ExpectEqual(byQuaternion.w, 1.0)
+    // Ось не обязана быть длины 1.
+    let long = Quaternion.AroundAxis(vector3_float32{x: 0.0, y: 0.0, z: 5.0}, HalfPi)
+    Test.Expect(NearVector(long.Rotate(point), turn.Rotate(point)))
+}
+
+test QuaternionsCombineAndUndo
+{
+    let point = vector3_float32{x: 1.0, y: 0.0, z: 0.0}
+    let aroundZ = Quaternion.AroundAxis(vector3_float32{x: 0.0, y: 0.0, z: 1.0}, HalfPi)
+    let aroundX = Quaternion.AroundAxis(vector3_float32{x: 1.0, y: 0.0, z: 0.0}, HalfPi)
+    // Сначала вокруг Z: (1,0,0) → (0,1,0), потом вокруг X: (0,1,0) → (0,0,1).
+    let both = aroundX.Multiply(aroundZ)
+    Test.Expect(NearVector(both.Rotate(point), vector3_float32{x: 0.0, y: 0.0, z: 1.0}))
+    Test.Expect(NearVector(both.Rotate(point), aroundX.Rotate(aroundZ.Rotate(point))))
+    // Обратный поворот возвращает точку на место.
+    let back = both.Inverse().Rotate(both.Rotate(point))
+    Test.Expect(NearVector(back, point))
+    let identity = Quaternion.Identity()
+    Test.ExpectEqual(identity.Rotate(point).x, 1.0)
+    Test.Expect(Near(both.Normalized().parts.Length(), 1.0))
+}
+
+test QuaternionsInterpolateAlongTheShortPath
+{
+    let up = vector3_float32{x: 0.0, y: 0.0, z: 1.0}
+    let start = Quaternion.Identity()
+    let end = Quaternion.AroundAxis(up, HalfPi)
+    let point = vector3_float32{x: 1.0, y: 0.0, z: 0.0}
+    // Половина пути от 0° до 90° — ровно 45° (у симметричного отрезка середина точна).
+    let half = start.Interpolate(end, 0.5).Rotate(point)
+    Test.Expect(Near(half.x, 0.70710678))
+    Test.Expect(Near(half.y, 0.70710678))
+    Test.Expect(NearVector(start.Interpolate(end, 0.0).Rotate(point), point))
+    Test.Expect(NearVector(start.Interpolate(end, 1.0).Rotate(point), end.Rotate(point)))
+    // `-q` — тот же поворот; путь всё равно короткий: середина — те же 45°.
+    let flipped = Quaternion{parts: end.parts.Scaled(-1.0)}
+    let alsoHalf = start.Interpolate(flipped, 0.5).Rotate(point)
+    Test.Expect(Near(alsoHalf.x, 0.70710678))
+    Test.Expect(Near(alsoHalf.y, 0.70710678))
+}

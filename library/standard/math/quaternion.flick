@@ -1,0 +1,113 @@
+module standard.math
+
+/// Поворот в 3D без «складывания осей» (как у углов Эйлера) и в 4 числах вместо 16:
+/// `x, y, z` — ось поворота, умноженная на синус половины угла, `w` — косинус половины угла.
+/// Повороты складываются умножением, плавно переходят друг в друга (`Interpolate`) и
+/// превращаются в матрицу для видеокарты (`ToMatrix`). Длина поворота всегда 1.
+public struct Quaternion
+{
+    public vector4_float32 parts
+}
+
+/// Векторное произведение: перпендикуляр к `left` и `right` (правило правой руки).
+public realtime compile_time function vector3_float32 Cross(vector3_float32 left, vector3_float32 right)
+{
+    return vector3_float32{
+        x: left.y * right.z - left.z * right.y,
+        y: left.z * right.x - left.x * right.z,
+        z: left.x * right.y - left.y * right.x
+    }
+}
+
+extend Quaternion
+{
+    /// Никакого поворота.
+    public realtime compile_time function Quaternion Identity()
+    {
+        return Quaternion{parts: vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 1.0}}
+    }
+
+    /// Поворот вокруг оси `axis` (любой ненулевой длины) на угол в радианах — против
+    /// часовой стрелки, если смотреть с конца оси.
+    public realtime compile_time function Quaternion AroundAxis(vector3_float32 axis, float32 radians)
+    {
+        let direction = axis.Scaled(1.0 / axis.Length())
+        let sine = Sine(radians * 0.5)
+        return Quaternion{
+            parts: vector4_float32{
+                x: direction.x * sine,
+                y: direction.y * sine,
+                z: direction.z * sine,
+                w: Cosine(radians * 0.5)
+            }
+        }
+    }
+
+    /// Сначала `other`, потом `this` — как у `Matrix4.Multiply`.
+    public realtime compile_time function Quaternion Multiply(this, Quaternion other)
+    {
+        let a = this.parts
+        let b = other.parts
+        return Quaternion{
+            parts: vector4_float32{
+                x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+            }
+        }
+    }
+
+    /// Обратный поворот: `rotation.Multiply(rotation.Inverse())` — никакого поворота.
+    public realtime compile_time function Quaternion Inverse(this)
+    {
+        let p = this.parts
+        return Quaternion{parts: vector4_float32{x: -p.x, y: -p.y, z: -p.z, w: p.w}}
+    }
+
+    /// Снова длины 1: после тысяч умножений ошибки округления накапливаются.
+    public realtime compile_time function Quaternion Normalized(this)
+    {
+        return Quaternion{parts: this.parts.Scaled(1.0 / this.parts.Length())}
+    }
+
+    /// Повёрнутая точка или направление.
+    public realtime compile_time function vector3_float32 Rotate(this, vector3_float32 point)
+    {
+        let axis = vector3_float32{x: this.parts.x, y: this.parts.y, z: this.parts.z}
+        let twice = Cross(axis, point).Scaled(2.0)
+        return point + twice.Scaled(this.parts.w) + Cross(axis, twice)
+    }
+
+    /// Поворот на долю `amount` (0 — `this`, 1 — `target`) по кратчайшему пути. Скорость
+    /// поворота немного неравномерна (до 10% у поворотов на 180°), зато расчёт короткий и
+    /// одинаков на любом процессоре — для анимаций и камер этого достаточно.
+    public realtime compile_time function Quaternion Interpolate(this, Quaternion target, float32 amount)
+    {
+        // `q` и `-q` — один и тот же поворот; берём тот, что ближе, иначе путь — длинный.
+        mutable vector4_float32 end = target.parts
+        if (this.parts.Dot(end) < 0.0)
+        {
+            end = end.Scaled(-1.0)
+        }
+        let blended = this.parts.Scaled(1.0 - amount) + end.Scaled(amount)
+        return Quaternion{parts: blended}.Normalized()
+    }
+
+    /// Та же матрица поворота 4×4 — для видеокарты и для сложения с переносом.
+    public realtime compile_time function Matrix4 ToMatrix(this)
+    {
+        let x = vector3_float32{x: 1.0, y: 0.0, z: 0.0}
+        let y = vector3_float32{x: 0.0, y: 1.0, z: 0.0}
+        let z = vector3_float32{x: 0.0, y: 0.0, z: 1.0}
+        let column0 = this.Rotate(x)
+        let column1 = this.Rotate(y)
+        let column2 = this.Rotate(z)
+        return Matrix4{
+            column0: vector4_float32{x: column0.x, y: column0.y, z: column0.z, w: 0.0},
+            column1: vector4_float32{x: column1.x, y: column1.y, z: column1.z, w: 0.0},
+            column2: vector4_float32{x: column2.x, y: column2.y, z: column2.z, w: 0.0},
+            column3: vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 1.0}
+        }
+    }
+}
