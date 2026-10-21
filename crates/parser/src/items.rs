@@ -64,6 +64,9 @@ impl Parser<'_> {
             TokenKind::Keyword(Keyword::Extend) => ItemKind::Extend(self.parse_extend()?),
             TokenKind::Keyword(Keyword::Contract) => ItemKind::Contract(self.parse_contract()?),
             kind if effect_kind(kind).is_some() => ItemKind::Function(self.parse_function()?),
+            TokenKind::Identifier if self.is_cleanup_word() => {
+                ItemKind::Function(self.parse_function()?)
+            }
             // `test` — слово только здесь: `test Name` и блок. В остальных местах это
             // обычное имя (например, `module test`).
             TokenKind::Identifier
@@ -226,6 +229,11 @@ impl Parser<'_> {
     /// Всё, кроме тела: эффекты, `function`/`task`, тип результата, имя, параметры.
     /// Тело остаётся пустым — его читает `parse_function` (у методов контракта его нет).
     fn parse_function_signature(&mut self) -> ParseResult<FunctionDeclaration> {
+        // `cleanup` — слово только перед `function` (или эффектами) метода.
+        let mut is_cleanup = self.is_cleanup_word();
+        if is_cleanup {
+            self.advance();
+        }
         let mut effects: Vec<Effect> = Vec::new();
         while let Some(kind) = effect_kind(self.current().kind) {
             let token = self.advance();
@@ -239,6 +247,11 @@ impl Parser<'_> {
             }
         }
 
+        // `may_block cleanup function ...` — слово можно писать и после эффектов.
+        if !is_cleanup && self.is_cleanup_word() {
+            is_cleanup = true;
+            self.advance();
+        }
         let kind = if self.eat_keyword(Keyword::Function).is_some() {
             FunctionKind::Function
         } else if self.eat_keyword(Keyword::Task).is_some() {
@@ -291,7 +304,16 @@ impl Parser<'_> {
             parameters,
             body,
             expects_stop: false,
+            is_cleanup,
         })
+    }
+
+    fn is_cleanup_word(&self) -> bool {
+        let token = self.current();
+        token.kind == TokenKind::Identifier
+            && self.text_of(token) == "cleanup"
+            && (self.nth(1).kind == TokenKind::Keyword(Keyword::Function)
+                || effect_kind(self.nth(1).kind).is_some())
     }
 
     /// `test SumOfSquaresIsCorrect { ... }` или `benchmark SortingTenThousand { ... }`:
@@ -330,6 +352,7 @@ impl Parser<'_> {
             parameters: Vec::new(),
             body,
             expects_stop,
+            is_cleanup: false,
         })
     }
 

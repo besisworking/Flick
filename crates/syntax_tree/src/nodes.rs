@@ -215,6 +215,9 @@ pub struct FunctionDeclaration {
     /// `test DivisionByZeroStops stops { ... }`: проверка проходит, только если программа
     /// останавливается (переполнение, выход за границы, ...).
     pub expects_stop: bool,
+    /// `cleanup function void Close(owned this)`: метод, который освобождает ресурс. Его
+    /// вызывает и сам компилятор, когда владелец ресурса кончается.
+    pub is_cleanup: bool,
 }
 
 /// Параметр `this` метода и способ его передачи.

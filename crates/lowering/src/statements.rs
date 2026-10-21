@@ -21,7 +21,7 @@ impl Lowerer<'_> {
         for statement in &block.statements {
             self.lower_statement(state, statement)?;
         }
-        Ok(())
+        self.clean_block_end(state, block.span)
     }
 
     fn lower_statement(
@@ -33,7 +33,14 @@ impl Lowerer<'_> {
             StatementKind::VariableDeclaration(declaration) => {
                 let value = self.lower_expression(state, &declaration.initializer)?;
                 let Some(symbol) = self.symbol_at(state.file, declaration.name.span) else {
-                    return Ok(());
+                    // `let _ = value`.
+                    let value_type = self.expression_type(state, &declaration.initializer);
+                    return self.clean_if_discarded(
+                        state,
+                        declaration.initializer.span,
+                        value,
+                        &value_type,
+                    );
                 };
                 let is_mutable = matches!(
                     self.program.symbol(symbol).kind,
@@ -83,6 +90,13 @@ impl Lowerer<'_> {
                 }
                 let pointer = self.lower_place(state, target)?;
                 let value = self.lower_expression(state, value)?;
+                if self.is_overwrite_cleaned(state, statement.span) {
+                    // Старый ресурс места освобождается до записи нового.
+                    let target_type = self.expression_type(state, target);
+                    let ir_type = self.lower_type(&target_type, target.span)?;
+                    let old = state.builder.append(Operation::Load { pointer }, ir_type);
+                    self.clean_value(state, old, &target_type, statement.span)?;
+                }
                 state
                     .builder
                     .append(Operation::Store { pointer, value }, IrType::Unit);
@@ -91,7 +105,9 @@ impl Lowerer<'_> {
                 if let ExpressionKind::Match(match_expression) = &expression.kind {
                     self.lower_match(state, match_expression, expression.span, true)?;
                 } else {
-                    self.lower_expression(state, expression)?;
+                    let value = self.lower_expression(state, expression)?;
+                    let value_type = self.expression_type(state, expression);
+                    self.clean_if_discarded(state, expression.span, value, &value_type)?;
                 }
             }
             StatementKind::If(if_statement) => self.lower_if(state, if_statement)?,
@@ -120,6 +136,7 @@ impl Lowerer<'_> {
                     }
                     None => None,
                 };
+                self.clean_on_exit(state, statement.span)?;
                 self.release_regions(state, 0);
                 state.builder.terminate(Terminator::Return(value));
             }
@@ -127,6 +144,7 @@ impl Lowerer<'_> {
                 let Some(&(_, exit, regions_before)) = state.loops.last() else {
                     return unsupported(statement.span, "`break` outside of a loop");
                 };
+                self.clean_on_exit(state, statement.span)?;
                 self.release_regions(state, regions_before);
                 state.builder.jump(exit, Vec::new());
             }
@@ -134,6 +152,7 @@ impl Lowerer<'_> {
                 let Some(&(next, _, regions_before)) = state.loops.last() else {
                     return unsupported(statement.span, "`continue` outside of a loop");
                 };
+                self.clean_on_exit(state, statement.span)?;
                 self.release_regions(state, regions_before);
                 state.builder.jump(next, Vec::new());
             }

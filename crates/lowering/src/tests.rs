@@ -878,3 +878,20 @@ fn a_constant_that_fails_is_a_compile_error() {
         vec!["constant `Huge` cannot be computed at compile time: integer overflow in `*`"]
     );
 }
+
+/// Забытая память устройства возвращается системе сама: владелец кончается — в IR
+/// появляется `dma_release` (и на пути `return` из ветки).
+#[test]
+fn forgotten_device_memory_is_released() {
+    let compiled = lower(&[(
+        "ring.flick",
+        "module drivers.ring\n\nhardware_permissions\n{\n    dma_memory\n}\n\ntouches_hardware function uint64 Peek()\n{\n    hardware\n    {\n        match (DmaRegion.Allocate(64))\n        {\n            Ok(buffer) =>\n            {\n                buffer.Write<uint64>(0, 7)\n                return buffer.Read<uint64>(0)\n            }\n            Error(_) =>\n            {\n                return 0\n            }\n        }\n    }\n}\n",
+    )]);
+    let text = render_module(&compiled.plain);
+    let releases = text.matches("dma_release").count();
+    assert_eq!(releases, 1, "{text}");
+    assert_eq!(
+        run(&compiled, "drivers.ring.Peek", Vec::new()),
+        Ok(integer(7))
+    );
+}

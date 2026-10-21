@@ -58,6 +58,11 @@ pub(crate) struct FunctionState {
     pub(crate) regions: Vec<ValueId>,
     /// Тип результата функции (уже с подставленными параметрами типа).
     pub(crate) return_type: Type,
+    /// `this` метода `cleanup`, тело которого строится: в конце освобождаются его части.
+    pub(crate) cleanup_this: Option<SymbolId>,
+    /// Части разбираемого значения под `_` в забирающем `match`: их освобождают после
+    /// проверки шаблона ветки.
+    pub(crate) wildcard_parts: Option<Vec<(ValueId, Type)>>,
 }
 
 struct PendingFunction {
@@ -289,6 +294,8 @@ impl<'a> Lowerer<'a> {
                 loops: Vec::new(),
                 regions: Vec::new(),
                 return_type: constant_type.clone(),
+                cleanup_this: None,
+                wildcard_parts: None,
             };
             let value = self.lower_expression(&mut state, &declaration.value)?;
             let returned = (return_type != IrType::Unit).then_some(value);
@@ -446,6 +453,8 @@ impl<'a> Lowerer<'a> {
             loops: Vec::new(),
             regions: Vec::new(),
             return_type,
+            cleanup_this: None,
+            wildcard_parts: None,
         };
 
         let mut next_parameter = parameters.into_iter();
@@ -456,6 +465,9 @@ impl<'a> Lowerer<'a> {
             if let Some(symbol) = self.symbol_at(file, receiver.span) {
                 let local = self.bind_parameter(&mut state, value, *passing);
                 state.locals.insert(symbol, local);
+                if declaration.is_cleanup {
+                    state.cleanup_this = Some(symbol);
+                }
             }
         }
         for (parameter, info) in declaration.parameters.iter().zip(&signature.parameters) {

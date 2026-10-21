@@ -381,6 +381,19 @@ impl Checker<'_> {
                 "the `Result` of this expression is ignored".to_string(),
                 Some("handle the error with `try` or `match`".to_string()),
             );
+        } else if self.needs_cleanup(&value_type) {
+            let message = format!(
+                "this `{}` is not kept, so it is released right away",
+                self.describe(&value_type)
+            );
+            self.warning(
+                expression.span,
+                message,
+                Some(
+                    "give it a name to keep it until the end of the block: `let value = ...`"
+                        .to_string(),
+                ),
+            );
         } else if !value_type.is_void()
             && !value_type.is_error()
             && !self.is_atomic_update(expression)

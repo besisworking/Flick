@@ -14,6 +14,7 @@
 //! - **После перевода граф блоков упрощается** (`simplify_module`): пустые и недостижимые
 //!   блоки убираются, цепочки склеиваются.
 
+mod cleanup;
 mod constants;
 mod dynamic;
 mod expressions;

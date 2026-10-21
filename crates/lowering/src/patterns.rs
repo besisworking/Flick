@@ -43,12 +43,24 @@ impl Lowerer<'_> {
         let result = (result_type != IrType::Unit)
             .then(|| state.builder.add_block_parameter(join, result_type.clone()));
 
+        let consuming = self.is_consuming_match(state, span);
         for arm in &match_expression.arms {
             let next_arm = state.builder.create_block();
-            self.lower_pattern_test(state, &arm.pattern, scrutinee, &scrutinee_type, next_arm)?;
+            let outer_parts = state.wildcard_parts.replace(Vec::new());
+            let tested =
+                self.lower_pattern_test(state, &arm.pattern, scrutinee, &scrutinee_type, next_arm);
+            let parts = std::mem::replace(&mut state.wildcard_parts, outer_parts);
+            tested?;
+            if consuming {
+                // Забранное значение: части, которые шаблон не назвал, освобождаются сразу.
+                for (part, part_type) in parts.unwrap_or_default() {
+                    self.clean_value(state, part, &part_type, arm.span)?;
+                }
+            }
             match &arm.body {
                 MatchArmBody::Expression(expression) => {
                     let value = self.lower_expression(state, expression)?;
+                    self.clean_arm_end(state, expression.span)?;
                     let arguments = if result.is_some() {
                         vec![value]
                     } else {
@@ -58,6 +70,7 @@ impl Lowerer<'_> {
                 }
                 MatchArmBody::Block(block) => {
                     self.lower_block(state, block)?;
+                    self.clean_arm_end(state, block.span)?;
                     // В `match`-значении ветка-блок всегда уходит (`return`, `break`...).
                     if result.is_none() {
                         state.builder.jump(join, Vec::new());
@@ -89,7 +102,12 @@ impl Lowerer<'_> {
         on_failure: BlockId,
     ) -> LoweringResult<()> {
         match &pattern.kind {
-            PatternKind::Wildcard => Ok(()),
+            PatternKind::Wildcard => {
+                if let Some(parts) = &mut state.wildcard_parts {
+                    parts.push((value, value_type.clone()));
+                }
+                Ok(())
+            }
             PatternKind::Literal(expression) => {
                 let literal = self.lower_expression(state, expression)?;
                 self.branch_on_equal(state, value, literal, on_failure);

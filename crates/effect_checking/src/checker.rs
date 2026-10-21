@@ -304,6 +304,57 @@ impl<'a> EffectChecker<'a> {
             self.current_file = self.functions[index].file;
             let body = &self.functions[index].declaration.body;
             self.walk_block(body, Context::Function(index));
+            self.check_automatic_cleanups(index);
+        }
+    }
+
+    /// Освобождения, которые добавил компилятор (методы `cleanup`), — такие же вызовы:
+    /// `realtime`-функция не может закрыть ресурс, закрытие которого ждёт систему.
+    fn check_automatic_cleanups(&mut self, index: usize) {
+        let file = self.functions[index].file;
+        let body = self.functions[index].declaration.body.span;
+        let text = self.files[file.0].source_file.text();
+        let sites: Vec<(Span, Vec<SymbolId>)> = self
+            .typed
+            .cleanups
+            .calls
+            .iter()
+            .filter(|(location, _)| {
+                location.file == file
+                    && location.span.start >= body.start
+                    && location.span.end <= body.end
+            })
+            .map(|(location, methods)| (location.span, methods.clone()))
+            .collect();
+        for (span, methods) in sites {
+            // Конец блока показывается его закрывающей скобкой.
+            let shown = if span.end > span.start && text[..span.end].ends_with('}') {
+                Span::new(span.end - 1, span.end)
+            } else {
+                span
+            };
+            for method in methods {
+                let callee_index = self.function_by_symbol.get(&method).copied();
+                let callee = callee_index.map_or_else(
+                    || self.builtin_effects(method),
+                    |callee| self.functions[callee].effects,
+                );
+                let name = self.callee_name(method);
+                let before = self.diagnostics[file.0].len();
+                self.check_call_effects(
+                    shown,
+                    callee,
+                    callee_index,
+                    name,
+                    Context::Function(index),
+                );
+                // Вызов не написан в коде: сообщение говорит, откуда он.
+                for diagnostic in &mut self.diagnostics[file.0][before..] {
+                    diagnostic.message.push_str(
+                        " (the compiler calls it here to release a resource whose owner ends)",
+                    );
+                }
+            }
         }
     }
 

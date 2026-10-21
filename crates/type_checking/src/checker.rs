@@ -188,6 +188,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) registers: HashMap<SymbolId, Vec<RegisterInfo>>,
     /// Сколько блоков `hardware` окружают проверяемый код.
     pub(crate) hardware_depth: usize,
+    /// Методы `cleanup` и места, где компилятор освобождает ресурсы.
+    pub(crate) cleanups: crate::Cleanups,
 }
 
 impl<'a> Checker<'a> {
@@ -236,6 +238,7 @@ impl<'a> Checker<'a> {
             current_return_type: Type::void(),
             registers: HashMap::new(),
             hardware_depth: 0,
+            cleanups: crate::Cleanups::default(),
         };
         checker.declare_library_types();
         checker
@@ -344,6 +347,15 @@ impl<'a> Checker<'a> {
                 "DmaRegion" => {
                     self.library.dma_region = Some(symbol_id);
                     self.resource_types.insert(symbol_id);
+                    // Забытая память устройства возвращается системе сама.
+                    if let Some(&release) = self
+                        .program
+                        .methods
+                        .get(&symbol_id)
+                        .and_then(|methods| methods.get("Release"))
+                    {
+                        self.cleanups.methods.insert(symbol_id, release);
+                    }
                     0
                 }
                 "Test" => {
@@ -494,6 +506,7 @@ impl<'a> Checker<'a> {
             registers: self.registers,
             contract_implementations: self.contract_implementations,
             cursor_methods: self.cursor_methods,
+            cleanups: self.cleanups,
             diagnostics: self.diagnostics,
         }
     }
@@ -764,6 +777,20 @@ impl<'a> Checker<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Нужно ли значение освобождать (`TypedProgram::needs_cleanup`).
+    pub(crate) fn needs_cleanup(&self, value_type: &Type) -> bool {
+        crate::cleanup_needed(
+            &crate::TypeTables {
+                cleanup_methods: &self.cleanups.methods,
+                distinct_bases: &self.distinct_bases,
+                struct_fields: &self.struct_fields,
+                enum_variants: &self.enum_variants,
+            },
+            &self.underlying(value_type),
+            0,
+        )
     }
 
     pub(crate) fn is_text(&self, value_type: &Type) -> bool {

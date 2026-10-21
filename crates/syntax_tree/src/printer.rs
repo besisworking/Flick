@@ -560,10 +560,18 @@ fn render_variant(variant: &EnumVariant) -> String {
 }
 
 fn render_function_signature(declaration: &FunctionDeclaration) -> String {
-    let effects: String = declaration
-        .effects
-        .iter()
-        .map(|effect| format!("{} ", effect.kind.keyword()))
+    let cleanup = if declaration.is_cleanup {
+        "cleanup "
+    } else {
+        ""
+    };
+    let effects: String = std::iter::once(cleanup.to_string())
+        .chain(
+            declaration
+                .effects
+                .iter()
+                .map(|effect| format!("{} ", effect.kind.keyword())),
+        )
         .collect();
     let kind = match declaration.kind {
         FunctionKind::Function => "function",

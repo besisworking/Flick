@@ -323,6 +323,17 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
                     .chain(&memory_diagnostics[index])
                     .filter(|diagnostic| {
                         !has_syntax_errors || diagnostic.severity == Severity::Error
+                    })
+                    // Владелец ресурса нужен и без упоминаний: он держит ресурс до конца
+                    // блока, где компилятор его освободит.
+                    .filter(|diagnostic| {
+                        diagnostic.severity == Severity::Error
+                            || !typed_program.cleanups.owner_declarations.contains(
+                                &name_resolution::Location {
+                                    file: source_files::FileId(index),
+                                    span: diagnostic.span,
+                                },
+                            )
                     }),
             )
             .collect();
@@ -644,7 +655,13 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
         }
         (interpreter_value(result), Some(compile_time))
     };
+    // Точка входа `Main`: целый ответ — код завершения процесса, он не печатается.
+    let entry_exit_code = match (&options.function, &result) {
+        (None, Value::Integer(code)) => Some(ExitCode::from((code & 0xFF) as u8)),
+        _ => None,
+    };
     let text = match result {
+        _ if entry_exit_code.is_some() => String::new(),
         Value::Unit => String::new(),
         // Текст печатается как есть, без кавычек: так результат можно передать дальше.
         Value::Text(text) => format!("{text}\n"),
@@ -666,7 +683,7 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
             None => eprintln!("interpreter: ran in {run_time:.3} ms{runs}"),
         }
     }
-    exit_code
+    entry_exit_code.unwrap_or(exit_code)
 }
 
 /// Точка входа с аргументами командной строки: `Main(Array<Text> arguments)`. Целый

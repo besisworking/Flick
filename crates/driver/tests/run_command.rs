@@ -383,3 +383,84 @@ fn main_receives_arguments_and_returns_the_exit_code() {
         assert_eq!(standard_output(&output), "одиндватри");
     }
 }
+
+/// Ресурс с методом `cleanup` освобождается сам, когда кончается владелец: в конце блока,
+/// при `continue`, на пути ошибки `try`, при перезаписи и сразу, если значение выброшено.
+/// Поля освобождаются в порядке объявления, владельцы — с последнего объявленного.
+/// Порядок одинаков в машинном коде и в интерпретаторе.
+#[test]
+fn resources_are_released_when_their_owner_ends() {
+    let program: [&str; 63] = [
+        "resource struct Handle",
+        "{",
+        "    int32 id",
+        "}",
+        "",
+        "extend Handle",
+        "{",
+        "    may_block cleanup function void Close(owned this)",
+        "    {",
+        "        Console.Print(this.id)",
+        "        Console.Print(\" \")",
+        "    }",
+        "}",
+        "",
+        "resource struct Pair",
+        "{",
+        "    Handle first",
+        "    Handle second",
+        "}",
+        "",
+        "function Handle Open(int32 id) { return Handle{id: id} }",
+        "",
+        "may_block function void Keep(owned Handle handle) { }",
+        "",
+        "function Result<int32, MemoryError> MayFail(boolean fail)",
+        "{",
+        "    if (fail)",
+        "    {",
+        "        return error(MemoryError.RegionFull)",
+        "    }",
+        "    return ok(5)",
+        "}",
+        "",
+        "may_block function Result<int32, MemoryError> Work(boolean fail)",
+        "{",
+        "    let first = Open(1)",
+        "    let second = Open(2)",
+        "    let number = try MayFail(fail)",
+        "    Keep(second)",
+        "    return ok(number)",
+        "}",
+        "",
+        "may_block function int32 Main()",
+        "{",
+        "    let first = Open(10)",
+        "    Open(11)",
+        "    var changed = Open(12)",
+        "    changed = Open(13)",
+        "    let pair = Pair{first: Open(20), second: Open(21)}",
+        "    match (Option.Some(Open(30)))",
+        "    {",
+        "        Some(_) => Console.Print(\"some \")",
+        "        None => Console.Print(\"none \")",
+        "    }",
+        "    for (let step in 0..2)",
+        "    {",
+        "        let inner = Open(40)",
+        "        if (step == 0) { continue }",
+        "    }",
+        "    let failed = Work(true)",
+        "    let worked = Work(false)",
+        "    return 0",
+        "}",
+    ];
+    for options in [&[][..], &["--interpreter"][..]] {
+        let output = run("cleanup_order", &program, options, "--", &[]);
+        assert_eq!(output.status.code(), Some(0), "{}", standard_error(&output));
+        assert_eq!(
+            standard_output(&output),
+            "11 12 30 some 40 40 2 1 2 1 20 21 13 10"
+        );
+    }
+}

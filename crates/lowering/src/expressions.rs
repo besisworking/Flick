@@ -828,6 +828,7 @@ impl Lowerer<'_> {
             },
             IrType::Enum(return_layout),
         );
+        self.clean_on_exit(state, expression.span)?;
         self.release_regions(state, 0);
         state.builder.terminate(Terminator::Return(Some(returned)));
 

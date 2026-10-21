@@ -71,8 +71,103 @@ impl<'a> Checker<'a> {
 
         self.check_fulfillments(files);
         self.check_resource_declarations(files);
+        self.register_cleanup_declarations(files);
         self.reject_distinct_cycles();
         self.reject_infinite_types();
+    }
+
+    /// `cleanup function void Close(owned this)`: один на тип-ресурс, забирает `this`, без
+    /// параметров и результата — его вызывает компилятор, когда владелец кончается.
+    fn register_cleanup_declarations(&mut self, files: &[name_resolution::ProgramFile]) {
+        for (index, file) in files.iter().enumerate() {
+            self.current_file = FileId(index);
+            if file.tree.module.is_none() {
+                continue;
+            }
+            for item in &file.tree.items {
+                match &item.kind {
+                    ItemKind::Function(function) if function.is_cleanup => {
+                        self.error(
+                            function.name.span,
+                            "only a method of a resource can be `cleanup`".to_string(),
+                            Some(
+                                "declare it inside `extend` of a `resource struct` or `resource enum`"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                    ItemKind::Extend(declaration) => {
+                        let Some(Resolution::Reference(owner)) =
+                            self.resolution(declaration.type_name.span).cloned()
+                        else {
+                            continue;
+                        };
+                        for method in &declaration.methods {
+                            if let ItemKind::Function(function) = &method.kind
+                                && function.is_cleanup
+                            {
+                                self.register_cleanup_method(owner, function);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn register_cleanup_method(
+        &mut self,
+        owner: SymbolId,
+        function: &syntax_tree::FunctionDeclaration,
+    ) {
+        let name = &function.name;
+        let Some(method) = self.symbol_at(name.span) else {
+            return;
+        };
+        let type_name = self.program.symbol(owner).name.clone();
+        if !self.resource_types.contains(&owner) {
+            self.error(
+                name.span,
+                format!("`{type_name}` is not a resource, so it has nothing to clean up"),
+                Some(format!(
+                    "declare it as `resource struct {type_name}` if its values must be released"
+                )),
+            );
+            return;
+        }
+        let takes_this = function
+            .receiver
+            .is_some_and(|receiver| receiver.passing == Some(syntax_tree::PassingMode::Owned));
+        let returns_void = self
+            .functions
+            .get(&method)
+            .is_some_and(|signature| signature.return_type.is_void());
+        if !takes_this
+            || !function.parameters.is_empty()
+            || !function.type_parameters.is_empty()
+            || !returns_void
+        {
+            self.error(
+                name.span,
+                "a `cleanup` method is `function void Name(owned this)`".to_string(),
+                Some(
+                    "the compiler calls it by itself when the owner ends, so it takes only the value"
+                        .to_string(),
+                ),
+            );
+            return;
+        }
+        if let Some(&existing) = self.cleanups.methods.get(&owner) {
+            let existing = self.program.symbol(existing).name.clone();
+            self.error(
+                name.span,
+                format!("`{type_name}` already has a `cleanup` method, `{existing}`"),
+                None,
+            );
+            return;
+        }
+        self.cleanups.methods.insert(owner, method);
     }
 
     /// Тип, который держит ресурс, сам ресурс: иначе копия держателя скопировала бы ресурс.

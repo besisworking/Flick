@@ -24,7 +24,7 @@ mod statements;
 mod tests;
 mod types;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use diagnostics::Diagnostic;
 use name_resolution::{Location, ProgramFile, ResolvedProgram, SymbolId};
@@ -67,8 +67,100 @@ pub struct TypedProgram {
     pub contract_implementations: HashMap<SymbolId, Vec<SymbolId>>,
     /// Циклы `for` по курсору: место перебираемого выражения → его метод `Next`.
     pub cursor_methods: BTreeMap<Location, SymbolId>,
+    /// Где компилятор сам освобождает ресурсы (методы `cleanup`).
+    pub cleanups: Cleanups,
     /// Сообщения для каждого файла: `diagnostics[file.0]`.
     pub diagnostics: Vec<Vec<Diagnostic>>,
+}
+
+/// Освобождение ресурсов, которое добавляет компилятор (модель памяти: владеемое значение
+/// освобождается, когда кончается его владелец). Места — для построения IR; списки
+/// владельцев — в порядке освобождения (сначала объявленные последними).
+#[derive(Debug, Default, Clone)]
+pub struct Cleanups {
+    /// Метод `cleanup` каждого типа-ресурса (у `DmaRegion` — встроенный `Release`).
+    pub methods: HashMap<SymbolId, SymbolId>,
+    /// Обычный конец блока (место блока): владельцы, объявленные в нём (у тела функции —
+    /// и параметры `owned`).
+    pub at_block_end: BTreeMap<Location, Vec<SymbolId>>,
+    /// Выход из блоков: `return`, `break`, `continue` (место команды) и путь ошибки `try`
+    /// (место выражения `try`).
+    pub at_exit: BTreeMap<Location, Vec<SymbolId>>,
+    /// Конец ветки `match` (место тела ветки): переменные её шаблона.
+    pub at_arm_end: BTreeMap<Location, Vec<SymbolId>>,
+    /// Выражения, значение которых выбрасывается: оно освобождается сразу.
+    pub discarded: BTreeSet<Location>,
+    /// Присваивания (место команды): старое значение места освобождается перед записью.
+    pub overwritten: BTreeSet<Location>,
+    /// `match`, который забирает значение (место выражения): части под `_` освобождаются
+    /// в начале ветки.
+    pub consuming_matches: BTreeSet<Location>,
+    /// Методы `cleanup`, которые может вызвать каждое освобождение, — для проверки
+    /// эффектов (место — как в списках выше).
+    pub calls: BTreeMap<Location, Vec<SymbolId>>,
+    /// Где объявлены владельцы ресурсов с освобождением. Такой владелец нужен, даже если
+    /// имя больше не упомянуто (он держит ресурс до конца блока), поэтому предупреждение
+    /// «никогда не используется» для него не выводится.
+    pub owner_declarations: BTreeSet<Location>,
+}
+
+impl TypedProgram {
+    /// Нужно ли значение этого типа освобождать: ресурс с методом `cleanup` или ресурс,
+    /// который держит такой (в поле, в данных варианта, в `Option` и `Result`).
+    pub fn needs_cleanup(&self, value_type: &Type) -> bool {
+        cleanup_needed(
+            &TypeTables {
+                cleanup_methods: &self.cleanups.methods,
+                distinct_bases: &self.distinct_bases,
+                struct_fields: &self.struct_fields,
+                enum_variants: &self.enum_variants,
+            },
+            value_type,
+            0,
+        )
+    }
+}
+
+/// Таблицы типов, по которым видно, что держит значение.
+pub(crate) struct TypeTables<'a> {
+    pub(crate) cleanup_methods: &'a HashMap<SymbolId, SymbolId>,
+    pub(crate) distinct_bases: &'a HashMap<SymbolId, Type>,
+    pub(crate) struct_fields: &'a HashMap<SymbolId, Vec<FieldInfo>>,
+    pub(crate) enum_variants: &'a HashMap<SymbolId, Vec<VariantInfo>>,
+}
+
+pub(crate) fn cleanup_needed(tables: &TypeTables, value_type: &Type, depth: usize) -> bool {
+    // Бесконечных типов нет (это проверено), глубина — только страховка.
+    if depth > 64 {
+        return false;
+    }
+    let Type::Named { symbol, arguments } = value_type else {
+        return false;
+    };
+    if tables.cleanup_methods.contains_key(symbol) {
+        return true;
+    }
+    if let Some(base) = tables.distinct_bases.get(symbol) {
+        return cleanup_needed(tables, base, depth + 1);
+    }
+    let parts: Vec<&Type> = match (
+        tables.struct_fields.get(symbol),
+        tables.enum_variants.get(symbol),
+    ) {
+        (Some(fields), _) => fields.iter().map(|field| &field.field_type).collect(),
+        (None, Some(variants)) => variants
+            .iter()
+            .flat_map(|variant| variant.payload.iter().map(|field| &field.field_type))
+            .collect(),
+        (None, None) => return false,
+    };
+    parts.into_iter().any(|part| {
+        cleanup_needed(
+            tables,
+            &part.substitute_parameters(*symbol, arguments),
+            depth + 1,
+        )
+    })
 }
 
 impl TypedProgram {
