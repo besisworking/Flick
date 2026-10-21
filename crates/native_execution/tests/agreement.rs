@@ -2665,3 +2665,93 @@ may_block function index Exercise(index mode)\n\
     );
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+/// Ветка `match` может быть выходом (`=> return x`) или присваиванием; раздел региона можно
+/// получить и через `match`; `NewDynamic<dynamic Shape>` называет контракт явно.
+#[test]
+fn match_arms_partitions_and_explicit_dynamic() {
+    let module = compile_one(&[
+        "task void Fill(shared Region part, int32 seed, exclusive Array<int64> answer, index slot)",
+        "{",
+        "    match (part.NewArray(10, seed))",
+        "    {",
+        "        Ok(values) => answer[slot] = int64.From(values[9])",
+        "        Error(_) => answer[slot] = -1",
+        "    }",
+        "}",
+        "",
+        "function int64 Go()",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        int64 zero = 0",
+        "        match (frame.NewArray(2, zero))",
+        "        {",
+        "            Ok(created) =>",
+        "            {",
+        "                var answer = created",
+        "                match (frame.NewPartition(512))",
+        "                {",
+        "                    Ok(first) =>",
+        "                    {",
+        "                        match (frame.NewPartition(512))",
+        "                        {",
+        "                            Ok(second) =>",
+        "                            {",
+        "                                parallel",
+        "                                {",
+        "                                    Fill(first, 1, answer[0..1], 0)",
+        "                                    Fill(second, 100, answer[1..2], 0)",
+        "                                }",
+        "                                match (first.Concatenate(\"a\", \"b\"))",
+        "                                {",
+        "                                    Ok(text) => return answer[0] + answer[1] + 1000",
+        "                                    Error(_) => return -3",
+        "                                }",
+        "                            }",
+        "                            Error(_) => return -2",
+        "                        }",
+        "                    }",
+        "                    Error(_) => return -1",
+        "                }",
+        "            }",
+        "            Error(_) => return -4",
+        "        }",
+        "    }",
+        "}",
+    ]);
+    assert_eq!(assert_agreement(&module, "game.Go", &[Vec::new()]), 1);
+    assert_eq!(
+        Machine::new(&module)
+            .call_by_name("game.Go", Vec::new())
+            .unwrap(),
+        Value::Integer(1101)
+    );
+    let module = compile_one(&[
+        "contract Shape",
+        "{",
+        "    function float32 Area(this)",
+        "}",
+        "",
+        "struct Square { float32 side }",
+        "extend Square fulfills Shape",
+        "{",
+        "    function float32 Area(this) { return this.side * this.side }",
+        "}",
+        "",
+        "function float32 Total(dynamic Shape shape) { return shape.Area() }",
+        "",
+        "function float32 Go()",
+        "{",
+        "    region frame capacity 1024",
+        "    {",
+        "        match (frame.NewDynamic<dynamic Shape>(Square{side: 3.0}))",
+        "        {",
+        "            Ok(shape) => return Total(shape)",
+        "            Error(_) => return 0.0",
+        "        }",
+        "    }",
+        "}",
+    ]);
+    assert_eq!(assert_agreement(&module, "game.Go", &[Vec::new()]), 1);
+}

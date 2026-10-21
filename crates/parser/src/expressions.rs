@@ -7,8 +7,8 @@
 use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
-    Argument, BinaryOperator, Expression, ExpressionKind, MatchArm, MatchArmBody, MatchExpression,
-    Path, Pattern, PatternKind, TypeReference, UnaryOperator,
+    Argument, BinaryOperator, Block, Expression, ExpressionKind, MatchArm, MatchArmBody,
+    MatchExpression, Path, Pattern, PatternKind, Statement, TypeReference, UnaryOperator,
 };
 
 use crate::parser::{Abort, ParseResult, Parser};
@@ -495,8 +495,25 @@ impl Parser<'_> {
 
         let body = if self.at(TokenKind::LeftBrace) {
             MatchArmBody::Block(self.parse_block()?)
+        } else if matches!(
+            self.current().kind,
+            TokenKind::Keyword(Keyword::Return | Keyword::Break | Keyword::Continue)
+        ) {
+            // `Error(_) => return 0`: ветка — блок из одной команды выхода.
+            let start = self.current().span.start;
+            let kind = self.parse_exit()?;
+            MatchArmBody::Block(single_statement_block(kind, start, self.previous_end()))
         } else {
-            MatchArmBody::Expression(self.parse_expression()?)
+            // `Ok(value) => total = value`: присваивание — тоже блок из одной команды.
+            let start = self.current().span.start;
+            match self.parse_expression_or_assignment()? {
+                syntax_tree::StatementKind::Expression(expression) => {
+                    MatchArmBody::Expression(expression)
+                }
+                kind => {
+                    MatchArmBody::Block(single_statement_block(kind, start, self.previous_end()))
+                }
+            }
         };
 
         let span = Span::new(pattern.span.start, self.previous_end());
@@ -612,4 +629,12 @@ fn is_logical_and(expression: &Expression) -> bool {
             ..
         }
     )
+}
+
+fn single_statement_block(kind: syntax_tree::StatementKind, start: usize, end: usize) -> Block {
+    let span = Span::new(start, end);
+    Block {
+        statements: vec![Statement { kind, span }],
+        span,
+    }
 }

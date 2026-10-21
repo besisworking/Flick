@@ -940,16 +940,51 @@ impl<'a> FunctionChecker<'a> {
         match_expression: &MatchExpression,
         regions: &mut Vec<SymbolId>,
     ) -> BTreeSet<Origin> {
+        let partition_parent = self.partition_call_parent(&match_expression.scrutinee);
         let scrutinee = self.origins_of(&match_expression.scrutinee, regions);
         let mut origins = BTreeSet::new();
         for arm in &match_expression.arms {
             self.bind_pattern(&arm.pattern, &scrutinee, regions);
+            // `Ok(part)` у `frame.NewPartition(n)`: переменная — новый раздел региона.
+            if let Some(parent) = partition_parent {
+                for symbol in self.pattern_symbols(&arm.pattern) {
+                    let is_region = self
+                        .typed
+                        .local_types
+                        .get(&symbol)
+                        .is_some_and(|value_type| {
+                            matches!(value_type, type_checking::Type::Named { symbol, .. }
+                            if self.program.symbol(*symbol).name == "Region"
+                                && self.program.symbol(*symbol).location.is_none())
+                        });
+                    if is_region {
+                        self.partitions.insert(symbol, parent);
+                    }
+                }
+            }
             match &arm.body {
                 MatchArmBody::Expression(value) => origins.extend(self.origins_of(value, regions)),
                 MatchArmBody::Block(block) => self.walk_block(block, regions),
             }
         }
         origins
+    }
+
+    /// Переменные, которые объявляет шаблон.
+    fn pattern_symbols(&self, pattern: &Pattern) -> Vec<SymbolId> {
+        match &pattern.kind {
+            PatternKind::Name(path) => path
+                .segments
+                .last()
+                .and_then(|last| self.declared_at(last.span))
+                .into_iter()
+                .collect(),
+            PatternKind::Constructor { arguments, .. } => arguments
+                .iter()
+                .flat_map(|argument| self.pattern_symbols(argument))
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     fn bind_pattern(
@@ -1196,6 +1231,12 @@ impl<'a> FunctionChecker<'a> {
         let ExpressionKind::Try(inner) = &value.kind else {
             return None;
         };
+        self.partition_call_parent(inner)
+    }
+
+    /// Регион, из которого вызов `frame.NewPartition(n)` вырезает раздел (для `try` и для
+    /// `match (frame.NewPartition(n)) { Ok(part) => ... }`).
+    fn partition_call_parent(&mut self, inner: &Expression) -> Option<SymbolId> {
         let ExpressionKind::Call { callee, .. } = &inner.kind else {
             return None;
         };

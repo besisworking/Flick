@@ -43,6 +43,27 @@ impl Parser<'_> {
         })
     }
 
+    /// `return [значение]`, `break`, `continue` — без конца строки (так их можно писать и
+    /// веткой `match`: `Error(_) => return 0`).
+    pub(crate) fn parse_exit(&mut self) -> ParseResult<StatementKind> {
+        let token = self.advance();
+        Ok(match token.kind {
+            TokenKind::Keyword(Keyword::Break) => StatementKind::Break,
+            TokenKind::Keyword(Keyword::Continue) => StatementKind::Continue,
+            _ => {
+                let has_value = !matches!(
+                    self.current().kind,
+                    TokenKind::Newline | TokenKind::RightBrace | TokenKind::EndOfFile
+                );
+                StatementKind::Return(if has_value {
+                    Some(self.parse_expression()?)
+                } else {
+                    None
+                })
+            }
+        })
+    }
+
     /// Одна команда вместе с завершающим концом строки.
     pub(crate) fn parse_statement(&mut self) -> ParseResult<Statement> {
         let token = self.current();
@@ -80,25 +101,8 @@ impl Parser<'_> {
             TokenKind::Keyword(Keyword::Region) => {
                 StatementKind::Region(self.parse_region_statement()?)
             }
-            TokenKind::Keyword(Keyword::Return) => {
-                self.advance();
-                let has_value = !matches!(
-                    self.current().kind,
-                    TokenKind::Newline | TokenKind::RightBrace | TokenKind::EndOfFile
-                );
-                StatementKind::Return(if has_value {
-                    Some(self.parse_expression()?)
-                } else {
-                    None
-                })
-            }
-            TokenKind::Keyword(Keyword::Break) => {
-                self.advance();
-                StatementKind::Break
-            }
-            TokenKind::Keyword(Keyword::Continue) => {
-                self.advance();
-                StatementKind::Continue
+            TokenKind::Keyword(Keyword::Return | Keyword::Break | Keyword::Continue) => {
+                self.parse_exit()?
             }
             TokenKind::Identifier if self.is_assembly_start() => {
                 StatementKind::Assembly(self.parse_assembly()?)
@@ -166,7 +170,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_expression_or_assignment(&mut self) -> ParseResult<StatementKind> {
+    pub(crate) fn parse_expression_or_assignment(&mut self) -> ParseResult<StatementKind> {
         let expression = self.parse_expression()?;
         if !self.at(TokenKind::Assign) {
             return Ok(StatementKind::Expression(expression));

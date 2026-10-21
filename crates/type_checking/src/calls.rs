@@ -135,11 +135,37 @@ impl Checker<'_> {
     /// (`dynamic Shape shape = try frame.NewDynamic(circle)`).
     fn new_dynamic_call(
         &mut self,
+        type_arguments: &[TypeReference],
         arguments: &[Argument],
         expected: Option<&Type>,
         span: Span,
     ) -> Type {
-        let contract = match expected.map(|expected| self.underlying(expected)) {
+        // `frame.NewDynamic<dynamic Shape>(circle)` — контракт записан явно.
+        let explicit = match type_arguments {
+            [] => None,
+            [type_reference] => match self.lower_type(type_reference) {
+                Type::Dynamic(contract) => Some(contract),
+                Type::Error => return Type::Error,
+                _ => {
+                    self.error(
+                        type_reference.span,
+                        "`NewDynamic` takes a `dynamic` type: `NewDynamic<dynamic Shape>`"
+                            .to_string(),
+                        None,
+                    );
+                    return Type::Error;
+                }
+            },
+            _ => {
+                self.error(
+                    span,
+                    "`NewDynamic` takes one type: `NewDynamic<dynamic Shape>`".to_string(),
+                    None,
+                );
+                return Type::Error;
+            }
+        };
+        let from_expected = match expected.map(|expected| self.underlying(expected)) {
             Some(Type::Named {
                 symbol,
                 arguments: expected_arguments,
@@ -150,6 +176,7 @@ impl Checker<'_> {
             Some(Type::Dynamic(contract)) => Some(contract),
             _ => None,
         };
+        let contract = explicit.or(from_expected);
         let [argument] = arguments else {
             self.error(span, "`NewDynamic` takes one value".to_string(), None);
             self.check_loose_arguments(arguments);
@@ -161,7 +188,7 @@ impl Checker<'_> {
                 span,
                 "the contract of `NewDynamic` is not known here".to_string(),
                 Some(
-                    "write the type: `dynamic Shape shape = try frame.NewDynamic(circle)`"
+                    "write the type: `dynamic Shape shape = try frame.NewDynamic(circle)` or `frame.NewDynamic<dynamic Shape>(circle)`"
                         .to_string(),
                 ),
             );
@@ -509,7 +536,7 @@ impl Checker<'_> {
                 .map_or(Type::Error, |signature| signature.return_type);
         }
         if Some(owner) == self.library.region && method_name == "NewDynamic" {
-            return self.new_dynamic_call(arguments, expected, span);
+            return self.new_dynamic_call(type_arguments, arguments, expected, span);
         }
         let signature = if CONVERSION_METHODS.contains(&method_name.as_str()) {
             None
