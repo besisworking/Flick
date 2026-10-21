@@ -413,14 +413,33 @@ impl Checker<'_> {
             self.check_loose_arguments(arguments);
             return Type::Error;
         }
-        let owner = self.method_owner(&object_type);
-        let method = owner.and_then(|owner| {
+        let mut owner = self.method_owner(&object_type);
+        let mut method = owner.and_then(|owner| {
             self.program
                 .methods
                 .get(&owner)
                 .and_then(|methods| methods.get(&member.text))
                 .copied()
         });
+        // `duration.WrappingAdd(step)` у `distinct type Nanoseconds = uint64`: встроенные
+        // методы основы-числа работают и с `distinct`-типом (и дают его же).
+        let mut distinct_over = None;
+        if method.is_none()
+            && let Type::Named { symbol, .. } = &object_type
+            && self.distinct_bases.contains_key(symbol)
+            && let Type::Primitive(base) = self.underlying(&object_type)
+            && let Some(&primitive_symbol) = self.primitive_symbols.get(&base)
+            && let Some(&base_method) = self
+                .program
+                .methods
+                .get(&primitive_symbol)
+                .and_then(|methods| methods.get(&member.text))
+            && !CONVERSION_METHODS.contains(&member.text.as_str())
+        {
+            owner = Some(primitive_symbol);
+            method = Some(base_method);
+            distinct_over = Some((Type::Primitive(base), object_type.clone()));
+        }
         let (Some(owner), Some(method)) = (owner, method) else {
             // `this.compare(a, b)`: поле с функцией-значением.
             if self.has_field(&object_type, &member.text) {
@@ -466,6 +485,12 @@ impl Checker<'_> {
             None
         } else {
             self.method_signature(method, owner)
+        };
+        let signature = match (signature, &distinct_over) {
+            (Some(signature), Some((base, distinct))) => {
+                Some(replace_in_signature(signature, base, distinct))
+            }
+            (signature, _) => signature,
         };
         let Some(signature) = signature.filter(|signature| signature.receiver.is_some()) else {
             self.error(
@@ -679,7 +704,16 @@ impl Checker<'_> {
             symbol: self.library.text?,
             arguments: Vec::new(),
         };
+        let mut parameters = Vec::new();
         let return_type = match self.symbol_name(method) {
+            // `name.Part(start, end)`: байты `start..end` того же текста, без копирования.
+            "Part" => {
+                parameters = vec![
+                    FieldInfo::new(Some("start".to_string()), Type::index()),
+                    FieldInfo::new(Some("end".to_string()), Type::index()),
+                ];
+                text.clone()
+            }
             "Bytes" => Type::Named {
                 symbol: self.library.array?,
                 arguments: vec![Type::Primitive(Primitive::UInt8)],
@@ -694,7 +728,7 @@ impl Checker<'_> {
             inferred_parameters: Vec::new(),
             explicit_parameters: Vec::new(),
             receiver: Some((None, text)),
-            parameters: Vec::new(),
+            parameters,
             return_type,
         })
     }
@@ -1387,5 +1421,41 @@ impl Checker<'_> {
             );
         }
         inference.apply(&signature.return_type)
+    }
+}
+
+/// Подпись встроенного метода числа для `distinct`-типа над ним: тип основы заменяется
+/// самим `distinct`-типом (`Nanoseconds.WrappingAdd(Nanoseconds) -> Nanoseconds`).
+fn replace_in_signature(signature: Signature, base: &Type, distinct: &Type) -> Signature {
+    fn replace(value_type: &Type, base: &Type, distinct: &Type) -> Type {
+        if value_type == base {
+            return distinct.clone();
+        }
+        match value_type {
+            Type::Named { symbol, arguments } => Type::Named {
+                symbol: *symbol,
+                arguments: arguments
+                    .iter()
+                    .map(|argument| replace(argument, base, distinct))
+                    .collect(),
+            },
+            other => other.clone(),
+        }
+    }
+    Signature {
+        inferred_parameters: signature.inferred_parameters,
+        explicit_parameters: signature.explicit_parameters,
+        receiver: signature
+            .receiver
+            .map(|(passing, receiver)| (passing, replace(&receiver, base, distinct))),
+        parameters: signature
+            .parameters
+            .into_iter()
+            .map(|parameter| FieldInfo {
+                field_type: replace(&parameter.field_type, base, distinct),
+                ..parameter
+            })
+            .collect(),
+        return_type: replace(&signature.return_type, base, distinct),
     }
 }

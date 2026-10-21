@@ -91,3 +91,16 @@ test BuilderRefusesWhatDoesNotFit
         }
     }
 }
+
+test PartsThatSplitACharacterStop stops
+{
+    let hedgehog = "ёж"
+    Console.PrintLine(hedgehog.Part(0, 1))
+}
+
+test PartsShareTheBytes
+{
+    let line = "Счёт: 42"
+    Test.ExpectEqual(line.Part(0, 8), "Счёт")
+    Test.ExpectEqual(line.Part(10, 12), "42")
+}

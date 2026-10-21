@@ -212,6 +212,9 @@ pub struct FunctionDeclaration {
     pub receiver: Option<Receiver>,
     pub parameters: Vec<Parameter>,
     pub body: Block,
+    /// `test DivisionByZeroStops stops { ... }`: проверка проходит, только если программа
+    /// останавливается (переполнение, выход за границы, ...).
+    pub expects_stop: bool,
 }
 
 /// Параметр `this` метода и способ его передачи.

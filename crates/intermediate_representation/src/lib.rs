@@ -427,6 +427,13 @@ pub enum Operation {
     TextHash {
         text: ValueId,
     },
+    /// Часть текста: байты `start..end` того же текста, без копирования. Если границы
+    /// вне текста или делят символ — остановка `TextSplitsCharacter`/`SliceOutOfBounds`.
+    TextPart {
+        text: ValueId,
+        start: ValueId,
+        end: ValueId,
+    },
     /// Байты текста как массив `uint8` — те же байты, без копирования. Проверка памяти
     /// не даёт их менять.
     TextBytes {
@@ -546,6 +553,11 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::TextFromBytes { region, bytes, .. } => {
             visit(region);
             visit(bytes);
+        }
+        Operation::TextPart { text, start, end } => {
+            visit(text);
+            visit(start);
+            visit(end);
         }
         Operation::TextConcatenate {
             region,

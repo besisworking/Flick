@@ -64,7 +64,7 @@ pub(crate) const REGION_METHODS: [&str; 7] = [
 
 /// Методы текста: `name.Bytes()` — байты UTF-8 только для чтения, `name.Characters()` —
 /// символы (коды Unicode) для цикла `for`.
-pub(crate) const TEXT_METHODS: [&str; 2] = ["Bytes", "Characters"];
+pub(crate) const TEXT_METHODS: [&str; 3] = ["Bytes", "Characters", "Part"];
 
 /// Встроенное перечисление ошибок `frame.TextFromBytes(bytes)`: места нет или байты — не UTF-8.
 pub(crate) const TEXT_ERROR_TYPE: &str = "TextError";

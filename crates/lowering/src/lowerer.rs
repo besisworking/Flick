@@ -88,6 +88,7 @@ pub(crate) struct Lowerer<'a> {
     diagnostics: Vec<Vec<Diagnostic>>,
     tests: Vec<FunctionId>,
     benchmarks: Vec<FunctionId>,
+    tests_that_stop: Vec<FunctionId>,
     /// Раскладка `dynamic Contract` для каждого контракта.
     pub(crate) dynamic_layouts: HashMap<SymbolId, intermediate_representation::StructId>,
     /// Переходник `dynamic` для каждого метода-реализации.
@@ -132,6 +133,7 @@ impl<'a> Lowerer<'a> {
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
             tests: Vec::new(),
             benchmarks: Vec::new(),
+            tests_that_stop: Vec::new(),
             dynamic_layouts: HashMap::new(),
             dynamic_thunks: HashMap::new(),
             constant_functions: HashMap::new(),
@@ -148,6 +150,7 @@ impl<'a> Lowerer<'a> {
             module: self.module,
             tests: self.tests,
             benchmarks: self.benchmarks,
+            tests_that_stop: self.tests_that_stop,
             constants: self.constants_to_evaluate,
             diagnostics: self.diagnostics,
         }
@@ -217,6 +220,13 @@ impl<'a> Lowerer<'a> {
         roots.sort_by_key(|(file, span, _)| (*file, span.start));
         for (_, _, symbol) in roots {
             let id = self.request_function(symbol, &Substitution::new());
+            if self
+                .functions
+                .get(&symbol)
+                .is_some_and(|(_, declaration)| declaration.expects_stop)
+            {
+                self.tests_that_stop.push(id);
+            }
             match self.program.symbol(symbol).kind {
                 SymbolKind::Test => self.tests.push(id),
                 SymbolKind::Benchmark => self.benchmarks.push(id),

@@ -973,6 +973,9 @@ impl Translator<'_, '_> {
                 let call = self.builder.ins().call(hash, &[address, count]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Operation::TextPart { text, start, end } => {
+                Some(self.translate_text_part(*text, *start, *end)?)
+            }
             // Ручка текста и ручка массива устроены одинаково: `[адрес, число байтов]`.
             Operation::TextBytes { text } => Some(self.value(*text)?),
             Operation::TextFromBytes {
@@ -1581,6 +1584,65 @@ impl Translator<'_, '_> {
         let ok_value = self.make_variant(result, ok_index, &[text]);
         let error_value = self.make_variant(result, error_index, &[region_full]);
         Ok(self.builder.ins().select(succeeded, ok_value, error_value))
+    }
+
+    /// `name.Part(start, end)`: проверка границ, затем проверка, что ни одна граница не
+    /// попала на байт продолжения символа (`10xxxxxx`), и новая ручка на те же байты.
+    fn translate_text_part(
+        &mut self,
+        text: ValueId,
+        start: ValueId,
+        end: ValueId,
+    ) -> TranslationResult<Value> {
+        let handle = self.value(text)?;
+        let bytes = self
+            .builder
+            .ins()
+            .load(self.pointer, memory_flags(), handle, 0);
+        let count = self
+            .builder
+            .ins()
+            .load(types::I64, memory_flags(), handle, 8);
+        let start = self.value(start)?;
+        let end = self.value(end)?;
+        let reversed = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, start, end);
+        let too_long = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, end, count);
+        let is_outside = self.builder.ins().bor(reversed, too_long);
+        self.trap_if(is_outside, RuntimeTrap::SliceOutOfBounds);
+        for position in [start, end] {
+            // Граница в конце текста допустима всегда; иначе байт на границе — не
+            // продолжение символа.
+            let inside = self
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, position, count);
+            let check = self.builder.create_block();
+            let done = self.builder.create_block();
+            self.builder.ins().brif(inside, check, &[], done, &[]);
+            self.builder.switch_to_block(check);
+            let byte = self.load_text_part(bytes, position, types::I8);
+            let marked = self.builder.ins().band_imm_u(byte, 0xC0);
+            let splits = self.builder.ins().icmp_imm_u(IntCC::Equal, marked, 0x80);
+            self.trap_if(splits, RuntimeTrap::TextSplitsCharacter);
+            self.builder.ins().jump(done, &[]);
+            self.builder.switch_to_block(done);
+        }
+        let part_bytes = self.builder.ins().iadd(bytes, start);
+        let part_count = self.builder.ins().isub(end, start);
+        let part = self.new_slot(&IrType::Text);
+        self.builder
+            .ins()
+            .store(memory_flags(), part_bytes, part, 0);
+        self.builder
+            .ins()
+            .store(memory_flags(), part_count, part, 8);
+        Ok(part)
     }
 
     /// Результат `TextFromBytes`: 1 — `Ok(text)`, 0 — `Error(RegionFull)`, 2 — `Error(InvalidUtf8)`.

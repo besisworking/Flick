@@ -240,7 +240,9 @@ public struct RingQueue<T>
 которые он хранит точно: в `float32` — до 16 бит, в `float64` — до 32 бит.
 
 Значение `distinct`-типа преобразуется как его основа: `uint64.From(duration)` достаёт
-число из `Nanoseconds`, `uint32.TryFrom(duration)` — с проверкой.
+число из `Nanoseconds`, `uint32.TryFrom(duration)` — с проверкой. Встроенные методы
+числа-основы есть и у `distinct`-типа и дают его же: `duration.WrappingAdd(step)` у
+`Nanoseconds` — `Nanoseconds`, `distance.Absolute()` у `Meters` — `Meters`.
 
 ### Вывод на экран
 
@@ -267,6 +269,7 @@ public struct RingQueue<T>
 | `frame.Concatenate(first, second)` | `Result<Text, MemoryError>`: склейка в регионе `frame` |
 | `frame.TextOf(value)` | `Result<Text, MemoryError>`: число, `boolean`, `Text` или вектор текстом — так же, как его показывает `Console.Print` |
 | `int32.Parse(text)` | `Option<int32>`: число из текста; `None`, если это не число или оно не помещается в тип |
+| `name.Part(start, end)` | часть текста — байты `start..end` того же текста, без копирования; граница за концом или внутри символа — остановка |
 | `name.Bytes()` | `Array<uint8>`: те же байты UTF-8 без копирования; менять их нельзя (проверка памяти), живут столько же, сколько текст |
 | `name.Characters()` | `TextCharacters`: символы для `for` — коды Unicode (`uint32`) |
 | `frame.TextFromBytes(bytes)` | `Result<Text, TextError>`: копия байтов в регионе; `Error(InvalidUtf8)`, если это не UTF-8, `Error(RegionFull)`, если нет места |

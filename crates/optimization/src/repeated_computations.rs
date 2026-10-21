@@ -111,6 +111,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::Store { .. }
         | Operation::Call { .. }
         | Operation::CallIndirect { .. }
+        | Operation::TextPart { .. }
         | Operation::ArrayCount { .. }
         | Operation::ArrayElementAddress { .. }
         | Operation::ArraySlice { .. }

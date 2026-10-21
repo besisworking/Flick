@@ -290,6 +290,7 @@ impl Parser<'_> {
             receiver,
             parameters,
             body,
+            expects_stop: false,
         })
     }
 
@@ -298,6 +299,13 @@ impl Parser<'_> {
     fn parse_test(&mut self, kind: FunctionKind) -> ParseResult<FunctionDeclaration> {
         let test_token = self.advance(); // `test` или `benchmark`
         let name = self.expect_identifier()?;
+        // `test Name stops`: слово только здесь.
+        let expects_stop = kind == FunctionKind::Test
+            && self.current().kind == TokenKind::Identifier
+            && self.text_of(self.current()) == "stops";
+        if expects_stop {
+            self.advance();
+        }
         let body = self.parse_block()?;
         let void = Name {
             text: "void".to_string(),
@@ -321,6 +329,7 @@ impl Parser<'_> {
             receiver: None,
             parameters: Vec::new(),
             body,
+            expects_stop,
         })
     }
 

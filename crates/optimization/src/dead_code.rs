@@ -104,6 +104,7 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::Store { .. }
         | Operation::Call { .. }
         | Operation::CallIndirect { .. }
+        | Operation::TextPart { .. }
         | Operation::RegionCreate { .. }
         | Operation::RegionRelease { .. }
         | Operation::RegionAllocateArray { .. }

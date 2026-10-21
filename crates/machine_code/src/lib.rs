@@ -105,6 +105,7 @@ pub enum RuntimeTrap {
     BitFieldOverflow = 8,
     SliceOutOfBounds = 9,
     ExpectationFailed = 10,
+    TextSplitsCharacter = 11,
 }
 
 impl RuntimeTrap {
@@ -120,6 +121,7 @@ impl RuntimeTrap {
             8 => RuntimeTrap::BitFieldOverflow,
             9 => RuntimeTrap::SliceOutOfBounds,
             10 => RuntimeTrap::ExpectationFailed,
+            11 => RuntimeTrap::TextSplitsCharacter,
             _ => return None,
         })
     }
@@ -140,6 +142,7 @@ impl RuntimeTrap {
             }
             RuntimeTrap::SliceOutOfBounds => "a slice outside its array",
             RuntimeTrap::ExpectationFailed => "an expectation of a test failed",
+            RuntimeTrap::TextSplitsCharacter => "a text part starts or ends inside a character",
         }
     }
 }

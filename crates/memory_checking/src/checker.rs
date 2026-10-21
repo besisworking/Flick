@@ -946,9 +946,12 @@ impl<'a> FunctionChecker<'a> {
         // чтения. `name.Characters()`: тот же текст.
         if let Some(target) = target
             && self.program.symbol(target).location.is_none()
-            && matches!(self.name_of(target), "Bytes" | "Characters")
+            && matches!(self.name_of(target), "Bytes" | "Characters" | "Part")
             && let Some(receiver) = receiver
         {
+            for argument in arguments {
+                self.origins_of(&argument.value, regions);
+            }
             let mut origins = self.origins_of(receiver, regions);
             if self.name_of(target) == "Bytes" {
                 origins.insert(Origin::Frozen);

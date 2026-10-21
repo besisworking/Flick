@@ -2488,3 +2488,25 @@ fn dynamic_values_need_a_contract_their_type_fulfills() {
         ]
     );
 }
+
+#[test]
+fn distinct_numbers_have_the_methods_of_their_base() {
+    let analysis = analyze_one(&[
+        "distinct type Nanoseconds = uint64",
+        "distinct type Meters = float32",
+        "function void Use(Nanoseconds start, Meters distance)",
+        "{",
+        "    let later = start.WrappingAdd(Nanoseconds{10})",
+        "    let checked = start.CheckedAdd(Nanoseconds{1})",
+        "    let size = distance.Absolute()",
+        "    let wrong = start.WrappingAdd(uint64.From(10))",
+        "}",
+    ]);
+    analysis.assert_type("start.WrappingAdd(Nanoseconds{10})", "Nanoseconds");
+    analysis.assert_type("start.CheckedAdd(Nanoseconds{1})", "Option<Nanoseconds>");
+    analysis.assert_type("distance.Absolute()", "Meters");
+    assert_eq!(
+        analysis.messages(),
+        vec!["error: expected `Nanoseconds`, found `uint64`"]
+    );
+}

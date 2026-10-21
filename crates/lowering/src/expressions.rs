@@ -1630,6 +1630,25 @@ impl Lowerer<'_> {
                 return unsupported(callee.span, format!("`{name}` without a text"));
             };
             let text = self.lower_expression(state, object)?;
+            if name == "Part" {
+                let ordered = order_arguments(
+                    arguments,
+                    &[
+                        type_checking::FieldInfo::new(Some("start".to_string()), Type::Error),
+                        type_checking::FieldInfo::new(Some("end".to_string()), Type::Error),
+                    ],
+                );
+                let (Some(start), Some(end)) = (ordered[0], ordered[1]) else {
+                    return unsupported(expression.span, "`Part` without its bounds");
+                };
+                let start = self.lower_expression(state, &start.value)?;
+                let end = self.lower_expression(state, &end.value)?;
+                return Ok(self.append(
+                    state,
+                    Operation::TextPart { text, start, end },
+                    result_type,
+                ));
+            }
             return Ok(match name.as_str() {
                 "Bytes" => self.append(state, Operation::TextBytes { text }, result_type),
                 // Символы — тот же текст; `for` раскладывает его на коды Unicode.

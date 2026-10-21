@@ -374,6 +374,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         return ExitCode::from(3);
     }
     let tests = lowered.tests;
+    let tests_that_stop = lowered.tests_that_stop;
     let benchmarks = lowered.benchmarks;
     let mut module = lowered.module;
     if !matches!(
@@ -414,7 +415,13 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
                     })
                 })
                 .collect();
-            run_tests(&module, &own_tests, path, *use_interpreter_only)
+            run_tests(
+                &module,
+                &own_tests,
+                &tests_that_stop,
+                path,
+                *use_interpreter_only,
+            )
         }
         ProgramOutput::Benchmark { name_filter } => {
             let chosen: Vec<_> = benchmarks
@@ -628,6 +635,7 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
 fn run_tests(
     module: &Module,
     tests: &[intermediate_representation::FunctionId],
+    tests_that_stop: &[intermediate_representation::FunctionId],
     path: &str,
     use_interpreter_only: bool,
 ) -> ExitCode {
@@ -639,7 +647,23 @@ fn run_tests(
         let outcome = machine.call(*test, Vec::new());
         let expected_output = machine.output().to_string();
         let mut problems: Vec<String> = Vec::new();
-        if let Err(trap) = &outcome {
+        if tests_that_stop.contains(test) {
+            // `test Name stops`: остановка — это успех, а несбывшееся ожидание — нет.
+            match &outcome {
+                Ok(_) => {
+                    problems.push("the test was expected to stop, but it finished".to_string())
+                }
+                Err(interpreter::Trap::ExpectationFailed) => {
+                    problems.push(expected_output.trim_end().to_string());
+                }
+                Err(_) => {
+                    if !use_interpreter_only && let Some(problem) = native_does_not_stop(path, name)
+                    {
+                        problems.push(problem);
+                    }
+                }
+            }
+        } else if let Err(trap) = &outcome {
             if !expected_output.is_empty() {
                 problems.push(expected_output.trim_end().to_string());
             }
@@ -677,6 +701,24 @@ fn run_tests(
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Проверка `stops` в машинном коде: процесс `flick run` должен остановиться (код
+/// остановки), а не закончиться успешно.
+fn native_does_not_stop(path: &str, test_name: &str) -> Option<String> {
+    let executable = match std::env::current_exe() {
+        Ok(executable) => executable,
+        Err(error) => return Some(format!("cannot start machine code: {error}")),
+    };
+    let output = match std::process::Command::new(executable)
+        .args(["run", path, test_name])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => return Some(format!("cannot start machine code: {error}")),
+    };
+    (output.status.code() != Some(TRAP_EXIT_CODE))
+        .then(|| "the interpreter stops, but machine code does not (a compiler bug)".to_string())
 }
 
 /// Запускает проверку машинным кодом (`flick run` в отдельном процессе) и сравнивает с

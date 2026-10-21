@@ -37,6 +37,8 @@ pub struct LoweredProgram {
     pub constants: Vec<ConstantFunction>,
     /// Проверки (`test Name { ... }`) в порядке объявления: их запускает `flick test`.
     pub tests: Vec<intermediate_representation::FunctionId>,
+    /// Проверки, которые должны остановить программу (`test Name stops`).
+    pub tests_that_stop: Vec<intermediate_representation::FunctionId>,
     /// Замеры (`benchmark`) в порядке объявления.
     pub benchmarks: Vec<intermediate_representation::FunctionId>,
     pub diagnostics: Vec<Vec<Diagnostic>>,

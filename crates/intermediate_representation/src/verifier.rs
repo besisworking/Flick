@@ -769,6 +769,13 @@ impl FunctionVerifier<'_> {
                 self.expect_type(*text, &IrType::Text, "the text");
                 self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
             }
+            Operation::TextPart { text, start, end } => {
+                self.expect_type(*text, &IrType::Text, "the text");
+                let index = IrType::Integer(crate::IntegerType::INDEX);
+                self.expect_type(*start, &index, "the start");
+                self.expect_type(*end, &index, "the end");
+                self.expect_result(&result_type, &IrType::Text);
+            }
             Operation::TextBytes { text } => {
                 self.expect_type(*text, &IrType::Text, "the text");
                 self.expect_result(

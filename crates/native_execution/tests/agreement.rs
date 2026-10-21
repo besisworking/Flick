@@ -2425,3 +2425,31 @@ fn loops_go_over_cursors() {
         Value::Integer(8620 + 5)
     );
 }
+
+/// `text.Part(start, end)`: часть текста без копирования; граница внутри символа или за
+/// концом — остановка.
+#[test]
+fn text_parts_share_the_bytes() {
+    let module = compile_one(&[
+        "may_block function void Show(Text text, index start, index end)",
+        "{",
+        "    let part = text.Part(start, end)",
+        "    Console.PrintLine(part)",
+        "    Console.PrintLine(part.byteCount)",
+        "}",
+    ]);
+    let show = |start: i128, end: i128| {
+        assert_same_output(
+            &module,
+            "game.Show",
+            &[
+                Value::Text("ёж и 🦔".into()),
+                Value::Integer(start),
+                Value::Integer(end),
+            ],
+        )
+    };
+    assert_eq!(show(0, 4), "ёж\n4\n");
+    assert_eq!(show(8, 12), "🦔\n4\n");
+    assert_eq!(show(5, 5), "\n0\n");
+}

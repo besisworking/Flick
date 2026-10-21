@@ -308,6 +308,9 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::TextByteCount { text } => format!("text_byte_count v{}", text.0),
         Operation::TextHash { text } => format!("text_hash v{}", text.0),
         Operation::TextBytes { text } => format!("text_bytes v{}", text.0),
+        Operation::TextPart { text, start, end } => {
+            format!("text_part v{}[v{}..v{}]", text.0, start.0, end.0)
+        }
         Operation::TextFromBytes { region, bytes, .. } => {
             format!("text_from_bytes v{} in v{}", bytes.0, region.0)
         }

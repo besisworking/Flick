@@ -39,6 +39,10 @@ pub enum Trap {
         function: String,
     },
     UninitializedRead,
+    /// Граница части текста попала внутрь символа UTF-8.
+    TextSplitsCharacter {
+        position: i128,
+    },
     TooManySteps,
     /// Цикл прошёл больше раз, чем обещал `maximum_iterations`.
     IterationLimitExceeded,
@@ -76,6 +80,10 @@ impl fmt::Display for Trap {
                 )
             }
             Trap::UninitializedRead => write!(formatter, "read of memory that was never written"),
+            Trap::TextSplitsCharacter { position } => write!(
+                formatter,
+                "a text part starts or ends inside a character (byte {position})"
+            ),
             Trap::TooManySteps => write!(formatter, "the program ran for too many steps"),
             Trap::IterationLimitExceeded => {
                 write!(
@@ -857,6 +865,30 @@ impl<'module> Machine<'module> {
             },
             // Байты текста — новый массив: менять его не даёт проверка памяти, поэтому
             // копия неотличима от тех же байтов.
+            Operation::TextPart { text, start, end } => {
+                let (Value::Text(text), Value::Integer(first), Value::Integer(last)) = (
+                    get(values, *text)?,
+                    get(values, *start)?,
+                    get(values, *end)?,
+                ) else {
+                    return Err(Trap::MalformedProgram(
+                        "a text part of non-text".to_string(),
+                    ));
+                };
+                if first < 0 || first > last || last > text.len() as i128 {
+                    return Err(Trap::SliceOutOfBounds {
+                        start: first,
+                        end: last,
+                        count: text.len(),
+                    });
+                }
+                for position in [first, last] {
+                    if !text.is_char_boundary(position as usize) {
+                        return Err(Trap::TextSplitsCharacter { position });
+                    }
+                }
+                Ok(Value::Text(Rc::from(&text[first as usize..last as usize])))
+            }
             Operation::TextBytes { text } => match get(values, *text)? {
                 Value::Text(text) => Ok(self.allocate_array(
                     text.bytes()
