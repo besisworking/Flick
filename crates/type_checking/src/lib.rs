@@ -73,6 +73,8 @@ pub struct TypedProgram {
     pub kernels: HashMap<SymbolId, Vec<u32>>,
     /// `Gpu.Run(ядро, ...)`: место вызова → ядро.
     pub gpu_runs: BTreeMap<Location, SymbolId>,
+    /// Шейдеры видеокарты (`vertex function`, `fragment function`).
+    pub shaders: HashMap<SymbolId, syntax_tree::ShaderStage>,
     /// Сообщения для каждого файла: `diagnostics[file.0]`.
     pub diagnostics: Vec<Vec<Diagnostic>>,
 }

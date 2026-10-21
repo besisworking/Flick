@@ -6,8 +6,8 @@ use syntax_tree::{
     BitField, BitPosition, Block, ConstantDeclaration, ContractDeclaration, Effect, EffectKind,
     EnumDeclaration, EnumVariant, ExtendDeclaration, FieldDeclaration, FunctionDeclaration,
     FunctionKind, Item, ItemKind, KernelDeclaration, Name, NumberLiteral, Parameter, Path,
-    Receiver, RegisterAccess, RegisterDeclaration, RegistersDeclaration, StructDeclaration,
-    TypeAliasDeclaration, TypeReference, VariantField,
+    Receiver, RegisterAccess, RegisterDeclaration, RegistersDeclaration, ShaderDeclaration,
+    ShaderStage, StructDeclaration, TypeAliasDeclaration, TypeReference, VariantField,
 };
 
 use crate::parser::{Abort, ParseResult, Parser};
@@ -64,7 +64,11 @@ impl Parser<'_> {
             TokenKind::Keyword(Keyword::Extend) => ItemKind::Extend(self.parse_extend()?),
             TokenKind::Keyword(Keyword::Contract) => ItemKind::Contract(self.parse_contract()?),
             kind if effect_kind(kind).is_some() => ItemKind::Function(self.parse_function()?),
-            TokenKind::Identifier if self.is_cleanup_word() || self.is_kernel_word() => {
+            TokenKind::Identifier
+                if self.is_cleanup_word()
+                    || self.is_kernel_word()
+                    || self.shader_word().is_some() =>
+            {
                 ItemKind::Function(self.parse_function()?)
             }
             // `test` — слово только здесь: `test Name` и блок. В остальных местах это
@@ -235,6 +239,14 @@ impl Parser<'_> {
         } else {
             None
         };
+        // `vertex` / `fragment` — слова только перед `function`.
+        let shader = self.shader_word().map(|stage| {
+            let token = self.advance();
+            ShaderDeclaration {
+                stage,
+                span: token.span,
+            }
+        });
         // `cleanup` — слово только перед `function` (или эффектами) метода.
         let mut is_cleanup = self.is_cleanup_word();
         if is_cleanup {
@@ -312,7 +324,23 @@ impl Parser<'_> {
             expects_stop: false,
             is_cleanup,
             kernel,
+            shader,
         })
+    }
+
+    /// `vertex function` или `fragment function`.
+    fn shader_word(&self) -> Option<ShaderStage> {
+        let token = self.current();
+        if token.kind != TokenKind::Identifier
+            || self.nth(1).kind != TokenKind::Keyword(Keyword::Function)
+        {
+            return None;
+        }
+        match self.text_of(token) {
+            "vertex" => Some(ShaderStage::Vertex),
+            "fragment" => Some(ShaderStage::Fragment),
+            _ => None,
+        }
     }
 
     fn is_kernel_word(&self) -> bool {
@@ -410,6 +438,7 @@ impl Parser<'_> {
             expects_stop,
             is_cleanup: false,
             kernel: None,
+            shader: None,
         })
     }
 

@@ -164,7 +164,7 @@ impl<'a> EffectChecker<'a> {
         }
         let mut effects = EffectSet::from_declaration(&declaration.effects);
         // Ядро видеокарты — `realtime`-код: ограниченное время, без ожидания и рекурсии.
-        if declaration.kernel.is_some() {
+        if declaration.kernel.is_some() || declaration.shader.is_some() {
             effects.realtime = true;
         }
         // Проверка может готовить данные как угодно, в том числе ждать (вывод, файлы).
@@ -742,6 +742,22 @@ impl<'a> EffectChecker<'a> {
                 span,
                 format!("`{name}` is a kernel: it runs on the GPU, so it is started, not called"),
                 Some(format!("start it with `Gpu.Run({name}, threads, ...)`")),
+            );
+            return;
+        }
+        if let Some(index) = callee_index
+            && let Some(shader) = self.functions[index].declaration.shader
+        {
+            let name = self.functions[index].display_name.clone();
+            let stage = shader.stage.keyword();
+            self.error(
+                span,
+                format!(
+                    "`{name}` is a {stage} shader: the GPU runs it while drawing, so it is not called"
+                ),
+                Some(
+                    "move the shared part into a `realtime` function that both can call".to_string(),
+                ),
             );
             return;
         }

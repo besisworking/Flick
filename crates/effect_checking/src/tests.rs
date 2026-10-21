@@ -670,3 +670,37 @@ fn kernels_run_gpu_code_only() {
         ]
     );
 }
+
+#[test]
+fn shaders_run_gpu_code_only() {
+    assert_eq!(
+        short(messages_of(&[
+            "struct Pixel",
+            "{",
+            "    vector4_float32 position",
+            "}",
+            "",
+            "function float32 Slow(float32 value)",
+            "{",
+            "    return value",
+            "}",
+            "",
+            "fragment function vector4_float32 Shade(Pixel pixel, float32 brightness)",
+            "{",
+            "    let level = Slow(brightness)",
+            "    let wide = uint64.From(1)",
+            "    return pixel.position",
+            "}",
+            "",
+            "realtime function vector4_float32 Caller(Pixel pixel)",
+            "{",
+            "    return Shade(pixel, 1.0)",
+            "}",
+        ])),
+        vec![
+            "error: `Shade` is `realtime`, but it calls `Slow`, which is not",
+            "error: shader `Shade` runs on the GPU, so it cannot use `uint64`",
+            "error: `Shade` is a fragment shader: the GPU runs it while drawing, so it is not called",
+        ]
+    );
+}

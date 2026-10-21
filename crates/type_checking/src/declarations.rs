@@ -92,15 +92,24 @@ impl<'a> Checker<'a> {
                         if let Some(kernel) = &function.kernel {
                             self.check_kernel_declaration(function, kernel);
                         }
+                        if let Some(shader) = function.shader {
+                            self.check_shader_declaration(function, shader);
+                        }
                     }
                     ItemKind::Extend(declaration) => {
                         for method in &declaration.methods {
-                            if let ItemKind::Function(function) = &method.kind
-                                && let Some(kernel) = &function.kernel
-                            {
+                            let ItemKind::Function(function) = &method.kind else {
+                                continue;
+                            };
+                            let span = function
+                                .kernel
+                                .as_ref()
+                                .map(|kernel| kernel.span)
+                                .or(function.shader.map(|shader| shader.span));
+                            if let Some(span) = span {
                                 self.error(
-                                    kernel.span,
-                                    "a kernel is a function, not a method".to_string(),
+                                    span,
+                                    "kernels and shaders are functions, not methods".to_string(),
                                     Some("declare it outside `extend`".to_string()),
                                 );
                             }
@@ -110,6 +119,153 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+    }
+
+    /// `vertex function Point Project(Vertex vertex, ...)` и `fragment function
+    /// vector4_float32 Shade(Point point, ...)`: первый параметр — структура входов (числа
+    /// 32 бита и векторы), остальные — значения на весь рисунок. Вершинный шейдер даёт
+    /// структуру с полем `vector4_float32 position` (место на экране) и данными для пикселей,
+    /// пиксельный — цвет.
+    fn check_shader_declaration(
+        &mut self,
+        function: &syntax_tree::FunctionDeclaration,
+        shader: syntax_tree::ShaderDeclaration,
+    ) {
+        let Some(symbol) = self.symbol_at(function.name.span) else {
+            return;
+        };
+        let Some(signature) = self.functions.get(&symbol).cloned() else {
+            return;
+        };
+        let name = &function.name.text;
+        let word = shader.stage.keyword();
+        if function.kind != syntax_tree::FunctionKind::Function
+            || !function.type_parameters.is_empty()
+        {
+            self.error(
+                function.name.span,
+                format!("{word} shader `{name}` must be a plain function without type parameters"),
+                None,
+            );
+        }
+        for effect in &function.effects {
+            if effect.kind != syntax_tree::EffectKind::Realtime {
+                self.error(
+                    effect.span,
+                    format!("a shader cannot be `{}`", effect.kind.keyword()),
+                    Some(
+                        "shader code is `realtime`: it runs on the GPU in bounded time".to_string(),
+                    ),
+                );
+            }
+        }
+        match (function.parameters.first(), signature.parameters.first()) {
+            (Some(parameter), Some(info))
+                if parameter.passing.is_none() && self.is_shader_interface(&info.field_type) => {}
+            _ => self.error(
+                function.name.span,
+                format!(
+                    "the first parameter of {word} shader `{name}` is a struct of 32-bit numbers and vectors: its inputs"
+                ),
+                Some(match shader.stage {
+                    syntax_tree::ShaderStage::Vertex => {
+                        "for example `Vertex vertex` with `vector3_float32 position` and `vector3_float32 normal`".to_string()
+                    }
+                    syntax_tree::ShaderStage::Fragment => {
+                        "use the struct the vertex shader returns".to_string()
+                    }
+                }),
+            ),
+        }
+        for (parameter, info) in function
+            .parameters
+            .iter()
+            .zip(&signature.parameters)
+            .skip(1)
+        {
+            let passing_fits = matches!(
+                parameter.passing,
+                None | Some(syntax_tree::PassingMode::Shared)
+            );
+            let is_resource = matches!(self.underlying(&info.field_type),
+                Type::Named { symbol, .. } if self.resource_types.contains(&symbol));
+            if !passing_fits || is_resource {
+                self.error(
+                    parameter.span,
+                    format!(
+                        "shader parameter `{}` is a value for the whole drawing: a plain or `shared` value, not a resource",
+                        parameter.name.text
+                    ),
+                    Some("the same value reaches every vertex and pixel of the drawing".to_string()),
+                );
+            }
+        }
+        let returns = &signature.return_type;
+        let fits = match shader.stage {
+            syntax_tree::ShaderStage::Vertex => {
+                self.is_shader_interface(returns) && self.has_position_field(returns)
+            }
+            syntax_tree::ShaderStage::Fragment => {
+                matches!(
+                    self.underlying(returns),
+                    Type::Primitive(Primitive::Vector4Float32)
+                )
+            }
+        };
+        if !fits {
+            let message = match shader.stage {
+                syntax_tree::ShaderStage::Vertex => format!(
+                    "vertex shader `{name}` returns a struct with `vector4_float32 position` (the place on the screen) and the data for pixels"
+                ),
+                syntax_tree::ShaderStage::Fragment => {
+                    format!("fragment shader `{name}` returns the color: `vector4_float32`")
+                }
+            };
+            self.error(function.name.span, message, None);
+        }
+        self.shaders.insert(symbol, shader.stage);
+    }
+
+    /// Структура, поля которой видеокарта передаёт между стадиями: числа 32 бита и векторы.
+    fn is_shader_interface(&self, value_type: &Type) -> bool {
+        let Type::Named { symbol, arguments } = self.underlying(value_type) else {
+            return false;
+        };
+        if self.resource_types.contains(&symbol) || !arguments.is_empty() {
+            return false;
+        }
+        let Some(fields) = self.struct_fields.get(&symbol) else {
+            return false;
+        };
+        !fields.is_empty()
+            && fields.iter().all(|field| {
+                matches!(
+                    self.underlying(&field.field_type),
+                    Type::Primitive(
+                        Primitive::Int32
+                            | Primitive::UInt32
+                            | Primitive::Float32
+                            | Primitive::Vector2Float32
+                            | Primitive::Vector3Float32
+                            | Primitive::Vector4Float32
+                    )
+                )
+            })
+    }
+
+    fn has_position_field(&self, value_type: &Type) -> bool {
+        let Type::Named { symbol, .. } = self.underlying(value_type) else {
+            return false;
+        };
+        self.struct_fields.get(&symbol).is_some_and(|fields| {
+            fields.iter().any(|field| {
+                field.name.as_deref() == Some("position")
+                    && matches!(
+                        self.underlying(&field.field_type),
+                        Type::Primitive(Primitive::Vector4Float32)
+                    )
+            })
+        })
     }
 
     fn check_kernel_declaration(

@@ -113,9 +113,13 @@ pub(crate) mod decoration {
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
     pub const NO_CONTRACTION: u32 = 42;
+    pub const FLAT: u32 = 14;
+    pub const LOCATION: u32 = 30;
 }
 
 pub(crate) mod built_in {
+    pub const POSITION: u32 = 0;
+    pub const FRAG_COORD: u32 = 15;
     pub const NUM_WORKGROUPS: u32 = 24;
     pub const WORKGROUP_ID: u32 = 26;
     pub const GLOBAL_INVOCATION_ID: u32 = 28;
@@ -124,6 +128,7 @@ pub(crate) mod built_in {
 
 pub(crate) mod storage {
     pub const INPUT: u32 = 1;
+    pub const OUTPUT: u32 = 3;
     pub const PRIVATE: u32 = 6;
     pub const FUNCTION: u32 = 7;
     pub const PUSH_CONSTANT: u32 = 9;

@@ -5,11 +5,11 @@ use std::collections::{HashMap, HashSet};
 use intermediate_representation::{
     ArithmeticMode, BinaryOperator, BlockId, Comparison, Constant, Construct, ConversionMode,
     DataLayout, EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation,
-    StructId, Terminator, TrapCode, UnaryOperator, ValueId,
+    ShaderStage, StructId, Terminator, TrapCode, UnaryOperator, ValueId,
 };
 
 use crate::spirv::{built_in, decoration, glsl, instruction, op, storage, string_words};
-use crate::{ArrayBinding, GpuProgram, KernelInterface, trap_codes};
+use crate::{ArrayBinding, GpuProgram, KernelInterface, ShaderInterface, ShaderSlot, trap_codes};
 
 /// Тип SPIR-V (ключ, чтобы не объявлять один тип дважды).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -172,11 +172,19 @@ impl<'m> Generator<'m> {
         id
     }
 
-    pub(crate) fn generate(mut self, kernels: &[(FunctionId, [u32; 3])]) -> Result<GpuProgram> {
+    pub(crate) fn generate(
+        mut self,
+        kernels: &[(FunctionId, [u32; 3])],
+        shaders: &[(FunctionId, ShaderStage)],
+    ) -> Result<GpuProgram> {
         self.declare_trap_state();
         let mut interfaces = Vec::new();
         for (index, (kernel, group_size)) in kernels.iter().enumerate() {
             interfaces.push(self.emit_kernel(index, *kernel, *group_size)?);
+        }
+        let mut shader_interfaces = Vec::new();
+        for (index, (shader, stage)) in shaders.iter().enumerate() {
+            shader_interfaces.push(self.emit_shader(kernels.len() + index, *shader, *stage)?);
         }
         while let Some(function) = self.pending.pop() {
             if self.emitted.insert(function) {
@@ -200,6 +208,7 @@ impl<'m> Generator<'m> {
         Ok(GpuProgram {
             words,
             kernels: interfaces,
+            shaders: shader_interfaces,
         })
     }
 
@@ -853,6 +862,302 @@ impl<'m> Generator<'m> {
             name,
             group_size,
             arrays,
+            push_constant_size: (end.div_ceil(4) * 4) as u32,
+            value_offsets,
+        })
+    }
+
+    /// Блок констант запуска из значений (`boolean` — как `uint32`) после слов `prefix`
+    /// (их смещения). Ответ: переменная блока (если он пуст — `None`), смещения значений,
+    /// конец блока.
+    fn push_block(
+        &mut self,
+        block_index: usize,
+        prefix: &[u32],
+        values: &[IrType],
+        name: &str,
+    ) -> Result<(Option<u32>, Vec<u32>, u64)> {
+        let uint = self.uint_type();
+        let mut members: Vec<u32> = prefix.iter().map(|_| uint).collect();
+        let mut offsets: Vec<u32> = prefix.to_vec();
+        let mut end = prefix.last().map_or(0, |last| u64::from(*last) + 4);
+        let mut value_offsets = Vec::new();
+        for value_type in values {
+            let stored = if *value_type == IrType::Boolean {
+                IrType::Integer(IntegerType::TAG)
+            } else {
+                value_type.clone()
+            };
+            self.require_buffer_type(&stored, name)?;
+            let layout = self.layout.layout_of(&stored);
+            let offset = end.div_ceil(layout.alignment.max(1)) * layout.alignment.max(1);
+            members.push(self.external_type(&stored)?);
+            offsets.push(offset as u32);
+            value_offsets.push(offset as u32);
+            end = offset + layout.size;
+        }
+        if members.is_empty() {
+            return Ok((None, value_offsets, end));
+        }
+        let block = self.new_id();
+        let mut operands = vec![block];
+        operands.extend(&members);
+        instruction(&mut self.globals, op::TYPE_STRUCT, &operands);
+        self.types.insert(TypeKey::PushBlock(block_index), block);
+        self.decorate(block, &[decoration::BLOCK]);
+        for (member, offset) in offsets.iter().enumerate() {
+            instruction(
+                &mut self.annotations,
+                op::MEMBER_DECORATE,
+                &[block, member as u32, decoration::OFFSET, *offset],
+            );
+        }
+        let pointer = self.pointer_type(storage::PUSH_CONSTANT, block);
+        let variable = self.new_id();
+        instruction(
+            &mut self.globals,
+            op::VARIABLE,
+            &[pointer, variable, storage::PUSH_CONSTANT],
+        );
+        self.name(variable, &format!("{name}.constants"));
+        Ok((Some(variable), value_offsets, end))
+    }
+
+    /// Значение номер `member` блока констант — как значение кода видеокарты.
+    fn load_push_value(
+        &mut self,
+        state: &mut FunctionState,
+        variable: u32,
+        member: u32,
+        value_type: &IrType,
+    ) -> Result<u32> {
+        let stored = if *value_type == IrType::Boolean {
+            IrType::Integer(IntegerType::TAG)
+        } else {
+            value_type.clone()
+        };
+        let stored_type = self.external_type(&stored)?;
+        let pointer_type = self.pointer_type(storage::PUSH_CONSTANT, stored_type);
+        let member_id = self.uint_constant(member);
+        let pointer = self.new_id();
+        instruction(
+            &mut state.words,
+            op::ACCESS_CHAIN,
+            &[pointer_type, pointer, variable, member_id],
+        );
+        let loaded = self.emit(state, op::LOAD, stored_type, &[pointer]);
+        let mut loaded = self.internal_layout_of(state, loaded, &stored)?;
+        if *value_type == IrType::Boolean {
+            let zero = self.uint_constant(0);
+            let bool_type = self.bool_type();
+            loaded = self.emit(state, op::I_NOT_EQUAL, bool_type, &[loaded, zero]);
+        }
+        Ok(loaded)
+    }
+
+    /// Переменная входа или выхода шейдера: место или встроенное значение.
+    fn interface_variable(
+        &mut self,
+        class: u32,
+        value_type: &IrType,
+        location: Option<u32>,
+        built_in: u32,
+        flat: bool,
+    ) -> Result<u32> {
+        let type_id = self.ir_type(value_type)?;
+        let pointer = self.pointer_type(class, type_id);
+        let variable = self.new_id();
+        instruction(&mut self.globals, op::VARIABLE, &[pointer, variable, class]);
+        match location {
+            Some(location) => self.decorate(variable, &[decoration::LOCATION, location]),
+            None => self.decorate(variable, &[decoration::BUILT_IN, built_in]),
+        }
+        // Целые между стадиями не смешиваются по треугольнику: `Flat`.
+        if flat && matches!(value_type, IrType::Integer(_)) {
+            self.decorate(variable, &[decoration::FLAT]);
+        }
+        Ok(variable)
+    }
+
+    /// Точка входа шейдера: входы — поля первого параметра, выходы — поля результата (у
+    /// пиксельного — цвет в месте 0); остальные параметры — константы рисунка. Сам шейдер —
+    /// обычная функция SPIR-V, точка входа её вызывает.
+    fn emit_shader(
+        &mut self,
+        block_index: usize,
+        shader: FunctionId,
+        stage: ShaderStage,
+    ) -> Result<ShaderInterface> {
+        let module = self.module;
+        let function = &module.functions[shader.0];
+        let name = function.name.clone();
+        let callee = self.function_id(shader);
+        let parameter_types: Vec<IrType> = function
+            .parameters
+            .iter()
+            .map(|parameter| function.value_type(*parameter).clone())
+            .collect();
+        let Some(IrType::Struct(input_struct)) = parameter_types.first().cloned() else {
+            return Err(format!(
+                "shader `{name}`: the first parameter is not a struct"
+            ));
+        };
+        let values: Vec<IrType> = parameter_types[1..].to_vec();
+        let (push_variable, value_offsets, end) =
+            self.push_block(block_index, &[], &values, &name)?;
+
+        let is_vertex = stage == ShaderStage::Vertex;
+        let mut interface = Vec::new();
+        let mut inputs = Vec::new();
+        let mut input_variables = Vec::new();
+        let mut next_location = 0;
+        for (field, field_type) in module.structs[input_struct.0].fields.clone() {
+            let is_position = !is_vertex && field == "position";
+            let location = if is_position {
+                None
+            } else {
+                next_location += 1;
+                Some(next_location - 1)
+            };
+            let variable = self.interface_variable(
+                storage::INPUT,
+                &field_type,
+                location,
+                built_in::FRAG_COORD,
+                !is_vertex,
+            )?;
+            interface.push(variable);
+            input_variables.push((variable, field_type.clone()));
+            inputs.push(ShaderSlot {
+                location,
+                field,
+                value_type: field_type,
+            });
+        }
+        let mut outputs = Vec::new();
+        let mut output_variables = Vec::new();
+        match (&function.return_type, stage) {
+            (IrType::Struct(output_struct), ShaderStage::Vertex) => {
+                let mut next_location = 0;
+                for (field, field_type) in module.structs[output_struct.0].fields.clone() {
+                    let location = if field == "position" {
+                        None
+                    } else {
+                        next_location += 1;
+                        Some(next_location - 1)
+                    };
+                    let variable = self.interface_variable(
+                        storage::OUTPUT,
+                        &field_type,
+                        location,
+                        built_in::POSITION,
+                        true,
+                    )?;
+                    interface.push(variable);
+                    output_variables.push((variable, field_type.clone()));
+                    outputs.push(ShaderSlot {
+                        location,
+                        field,
+                        value_type: field_type,
+                    });
+                }
+            }
+            (IrType::Vector(4), ShaderStage::Fragment) => {
+                let color = IrType::Vector(4);
+                let variable =
+                    self.interface_variable(storage::OUTPUT, &color, Some(0), 0, false)?;
+                interface.push(variable);
+                output_variables.push((variable, color.clone()));
+                outputs.push(ShaderSlot {
+                    location: Some(0),
+                    field: "color".to_string(),
+                    value_type: color,
+                });
+            }
+            _ => {
+                return Err(format!(
+                    "shader `{name}` returns something a {stage:?} shader cannot"
+                ));
+            }
+        }
+
+        let void = self.type_id(TypeKey::Void);
+        let function_type = self.type_id(TypeKey::Function {
+            result: void,
+            parameters: Vec::new(),
+        });
+        let entry = self.new_id();
+        self.name(entry, &format!("{name}.entry"));
+        let model = if is_vertex { 0 } else { 4 };
+        let mut operands = vec![model, entry];
+        operands.extend(string_words(&name));
+        operands.extend(&interface);
+        instruction(&mut self.entry_points, op::ENTRY_POINT, &operands);
+        if !is_vertex {
+            // Начало координат пикселей — левый верхний угол (так требует Vulkan).
+            instruction(&mut self.execution_modes, op::EXECUTION_MODE, &[entry, 7]);
+        }
+
+        let mut state = self.function_state(function, Vec::new(), None)?;
+        state.label = self.new_id();
+        let false_value = self.bool_constant(false);
+        let zero = self.uint_constant(0);
+        instruction(&mut state.words, op::STORE, &[self.trapped, false_value]);
+        instruction(&mut state.words, op::STORE, &[self.thread_index, zero]);
+        let mut parts = Vec::new();
+        for (variable, field_type) in &input_variables {
+            let type_id = self.ir_type(field_type)?;
+            parts.push(self.emit(&mut state, op::LOAD, type_id, &[*variable]));
+        }
+        let input_type = self.ir_type(&IrType::Struct(input_struct))?;
+        let input = self.emit(&mut state, op::COMPOSITE_CONSTRUCT, input_type, &parts);
+        let mut arguments = vec![input];
+        if let Some(variable) = push_variable {
+            for (member, value_type) in values.iter().enumerate() {
+                arguments.push(self.load_push_value(
+                    &mut state,
+                    variable,
+                    member as u32,
+                    value_type,
+                )?);
+            }
+        }
+        let result_type = self.ir_type(&function.return_type)?;
+        let mut call = vec![callee];
+        call.extend(&arguments);
+        let result = self.emit(&mut state, op::FUNCTION_CALL, result_type, &call);
+        if is_vertex {
+            for (index, (variable, field_type)) in output_variables.iter().enumerate() {
+                let type_id = self.ir_type(field_type)?;
+                let part = self.emit(
+                    &mut state,
+                    op::COMPOSITE_EXTRACT,
+                    type_id,
+                    &[result, index as u32],
+                );
+                instruction(&mut state.words, op::STORE, &[*variable, part]);
+            }
+        } else {
+            instruction(
+                &mut state.words,
+                op::STORE,
+                &[output_variables[0].0, result],
+            );
+        }
+        instruction(&mut state.words, op::RETURN, &[]);
+        instruction(
+            &mut self.functions,
+            op::FUNCTION,
+            &[void, entry, 0, function_type],
+        );
+        instruction(&mut self.functions, op::LABEL, &[state.label]);
+        self.functions.extend(std::mem::take(&mut state.words));
+        instruction(&mut self.functions, op::FUNCTION_END, &[]);
+        Ok(ShaderInterface {
+            name,
+            stage,
+            inputs,
+            outputs,
             push_constant_size: (end.div_ceil(4) * 4) as u32,
             value_offsets,
         })

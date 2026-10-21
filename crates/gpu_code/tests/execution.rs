@@ -44,7 +44,8 @@ fn compile(lines: &[&str]) -> (Module, GpuProgram, Simulator) {
         "{:?}",
         lowered.diagnostics
     );
-    let gpu = generate(&lowered.module, &lowered.kernels).unwrap_or_else(|error| panic!("{error}"));
+    let gpu = generate(&lowered.module, &lowered.kernels, &lowered.shaders)
+        .unwrap_or_else(|error| panic!("{error}"));
     let simulator = Simulator::new(&gpu.words).unwrap_or_else(|error| panic!("{error}"));
     (lowered.module, gpu, simulator)
 }
@@ -478,4 +479,225 @@ fn structs_with_vectors_keep_the_processor_layout() {
         assert_eq!(&particle[4..7], &[1.0, -2.0, 0.5]);
         assert_eq!(particle[8], (10.0 + base) * 0.5);
     }
+}
+
+const SHADERS: &[&str] = &[
+    "struct Corner",
+    "{",
+    "    vector3_float32 place",
+    "    vector3_float32 tint",
+    "    uint32 layer",
+    "}",
+    "",
+    "struct Painted",
+    "{",
+    "    vector3_float32 tint",
+    "    vector4_float32 position",
+    "    uint32 layer",
+    "}",
+    "",
+    "vertex function Painted Place(Corner corner, float32 scale, vector2_float32 shift)",
+    "{",
+    "    let moved = corner.place.Scaled(scale)",
+    "    var depth = moved.z",
+    "    if (corner.layer > 2)",
+    "    {",
+    "        depth = 0.5",
+    "    }",
+    "    let position = vector4_float32{x: moved.x + shift.x, y: moved.y + shift.y, z: depth, w: 1.0}",
+    "    return Painted{tint: corner.tint, position: position, layer: corner.layer + 1}",
+    "}",
+    "",
+    "fragment function vector4_float32 Shade(Painted pixel, float32 brightness, boolean inverted)",
+    "{",
+    "    var color = pixel.tint.Scaled(brightness)",
+    "    if (inverted)",
+    "    {",
+    "        color = vector3_float32{x: 1.0, y: 1.0, z: 1.0} - color",
+    "    }",
+    "    var alpha = 1.0",
+    "    if (pixel.layer > 3)",
+    "    {",
+    "        alpha = 0.25",
+    "    }",
+    "    return vector4_float32{x: color.x, y: color.y, z: color.z, w: alpha * pixel.position.x / 640.0}",
+    "}",
+];
+
+fn vector_value(lanes: &[f32]) -> Value {
+    Value::Vector(lanes.iter().map(|lane| f64::from(*lane)).collect())
+}
+
+fn float_bits(lanes: &[f32]) -> Vec<u32> {
+    lanes.iter().map(|lane| lane.to_bits()).collect()
+}
+
+/// Биты ответа интерпретатора: числа и дорожки векторов по порядку.
+fn value_bits(value: &Value) -> Vec<u32> {
+    match value {
+        Value::Integer(number) => vec![*number as u32],
+        Value::Float(number) => vec![(*number as f32).to_bits()],
+        Value::Vector(lanes) => lanes.iter().map(|lane| (*lane as f32).to_bits()).collect(),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// Константы рисунка: значения по смещениям шейдера.
+fn shader_constants(program: &GpuProgram, shader: &str, values: &[Vec<u32>]) -> Vec<u8> {
+    let interface = program
+        .shaders
+        .iter()
+        .find(|interface| interface.name == shader)
+        .unwrap_or_else(|| panic!("no shader {shader}"));
+    let mut bytes = vec![0u8; interface.push_constant_size as usize];
+    for (offset, value) in interface.value_offsets.iter().zip(values) {
+        for (lane, word) in value.iter().enumerate() {
+            let start = *offset as usize + 4 * lane;
+            bytes[start..start + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// Вершинный и пиксельный шейдеры: входы — поля структуры, место на экране — встроенное
+/// значение, остальное — по местам; ответы совпадают с интерпретатором.
+#[test]
+fn shaders_match_the_processor() {
+    use gpu_code::simulator::ShaderCall;
+    let (module, program, simulator) = compile(SHADERS);
+    let vertex = &program.shaders[0];
+    assert_eq!(vertex.name, "game.Place");
+    let input_locations: Vec<Option<u32>> =
+        vertex.inputs.iter().map(|slot| slot.location).collect();
+    assert_eq!(input_locations, [Some(0), Some(1), Some(2)]);
+    let output_locations: Vec<(Option<u32>, &str)> = vertex
+        .outputs
+        .iter()
+        .map(|slot| (slot.location, slot.field.as_str()))
+        .collect();
+    assert_eq!(
+        output_locations,
+        [(Some(0), "tint"), (None, "position"), (Some(1), "layer")]
+    );
+    let fragment = &program.shaders[1];
+    let fragment_inputs: Vec<(Option<u32>, &str)> = fragment
+        .inputs
+        .iter()
+        .map(|slot| (slot.location, slot.field.as_str()))
+        .collect();
+    // Те же места, что у выходов вершинного шейдера: стадии стыкуются.
+    assert_eq!(fragment_inputs, output_locations);
+
+    let corners: &[([f32; 3], [f32; 3], u32)] = &[
+        ([1.0, 2.0, 3.0], [0.1, 0.2, 0.3], 0),
+        ([-0.5, 0.25, 0.75], [1.0, 0.5, 0.0], 3),
+        ([1e30, -1e-30, 0.0], [0.0, 0.0, 1.0], 7),
+    ];
+    let scale = 1.5f32;
+    let shift = [0.25f32, -4.0];
+    let push = shader_constants(
+        &program,
+        "game.Place",
+        &[vec![scale.to_bits()], float_bits(&shift)],
+    );
+    for (place, tint, layer) in corners {
+        let inputs = [float_bits(place), float_bits(tint), vec![*layer]];
+        let gpu = simulator
+            .run_shader(ShaderCall {
+                shader: "game.Place",
+                inputs: &inputs,
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(gpu.trap, None);
+        let expected = Machine::new(&module)
+            .call_by_name(
+                "game.Place",
+                vec![
+                    Value::Struct(vec![
+                        vector_value(place),
+                        vector_value(tint),
+                        Value::Integer(i128::from(*layer)),
+                    ]),
+                    Value::Float(f64::from(scale)),
+                    vector_value(&shift),
+                ],
+            )
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let Value::Struct(fields) = expected else {
+            panic!("not a struct: {expected:?}");
+        };
+        let expected: Vec<Vec<u32>> = fields.iter().map(value_bits).collect();
+        assert_eq!(gpu.outputs, expected, "corner {place:?}");
+
+        // Пиксель получает то же, что дала вершина.
+        for (brightness, inverted) in [(0.5f32, false), (2.0, true)] {
+            let push = shader_constants(
+                &program,
+                "game.Shade",
+                &[vec![brightness.to_bits()], vec![u32::from(inverted)]],
+            );
+            let pixel = simulator
+                .run_shader(ShaderCall {
+                    shader: "game.Shade",
+                    inputs: &gpu.outputs,
+                    push_constants: &push,
+                })
+                .unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(pixel.trap, None);
+            let expected = Machine::new(&module)
+                .call_by_name(
+                    "game.Shade",
+                    vec![
+                        Value::Struct(fields.clone()),
+                        Value::Float(f64::from(brightness)),
+                        Value::Boolean(inverted),
+                    ],
+                )
+                .unwrap_or_else(|error| panic!("{error:?}"));
+            assert_eq!(pixel.outputs, vec![value_bits(&expected)]);
+        }
+    }
+    // Ядро — не шейдер, шейдер — не ядро.
+    assert!(
+        simulator
+            .run_shader(ShaderCall {
+                shader: "game.Missing",
+                inputs: &[],
+                push_constants: &[],
+            })
+            .is_err()
+    );
+}
+
+/// Ловушка в шейдере (переполнение) записывается так же, как в ядре.
+#[test]
+fn shader_traps_are_recorded() {
+    use gpu_code::simulator::ShaderCall;
+    let (_, program, simulator) = compile(&[
+        "struct Vertex",
+        "{",
+        "    vector4_float32 position",
+        "    uint32 count",
+        "}",
+        "",
+        "vertex function Vertex Pass(Vertex vertex)",
+        "{",
+        "    return Vertex{position: vertex.position, count: vertex.count + 1}",
+        "}",
+    ]);
+    assert_eq!(program.shaders[0].push_constant_size, 0);
+    let run = |count: u32| {
+        simulator
+            .run_shader(ShaderCall {
+                shader: "game.Pass",
+                inputs: &[float_bits(&[0.0, 0.0, 0.0, 1.0]), vec![count]],
+                push_constants: &[],
+            })
+            .unwrap_or_else(|error| panic!("{error}"))
+    };
+    assert_eq!(run(41).outputs[1], vec![42]);
+    assert_eq!(run(41).trap, None);
+    let trap = run(u32::MAX).trap.expect("an overflow trap");
+    assert_eq!(trap.code, trap_codes::OVERFLOW);
 }

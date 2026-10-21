@@ -47,6 +47,11 @@ pub struct LoweredProgram {
     pub benchmarks: Vec<intermediate_representation::FunctionId>,
     /// Ядра видеокарты: функция и размер группы потоков (недостающие измерения — 1).
     pub kernels: Vec<(intermediate_representation::FunctionId, [u32; 3])>,
+    /// Шейдеры видеокарты: функция и вид.
+    pub shaders: Vec<(
+        intermediate_representation::FunctionId,
+        intermediate_representation::ShaderStage,
+    )>,
     pub diagnostics: Vec<Vec<Diagnostic>>,
 }
 

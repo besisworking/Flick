@@ -569,7 +569,11 @@ fn render_function_signature(declaration: &FunctionDeclaration) -> String {
         let sizes: Vec<String> = kernel.group_size.iter().map(u32::to_string).collect();
         format!("kernel({}) ", sizes.join(", "))
     });
+    let shader = declaration.shader.map_or(String::new(), |shader| {
+        format!("{} ", shader.stage.keyword())
+    });
     let effects: String = std::iter::once(kernel)
+        .chain(std::iter::once(shader))
         .chain(std::iter::once(cleanup.to_string()))
         .chain(
             declaration

@@ -102,6 +102,7 @@ pub(crate) struct Lowerer<'a> {
     benchmarks: Vec<FunctionId>,
     tests_that_stop: Vec<FunctionId>,
     kernels: Vec<(FunctionId, [u32; 3])>,
+    shaders: Vec<(FunctionId, intermediate_representation::ShaderStage)>,
     /// Раскладка `dynamic Contract` для каждого контракта.
     pub(crate) dynamic_layouts: HashMap<SymbolId, intermediate_representation::StructId>,
     /// Переходник `dynamic` для каждого метода-реализации.
@@ -154,6 +155,7 @@ impl<'a> Lowerer<'a> {
             benchmarks: Vec::new(),
             tests_that_stop: Vec::new(),
             kernels: Vec::new(),
+            shaders: Vec::new(),
             dynamic_layouts: HashMap::new(),
             dynamic_thunks: HashMap::new(),
             constant_functions: HashMap::new(),
@@ -172,6 +174,7 @@ impl<'a> Lowerer<'a> {
             benchmarks: self.benchmarks,
             tests_that_stop: self.tests_that_stop,
             kernels: self.kernels,
+            shaders: self.shaders,
             constants: self.constants_to_evaluate,
             diagnostics: self.diagnostics,
         }
@@ -254,6 +257,17 @@ impl<'a> Lowerer<'a> {
                     size[axis] = *value;
                 }
                 self.kernels.push((id, size));
+            }
+            if let Some(stage) = self.typed.shaders.get(&symbol) {
+                let stage = match stage {
+                    syntax_tree::ShaderStage::Vertex => {
+                        intermediate_representation::ShaderStage::Vertex
+                    }
+                    syntax_tree::ShaderStage::Fragment => {
+                        intermediate_representation::ShaderStage::Fragment
+                    }
+                };
+                self.shaders.push((id, stage));
             }
             match self.program.symbol(symbol).kind {
                 SymbolKind::Test => self.tests.push(id),

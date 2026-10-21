@@ -200,6 +200,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) gpu_runs: BTreeMap<Location, SymbolId>,
     /// Проверяется тело ядра видеокарты.
     pub(crate) in_kernel: bool,
+    /// Шейдеры видеокарты.
+    pub(crate) shaders: HashMap<SymbolId, syntax_tree::ShaderStage>,
 }
 
 impl<'a> Checker<'a> {
@@ -252,6 +254,7 @@ impl<'a> Checker<'a> {
             kernels: HashMap::new(),
             gpu_runs: BTreeMap::new(),
             in_kernel: false,
+            shaders: HashMap::new(),
         };
         checker.declare_library_types();
         checker
@@ -561,6 +564,7 @@ impl<'a> Checker<'a> {
             cleanups: self.cleanups,
             kernels: self.kernels,
             gpu_runs: self.gpu_runs,
+            shaders: self.shaders,
             diagnostics: self.diagnostics,
         }
     }

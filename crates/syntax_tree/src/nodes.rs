@@ -221,6 +221,32 @@ pub struct FunctionDeclaration {
     /// `kernel(64) function void Scale(GpuThread thread, ...)`: вычислительное ядро
     /// видеокарты и размер его группы потоков.
     pub kernel: Option<KernelDeclaration>,
+    /// `vertex function ...` / `fragment function ...`: шейдер видеокарты.
+    pub shader: Option<ShaderDeclaration>,
+}
+
+/// Вид шейдера.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShaderStage {
+    /// Вершинный: вершина модели → положение на экране и данные для пикселей.
+    Vertex,
+    /// Пиксельный: данные точки поверхности → цвет.
+    Fragment,
+}
+
+impl ShaderStage {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            ShaderStage::Vertex => "vertex",
+            ShaderStage::Fragment => "fragment",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShaderDeclaration {
+    pub stage: ShaderStage,
+    pub span: Span,
 }
 
 /// `kernel(x, y, z)`: размер группы потоков ядра (1–3 числа).

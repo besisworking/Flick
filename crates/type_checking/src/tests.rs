@@ -2796,3 +2796,54 @@ fn kernels_are_declared_and_started_by_rules() {
         ]
     );
 }
+
+#[test]
+fn shaders_are_declared_by_rules() {
+    assert_eq!(
+        analyze_one(&[
+            "struct Corner",
+            "{",
+            "    vector3_float32 place",
+            "    uint32 layer",
+            "}",
+            "",
+            "struct Painted",
+            "{",
+            "    vector4_float32 position",
+            "    vector3_float32 tint",
+            "}",
+            "",
+            "struct Wide",
+            "{",
+            "    float64 value",
+            "}",
+            "",
+            "vertex function Painted Place(Corner corner, shared float32 scale)",
+            "{",
+            "    return Painted{position: vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: scale}, tint: corner.place}",
+            "}",
+            "",
+            "fragment function vector4_float32 Shade(Painted pixel)",
+            "{",
+            "    return pixel.position",
+            "}",
+            "",
+            "vertex function Corner NoPosition(Wide wide, exclusive GpuArray<float32> numbers)",
+            "{",
+            "    return Corner{place: vector3_float32{x: 0.0, y: 0.0, z: 0.0}, layer: 0}",
+            "}",
+            "",
+            "fragment function float32 NotColor(Painted pixel)",
+            "{",
+            "    return 1.0",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: the first parameter of vertex shader `NoPosition` is a struct of 32-bit numbers and vectors: its inputs",
+            "error: vertex shader `NoPosition` returns a struct with `vector4_float32 position` (the place on the screen) and the data for pixels",
+            "error: shader parameter `numbers` is a value for the whole drawing: a plain or `shared` value, not a resource",
+            "error: fragment shader `NotColor` returns the color: `vector4_float32`",
+        ]
+    );
+}

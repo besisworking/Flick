@@ -19,6 +19,10 @@ struct GpuWalk {
     kernel_name: String,
     /// Функция — само ядро: в нём (и только в нём) есть массивы `GpuArray`.
     is_kernel: bool,
+    /// Функция — само ядро или шейдер (а не то, что они вызывают).
+    is_root: bool,
+    /// «kernel» или «shader» — для сообщений.
+    root_word: &'static str,
     /// `thread` ядра — первый параметр.
     thread: Option<SymbolId>,
     /// Массивы-параметры ядра: символ и пишет ли в него ядро (`exclusive`).
@@ -33,9 +37,14 @@ impl EffectChecker<'_> {
     pub(crate) fn check_gpu_code(&mut self) {
         let mut reported: BTreeSet<(usize, usize, usize, String)> = BTreeSet::new();
         for kernel in 0..self.functions.len() {
-            if self.functions[kernel].declaration.kernel.is_none() {
+            let declaration = self.functions[kernel].declaration;
+            let root_word = if declaration.kernel.is_some() {
+                "kernel"
+            } else if declaration.shader.is_some() {
+                "shader"
+            } else {
                 continue;
-            }
+            };
             let kernel_name = self.functions[kernel].display_name.clone();
             let mut visited: HashSet<usize> = HashSet::new();
             let mut pending = vec![kernel];
@@ -43,7 +52,8 @@ impl EffectChecker<'_> {
                 if !visited.insert(function) {
                     continue;
                 }
-                let errors = self.walk_gpu_function(function, kernel == function, &kernel_name);
+                let errors =
+                    self.walk_gpu_function(function, kernel == function, &kernel_name, root_word);
                 let file = self.functions[function].file;
                 for (span, message, help, callees) in errors {
                     pending.extend(callees);
@@ -64,15 +74,19 @@ impl EffectChecker<'_> {
     fn walk_gpu_function(
         &mut self,
         function: usize,
-        is_kernel: bool,
+        is_root: bool,
         kernel_name: &str,
+        root_word: &'static str,
     ) -> Vec<(Option<Span>, String, String, Vec<usize>)> {
         let file = self.functions[function].file;
         let declaration = self.functions[function].declaration;
         let name = self.functions[function].display_name.clone();
+        let is_kernel = is_root && declaration.kernel.is_some();
         let mut walk = GpuWalk {
             kernel_name: kernel_name.to_string(),
             is_kernel,
+            is_root,
+            root_word,
             thread: None,
             arrays: Vec::new(),
             callees: Vec::new(),
@@ -97,7 +111,7 @@ impl EffectChecker<'_> {
                 } else {
                     errors.push((
                         Some(parameter.span),
-                        format!("`{name}` runs on the GPU (kernel `{kernel_name}` calls it), so it cannot take a `GpuArray`"),
+                        format!("`{name}` runs on the GPU ({root_word} `{kernel_name}` calls it), so it cannot take a `GpuArray`"),
                         "only the kernel itself indexes its arrays; pass the elements instead".to_string(),
                         Vec::new(),
                     ));
@@ -123,12 +137,15 @@ impl EffectChecker<'_> {
     }
 
     fn gpu_message(&self, name: &str, walk: &GpuWalk, what: &str) -> String {
-        if walk.is_kernel {
-            format!("kernel `{name}` runs on the GPU, so it cannot use {what}")
+        if walk.is_root {
+            format!(
+                "{} `{name}` runs on the GPU, so it cannot use {what}",
+                walk.root_word
+            )
         } else {
             format!(
-                "`{name}` runs on the GPU (kernel `{}` calls it), so it cannot use {what}",
-                walk.kernel_name
+                "`{name}` runs on the GPU ({} `{}` calls it), so it cannot use {what}",
+                walk.root_word, walk.kernel_name
             )
         }
     }

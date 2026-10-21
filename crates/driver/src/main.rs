@@ -56,8 +56,9 @@ Usage:
                          name: only tests whose full name contains it
                          --interpreter runs the tests with the interpreter only
   flick gpu <path> <output.spv>
-                         translate the program's kernels (`kernel(...) function`) to a
-                         SPIR-V module for Vulkan and describe what each kernel takes
+                         translate the program's kernels (`kernel(...) function`) and
+                         shaders (`vertex`/`fragment function`) to a SPIR-V module for
+                         Vulkan and describe what each of them takes
   flick format [--check] <path>
                          bring the files to one style (indentation, spaces, blank lines);
                          --check only lists the files that would change
@@ -406,7 +407,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     let tests_that_stop = lowered.tests_that_stop;
     let benchmarks = lowered.benchmarks;
     if let ProgramOutput::Gpu { output } = output_kind {
-        return write_gpu_module(&lowered.module, &lowered.kernels, output);
+        return write_gpu_module(&lowered.module, &lowered.kernels, &lowered.shaders, output);
     }
     let mut module = lowered.module;
     // Структура ветвлений (для генератора SPIR-V) — свойство перевода; в отладочной
@@ -1101,15 +1102,19 @@ fn print_to_standard_output(text: &str) -> Option<ExitCode> {
 fn write_gpu_module(
     module: &Module,
     kernels: &[(intermediate_representation::FunctionId, [u32; 3])],
+    shaders: &[(
+        intermediate_representation::FunctionId,
+        intermediate_representation::ShaderStage,
+    )],
     output: &str,
 ) -> ExitCode {
-    if kernels.is_empty() {
+    if kernels.is_empty() && shaders.is_empty() {
         eprintln!(
-            "error: the program has no kernels (`kernel(64) function void Name(GpuThread thread, ...)`)"
+            "error: the program has no kernels or shaders (`kernel(64) function void Name(GpuThread thread, ...)`, `vertex function ...`, `fragment function ...`)"
         );
         return ExitCode::FAILURE;
     }
-    let program = match gpu_code::generate(module, kernels) {
+    let program = match gpu_code::generate(module, kernels, shaders) {
         Ok(program) => program,
         Err(error) => {
             eprintln!("error: {error}");
@@ -1126,9 +1131,10 @@ fn write_gpu_module(
         return ExitCode::FAILURE;
     }
     let mut text = format!(
-        "{output}: SPIR-V 1.3, {} words, {} kernel(s)\n",
+        "{output}: SPIR-V 1.3, {} words, {} kernel(s), {} shader(s)\n",
         program.words.len(),
-        program.kernels.len()
+        program.kernels.len(),
+        program.shaders.len()
     );
     for kernel in &program.kernels {
         let [x, y, z] = kernel.group_size;
@@ -1148,6 +1154,31 @@ fn write_gpu_module(
         text.push_str(&format!(
             "  push constants: {} bytes (thread counts at 0, 4, 8; values at {:?})\n",
             kernel.push_constant_size, kernel.value_offsets
+        ));
+        text.push_str("  set 1, binding 0: trap record {code, thread}\n");
+    }
+    for shader in &program.shaders {
+        let stage = match shader.stage {
+            intermediate_representation::ShaderStage::Vertex => "vertex",
+            intermediate_representation::ShaderStage::Fragment => "fragment",
+        };
+        text.push_str(&format!("\n{stage} shader {}\n", shader.name));
+        for (direction, slots) in [("in ", &shader.inputs), ("out", &shader.outputs)] {
+            for slot in slots {
+                let place = match slot.location {
+                    Some(location) => format!("location {location}"),
+                    None => "built-in".to_string(),
+                };
+                text.push_str(&format!(
+                    "  {direction} {place}: {} {}\n",
+                    intermediate_representation::render_type(module, &slot.value_type),
+                    slot.field
+                ));
+            }
+        }
+        text.push_str(&format!(
+            "  push constants: {} bytes (values at {:?})\n",
+            shader.push_constant_size, shader.value_offsets
         ));
         text.push_str("  set 1, binding 0: trap record {code, thread}\n");
     }

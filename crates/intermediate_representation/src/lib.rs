@@ -106,6 +106,13 @@ pub struct Function {
     pub constructs: Vec<(BlockId, Construct)>,
 }
 
+/// Вид шейдера видеокарты (`vertex function`, `fragment function`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShaderStage {
+    Vertex,
+    Fragment,
+}
+
 /// Чем является блок в структуре функции.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Construct {

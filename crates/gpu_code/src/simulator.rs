@@ -79,10 +79,31 @@ pub struct Simulator {
     member_offsets: HashMap<(u32, u32), u32>,
     array_strides: HashMap<u32, u32>,
     built_ins: HashMap<u32, u32>,
+    locations: HashMap<u32, u32>,
     bindings: HashMap<u32, (u32, u32)>,
     functions: HashMap<u32, FunctionBody>,
     entry_points: HashMap<String, (u32, [u32; 3])>,
+    /// Точки входа: модель исполнения (0 — вершины, 4 — пиксели, 5 — ядро) и переменные
+    /// входов и выходов в порядке объявления.
+    entry_kinds: HashMap<String, (u32, Vec<u32>)>,
+    /// Точки входа с началом координат в левом верхнем углу (`OriginUpperLeft`).
+    upper_left_origins: Vec<u32>,
     glsl_set: u32,
+}
+
+/// Вызов шейдера для одной вершины или одного пикселя: входы по порядку полей (биты
+/// каждого числа или каждой дорожки вектора) и константы рисунка.
+pub struct ShaderCall<'a> {
+    pub shader: &'a str,
+    pub inputs: &'a [Vec<u32>],
+    pub push_constants: &'a [u8],
+}
+
+/// Ответ шейдера: выходы по порядку (биты) и ловушка, если она была.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderResult {
+    pub outputs: Vec<Vec<u32>>,
+    pub trap: Option<GpuTrap>,
 }
 
 /// Запуск ядра: буферы (байты по привязкам набора 0), константы запуска, число потоков.
@@ -125,13 +146,17 @@ impl Simulator {
             member_offsets: HashMap::new(),
             array_strides: HashMap::new(),
             built_ins: HashMap::new(),
+            locations: HashMap::new(),
             bindings: HashMap::new(),
             functions: HashMap::new(),
             entry_points: HashMap::new(),
+            entry_kinds: HashMap::new(),
+            upper_left_origins: Vec::new(),
             glsl_set: 0,
         };
         let mut defined: HashMap<u32, u16> = HashMap::new();
         let mut entry_names: Vec<(u32, String)> = Vec::new();
+        let mut entry_details: Vec<(String, u32, Vec<u32>)> = Vec::new();
         let mut local_sizes: HashMap<u32, [u32; 3]> = HashMap::new();
         let mut current_function: Option<(u32, FunctionBody)> = None;
         let mut position = 5;
@@ -161,10 +186,17 @@ impl Simulator {
                 op::EXT_INST_IMPORT => simulator.glsl_set = operands[0],
                 op::ENTRY_POINT => {
                     let name = decode_string(&operands[2..]);
+                    // Имя занимает слова до нуля включительно; дальше — переменные.
+                    let name_words = name.len() / 4 + 1;
+                    let interface = operands[2 + name_words..].to_vec();
+                    entry_details.push((name.clone(), operands[0], interface));
                     entry_names.push((operands[1], name));
                 }
                 op::EXECUTION_MODE if operands.get(1) == Some(&17) => {
                     local_sizes.insert(operands[0], [operands[2], operands[3], operands[4]]);
+                }
+                op::EXECUTION_MODE if operands.get(1) == Some(&7) => {
+                    simulator.upper_left_origins.push(operands[0]);
                 }
                 op::DECORATE => match operands[1] {
                     decoration::ARRAY_STRIDE => {
@@ -172,6 +204,9 @@ impl Simulator {
                     }
                     decoration::BUILT_IN => {
                         simulator.built_ins.insert(operands[0], operands[2]);
+                    }
+                    decoration::LOCATION => {
+                        simulator.locations.insert(operands[0], operands[2]);
                     }
                     decoration::DESCRIPTOR_SET => {
                         simulator.bindings.entry(operands[0]).or_insert((0, 0)).0 = operands[2];
@@ -288,6 +323,39 @@ impl Simulator {
         for (function, name) in entry_names {
             let size = local_sizes.get(&function).copied().unwrap_or([1, 1, 1]);
             simulator.entry_points.insert(name, (function, size));
+        }
+        for (name, model, interface) in entry_details {
+            let function = simulator.entry_points[&name].0;
+            match model {
+                5 if !local_sizes.contains_key(&function) => {
+                    return Err(format!("kernel `{name}` has no group size"));
+                }
+                // Vulkan требует для пикселей начало координат в левом верхнем углу.
+                4 if !simulator.upper_left_origins.contains(&function) => {
+                    return Err(format!("fragment shader `{name}` has no `OriginUpperLeft`"));
+                }
+                0 | 4 | 5 => {}
+                other => return Err(format!("entry `{name}`: unknown model {other}")),
+            }
+            for variable in &interface {
+                match simulator.globals.get(variable) {
+                    Some((_, storage::INPUT | storage::OUTPUT)) => {}
+                    _ => {
+                        return Err(format!(
+                            "entry `{name}` lists {variable}, which is not an input or output"
+                        ));
+                    }
+                }
+                if model != 5
+                    && !simulator.built_ins.contains_key(variable)
+                    && !simulator.locations.contains_key(variable)
+                {
+                    return Err(format!(
+                        "shader `{name}`: variable {variable} has neither a location nor a built-in"
+                    ));
+                }
+            }
+            simulator.entry_kinds.insert(name, (model, interface));
         }
         simulator.check_structure()?;
         Ok(simulator)
@@ -418,6 +486,14 @@ impl Simulator {
         let Some(&(entry, size)) = self.entry_points.get(dispatch.kernel) else {
             return Err(format!("there is no kernel `{}`", dispatch.kernel));
         };
+        if self
+            .entry_kinds
+            .get(dispatch.kernel)
+            .map(|(model, _)| *model)
+            != Some(5)
+        {
+            return Err(format!("`{}` is not a kernel", dispatch.kernel));
+        }
         let groups: Vec<u32> = (0..3)
             .map(|axis| dispatch.threads[axis].div_ceil(size[axis]).max(1))
             .collect();
@@ -471,6 +547,76 @@ impl Simulator {
             }
         }
         Ok(first_trap)
+    }
+
+    /// Выполняет шейдер для одной вершины или одного пикселя.
+    pub fn run_shader(&self, call: ShaderCall) -> SimulationResult<ShaderResult> {
+        let Some(&(entry, _)) = self.entry_points.get(call.shader) else {
+            return Err(format!("there is no shader `{}`", call.shader));
+        };
+        let Some((model, interface)) = self.entry_kinds.get(call.shader) else {
+            return Err(format!("there is no shader `{}`", call.shader));
+        };
+        if *model == 5 {
+            return Err(format!("`{}` is a kernel, not a shader", call.shader));
+        }
+        let mut machine = Machine {
+            simulator: self,
+            buffers: &mut [],
+            push_constants: call.push_constants,
+            trap_buffer: vec![0; 8],
+            private: HashMap::new(),
+            frames: Vec::new(),
+            steps: 0,
+        };
+        machine.start_invocation([0; 3], 0, [0; 3], [1; 3]);
+        let mut inputs = call.inputs.iter();
+        let mut outputs = Vec::new();
+        for variable in interface {
+            let (type_id, class) = self.globals[variable];
+            let Type::Pointer { pointee, .. } = self.type_of(type_id)?.clone() else {
+                return Err("an interface variable that is not a pointer".to_string());
+            };
+            if class == storage::INPUT {
+                let Some(words) = inputs.next() else {
+                    return Err(format!("shader `{}` takes more inputs", call.shader));
+                };
+                let value = self.value_from_words(pointee, words)?;
+                machine.private.insert(*variable, value);
+            } else {
+                machine.private.insert(*variable, machine.zero(pointee));
+                outputs.push(*variable);
+            }
+        }
+        if inputs.next().is_some() {
+            return Err(format!("shader `{}` takes fewer inputs", call.shader));
+        }
+        machine.call(entry, Vec::new())?;
+        let code = u32::from_le_bytes(machine.trap_buffer[0..4].try_into().unwrap_or([0; 4]));
+        let trap = (code != 0).then(|| GpuTrap {
+            code,
+            thread: u32::from_le_bytes(machine.trap_buffer[4..8].try_into().unwrap_or([0; 4])),
+        });
+        let outputs = outputs
+            .iter()
+            .map(|variable| words_of(&machine.private[variable]))
+            .collect();
+        Ok(ShaderResult { outputs, trap })
+    }
+
+    /// Значение входа из битов: число или дорожки вектора.
+    fn value_from_words(&self, type_id: u32, words: &[u32]) -> SimulationResult<Value> {
+        let scalar = |type_id: u32, word: u32| match self.types.get(&type_id) {
+            Some(Type::Float) => Value::Float(f32::from_bits(word)),
+            _ => Value::Word(word),
+        };
+        match self.type_of(type_id)? {
+            Type::Vector { element, count } if words.len() == *count as usize => Ok(
+                Value::Composite(words.iter().map(|word| scalar(*element, *word)).collect()),
+            ),
+            Type::Int { .. } | Type::Float if words.len() == 1 => Ok(scalar(type_id, words[0])),
+            other => Err(format!("{} words for an input of {other:?}", words.len())),
+        }
     }
 
     fn type_of(&self, id: u32) -> SimulationResult<&Type> {
@@ -1288,6 +1434,17 @@ impl Machine<'_, '_> {
 /// указателем).
 fn variable_key(id: u32) -> u32 {
     id | 0x8000_0000
+}
+
+/// Биты значения выхода: число или дорожки вектора.
+fn words_of(value: &Value) -> Vec<u32> {
+    match value {
+        Value::Word(word) => vec![*word],
+        Value::Float(number) => vec![number.to_bits()],
+        Value::Bool(flag) => vec![u32::from(*flag)],
+        Value::Composite(parts) => parts.iter().flat_map(words_of).collect(),
+        Value::Pointer(_) | Value::Undefined => vec![0],
+    }
 }
 
 fn words(values: &[u32; 3]) -> Value {

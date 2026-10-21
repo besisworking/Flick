@@ -27,7 +27,7 @@ mod generator;
 pub mod simulator;
 mod spirv;
 
-use intermediate_representation::{FunctionId, IrType, Module};
+use intermediate_representation::{FunctionId, IrType, Module, ShaderStage};
 
 /// Коды ловушек в буфере ловушек (0 — ловушки не было).
 pub mod trap_codes {
@@ -46,6 +46,30 @@ pub struct GpuProgram {
     /// Слова модуля SPIR-V (порядок байтов — как у процессора; файл `.spv` пишется так же).
     pub words: Vec<u32>,
     pub kernels: Vec<KernelInterface>,
+    pub shaders: Vec<ShaderInterface>,
+}
+
+/// Что шейдер берёт и отдаёт.
+#[derive(Debug, Clone)]
+pub struct ShaderInterface {
+    /// Имя точки входа — полное имя шейдера.
+    pub name: String,
+    pub stage: ShaderStage,
+    /// Входы — поля первого параметра; выходы — поля результата (у пиксельного — цвет).
+    pub inputs: Vec<ShaderSlot>,
+    pub outputs: Vec<ShaderSlot>,
+    /// Константы рисунка (остальные параметры): размер блока и смещения значений.
+    pub push_constant_size: u32,
+    pub value_offsets: Vec<u32>,
+}
+
+/// Вход или выход шейдера: место (`None` — встроенное положение на экране: `Position` у
+/// вершинного, `FragCoord` у пиксельного), поле и тип.
+#[derive(Debug, Clone)]
+pub struct ShaderSlot {
+    pub location: Option<u32>,
+    pub field: String,
+    pub value_type: IrType,
 }
 
 /// Что программа передаёт ядру при запуске.
@@ -69,8 +93,12 @@ pub struct ArrayBinding {
     pub is_written: bool,
 }
 
-/// Переводит ядра (функция и размер группы) в модуль SPIR-V. Ошибка — словами: что в коде
-/// видеокарта пока не умеет.
-pub fn generate(module: &Module, kernels: &[(FunctionId, [u32; 3])]) -> Result<GpuProgram, String> {
-    generator::Generator::new(module).generate(kernels)
+/// Переводит ядра (функция и размер группы) и шейдеры в модуль SPIR-V. Ошибка — словами:
+/// что в коде видеокарта пока не умеет.
+pub fn generate(
+    module: &Module,
+    kernels: &[(FunctionId, [u32; 3])],
+    shaders: &[(FunctionId, ShaderStage)],
+) -> Result<GpuProgram, String> {
+    generator::Generator::new(module).generate(kernels, shaders)
 }
