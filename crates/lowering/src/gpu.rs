@@ -96,7 +96,8 @@ impl Lowerer<'_> {
     }
 
     pub(crate) fn is_gpu_array_type(&self, value_type: &Type) -> bool {
-        matches!(value_type, Type::Named { symbol, .. } if Some(*symbol) == self.gpu_array_symbol)
+        matches!(value_type, Type::Named { symbol, .. }
+            if Some(*symbol) == self.gpu_array_symbol || Some(*symbol) == self.group_values_symbol)
     }
 
     /// Освобождение массива видеокарты: его регион.
@@ -131,7 +132,7 @@ impl Lowerer<'_> {
             ("Gpu", "NewAtomicArray") => {
                 self.lower_gpu_new_array(state, arguments, expression, result_type, true)
             }
-            ("GpuAtomicArray", "Count" | "Release") => self.lower_gpu_method(
+            ("GpuAtomicArray" | "GroupValues", "Count" | "Release") => self.lower_gpu_method(
                 state,
                 "GpuArray",
                 name,
@@ -464,6 +465,41 @@ impl Lowerer<'_> {
         }
 
         let span = expression.span;
+        // Ядро с обменом: функция группы (`group.rs`) на каждую группу по порядку.
+        if self.typed.group_plans.contains_key(&kernel) {
+            let group_function = self.group_function(kernel, span)?;
+            let [groups_x, groups_y, groups_z] = [groups[0], groups[1], groups[2]];
+            self.counted_loop(state, groups_z, span, &mut |lowerer, state, z| {
+                lowerer.counted_loop(state, groups_y, span, &mut |lowerer, state, y| {
+                    lowerer.counted_loop(state, groups_x, span, &mut |lowerer, state, x| {
+                        let mut call_arguments = vec![x, y, z, counts[0], counts[1], counts[2]];
+                        call_arguments.extend(kernel_arguments.iter().copied());
+                        lowerer.append(
+                            state,
+                            Operation::Call {
+                                function: group_function,
+                                arguments: call_arguments,
+                            },
+                            IrType::Unit,
+                        );
+                        Ok(())
+                    })
+                })
+            })?;
+            let IrType::Enum(result_layout) = result_type else {
+                return unsupported(expression.span, "`Gpu.Run` without a `Result`");
+            };
+            let ok_variant = self.result_variant(result_layout, "Ok");
+            return Ok(self.append(
+                state,
+                Operation::MakeVariant {
+                    layout: result_layout,
+                    variant: ok_variant,
+                    payload: Vec::new(),
+                },
+                IrType::Enum(result_layout),
+            ));
+        }
         let [count_x, count_y, count_z] = [counts[0], counts[1], counts[2]];
         self.counted_loop(state, count_z, span, &mut |lowerer, state, z| {
             lowerer.counted_loop(state, count_y, span, &mut |lowerer, state, y| {
@@ -545,7 +581,7 @@ impl Lowerer<'_> {
         self.u32_binary(state, BinaryOperator::Add, partial, plane)
     }
 
-    fn u32_binary(
+    pub(crate) fn u32_binary(
         &mut self,
         state: &mut FunctionState,
         operator: BinaryOperator,
@@ -566,7 +602,7 @@ impl Lowerer<'_> {
 
     /// Цикл `for (counter in 0..count)` по `uint32`; тело строит `body`. Счётчик — параметр
     /// заголовка; блок шага передаёт ему следующее значение.
-    fn counted_loop(
+    pub(crate) fn counted_loop(
         &mut self,
         state: &mut FunctionState,
         count: ValueId,

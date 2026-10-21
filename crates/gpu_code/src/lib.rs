@@ -27,7 +27,7 @@ mod generator;
 pub mod simulator;
 mod spirv;
 
-use intermediate_representation::{FunctionId, IrType, Module, ShaderStage};
+use intermediate_representation::{FunctionId, GroupKernel, IrType, Module, ShaderStage};
 
 /// Коды ловушек в буфере ловушек (0 — ловушки не было).
 pub mod trap_codes {
@@ -83,6 +83,8 @@ pub struct KernelInterface {
     /// Константы запуска: размер блока и смещения значений (после трёх чисел потоков).
     pub push_constant_size: u32,
     pub value_offsets: Vec<u32>,
+    /// Общая память группы (байты) — у ядра, которое делит значения с группой.
+    pub group_memory: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +103,7 @@ pub fn generate(
     module: &Module,
     kernels: &[(FunctionId, [u32; 3])],
     shaders: &[(FunctionId, ShaderStage)],
+    groups: &[GroupKernel],
 ) -> Result<GpuProgram, String> {
-    generator::Generator::new(module).generate(kernels, shaders)
+    generator::Generator::new(module).generate(kernels, shaders, groups)
 }

@@ -101,6 +101,8 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::AtomicStore { .. }
         | Operation::AtomicUpdate { .. }
         | Operation::AtomicCompareExchange { .. }
+        | Operation::GroupTile { .. }
+        | Operation::GroupShare { .. }
         | Operation::Store { .. }
         | Operation::Call { .. }
         | Operation::CallIndirect { .. }

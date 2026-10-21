@@ -85,6 +85,11 @@ impl Checker<'_> {
                     }
                     return element;
                 }
+                // `values[i]`: значение потока номер `i` группы (`localIndex`).
+                if let Some(element) = self.group_values_element(&object_type) {
+                    self.check_expression_against(index, &Type::Primitive(Primitive::UInt32));
+                    return element;
+                }
                 if self.gpu_atomic_array_element(&object_type).is_some() {
                     self.check_expression_against(index, &Type::Primitive(Primitive::UInt32));
                     self.error(

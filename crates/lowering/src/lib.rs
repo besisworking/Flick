@@ -19,6 +19,7 @@ mod constants;
 mod dynamic;
 mod expressions;
 mod gpu;
+mod group;
 mod hardware;
 mod lowerer;
 mod patterns;
@@ -52,8 +53,12 @@ pub struct LoweredProgram {
         intermediate_representation::FunctionId,
         intermediate_representation::ShaderStage,
     )>,
+    /// Ядра, которые делят значения с группой: для генератора SPIR-V.
+    pub group_kernels: Vec<GroupKernel>,
     pub diagnostics: Vec<Vec<Diagnostic>>,
 }
+
+pub use intermediate_representation::GroupKernel;
 
 /// Переводит программу в IR. Вызывать только для программы без ошибок.
 pub fn lower_program(

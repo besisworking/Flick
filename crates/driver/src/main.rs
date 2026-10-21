@@ -407,7 +407,13 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     let tests_that_stop = lowered.tests_that_stop;
     let benchmarks = lowered.benchmarks;
     if let ProgramOutput::Gpu { output } = output_kind {
-        return write_gpu_module(&lowered.module, &lowered.kernels, &lowered.shaders, output);
+        return write_gpu_module(
+            &lowered.module,
+            &lowered.kernels,
+            &lowered.shaders,
+            &lowered.group_kernels,
+            output,
+        );
     }
     let mut module = lowered.module;
     // Структура ветвлений (для генератора SPIR-V) — свойство перевода; в отладочной
@@ -1106,6 +1112,7 @@ fn write_gpu_module(
         intermediate_representation::FunctionId,
         intermediate_representation::ShaderStage,
     )],
+    groups: &[intermediate_representation::GroupKernel],
     output: &str,
 ) -> ExitCode {
     if kernels.is_empty() && shaders.is_empty() {
@@ -1114,7 +1121,7 @@ fn write_gpu_module(
         );
         return ExitCode::FAILURE;
     }
-    let program = match gpu_code::generate(module, kernels, shaders) {
+    let program = match gpu_code::generate(module, kernels, shaders, groups) {
         Ok(program) => program,
         Err(error) => {
             eprintln!("error: {error}");
@@ -1157,6 +1164,12 @@ fn write_gpu_module(
             "  push constants: {} bytes (thread counts at 0, 4, 8; values at {:?})\n",
             kernel.push_constant_size, kernel.value_offsets
         ));
+        if kernel.group_memory > 0 {
+            text.push_str(&format!(
+                "  group memory: {} bytes (ShareWithGroup)\n",
+                kernel.group_memory
+            ));
+        }
         text.push_str("  set 1, binding 0: trap record {code, thread}\n");
     }
     for shader in &program.shaders {

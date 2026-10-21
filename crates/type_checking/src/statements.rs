@@ -83,6 +83,9 @@ impl Checker<'_> {
         }
         self.in_kernel = declaration.kernel.is_some();
         self.check_block(&declaration.body);
+        if self.in_kernel {
+            self.plan_group_sharing(declaration);
+        }
         self.in_kernel = false;
 
         let return_type = &signature.return_type;

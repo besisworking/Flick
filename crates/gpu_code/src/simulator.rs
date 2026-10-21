@@ -16,12 +16,25 @@ pub type SimulationResult<T> = Result<T, String>;
 enum Type {
     Void,
     Bool,
-    Int { signed: bool },
+    Int {
+        signed: bool,
+    },
     Float,
-    Vector { element: u32, count: u32 },
+    Vector {
+        element: u32,
+        count: u32,
+    },
     Struct(Vec<u32>),
     RuntimeArray(u32),
-    Pointer { class: u32, pointee: u32 },
+    /// Массив постоянной длины (общая память группы).
+    Array {
+        element: u32,
+        length: u32,
+    },
+    Pointer {
+        class: u32,
+        pointee: u32,
+    },
     Function,
 }
 
@@ -136,8 +149,55 @@ struct Machine<'s, 'b> {
     /// Переменные потока (Private, Input) и кадры вызовов.
     private: HashMap<u32, Value>,
     frames: Vec<HashMap<u32, Value>>,
+    /// Общая память группы (переменные Workgroup).
+    workgroup: HashMap<u32, Value>,
     steps: u64,
+    /// Поток, который идёт сейчас (сквозной номер), и кто трогал память: в буферах — за
+    /// весь запуск, в общей памяти группы — от барьера до барьера. Обычные (не неделимые)
+    /// запись одного потока и чтение или запись другого в одном месте — гонка.
+    invocation: u32,
+    buffer_accesses: HashMap<(u32, usize), Access>,
+    group_accesses: HashMap<(u32, Option<u32>), Access>,
 }
+
+/// Кто писал и кто читал место памяти.
+#[derive(Debug, Clone, Copy, Default)]
+struct Access {
+    writer: Option<u32>,
+    reader: Option<u32>,
+    /// Читали несколько потоков.
+    many_readers: bool,
+}
+
+/// Где остановилась функция точки входа: блок, команда в нём, откуда пришли в блок.
+#[derive(Debug, Clone, Copy, Default)]
+struct Cursor {
+    block: usize,
+    position: usize,
+    previous_label: u32,
+}
+
+/// Чем кончился отрезок выполнения точки входа.
+enum Status {
+    Finished(Value),
+    /// Поток ждёт группу у барьера.
+    Barrier,
+}
+
+/// Поток, пока группа идёт от барьера к барьеру: его переменные, кадр точки входа, место,
+/// запись ловушки.
+struct Invocation {
+    /// Сквозной номер потока (как `thread.index`).
+    number: u32,
+    private: HashMap<u32, Value>,
+    frames: Vec<HashMap<u32, Value>>,
+    cursor: Cursor,
+    trap_buffer: Vec<u8>,
+    is_finished: bool,
+}
+
+/// Указатель на переменную группы (а не потока): особый номер кадра.
+const WORKGROUP_FRAME: usize = usize::MAX - 1;
 
 impl Simulator {
     /// Разбирает модуль и проверяет его форму.
@@ -263,6 +323,23 @@ impl Simulator {
                     simulator
                         .types
                         .insert(operands[0], Type::Struct(operands[1..].to_vec()));
+                }
+                op::TYPE_ARRAY => {
+                    let length = match simulator.constants.get(&operands[2]) {
+                        Some(Value::Word(length)) => *length,
+                        _ => return Err("an array length that is not a constant".to_string()),
+                    };
+                    simulator.types.insert(
+                        operands[0],
+                        Type::Array {
+                            element: operands[1],
+                            length,
+                        },
+                    );
+                }
+                op::CONSTANT_NULL => {
+                    let zero = simulator.zero_of(operands[0]);
+                    simulator.constants.insert(operands[1], zero);
                 }
                 op::TYPE_RUNTIME_ARRAY => {
                     simulator
@@ -513,12 +590,31 @@ impl Simulator {
             trap_buffer: vec![0; 8],
             private: HashMap::new(),
             frames: Vec::new(),
+            workgroup: HashMap::new(),
             steps: 0,
+            invocation: 0,
+            buffer_accesses: HashMap::new(),
+            group_accesses: HashMap::new(),
+        };
+        let Some(body) = self.functions.get(&entry) else {
+            return Err(format!("unknown function {entry}"));
         };
         let mut first_trap: Option<GpuTrap> = None;
         for group_z in 0..groups[2] {
             for group_y in 0..groups[1] {
                 for group_x in 0..groups[0] {
+                    let group = [group_x, group_y, group_z];
+                    // Общая память группы — своя у каждой группы.
+                    machine.workgroup.clear();
+                    machine.group_accesses.clear();
+                    for (&variable, &(type_id, class)) in &self.globals {
+                        if class == storage::WORKGROUP
+                            && let Some(Type::Pointer { pointee, .. }) = self.types.get(&type_id)
+                        {
+                            machine.workgroup.insert(variable, self.zero_of(*pointee));
+                        }
+                    }
+                    let mut invocations = Vec::new();
                     for local_z in 0..size[2] {
                         for local_y in 0..size[1] {
                             for local_x in 0..size[0] {
@@ -529,26 +625,65 @@ impl Simulator {
                                 ];
                                 let local_index =
                                     local_x + local_y * size[0] + local_z * size[0] * size[1];
-                                machine.trap_buffer = vec![0; 8];
                                 machine.start_invocation(
                                     global,
                                     local_index,
-                                    [group_x, group_y, group_z],
+                                    group,
                                     [groups[0], groups[1], groups[2]],
                                 );
-                                machine.call(entry, Vec::new())?;
-                                let code = u32::from_le_bytes(
-                                    machine.trap_buffer[0..4].try_into().unwrap_or([0; 4]),
-                                );
-                                if code != 0 {
-                                    let thread = u32::from_le_bytes(
-                                        machine.trap_buffer[4..8].try_into().unwrap_or([0; 4]),
-                                    );
-                                    let trap = GpuTrap { code, thread };
-                                    if first_trap.is_none_or(|first| thread < first.thread) {
-                                        first_trap = Some(trap);
-                                    }
-                                }
+                                let row = global[1] * dispatch.threads[0];
+                                let plane = global[2] * dispatch.threads[0] * dispatch.threads[1];
+                                invocations.push(Invocation {
+                                    number: global[0] + row + plane,
+                                    private: std::mem::take(&mut machine.private),
+                                    frames: vec![HashMap::new()],
+                                    cursor: Cursor::default(),
+                                    trap_buffer: vec![0; 8],
+                                    is_finished: false,
+                                });
+                            }
+                        }
+                    }
+                    // Потоки группы идут по очереди от барьера к барьеру.
+                    loop {
+                        let mut waiting = 0;
+                        for invocation in invocations.iter_mut().filter(|item| !item.is_finished) {
+                            machine.invocation = invocation.number;
+                            std::mem::swap(&mut machine.private, &mut invocation.private);
+                            std::mem::swap(&mut machine.frames, &mut invocation.frames);
+                            std::mem::swap(&mut machine.trap_buffer, &mut invocation.trap_buffer);
+                            let status = machine.run_blocks_from(body, &mut invocation.cursor);
+                            std::mem::swap(&mut machine.private, &mut invocation.private);
+                            std::mem::swap(&mut machine.frames, &mut invocation.frames);
+                            std::mem::swap(&mut machine.trap_buffer, &mut invocation.trap_buffer);
+                            match status? {
+                                Status::Finished(_) => invocation.is_finished = true,
+                                Status::Barrier => waiting += 1,
+                            }
+                        }
+                        if waiting == 0 {
+                            break;
+                        }
+                        // После барьера записанное в общую память видят все.
+                        machine.group_accesses.clear();
+                        if waiting != invocations.len() {
+                            return Err(format!(
+                                "group {group:?}: {waiting} of {} invocations wait at a barrier, the others have finished",
+                                invocations.len()
+                            ));
+                        }
+                    }
+                    for invocation in &invocations {
+                        let code = u32::from_le_bytes(
+                            invocation.trap_buffer[0..4].try_into().unwrap_or([0; 4]),
+                        );
+                        if code != 0 {
+                            let thread = u32::from_le_bytes(
+                                invocation.trap_buffer[4..8].try_into().unwrap_or([0; 4]),
+                            );
+                            let trap = GpuTrap { code, thread };
+                            if first_trap.is_none_or(|first| thread < first.thread) {
+                                first_trap = Some(trap);
                             }
                         }
                     }
@@ -556,6 +691,24 @@ impl Simulator {
             }
         }
         Ok(first_trap)
+    }
+
+    /// Нулевое значение типа (`OpConstantNull`, начальная память).
+    fn zero_of(&self, type_id: u32) -> Value {
+        match self.types.get(&type_id) {
+            Some(Type::Bool) => Value::Bool(false),
+            Some(Type::Float) => Value::Float(0.0),
+            Some(Type::Vector { element, count }) => {
+                Value::Composite((0..*count).map(|_| self.zero_of(*element)).collect())
+            }
+            Some(Type::Struct(members)) => {
+                Value::Composite(members.iter().map(|member| self.zero_of(*member)).collect())
+            }
+            Some(Type::Array { element, length }) => {
+                Value::Composite((0..*length).map(|_| self.zero_of(*element)).collect())
+            }
+            _ => Value::Word(0),
+        }
     }
 
     /// Выполняет шейдер для одной вершины или одного пикселя.
@@ -576,7 +729,11 @@ impl Simulator {
             trap_buffer: vec![0; 8],
             private: HashMap::new(),
             frames: Vec::new(),
+            workgroup: HashMap::new(),
             steps: 0,
+            invocation: 0,
+            buffer_accesses: HashMap::new(),
+            group_accesses: HashMap::new(),
         };
         machine.start_invocation([0; 3], 0, [0; 3], [1; 3]);
         let mut inputs = call.inputs.iter();
@@ -671,17 +828,7 @@ impl Machine<'_, '_> {
     }
 
     fn zero(&self, type_id: u32) -> Value {
-        match self.simulator.types.get(&type_id) {
-            Some(Type::Bool) => Value::Bool(false),
-            Some(Type::Float) => Value::Float(0.0),
-            Some(Type::Vector { element, count }) => {
-                Value::Composite((0..*count).map(|_| self.zero(*element)).collect())
-            }
-            Some(Type::Struct(members)) => {
-                Value::Composite(members.iter().map(|member| self.zero(*member)).collect())
-            }
-            _ => Value::Word(0),
-        }
+        self.simulator.zero_of(type_id)
     }
 
     fn call(&mut self, function: u32, arguments: Vec<Value>) -> SimulationResult<Value> {
@@ -697,19 +844,29 @@ impl Machine<'_, '_> {
             frame.insert(*parameter, argument);
         }
         self.frames.push(frame);
-        let result = self.run_blocks(body);
+        let result = self.run_blocks_from(body, &mut Cursor::default());
         self.frames.pop();
-        result
+        match result? {
+            Status::Finished(value) => Ok(value),
+            Status::Barrier => Err("a barrier inside a called function".to_string()),
+        }
     }
 
-    fn run_blocks(&mut self, body: &FunctionBody) -> SimulationResult<Value> {
+    /// Выполняет функцию с места `cursor`, пока она не вернётся или (точка входа) не дойдёт
+    /// до барьера; место сохраняется в `cursor`.
+    fn run_blocks_from(
+        &mut self,
+        body: &FunctionBody,
+        cursor: &mut Cursor,
+    ) -> SimulationResult<Status> {
         let simulator = self.simulator;
-        let mut block_index = 0;
-        let mut previous_label = 0;
         loop {
+            let block_index = cursor.block;
+            let previous_label = cursor.previous_label;
             let (label, instructions) = &body.blocks[block_index];
             let mut next: Option<u32> = None;
-            for instruction in instructions {
+            while let Some(instruction) = instructions.get(cursor.position) {
+                cursor.position += 1;
                 self.steps += 1;
                 if self.steps > 50_000_000 {
                     return Err("the kernel runs too long".to_string());
@@ -737,17 +894,28 @@ impl Machine<'_, '_> {
                         let condition = self.boolean(operands[0])?;
                         next = Some(if condition { operands[1] } else { operands[2] });
                     }
-                    op::RETURN => return Ok(Value::Undefined),
-                    op::RETURN_VALUE => return self.get(operands[0]),
+                    op::RETURN => return Ok(Status::Finished(Value::Undefined)),
+                    op::RETURN_VALUE => return Ok(Status::Finished(self.get(operands[0])?)),
                     op::UNREACHABLE => return Err("reached `OpUnreachable`".to_string()),
+                    op::CONTROL_BARRIER => {
+                        // Барьер группы: область и память — группа.
+                        if self.word(operands[0])? != 2 || self.word(operands[1])? != 2 {
+                            return Err("a barrier that is not for the workgroup".to_string());
+                        }
+                        if self.frames.len() != 1 {
+                            return Err("a barrier inside a called function".to_string());
+                        }
+                        return Ok(Status::Barrier);
+                    }
                     _ => self.execute(instruction)?,
                 }
             }
             let Some(next_label) = next else {
                 return Err(format!("block {label} falls through"));
             };
-            previous_label = *label;
-            block_index = body
+            cursor.previous_label = *label;
+            cursor.position = 0;
+            cursor.block = body
                 .blocks
                 .iter()
                 .position(|(candidate, _)| *candidate == next_label)
@@ -797,6 +965,11 @@ impl Machine<'_, '_> {
                 buffer: MemoryArea::PushConstants,
                 offset: 0,
                 type_id: pointee,
+            },
+            storage::WORKGROUP => Pointer::Variable {
+                id,
+                frame: WORKGROUP_FRAME,
+                path: Vec::new(),
             },
             _ => Pointer::Variable {
                 id,
@@ -913,6 +1086,7 @@ impl Machine<'_, '_> {
                 let Value::Pointer(pointer) = self.get(operands[2])? else {
                     return Err("loading through a non-pointer".to_string());
                 };
+                self.note_access(&pointer, false)?;
                 let value = self.load(&pointer)?;
                 self.set(operands[1], value);
             }
@@ -920,6 +1094,7 @@ impl Machine<'_, '_> {
                 let Value::Pointer(pointer) = self.get(operands[0])? else {
                     return Err("storing through a non-pointer".to_string());
                 };
+                self.note_access(&pointer, true)?;
                 let value = self.get(operands[1])?;
                 self.store(&pointer, value)?;
             }
@@ -1356,7 +1531,12 @@ impl Machine<'_, '_> {
     fn load(&self, pointer: &Pointer) -> SimulationResult<Value> {
         match pointer {
             Pointer::Variable { id, frame, path } => {
-                let mut value = if *frame == usize::MAX {
+                let mut value = if *frame == WORKGROUP_FRAME {
+                    self.workgroup
+                        .get(id)
+                        .cloned()
+                        .ok_or("an unknown group variable")?
+                } else if *frame == usize::MAX {
                     self.private
                         .get(id)
                         .cloned()
@@ -1419,6 +1599,82 @@ impl Machine<'_, '_> {
         })
     }
 
+    /// Обычное чтение или запись общей памяти: проверка на гонку с другими потоками.
+    fn note_access(&mut self, pointer: &Pointer, is_write: bool) -> SimulationResult<()> {
+        let invocation = self.invocation;
+        let check = |access: &mut Access, place: &str| -> SimulationResult<()> {
+            let other_writer = access.writer.filter(|writer| *writer != invocation);
+            let other_reader =
+                access.many_readers || access.reader.is_some_and(|reader| reader != invocation);
+            if let Some(writer) = other_writer {
+                return Err(format!(
+                    "a data race: invocations {writer} and {invocation} use {place}, and {writer} writes it"
+                ));
+            }
+            if is_write {
+                if other_reader {
+                    return Err(format!(
+                        "a data race: invocation {invocation} writes {place}, which another invocation reads"
+                    ));
+                }
+                access.writer = Some(invocation);
+            } else {
+                match access.reader {
+                    None => access.reader = Some(invocation),
+                    Some(reader) if reader != invocation => access.many_readers = true,
+                    Some(_) => {}
+                }
+            }
+            Ok(())
+        };
+        match pointer {
+            Pointer::Memory {
+                buffer:
+                    MemoryArea::Buffer {
+                        set: 0, binding, ..
+                    },
+                offset,
+                type_id,
+            } => {
+                let binding = *binding;
+                for word in self.word_offsets(*type_id, *offset)? {
+                    let access = self.buffer_accesses.entry((binding, word)).or_default();
+                    check(access, &format!("binding {binding}, byte {word}"))?;
+                }
+            }
+            Pointer::Variable {
+                id,
+                frame: WORKGROUP_FRAME,
+                path,
+            } => {
+                let key = (*id, path.first().copied());
+                let access = self.group_accesses.entry(key).or_default();
+                check(access, &format!("group memory {id}{:?}", path.first()))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Смещения 32-битных слов значения типа `type_id` в памяти.
+    fn word_offsets(&self, type_id: u32, offset: usize) -> SimulationResult<Vec<usize>> {
+        Ok(match self.simulator.type_of(type_id)?.clone() {
+            Type::Int { .. } | Type::Float | Type::Bool => vec![offset],
+            Type::Vector { count, .. } => {
+                (0..count as usize).map(|lane| offset + 4 * lane).collect()
+            }
+            Type::Struct(members) => {
+                let mut words = Vec::new();
+                for (index, member) in members.iter().enumerate() {
+                    let member_offset = self.simulator.member_offset(type_id, index as u32)?;
+                    words.extend(self.word_offsets(*member, offset + member_offset)?);
+                }
+                words
+            }
+            other => return Err(format!("memory of {other:?}")),
+        })
+    }
+
     /// Указатель неделимой операции: 32-битное целое в буфере; область — устройство или
     /// группа, порядок памяти — без ограничений (`Relaxed`) или с ними.
     fn atomic_pointer(
@@ -1452,7 +1708,11 @@ impl Machine<'_, '_> {
     fn store(&mut self, pointer: &Pointer, value: Value) -> SimulationResult<()> {
         match pointer {
             Pointer::Variable { id, frame, path } => {
-                let slot = if *frame == usize::MAX {
+                let slot = if *frame == WORKGROUP_FRAME {
+                    self.workgroup
+                        .get_mut(id)
+                        .ok_or("an unknown group variable")?
+                } else if *frame == usize::MAX {
                     self.private
                         .get_mut(id)
                         .ok_or("an unknown thread variable")?
@@ -1579,6 +1839,7 @@ fn result_id(opcode: u16, operands: &[u32]) -> Option<u32> {
         | op::TYPE_FLOAT
         | op::TYPE_VECTOR
         | op::TYPE_RUNTIME_ARRAY
+        | op::TYPE_ARRAY
         | op::TYPE_STRUCT
         | op::TYPE_POINTER
         | op::TYPE_FUNCTION
@@ -1592,6 +1853,7 @@ fn result_id(opcode: u16, operands: &[u32]) -> Option<u32> {
         | op::MEMBER_DECORATE
         | op::STORE
         | op::ATOMIC_STORE
+        | op::CONTROL_BARRIER
         | op::FUNCTION_END
         | op::SELECTION_MERGE
         | op::LOOP_MERGE

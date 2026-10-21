@@ -121,6 +121,8 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::AtomicStore { .. }
         | Operation::AtomicUpdate { .. }
         | Operation::AtomicCompareExchange { .. }
+        | Operation::GroupTile { .. }
+        | Operation::GroupShare { .. }
         | Operation::RegionCreate { .. }
         | Operation::RegionRelease { .. }
         | Operation::RegionAllocateArray { .. }

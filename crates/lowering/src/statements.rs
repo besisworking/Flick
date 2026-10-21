@@ -18,13 +18,26 @@ impl Lowerer<'_> {
         state: &mut FunctionState,
         block: &Block,
     ) -> LoweringResult<()> {
+        // Блок остова ядра с обменом: отрезки потоков и обмены (`group.rs`).
+        if let Some(group) = &state.group {
+            let typed = self.typed;
+            let location = name_resolution::Location {
+                file: state.file,
+                span: block.span,
+            };
+            if let Some(plan) = typed.group_plans.get(&group.kernel)
+                && plan.is_skeleton_block(&location)
+            {
+                return self.lower_skeleton_block(state, block, plan);
+            }
+        }
         for statement in &block.statements {
             self.lower_statement(state, statement)?;
         }
         self.clean_block_end(state, block.span)
     }
 
-    fn lower_statement(
+    pub(crate) fn lower_statement(
         &mut self,
         state: &mut FunctionState,
         statement: &Statement,
@@ -42,6 +55,15 @@ impl Lowerer<'_> {
                         &value_type,
                     );
                 };
+                // Имя потока ядра с обменом живёт в его контексте.
+                if state.context_locals.contains(&symbol)
+                    && let Some(Local::Pointer(pointer)) = state.locals.get(&symbol).copied()
+                {
+                    state
+                        .builder
+                        .append(Operation::Store { pointer, value }, IrType::Unit);
+                    return Ok(());
+                }
                 let is_mutable = matches!(
                     self.program.symbol(symbol).kind,
                     SymbolKind::Variable { is_mutable: true }
@@ -119,6 +141,11 @@ impl Lowerer<'_> {
                 self.lower_block(state, body)?;
                 state.loops.pop();
                 self.end_loop(state, header, step, exit);
+            }
+            // Отрезок ядра с обменом: поток закончил, но группу дальше ждёт.
+            StatementKind::Return(_) if state.in_segment => {
+                let no = self.constant(state, Constant::Boolean(false), IrType::Boolean);
+                state.builder.terminate(Terminator::Return(Some(no)));
             }
             StatementKind::Return(value) => {
                 let value = match value {

@@ -14,6 +14,7 @@ mod checker;
 mod declarations;
 mod expressions;
 mod flow;
+mod group_sharing;
 mod literals;
 mod ownership;
 mod places;
@@ -30,6 +31,7 @@ use diagnostics::Diagnostic;
 use name_resolution::{Location, ProgramFile, ResolvedProgram, SymbolId};
 
 pub use checker::{FieldInfo, Signature, VariantInfo};
+pub use group_sharing::GroupPlan;
 pub use registers::{BitFieldInfo, RegisterInfo, RegisterOperation, WHOLE_REGISTER_FIELD};
 pub use render::render_types;
 pub use types::{Contract, FunctionEffects, FunctionType, Primitive, Type, TypeParameter};
@@ -73,6 +75,8 @@ pub struct TypedProgram {
     pub kernels: HashMap<SymbolId, Vec<u32>>,
     /// `Gpu.Run(ядро, ...)`: место вызова → ядро.
     pub gpu_runs: BTreeMap<Location, SymbolId>,
+    /// Ядра, которые делят значения с группой (`thread.ShareWithGroup`), и их планы.
+    pub group_plans: HashMap<SymbolId, GroupPlan>,
     /// Шейдеры видеокарты (`vertex function`, `fragment function`).
     pub shaders: HashMap<SymbolId, syntax_tree::ShaderStage>,
     /// Сообщения для каждого файла: `diagnostics[file.0]`.

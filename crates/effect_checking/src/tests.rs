@@ -726,3 +726,28 @@ fn gpu_atomic_arrays_stay_in_the_kernel() {
         ]
     );
 }
+
+#[test]
+fn group_values_stay_in_the_kernel() {
+    assert_eq!(
+        short(messages_of(&[
+            "realtime function float32 First(GroupValues<float32> values)",
+            "{",
+            "    return values[0]",
+            "}",
+            "",
+            "kernel(64) function void Share(GpuThread thread, exclusive GpuArray<float32> sums)",
+            "{",
+            "    let all = thread.ShareWithGroup(sums[thread.index])",
+            "    let count = all.Count()",
+            "    let copy = all",
+            "    sums[thread.index] = all[count - 1] + First(all)",
+            "}",
+        ])),
+        vec![
+            "error: `First` cannot take `GroupValues`: they exist only in the kernel that shared them",
+            "error: kernel `Share` reads `all` only by thread: `all[i]` or `all.Count()`",
+            "error: kernel `Share` reads `all` only by thread: `all[i]` or `all.Count()`",
+        ]
+    );
+}

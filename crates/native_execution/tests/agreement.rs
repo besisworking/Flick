@@ -2923,3 +2923,245 @@ fn gpu_atomic_arrays_run_on_the_processor() {
         3
     );
 }
+
+/// Обмен внутри группы на процессоре: поток видит значения всех потоков своей группы,
+/// обмен в цикле, поток с `return` дальше не работает, но группа его ждёт (его ячейка —
+/// ноль). Ответ сверяется с расчётом по правилам `gpu-v1.md`.
+#[test]
+fn group_sharing_runs_on_the_processor() {
+    let module = compile_one(&[
+        "kernel(8) function void GroupSums(GpuThread thread, shared GpuArray<uint32> values, exclusive GpuArray<uint32> sums, uint32 rounds, uint32 quiet)",
+        "{",
+        "    if (thread.index == quiet)",
+        "    {",
+        "        return",
+        "    }",
+        "    let mine = values[thread.index]",
+        "    let all = thread.ShareWithGroup(mine)",
+        "    mutable uint32 total = 0",
+        "    for (let i in 0..all.Count())",
+        "    {",
+        "        total = total + all[i]",
+        "    }",
+        "    for (let round in 0..rounds)",
+        "    {",
+        "        let again = thread.ShareWithGroup(total + thread.localIndex)",
+        "        total = again[(thread.localIndex + 1) % again.Count()]",
+        "    }",
+        "    sums[thread.index] = total",
+        "}",
+        "",
+        "may_block function Result<uint64, GpuError> Run(uint32 count, uint32 rounds, uint32 quiet)",
+        "{",
+        "    uint32 zero = 0",
+        "    var values = try Gpu.NewArray(count, zero)",
+        "    for (let i in 0..count)",
+        "    {",
+        "        values.Write(i, i * 7 % 23 + 1)",
+        "    }",
+        "    var sums = try Gpu.NewArray(count, zero)",
+        "    try Gpu.Run(GroupSums, count, values, sums, rounds, quiet)",
+        "    mutable uint64 total = 0",
+        "    for (let i in 0..count)",
+        "    {",
+        "        total = (total * 31 + uint64.From(sums.Read(i))) % 1000000007",
+        "    }",
+        "    return ok(total)",
+        "}",
+        "",
+        "may_block function uint64 Go(uint32 count, uint32 rounds, uint32 quiet)",
+        "{",
+        "    return match (Run(count, rounds, quiet))",
+        "    {",
+        "        Ok(total) => total",
+        "        Error(_) => 0",
+        "    }",
+        "}",
+    ]);
+    let expected = |count: u64, rounds: u64, quiet: u64| -> u64 {
+        let values: Vec<u64> = (0..count).map(|i| i * 7 % 23 + 1).collect();
+        let mut sums = vec![0u64; count as usize];
+        for group in 0..count.div_ceil(8) {
+            let alive = |local: u64| {
+                let index = group * 8 + local;
+                index < count && index != quiet
+            };
+            let all: Vec<u64> = (0..8)
+                .map(|local| {
+                    if alive(local) {
+                        values[(group * 8 + local) as usize]
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let mut totals = [all.iter().sum::<u64>(); 8];
+            for _ in 0..rounds {
+                let again: Vec<u64> = (0..8)
+                    .map(|local| {
+                        if alive(local) {
+                            totals[local as usize] + local
+                        } else {
+                            0
+                        }
+                    })
+                    .collect();
+                for local in 0..8u64 {
+                    if alive(local) {
+                        totals[local as usize] = again[((local + 1) % 8) as usize];
+                    }
+                }
+            }
+            for local in 0..8u64 {
+                if alive(local) {
+                    sums[(group * 8 + local) as usize] = totals[local as usize];
+                }
+            }
+        }
+        sums.iter()
+            .fold(0u64, |total, sum| (total * 31 + *sum) % 1_000_000_007)
+    };
+    let cases = [(8u64, 0u64, 99u64), (20, 1, 3), (21, 3, 17), (5, 2, 0)];
+    for (count, rounds, quiet) in cases {
+        assert_eq!(
+            Machine::new(&module)
+                .call_by_name(
+                    "game.Go",
+                    vec![
+                        Value::Integer(count.into()),
+                        Value::Integer(rounds.into()),
+                        Value::Integer(quiet.into())
+                    ]
+                )
+                .unwrap_or_else(|trap| panic!("{trap:?}")),
+            Value::Integer(expected(count, rounds, quiet).into()),
+            "{count} threads, {rounds} rounds, {quiet} quiet"
+        );
+    }
+    let inputs: Vec<Vec<Value>> = cases
+        .iter()
+        .map(|(count, rounds, quiet)| {
+            vec![
+                Value::Integer((*count).into()),
+                Value::Integer((*rounds).into()),
+                Value::Integer((*quiet).into()),
+            ]
+        })
+        .collect();
+    assert_eq!(assert_agreement(&module, "game.Go", &inputs), 4);
+}
+
+/// Сумма группы деревом и обмен векторами в `if` с общим условием на процессоре: тот же
+/// расчёт, что у исполнителя SPIR-V (`gpu_code/tests/execution.rs`).
+#[test]
+fn group_reduction_runs_on_the_processor() {
+    let module = compile_one(&[
+        "kernel(16) function void Reduce(GpuThread thread, shared GpuArray<float32> values, exclusive GpuArray<float32> partial, exclusive GpuArray<vector2_float32> spread, uint32 count)",
+        "{",
+        "    mutable float32 mine = 0.0",
+        "    if (thread.index < count)",
+        "    {",
+        "        mine = values[thread.index]",
+        "    }",
+        "    uint32 first = 0",
+        "    for (let step in first..4)",
+        "    {",
+        "        let all = thread.ShareWithGroup(mine)",
+        "        uint32 half = 8 >> step",
+        "        if (thread.localIndex < half)",
+        "        {",
+        "            mine = mine + all[thread.localIndex + half]",
+        "        }",
+        "    }",
+        "    let total = thread.ShareWithGroup(mine)",
+        "    let sum = total[0]",
+        "    if (sum > 10.0)",
+        "    {",
+        "        let pairs = thread.ShareWithGroup(vector2_float32{x: mine, y: sum})",
+        "        spread[thread.index] = pairs[(thread.localIndex + 3) % pairs.Count()]",
+        "    }",
+        "    partial[thread.index] = sum",
+        "}",
+        "",
+        "may_block function Result<float32, GpuError> Run(uint32 count)",
+        "{",
+        "    uint32 threads = (count + 15) / 16 * 16",
+        "    var values = try Gpu.NewArray(threads, 0.0)",
+        "    for (let i in 0..count)",
+        "    {",
+        "        values.Write(i, float32.NearestFrom(i) * 0.37 - 1.5)",
+        "    }",
+        "    var partial = try Gpu.NewArray(threads, 0.0)",
+        "    var spread = try Gpu.NewArray(threads, vector2_float32{x: 0.0, y: 0.0})",
+        "    try Gpu.Run(Reduce, threads, values, partial, spread, count)",
+        "    mutable float32 total = 0.0",
+        "    for (let i in 0..threads)",
+        "    {",
+        "        let pair = spread.Read(i)",
+        "        total = total + partial.Read(i) + pair.x * 0.5 + pair.y * 0.25",
+        "    }",
+        "    return ok(total)",
+        "}",
+        "",
+        "may_block function float32 Go(uint32 count)",
+        "{",
+        "    return match (Run(count))",
+        "    {",
+        "        Ok(total) => total",
+        "        Error(_) => -1.0",
+        "    }",
+        "}",
+    ]);
+    let expected = |count: u32| -> f32 {
+        let threads = count.div_ceil(16) * 16;
+        let values: Vec<f32> = (0..count).map(|i| (i as f32) * 0.37 - 1.5).collect();
+        let mut total = 0.0f32;
+        for group in 0..(threads / 16) as usize {
+            let mut mine: Vec<f32> = (0..16)
+                .map(|local| values.get(group * 16 + local).copied().unwrap_or(0.0))
+                .collect();
+            for step in 0..4 {
+                let all = mine.clone();
+                let half = 8 >> step;
+                for local in 0..half {
+                    mine[local] += all[local + half];
+                }
+            }
+            let sum = mine[0];
+            for local in 0..16 {
+                let (x, y) = if sum > 10.0 {
+                    (mine[(local + 3) % 16], sum)
+                } else {
+                    (0.0, 0.0)
+                };
+                total = total + sum + x * 0.5 + y * 0.25;
+            }
+        }
+        total
+    };
+    for count in [16u32, 37, 5] {
+        let Value::Float(actual) = Machine::new(&module)
+            .call_by_name("game.Go", vec![Value::Integer(count.into())])
+            .unwrap_or_else(|trap| panic!("{trap:?}"))
+        else {
+            panic!("not a float");
+        };
+        assert_eq!(
+            (actual as f32).to_bits(),
+            expected(count).to_bits(),
+            "{count} values"
+        );
+    }
+    assert_eq!(
+        assert_agreement(
+            &module,
+            "game.Go",
+            &[
+                vec![Value::Integer(16)],
+                vec![Value::Integer(37)],
+                vec![Value::Integer(5)]
+            ]
+        ),
+        3
+    );
+}

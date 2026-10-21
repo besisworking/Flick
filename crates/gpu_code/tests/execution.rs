@@ -44,8 +44,13 @@ fn compile(lines: &[&str]) -> (Module, GpuProgram, Simulator) {
         "{:?}",
         lowered.diagnostics
     );
-    let gpu = generate(&lowered.module, &lowered.kernels, &lowered.shaders)
-        .unwrap_or_else(|error| panic!("{error}"));
+    let gpu = generate(
+        &lowered.module,
+        &lowered.kernels,
+        &lowered.shaders,
+        &lowered.group_kernels,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
     let simulator = Simulator::new(&gpu.words).unwrap_or_else(|error| panic!("{error}"));
     (lowered.module, gpu, simulator)
 }
@@ -794,4 +799,233 @@ fn atomic_arrays_count_on_the_gpu() {
         })
     );
     assert_eq!(read_words(&buffers[0]), [1, 1, 1, 1]);
+}
+
+const GROUP_SUMS: &[&str] = &[
+    "kernel(8) function void GroupSums(GpuThread thread, shared GpuArray<uint32> values, exclusive GpuArray<uint32> sums, uint32 rounds, uint32 quiet)",
+    "{",
+    "    if (thread.index == quiet)",
+    "    {",
+    "        return",
+    "    }",
+    "    let mine = values[thread.index]",
+    "    let all = thread.ShareWithGroup(mine)",
+    "    mutable uint32 total = 0",
+    "    for (let i in 0..all.Count())",
+    "    {",
+    "        total = total + all[i]",
+    "    }",
+    "    for (let round in 0..rounds)",
+    "    {",
+    "        let again = thread.ShareWithGroup(total + thread.localIndex)",
+    "        total = again[(thread.localIndex + 1) % again.Count()]",
+    "    }",
+    "    sums[thread.index] = total",
+    "}",
+];
+
+/// Ответ `GroupSums` по правилам `gpu-v1.md` (поток, который закончил, даёт ноль).
+fn group_sums(values: &[u32], rounds: u32, quiet: u32) -> Vec<u32> {
+    let count = values.len() as u32;
+    let mut sums = vec![0u32; values.len()];
+    for group in 0..count.div_ceil(8) {
+        let alive = |local: u32| {
+            let index = group * 8 + local;
+            index < count && index != quiet
+        };
+        let all: Vec<u32> = (0..8)
+            .map(|local| {
+                if alive(local) {
+                    values[(group * 8 + local) as usize]
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let mut totals = [all.iter().sum::<u32>(); 8];
+        for _ in 0..rounds {
+            let again: Vec<u32> = (0..8)
+                .map(|local| {
+                    if alive(local) {
+                        totals[local as usize] + local
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            for local in 0..8u32 {
+                if alive(local) {
+                    totals[local as usize] = again[((local + 1) % 8) as usize];
+                }
+            }
+        }
+        for local in 0..8u32 {
+            if alive(local) {
+                sums[(group * 8 + local) as usize] = totals[local as usize];
+            }
+        }
+    }
+    sums
+}
+
+/// Обмен внутри группы на видеокарте: общая память и барьеры; поток с `return` и лишние
+/// потоки последней группы ждут у барьеров (иначе исполнитель сообщит о зависании).
+#[test]
+fn groups_share_values_on_the_gpu() {
+    let (_, program, simulator) = compile(GROUP_SUMS);
+    assert_eq!(program.kernels[0].group_memory, 64);
+    for (count, rounds, quiet) in [(8u32, 0u32, 99u32), (20, 1, 3), (21, 3, 17), (5, 2, 0)] {
+        let values: Vec<u32> = (0..count).map(|i| i * 7 % 23 + 1).collect();
+        let mut buffers = vec![words(&values), words(&vec![0; count as usize])];
+        let push = launch(&program, "game.GroupSums", [count, 1, 1], &[rounds, quiet]);
+        let trap = simulator
+            .run(Dispatch {
+                kernel: "game.GroupSums",
+                threads: [count, 1, 1],
+                buffers: &mut buffers,
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        assert_eq!(
+            read_words(&buffers[1]),
+            group_sums(&values, rounds, quiet),
+            "{count} threads, {rounds} rounds, {quiet} quiet"
+        );
+    }
+}
+
+/// Исполнитель ловит гонки: без барьера перед записью обмена в цикле один поток пишет
+/// ячейку, которую другой ещё читает.
+#[test]
+fn the_simulator_finds_a_missing_barrier() {
+    let (_, program, _) = compile(GROUP_SUMS);
+    let mut barriers = Vec::new();
+    let mut position = 5;
+    while position < program.words.len() {
+        let count = (program.words[position] >> 16) as usize;
+        if program.words[position] & 0xFFFF == 224 {
+            barriers.push(position);
+        }
+        position += count;
+    }
+    // Барьеры: после первого обмена, перед и после обмена в цикле.
+    assert_eq!(barriers.len(), 3);
+    let mut changed = program.words.clone();
+    changed.drain(barriers[1]..barriers[1] + 4);
+    let simulator = Simulator::new(&changed).unwrap_or_else(|error| panic!("{error}"));
+    let values: Vec<u32> = (0..16).collect();
+    let mut buffers = vec![words(&values), words(&[0; 16])];
+    let push = launch(&program, "game.GroupSums", [16, 1, 1], &[2, 99]);
+    let error = simulator
+        .run(Dispatch {
+            kernel: "game.GroupSums",
+            threads: [16, 1, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .expect_err("a data race");
+    assert!(error.contains("data race"), "{error}");
+}
+
+const REDUCE: &[&str] = &[
+    "kernel(16) function void Reduce(GpuThread thread, shared GpuArray<float32> values, exclusive GpuArray<float32> partial, exclusive GpuArray<vector2_float32> spread, uint32 count)",
+    "{",
+    "    mutable float32 mine = 0.0",
+    "    if (thread.index < count)",
+    "    {",
+    "        mine = values[thread.index]",
+    "    }",
+    "    // Сумма группы деревом: шаг за шагом половина потоков прибавляет вторую половину.",
+    "    uint32 first = 0",
+    "    for (let step in first..4)",
+    "    {",
+    "        let all = thread.ShareWithGroup(mine)",
+    "        uint32 half = 8 >> step",
+    "        if (thread.localIndex < half)",
+    "        {",
+    "            mine = mine + all[thread.localIndex + half]",
+    "        }",
+    "    }",
+    "    let total = thread.ShareWithGroup(mine)",
+    "    let sum = total[0]",
+    "    // Общее для группы условие: обмен векторами внутри `if`.",
+    "    if (sum > 10.0)",
+    "    {",
+    "        let pairs = thread.ShareWithGroup(vector2_float32{x: mine, y: sum})",
+    "        spread[thread.index] = pairs[(thread.localIndex + 3) % pairs.Count()]",
+    "    }",
+    "    partial[thread.index] = sum",
+    "}",
+];
+
+/// Сумма группы деревом, обмен векторами в `if` с общим условием: исполнитель SPIR-V
+/// против расчёта на процессоре (те же сложения `float32` в том же порядке).
+#[test]
+fn groups_reduce_on_the_gpu() {
+    let (_, program, simulator) = compile(REDUCE);
+    for count in [16u32, 37, 5] {
+        let threads = count.div_ceil(16) * 16;
+        let values: Vec<f32> = (0..count).map(|i| (i as f32) * 0.37 - 1.5).collect();
+        let mut padded = values.clone();
+        padded.resize(threads as usize, 0.0);
+        let mut buffers = vec![
+            floats(&padded),
+            floats(&vec![0.0; threads as usize]),
+            floats(&vec![0.0; 2 * threads as usize]),
+        ];
+        let push = launch(&program, "game.Reduce", [threads, 1, 1], &[count]);
+        let trap = simulator
+            .run(Dispatch {
+                kernel: "game.Reduce",
+                threads: [threads, 1, 1],
+                buffers: &mut buffers,
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        let partial: Vec<f32> = read_words(&buffers[1])
+            .into_iter()
+            .map(f32::from_bits)
+            .collect();
+        let spread: Vec<f32> = read_words(&buffers[2])
+            .into_iter()
+            .map(f32::from_bits)
+            .collect();
+        for group in 0..(threads / 16) as usize {
+            let mut mine: Vec<f32> = (0..16)
+                .map(|local| {
+                    let index = group * 16 + local;
+                    if index < count as usize {
+                        values[index]
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            for step in 0..4 {
+                let all = mine.clone();
+                let half = 8 >> step;
+                for local in 0..half {
+                    mine[local] += all[local + half];
+                }
+            }
+            let sum = mine[0];
+            for local in 0..16 {
+                let index = group * 16 + local;
+                assert_eq!(partial[index].to_bits(), sum.to_bits(), "group {group}");
+                let (x, y) = if sum > 10.0 {
+                    (mine[(local + 3) % 16], sum)
+                } else {
+                    (0.0, 0.0)
+                };
+                assert_eq!(spread[2 * index].to_bits(), x.to_bits(), "group {group}, x");
+                assert_eq!(
+                    spread[2 * index + 1].to_bits(),
+                    y.to_bits(),
+                    "group {group}, y"
+                );
+            }
+        }
+    }
 }

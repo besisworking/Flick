@@ -1315,6 +1315,9 @@ impl Translator<'_, '_> {
             // Регистры устройств: атомарные обращения. Cranelift не склеивает, не убирает и
             // не переставляет их (обычные загрузки он вправе объединить), а на x86-64 чтение —
             // обычная команда `mov`.
+            Operation::GroupTile { .. } | Operation::GroupShare { .. } => {
+                return Err("group memory exists only on the GPU".to_string());
+            }
             Operation::ReadTimestampCounter => {
                 let function = self
                     .external

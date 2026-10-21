@@ -27,11 +27,12 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 21] = [
+pub(crate) const LIBRARY_TYPES: [&str; 22] = [
     "Console",
     "Gpu",
     "GpuArray",
     "GpuAtomicArray",
+    "GroupValues",
     "GpuThread",
     "File",
     "Clock",
@@ -115,6 +116,10 @@ pub(crate) const GPU_ATOMIC_ARRAY_METHODS: [&str; 10] = [
     "Count",
     "Release",
 ];
+/// Поток ядра делит значение со своей группой: `thread.ShareWithGroup(value)`.
+pub(crate) const GPU_THREAD_METHODS: [&str; 1] = ["ShareWithGroup"];
+/// Значения всех потоков группы: `values[i]`, `values.Count()`.
+pub(crate) const GROUP_VALUES_METHODS: [&str; 1] = ["Count"];
 /// Ошибки видеокарты: нет памяти, устройство пропало.
 pub(crate) const GPU_ERROR_TYPE: &str = "GpuError";
 pub(crate) const GPU_ERROR_VARIANTS: [&str; 2] = ["OutOfMemory", "DeviceLost"];

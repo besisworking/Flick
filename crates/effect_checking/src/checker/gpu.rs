@@ -107,6 +107,15 @@ impl EffectChecker<'_> {
                 walk.thread = Some(symbol);
                 continue;
             }
+            if self.is_named_builtin(parameter_type, "GroupValues") {
+                errors.push((
+                    Some(parameter.span),
+                    format!("`{name}` cannot take `GroupValues`: they exist only in the kernel that shared them"),
+                    "read the values in the kernel and pass them on".to_string(),
+                    Vec::new(),
+                ));
+                continue;
+            }
             if self.is_gpu_array(parameter_type) {
                 if is_kernel && self.is_named_builtin(parameter_type, "GpuAtomicArray") {
                     walk.atomic_arrays.push(symbol);
@@ -287,7 +296,17 @@ impl EffectChecker<'_> {
         match &expression.kind {
             ExpressionKind::Name(path_name) => {
                 if let Some(symbol) = self.referenced(file, path_name.span) {
-                    if walk.atomic_arrays.contains(&symbol) {
+                    if self.is_group_values(symbol) {
+                        found.push((
+                            expression.span,
+                            format!(
+                                "kernel `{name}` reads `{}` only by thread: `{}[i]` or `{}.Count()`",
+                                path_name.text, path_name.text, path_name.text
+                            ),
+                            "values shared with the group live in the group's memory; they cannot be copied"
+                                .to_string(),
+                        ));
+                    } else if walk.atomic_arrays.contains(&symbol) {
                         found.push((
                             expression.span,
                             format!(
@@ -320,7 +339,12 @@ impl EffectChecker<'_> {
                 }
             }
             ExpressionKind::Index { object, index } => {
-                if let ExpressionKind::Name(array_name) = &object.kind
+                let is_group_values = matches!(&object.kind, ExpressionKind::Name(values_name)
+                    if self.referenced(file, values_name.span)
+                        .is_some_and(|symbol| self.is_group_values(symbol)));
+                if is_group_values {
+                    // `values[i]`: любой поток группы — значения уже общие.
+                } else if let ExpressionKind::Name(array_name) = &object.kind
                     && let Some(symbol) = self.referenced(file, array_name.span)
                     && let Some(&(_, writes)) =
                         walk.arrays.iter().find(|(array, _)| *array == symbol)
@@ -356,6 +380,7 @@ impl EffectChecker<'_> {
                         if self.referenced(file, array_name.span).is_some_and(|symbol| {
                             walk.arrays.iter().any(|(array, _)| *array == symbol)
                                 || walk.atomic_arrays.contains(&symbol)
+                                || self.is_group_values(symbol)
                         }));
                         if !is_array_count {
                             self.gpu_expression(file, object, walk, name, found);
@@ -442,7 +467,9 @@ impl EffectChecker<'_> {
                         || (owner.name == "GpuArray" && symbol.name == "Count" && walk.is_kernel)
                         || (owner.name == "GpuAtomicArray"
                             && symbol.name != "Release"
-                            && walk.is_kernel))
+                            && walk.is_kernel)
+                        || (owner.name == "GroupValues" && walk.is_kernel)
+                        || owner.name == "GpuThread")
             }
             // Варианты перечислений (`Option.Some(x)`) — просто значения.
             SymbolKind::EnumVariant { .. } => true,
@@ -483,6 +510,14 @@ impl EffectChecker<'_> {
             || self.is_named_builtin(value_type, "GpuAtomicArray")
     }
 
+    /// Имя — значения группы (`let values = thread.ShareWithGroup(value)`).
+    fn is_group_values(&self, symbol: SymbolId) -> bool {
+        self.typed
+            .local_types
+            .get(&symbol)
+            .is_some_and(|value_type| self.is_named_builtin(value_type, "GroupValues"))
+    }
+
     fn is_named_builtin(&self, value_type: &Type, name: &str) -> bool {
         matches!(value_type, Type::Named { symbol, .. }
             if self.program.symbol(*symbol).location.is_none()
@@ -511,6 +546,9 @@ impl EffectChecker<'_> {
                 if declared.location.is_none() {
                     return match declared.name.as_str() {
                         "GpuThread" => None,
+                        "GroupValues" => arguments
+                            .iter()
+                            .find_map(|argument| self.gpu_type_problem(argument, depth + 1)),
                         "Option" => arguments
                             .iter()
                             .find_map(|argument| self.gpu_type_problem(argument, depth + 1)),

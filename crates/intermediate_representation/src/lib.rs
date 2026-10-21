@@ -463,6 +463,19 @@ pub enum Operation {
         value: ValueId,
         ordering: MemoryOrdering,
     },
+    /// Только в ядре видеокарты, которое делит значения с группой: общая память группы
+    /// номер `tile` — массив значений потоков (`GroupValues<T>`, тип результата — массив).
+    GroupTile {
+        tile: u32,
+    },
+    /// Только в ядре видеокарты: поток кладёт `value` в свою ячейку общей памяти `tile` и
+    /// ждёт всю группу (барьер). `repeated` — обмен в цикле: прежде записи группа ждёт ещё
+    /// раз, пока все дочитают прошлые значения.
+    GroupShare {
+        tile: u32,
+        value: ValueId,
+        repeated: bool,
+    },
     /// Записывает `desired`, если в ячейке `expected`; результат — прежнее значение
     /// (равно `expected` — запись удалась).
     AtomicCompareExchange {
@@ -676,6 +689,8 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
             visit(value);
         }
         Operation::ArrayCount { array } => visit(array),
+        Operation::GroupTile { .. } => {}
+        Operation::GroupShare { value, .. } => visit(value),
         Operation::RegionCreate { capacity } => visit(capacity),
         Operation::RegionRelease { region } => visit(region),
         Operation::DmaAllocate { byte_count, .. } => visit(byte_count),
@@ -966,6 +981,16 @@ impl Function {
             block.terminator.visit_operands_mut(resolve);
         }
     }
+}
+
+/// Ядро видеокарты, которое делит значения с группой (`thread.ShareWithGroup`): функция
+/// ядра, тип значений каждой общей памяти группы (по номеру `GroupTile`) и функции-отрезки,
+/// которые ядро вызывает только у живых потоков.
+#[derive(Debug, Clone)]
+pub struct GroupKernel {
+    pub kernel: FunctionId,
+    pub tiles: Vec<IrType>,
+    pub segments: Vec<FunctionId>,
 }
 
 /// Порядок памяти атомарной операции. Без особого указания — полный

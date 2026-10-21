@@ -136,6 +136,7 @@ pub(crate) struct LibraryTypes {
     pub(crate) gpu: Option<SymbolId>,
     pub(crate) gpu_array: Option<SymbolId>,
     pub(crate) gpu_atomic_array: Option<SymbolId>,
+    pub(crate) group_values: Option<SymbolId>,
     pub(crate) gpu_thread: Option<SymbolId>,
     pub(crate) gpu_error: Option<SymbolId>,
 }
@@ -197,6 +198,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) cleanups: crate::Cleanups,
     /// Ядра видеокарты и размеры их групп потоков.
     pub(crate) kernels: HashMap<SymbolId, Vec<u32>>,
+    pub(crate) group_plans: HashMap<SymbolId, crate::GroupPlan>,
     /// `Gpu.Run(ядро, ...)`: место вызова → ядро.
     pub(crate) gpu_runs: BTreeMap<Location, SymbolId>,
     /// Проверяется тело ядра видеокарты.
@@ -253,6 +255,7 @@ impl<'a> Checker<'a> {
             hardware_depth: 0,
             cleanups: crate::Cleanups::default(),
             kernels: HashMap::new(),
+            group_plans: HashMap::new(),
             gpu_runs: BTreeMap::new(),
             in_kernel: false,
             shaders: HashMap::new(),
@@ -373,6 +376,11 @@ impl<'a> Checker<'a> {
                     {
                         self.cleanups.methods.insert(symbol_id, release);
                     }
+                    1
+                }
+                // Значения всех потоков группы (`thread.ShareWithGroup(value)`).
+                "GroupValues" => {
+                    self.library.group_values = Some(symbol_id);
                     1
                 }
                 // Номер потока ядра (все поля — `uint32`).
@@ -578,6 +586,7 @@ impl<'a> Checker<'a> {
             cursor_methods: self.cursor_methods,
             cleanups: self.cleanups,
             kernels: self.kernels,
+            group_plans: self.group_plans,
             gpu_runs: self.gpu_runs,
             shaders: self.shaders,
             diagnostics: self.diagnostics,
@@ -856,6 +865,16 @@ impl<'a> Checker<'a> {
     pub(crate) fn gpu_array_element(&self, value_type: &Type) -> Option<Type> {
         match self.underlying(value_type) {
             Type::Named { symbol, arguments } if Some(symbol) == self.library.gpu_array => {
+                arguments.into_iter().next()
+            }
+            _ => None,
+        }
+    }
+
+    /// Тип значений `GroupValues<T>`.
+    pub(crate) fn group_values_element(&self, value_type: &Type) -> Option<Type> {
+        match self.underlying(value_type) {
+            Type::Named { symbol, arguments } if Some(symbol) == self.library.group_values => {
                 arguments.into_iter().next()
             }
             _ => None,

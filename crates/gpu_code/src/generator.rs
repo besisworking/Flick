@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use intermediate_representation::{
     ArithmeticMode, BinaryOperator, BlockId, Comparison, Constant, Construct, ConversionMode,
-    DataLayout, EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation,
-    ShaderStage, StructId, Terminator, TrapCode, UnaryOperator, ValueId,
+    DataLayout, EnumId, Function, FunctionId, GroupKernel, IntegerType, IrType, MathFunction,
+    Module, Operation, ShaderStage, StructId, Terminator, TrapCode, UnaryOperator, ValueId,
 };
 
 use crate::spirv::{built_in, decoration, glsl, instruction, op, storage, string_words};
@@ -30,6 +30,11 @@ enum TypeKey {
     RuntimeArray {
         element: u32,
         stride: u32,
+    },
+    /// Массив постоянной длины (общая память группы).
+    FixedArray {
+        element: u32,
+        length: u32,
     },
     /// Блок буфера: `{ T data[] }`.
     BufferBlock {
@@ -65,6 +70,24 @@ enum Value {
     BufferPointer(usize),
     /// Элементы массива видеокарты.
     Items(usize),
+    /// Общая память группы (номер в `Generator::tiles`).
+    GroupTile(usize),
+}
+
+/// Ядро с обменом в своей функции: первая общая память ядра среди `Generator::tiles` и номер
+/// потока в группе.
+#[derive(Debug, Clone, Copy)]
+struct GroupEmission {
+    tile_base: usize,
+    local_index: u32,
+}
+
+/// Общая память группы: переменная, тип значения, число ячеек (потоков группы).
+#[derive(Debug, Clone)]
+struct GroupTileVariable {
+    variable: u32,
+    element: IrType,
+    count: u32,
 }
 
 /// Буфер массива в точке входа: переменная и тип элемента.
@@ -92,6 +115,8 @@ struct FunctionState<'f> {
     constructs: HashMap<BlockId, Construct>,
     /// Буферы точки входа (у обычной функции массивов нет).
     buffers: Vec<Buffer>,
+    /// Функция ядра с обменом.
+    group: Option<GroupEmission>,
     /// Тип результата функции (ид) — для `OpReturnValue` после ловушки.
     return_type: Option<u32>,
     /// Слова текущего блока и его текущая метка.
@@ -124,6 +149,17 @@ pub(crate) struct Generator<'m> {
     thread_index: u32,
     /// Буфер ловушек: `{ код, номер потока }`.
     trap_buffer: u32,
+    /// Ядра с обменом и все их отрезки.
+    groups: HashMap<FunctionId, GroupKernel>,
+    segments: HashSet<FunctionId>,
+    /// Общая память групп всех ядер.
+    tiles: Vec<GroupTileVariable>,
+    /// Жив ли поток ядра с обменом (не закончил и без ловушки) — переменная потока.
+    active: u32,
+    /// Отрезок: что из его параметров — массивы и общая память ядра (их не передают), и
+    /// буферы ядра.
+    segment_bindings: HashMap<FunctionId, (Vec<Option<Value>>, Vec<Buffer>)>,
+    null_constants: HashMap<u32, u32>,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -155,6 +191,12 @@ impl<'m> Generator<'m> {
             trapped: 0,
             thread_index: 0,
             trap_buffer: 0,
+            groups: HashMap::new(),
+            segments: HashSet::new(),
+            tiles: Vec::new(),
+            active: 0,
+            segment_bindings: HashMap::new(),
+            null_constants: HashMap::new(),
         };
         // Shader; модель памяти Logical GLSL450; набор математики GLSL.std.450.
         instruction(&mut generator.capabilities, op::CAPABILITY, &[1]);
@@ -176,8 +218,13 @@ impl<'m> Generator<'m> {
         mut self,
         kernels: &[(FunctionId, [u32; 3])],
         shaders: &[(FunctionId, ShaderStage)],
+        groups: &[GroupKernel],
     ) -> Result<GpuProgram> {
         self.declare_trap_state();
+        for group in groups {
+            self.segments.extend(group.segments.iter().copied());
+            self.groups.insert(group.kernel, group.clone());
+        }
         let mut interfaces = Vec::new();
         for (index, (kernel, group_size)) in kernels.iter().enumerate() {
             interfaces.push(self.emit_kernel(index, *kernel, *group_size)?);
@@ -237,6 +284,10 @@ impl<'m> Generator<'m> {
                     op::TYPE_VECTOR,
                     &[id, float, u32::from(*lanes)],
                 );
+            }
+            TypeKey::FixedArray { element, length } => {
+                let length = self.uint_constant(*length);
+                instruction(&mut self.globals, op::TYPE_ARRAY, &[id, *element, length]);
             }
             TypeKey::RuntimeArray { element, stride } => {
                 instruction(&mut self.globals, op::TYPE_RUNTIME_ARRAY, &[id, *element]);
@@ -500,6 +551,16 @@ impl<'m> Generator<'m> {
         id
     }
 
+    fn null(&mut self, type_id: u32) -> u32 {
+        if let Some(&id) = self.null_constants.get(&type_id) {
+            return id;
+        }
+        let id = self.new_id();
+        instruction(&mut self.globals, op::CONSTANT_NULL, &[type_id, id]);
+        self.null_constants.insert(type_id, id);
+        id
+    }
+
     fn undefined(&mut self, type_id: u32) -> u32 {
         if let Some(&id) = self.undefined.get(&type_id) {
             return id;
@@ -708,6 +769,51 @@ impl<'m> Generator<'m> {
             &[entry, 17, group_size[0], group_size[1], group_size[2]],
         );
 
+        // Ядро с обменом: общая память группы на каждый обмен и «жив ли поток».
+        let group_kernel = self.groups.get(&kernel).cloned();
+        let tile_base = self.tiles.len();
+        let mut group_memory = 0u64;
+        if let Some(group) = &group_kernel {
+            let threads: u32 = group_size.iter().product();
+            for (number, element) in group.tiles.iter().enumerate() {
+                let element_type = self.ir_type(element)?;
+                let array = self.type_id(TypeKey::FixedArray {
+                    element: element_type,
+                    length: threads,
+                });
+                let pointer = self.pointer_type(storage::WORKGROUP, array);
+                let variable = self.new_id();
+                instruction(
+                    &mut self.globals,
+                    op::VARIABLE,
+                    &[pointer, variable, storage::WORKGROUP],
+                );
+                self.name(variable, &format!("{name}.shared{number}"));
+                group_memory += u64::from(threads) * self.layout.layout_of(element).size;
+                self.tiles.push(GroupTileVariable {
+                    variable,
+                    element: element.clone(),
+                    count: threads,
+                });
+            }
+            // Столько общей памяти группы есть у любой видеокарты с Vulkan.
+            if group_memory > 16384 {
+                return Err(format!(
+                    "kernel `{name}` shares {group_memory} bytes with its group; every Vulkan GPU has 16384"
+                ));
+            }
+            if self.active == 0 {
+                let bool_type = self.bool_type();
+                let pointer = self.pointer_type(storage::PRIVATE, bool_type);
+                self.active = self.new_id();
+                instruction(
+                    &mut self.globals,
+                    op::VARIABLE,
+                    &[pointer, self.active, storage::PRIVATE],
+                );
+                self.name(self.active, "threadIsActive");
+            }
+        }
         let mut state = self.function_state(function, buffers, None)?;
         // Пролог — свой блок перед телом.
         let prologue_label = self.new_id();
@@ -752,17 +858,28 @@ impl<'m> Generator<'m> {
             });
         }
         let outside = outside.unwrap_or(false_value);
-        let leave = self.new_id();
-        let inside = self.new_id();
-        instruction(&mut state.words, op::SELECTION_MERGE, &[inside, 0]);
-        instruction(
-            &mut state.words,
-            op::BRANCH_CONDITIONAL,
-            &[outside, leave, inside],
-        );
-        self.start_label(&mut state, leave);
-        instruction(&mut state.words, op::RETURN, &[]);
-        self.start_label(&mut state, inside);
+        if group_kernel.is_some() {
+            // Ядро с обменом: лишние потоки не уходят — группа ждёт всех у барьеров; они
+            // только не выполняют отрезков.
+            let inside = self.emit(&mut state, op::LOGICAL_NOT, bool_type, &[outside]);
+            instruction(&mut state.words, op::STORE, &[self.active, inside]);
+            state.group = Some(GroupEmission {
+                tile_base,
+                local_index,
+            });
+        } else {
+            let leave = self.new_id();
+            let inside = self.new_id();
+            instruction(&mut state.words, op::SELECTION_MERGE, &[inside, 0]);
+            instruction(
+                &mut state.words,
+                op::BRANCH_CONDITIONAL,
+                &[outside, leave, inside],
+            );
+            self.start_label(&mut state, leave);
+            instruction(&mut state.words, op::RETURN, &[]);
+            self.start_label(&mut state, inside);
+        }
         // index = x + y·ширина + z·ширина·высота (в пределах сетки переполнения нет).
         let row = self.emit(&mut state, op::I_MUL, uint, &[position[1], counts[0]]);
         let plane = self.emit(&mut state, op::I_MUL, uint, &[counts[0], counts[1]]);
@@ -868,6 +985,7 @@ impl<'m> Generator<'m> {
             arrays,
             push_constant_size: (end.div_ceil(4) * 4) as u32,
             value_offsets,
+            group_memory: group_memory as u32,
         })
     }
 
@@ -1268,6 +1386,7 @@ impl<'m> Generator<'m> {
             block_parameters,
             constructs: function.constructs.iter().copied().collect(),
             buffers,
+            group: None,
             return_type,
             words: Vec::new(),
             label: 0,
@@ -1280,11 +1399,22 @@ impl<'m> Generator<'m> {
         let function = &module.functions[id.0];
         let result = self.ir_type(&function.return_type)?;
         let returns_value = function.return_type != IrType::Unit;
-        let mut state =
-            self.function_state(function, Vec::new(), returns_value.then_some(result))?;
+        // Отрезок ядра с обменом видит массивы и общую память своего ядра.
+        let binding = self.segment_bindings.get(&id).cloned();
+        let buffers = binding
+            .as_ref()
+            .map(|(_, buffers)| buffers.clone())
+            .unwrap_or_default();
+        let mut state = self.function_state(function, buffers, returns_value.then_some(result))?;
         let mut parameter_words = Vec::new();
         let mut parameter_types = Vec::new();
-        for parameter in &function.parameters {
+        for (position, parameter) in function.parameters.iter().enumerate() {
+            if let Some((bindings, _)) = &binding
+                && let Some(Some(value)) = bindings.get(position)
+            {
+                state.values.insert(*parameter, *value);
+                continue;
+            }
             let parameter_type = function.value_type(*parameter).clone();
             let (type_id, value) = match &parameter_type {
                 IrType::Pointer(pointee) => {
@@ -1570,6 +1700,143 @@ impl<'m> Generator<'m> {
         }
     }
 
+    /// Барьер группы: все потоки дошли, общая память видна всем.
+    fn emit_barrier(&mut self, state: &mut FunctionState) {
+        let workgroup = self.uint_constant(2);
+        // AcquireRelease | WorkgroupMemory.
+        let semantics = self.uint_constant(0x8 | 0x100);
+        instruction(
+            &mut state.words,
+            op::CONTROL_BARRIER,
+            &[workgroup, workgroup, semantics],
+        );
+    }
+
+    /// Обмен: живой поток кладёт значение в свою ячейку (закончивший — ноль), затем вся
+    /// группа ждёт. Обмен в цикле сначала ждёт, пока все дочитают прошлые значения.
+    fn emit_group_share(
+        &mut self,
+        state: &mut FunctionState,
+        group: GroupEmission,
+        tile: usize,
+        value: ValueId,
+        repeated: bool,
+    ) -> Result<Value> {
+        let tile = self.tiles[group.tile_base + tile].clone();
+        if repeated {
+            self.emit_barrier(state);
+        }
+        let element = self.ir_type(&tile.element)?;
+        let pointer_type = self.pointer_type(storage::WORKGROUP, element);
+        let pointer = self.emit(
+            state,
+            op::ACCESS_CHAIN,
+            pointer_type,
+            &[tile.variable, group.local_index],
+        );
+        let value = self.id(state, value)?;
+        let bool_type = self.bool_type();
+        let alive = self.emit(state, op::LOAD, bool_type, &[self.active]);
+        let store_label = self.new_id();
+        let zero_label = self.new_id();
+        let merge = self.new_id();
+        instruction(&mut state.words, op::SELECTION_MERGE, &[merge, 0]);
+        instruction(
+            &mut state.words,
+            op::BRANCH_CONDITIONAL,
+            &[alive, store_label, zero_label],
+        );
+        self.start_label(state, store_label);
+        instruction(&mut state.words, op::STORE, &[pointer, value]);
+        instruction(&mut state.words, op::BRANCH, &[merge]);
+        self.start_label(state, zero_label);
+        let zero = self.null(element);
+        instruction(&mut state.words, op::STORE, &[pointer, zero]);
+        instruction(&mut state.words, op::BRANCH, &[merge]);
+        self.start_label(state, merge);
+        self.emit_barrier(state);
+        Ok(Value::Unit)
+    }
+
+    /// Вызов отрезка ядра с обменом — только у живого потока. Отрезок отвечает `false`,
+    /// если поток закончил; ловушка тоже кончает поток. Массивы и общую память ядра
+    /// отрезок видит сам — они не передаются.
+    fn emit_segment_call(
+        &mut self,
+        state: &mut FunctionState,
+        function: FunctionId,
+        arguments: &[ValueId],
+    ) -> Result<Value> {
+        let bool_type = self.bool_type();
+        let alive = self.emit(state, op::LOAD, bool_type, &[self.active]);
+        let call_label = self.new_id();
+        let merge = self.new_id();
+        instruction(&mut state.words, op::SELECTION_MERGE, &[merge, 0]);
+        instruction(
+            &mut state.words,
+            op::BRANCH_CONDITIONAL,
+            &[alive, call_label, merge],
+        );
+        self.start_label(state, call_label);
+        let mut bindings = Vec::new();
+        let mut operands = Vec::new();
+        let mut write_back = Vec::new();
+        for argument in arguments {
+            match self.value(state, *argument)? {
+                value @ (Value::Buffer(_) | Value::BufferPointer(_) | Value::GroupTile(_)) => {
+                    bindings.push(Some(value));
+                }
+                Value::Pointer { id, .. } => {
+                    let IrType::Pointer(pointee) = state.function.value_type(*argument).clone()
+                    else {
+                        return Err("a pointer argument of unknown type".to_string());
+                    };
+                    let pointee = self.ir_type(&pointee)?;
+                    let pointer_type = self.pointer_type(storage::FUNCTION, pointee);
+                    let temporary = self.new_id();
+                    instruction(
+                        &mut state.variables,
+                        op::VARIABLE,
+                        &[pointer_type, temporary, storage::FUNCTION],
+                    );
+                    let current = self.emit(state, op::LOAD, pointee, &[id]);
+                    instruction(&mut state.words, op::STORE, &[temporary, current]);
+                    operands.push(temporary);
+                    write_back.push((temporary, id, pointee));
+                    bindings.push(None);
+                }
+                Value::Id(id) => {
+                    operands.push(id);
+                    bindings.push(None);
+                }
+                other => {
+                    return Err(format!(
+                        "`{}`: {other:?} cannot be passed to a part of the kernel",
+                        state.function.name
+                    ));
+                }
+            }
+        }
+        self.segment_bindings
+            .insert(function, (bindings, state.buffers.clone()));
+        let callee = self.function_id(function);
+        let returned = self.new_id();
+        let mut words = vec![bool_type, returned, callee];
+        words.extend(&operands);
+        instruction(&mut state.words, op::FUNCTION_CALL, &words);
+        for (temporary, original, pointee) in write_back {
+            let value = self.emit(state, op::LOAD, pointee, &[temporary]);
+            instruction(&mut state.words, op::STORE, &[original, value]);
+        }
+        let trapped = self.emit(state, op::LOAD, bool_type, &[self.trapped]);
+        let no = self.bool_constant(false);
+        let still_alive = self.emit(state, op::SELECT, bool_type, &[trapped, no, returned]);
+        instruction(&mut state.words, op::STORE, &[self.active, still_alive]);
+        instruction(&mut state.words, op::BRANCH, &[merge]);
+        self.start_label(state, merge);
+        Ok(Value::Unit)
+    }
+
     /// `if (condition) { ловушка }` — развилка со своей точкой слияния.
     fn trap_if(&mut self, state: &mut FunctionState, condition: u32, code: u32) {
         let trap = self.new_id();
@@ -1833,6 +2100,61 @@ impl<'m> Generator<'m> {
                     id: self.emit(state, op::ACCESS_CHAIN, pointer_type, &[id, field]),
                     class,
                 })
+            }
+            Operation::ArrayCount { array }
+                if matches!(self.value(state, *array)?, Value::GroupTile(_)) =>
+            {
+                let Value::GroupTile(tile) = self.value(state, *array)? else {
+                    unreachable!("проверено выше");
+                };
+                Ok(Value::Id(self.uint_constant(self.tiles[tile].count)))
+            }
+            Operation::ArrayElementAddress { array, index }
+                if matches!(self.value(state, *array)?, Value::GroupTile(_)) =>
+            {
+                let Value::GroupTile(tile) = self.value(state, *array)? else {
+                    unreachable!("проверено выше");
+                };
+                let tile = self.tiles[tile].clone();
+                let index = self.id(state, *index)?;
+                let count = self.uint_constant(tile.count);
+                let bool_type = self.bool_type();
+                let outside =
+                    self.emit(state, op::U_GREATER_THAN_EQUAL, bool_type, &[index, count]);
+                self.trap_if(state, outside, trap_codes::INDEX_OUT_OF_BOUNDS);
+                let element = self.ir_type(&tile.element)?;
+                let pointer_type = self.pointer_type(storage::WORKGROUP, element);
+                Ok(Value::Pointer {
+                    id: self.emit(
+                        state,
+                        op::ACCESS_CHAIN,
+                        pointer_type,
+                        &[tile.variable, index],
+                    ),
+                    class: storage::WORKGROUP,
+                })
+            }
+            Operation::GroupTile { tile } => {
+                let Some(group) = state.group else {
+                    return Err(format!("`{name}`: group memory outside a kernel"));
+                };
+                Ok(Value::GroupTile(group.tile_base + *tile as usize))
+            }
+            Operation::GroupShare {
+                tile,
+                value,
+                repeated,
+            } => {
+                let Some(group) = state.group else {
+                    return Err(format!("`{name}`: group memory outside a kernel"));
+                };
+                self.emit_group_share(state, group, *tile as usize, *value, *repeated)
+            }
+            Operation::Call {
+                function,
+                arguments,
+            } if state.group.is_some() && self.segments.contains(function) => {
+                self.emit_segment_call(state, *function, arguments)
             }
             Operation::ArrayCount { array } => {
                 let Value::Items(buffer) = self.value(state, *array)? else {

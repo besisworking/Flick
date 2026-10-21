@@ -527,6 +527,12 @@ impl FunctionVerifier<'_> {
                 }
                 self.expect_result(&result_type, &IrType::Unit);
             }
+            Operation::GroupTile { .. } => {
+                if !matches!(result_type, IrType::Array(_)) {
+                    self.error("a group tile that is not an array".to_string());
+                }
+            }
+            Operation::GroupShare { .. } => self.expect_result(&result_type, &IrType::Unit),
             Operation::ArrayCount { array } => {
                 if !matches!(self.value_type(*array), IrType::Array(_)) {
                     self.error(format!("v{} is not an array", array.0));

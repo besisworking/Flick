@@ -982,6 +982,11 @@ impl<'module> Machine<'module> {
             | Operation::Parallel { .. } => Err(Trap::MalformedProgram(
                 "calls are run by the task loop".to_string(),
             )),
+            // Общая память группы есть только у видеокарты: на процессоре ядро с обменом
+            // выполняет своя функция группы (`Gpu.Run`).
+            Operation::GroupTile { .. } | Operation::GroupShare { .. } => Err(
+                Trap::MalformedProgram("group memory exists only on the GPU".to_string()),
+            ),
             // У интерпретатора нет настоящих тактов: счётчик — число выполненных шагов.
             // Он, как и настоящий, только растёт.
             Operation::ReadTimestampCounter => Ok(Value::Integer(i128::from(self.steps))),

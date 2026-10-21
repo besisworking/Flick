@@ -253,6 +253,16 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
             format!("field_address v{}.{field}", pointer.0)
         }
         Operation::ArrayCount { array } => format!("array_count v{}", array.0),
+        Operation::GroupTile { tile } => format!("group_tile {tile}"),
+        Operation::GroupShare {
+            tile,
+            value,
+            repeated,
+        } => format!(
+            "group_share{} {tile}, v{}",
+            if *repeated { ".repeated" } else { "" },
+            value.0
+        ),
         Operation::ArrayElementAddress { array, index } => {
             format!("element_address v{}[v{}]", array.0, index.0)
         }

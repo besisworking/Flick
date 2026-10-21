@@ -1,6 +1,6 @@
 //! Общее состояние перевода: объявления, развёрнутые копии обобщений и перевод типов.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use diagnostics::Diagnostic;
 use intermediate_representation::{
@@ -63,6 +63,31 @@ pub(crate) struct FunctionState {
     /// Части разбираемого значения под `_` в забирающем `match`: их освобождают после
     /// проверки шаблона ветки.
     pub(crate) wildcard_parts: Option<Vec<(ValueId, Type)>>,
+    /// Функция остова ядра с обменом (`group.rs`).
+    pub(crate) group: Option<crate::group::GroupState>,
+    /// Функция-отрезок ядра с обменом: `return` даёт `false` («поток закончил»).
+    pub(crate) in_segment: bool,
+    /// В отрезке: имена потока, которые лежат в его контексте (их `let` пишет туда).
+    pub(crate) context_locals: HashSet<SymbolId>,
+}
+
+impl FunctionState {
+    pub(crate) fn new(builder: FunctionBuilder, file: FileId, return_type: Type) -> Self {
+        FunctionState {
+            builder,
+            file,
+            substitution: Substitution::new(),
+            locals: HashMap::new(),
+            loops: Vec::new(),
+            regions: Vec::new(),
+            return_type,
+            cleanup_this: None,
+            wildcard_parts: None,
+            group: None,
+            in_segment: false,
+            context_locals: HashSet::new(),
+        }
+    }
 }
 
 struct PendingFunction {
@@ -76,7 +101,7 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) program: &'a ResolvedProgram,
     pub(crate) typed: &'a TypedProgram,
     pub(crate) module: Module,
-    functions: HashMap<SymbolId, (FileId, &'a FunctionDeclaration)>,
+    pub(crate) functions: HashMap<SymbolId, (FileId, &'a FunctionDeclaration)>,
     pub(crate) constants: HashMap<SymbolId, (FileId, &'a ConstantDeclaration)>,
     function_instances: HashMap<(SymbolId, Vec<Type>), FunctionId>,
     pending: Vec<PendingFunction>,
@@ -94,6 +119,7 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) dma_layout_id: Option<intermediate_representation::StructId>,
     pub(crate) gpu_array_symbol: Option<SymbolId>,
     pub(crate) gpu_atomic_array_symbol: Option<SymbolId>,
+    pub(crate) group_values_symbol: Option<SymbolId>,
     pub(crate) gpu_thread_symbol: Option<SymbolId>,
     pub(crate) memory_error_symbol: Option<SymbolId>,
     /// Раскладка `GpuArray<T>` для каждого типа элементов.
@@ -112,6 +138,13 @@ pub(crate) struct Lowerer<'a> {
     constant_functions: HashMap<SymbolId, FunctionId>,
     pending_constants: Vec<(SymbolId, FunctionId)>,
     constants_to_evaluate: Vec<crate::ConstantFunction>,
+    /// Ядра с обменом (`group.rs`): контексты потоков, отрезки, функции групп.
+    pub(crate) group_contexts: HashMap<SymbolId, crate::group::GroupContext>,
+    pub(crate) group_segments: HashMap<(SymbolId, Location), FunctionId>,
+    pub(crate) group_segment_lists: HashMap<SymbolId, Vec<FunctionId>>,
+    pub(crate) group_functions: HashMap<SymbolId, FunctionId>,
+    pub(crate) group_allocation_layouts: Vec<(IrType, EnumId)>,
+    group_kernel_symbols: Vec<(FunctionId, SymbolId)>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -149,6 +182,7 @@ impl<'a> Lowerer<'a> {
             dma_layout_id: None,
             gpu_array_symbol: builtin("GpuArray"),
             gpu_atomic_array_symbol: builtin("GpuAtomicArray"),
+            group_values_symbol: builtin("GroupValues"),
             gpu_thread_symbol: builtin("GpuThread"),
             memory_error_symbol: builtin("MemoryError"),
             gpu_array_layouts: Vec::new(),
@@ -163,6 +197,12 @@ impl<'a> Lowerer<'a> {
             constant_functions: HashMap::new(),
             pending_constants: Vec::new(),
             constants_to_evaluate: Vec::new(),
+            group_contexts: HashMap::new(),
+            group_segments: HashMap::new(),
+            group_segment_lists: HashMap::new(),
+            group_functions: HashMap::new(),
+            group_allocation_layouts: Vec::new(),
+            group_kernel_symbols: Vec::new(),
         }
     }
 
@@ -170,7 +210,25 @@ impl<'a> Lowerer<'a> {
         for file_diagnostics in &mut self.diagnostics {
             file_diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
         }
+        let group_kernels = self
+            .group_kernel_symbols
+            .iter()
+            .map(|(kernel, symbol)| crate::GroupKernel {
+                kernel: *kernel,
+                tiles: self
+                    .group_contexts
+                    .get(symbol)
+                    .map(|context| context.share_types.clone())
+                    .unwrap_or_default(),
+                segments: self
+                    .group_segment_lists
+                    .get(symbol)
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .collect();
         crate::LoweredProgram {
+            group_kernels,
             module: self.module,
             tests: self.tests,
             benchmarks: self.benchmarks,
@@ -259,6 +317,9 @@ impl<'a> Lowerer<'a> {
                     size[axis] = *value;
                 }
                 self.kernels.push((id, size));
+                if self.typed.group_plans.contains_key(&symbol) {
+                    self.group_kernel_symbols.push((id, symbol));
+                }
             }
             if let Some(stage) = self.typed.shaders.get(&symbol) {
                 let stage = match stage {
@@ -332,6 +393,9 @@ impl<'a> Lowerer<'a> {
                 return_type: constant_type.clone(),
                 cleanup_this: None,
                 wildcard_parts: None,
+                group: None,
+                in_segment: false,
+                context_locals: HashSet::new(),
             };
             let value = self.lower_expression(&mut state, &declaration.value)?;
             let returned = (return_type != IrType::Unit).then_some(value);
@@ -492,6 +556,9 @@ impl<'a> Lowerer<'a> {
             return_type,
             cleanup_this: None,
             wildcard_parts: None,
+            group: None,
+            in_segment: false,
+            context_locals: HashSet::new(),
         };
 
         let mut next_parameter = parameters.into_iter();
@@ -507,6 +574,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        let mut bound = Vec::new();
         for (parameter, info) in declaration.parameters.iter().zip(&signature.parameters) {
             let value = next_parameter
                 .next()
@@ -514,7 +582,14 @@ impl<'a> Lowerer<'a> {
             if let Some(symbol) = self.symbol_at(file, parameter.name.span) {
                 let local = self.bind_parameter(&mut state, value, info.passing);
                 state.locals.insert(symbol, local);
+                bound.push((symbol, info.passing, value));
             }
+        }
+        // Ядро с обменом: на видеокарте — функция потока с остовом (`group.rs`).
+        if let Some(kernel) = self.symbol_at(file, declaration.name.span)
+            && self.typed.group_plans.contains_key(&kernel)
+        {
+            self.begin_gpu_group(&mut state, kernel, &bound, span)?;
         }
 
         self.lower_block(&mut state, &declaration.body)?;
@@ -530,7 +605,7 @@ impl<'a> Lowerer<'a> {
 
     /// `exclusive` — уже указатель; `owned` — копия в своём месте памяти (его можно менять);
     /// `shared` — просто значение.
-    fn bind_parameter(
+    pub(crate) fn bind_parameter(
         &mut self,
         state: &mut FunctionState,
         value: ValueId,
@@ -638,6 +713,11 @@ impl<'a> Lowerer<'a> {
             let element = self.lower_type(&arguments[0], span)?;
             let atomic = Some(symbol) == self.gpu_atomic_array_symbol;
             return Ok(IrType::Struct(self.gpu_array_layout(element, atomic)));
+        }
+        // Значения группы — массив (общая память группы на видеокарте).
+        if Some(symbol) == self.group_values_symbol {
+            let element = self.lower_type(&arguments[0], span)?;
+            return Ok(IrType::Array(Box::new(element)));
         }
         // Регистры устройства — адрес начала их блока.
         if Some(symbol) == self.device_registers_symbol {

@@ -2876,3 +2876,66 @@ fn gpu_atomic_arrays_follow_rules() {
         ]
     );
 }
+
+#[test]
+fn group_sharing_is_reached_by_the_whole_group() {
+    assert_eq!(
+        analyze_one(&[
+            "kernel(64) function void Good(GpuThread thread, shared GpuArray<float32> values, exclusive GpuArray<float32> sums, uint32 rounds)",
+            "{",
+            "    if (thread.index >= values.Count())",
+            "    {",
+            "        return",
+            "    }",
+            "    let all = thread.ShareWithGroup(values[thread.index])",
+            "    mutable float32 total = all[0]",
+            "    for (let round in 0..rounds)",
+            "    {",
+            "        let again = thread.ShareWithGroup(total)",
+            "        total = again[(thread.localIndex + 1) % again.Count()]",
+            "    }",
+            "    while (all[0] > 100.0 && rounds > 5)",
+            "    {",
+            "        let more = thread.ShareWithGroup(1.0)",
+            "    }",
+            "    sums[thread.index] = total",
+            "}",
+            "",
+            "kernel(64) function void Bad(GpuThread thread, exclusive GpuArray<float32> sums)",
+            "{",
+            "    if (thread.index > 3)",
+            "    {",
+            "        let ones = thread.ShareWithGroup(1.0)",
+            "    }",
+            "    for (let i in 0..thread.index)",
+            "    {",
+            "        let other = thread.ShareWithGroup(2.0)",
+            "        if (i == 2)",
+            "        {",
+            "            break",
+            "        }",
+            "    }",
+            "    sums[thread.index] = thread.ShareWithGroup(4.0)[0]",
+            "    loop",
+            "    {",
+            "        let inside = thread.ShareWithGroup(3.0)",
+            "    }",
+            "}",
+            "",
+            "function float32 Helper(GpuThread thread)",
+            "{",
+            "    let values = thread.ShareWithGroup(1.0)",
+            "    return values[0]",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: the condition of this `if` must be the same for the whole group: there is `ShareWithGroup` inside",
+            "error: the condition of this `for` must be the same for the whole group: there is `ShareWithGroup` inside",
+            "error: a loop with `ShareWithGroup` inside ends by its condition",
+            "error: `ShareWithGroup` makes the whole group wait, so every thread of the group must reach it",
+            "error: `ShareWithGroup` makes the whole group wait, so every thread of the group must reach it",
+            "error: only a kernel shares values with its group of threads",
+        ]
+    );
+}

@@ -592,6 +592,19 @@ impl Checker<'_> {
         if let Some((Some(PassingMode::Exclusive), _)) = signature.receiver {
             self.require_changeable(object, Some(format!("`{method_name}` changes its value")));
         }
+        if Some(owner) == self.library.gpu_thread
+            && method_name == "ShareWithGroup"
+            && !self.in_kernel
+        {
+            self.error(
+                member.span,
+                "only a kernel shares values with its group of threads".to_string(),
+                Some(
+                    "call `thread.ShareWithGroup(value)` in the kernel itself: the whole group waits there"
+                        .to_string(),
+                ),
+            );
+        }
         if Some(owner) == self.library.atomic
             && method_name.starts_with("Wrapping")
             && let Type::Named { arguments, .. } = &object_type
@@ -733,6 +746,48 @@ impl Checker<'_> {
         }
         if Some(owner) == self.library.gpu_atomic_array {
             return self.gpu_atomic_array_method_signature(method, owner);
+        }
+        // `thread.ShareWithGroup(value)`: значения всех потоков группы.
+        if Some(owner) == self.library.gpu_thread && self.symbol_name(method) == "ShareWithGroup" {
+            let element = TypeParameter {
+                owner: method,
+                index: 0,
+            };
+            return Some(Signature {
+                inferred_parameters: vec![element],
+                explicit_parameters: Vec::new(),
+                receiver: Some((
+                    None,
+                    Type::Named {
+                        symbol: owner,
+                        arguments: Vec::new(),
+                    },
+                )),
+                parameters: vec![FieldInfo::new(
+                    Some("value".to_string()),
+                    Type::Parameter(element),
+                )],
+                return_type: Type::Named {
+                    symbol: self.library.group_values?,
+                    arguments: vec![Type::Parameter(element)],
+                },
+            });
+        }
+        if Some(owner) == self.library.group_values && self.symbol_name(method) == "Count" {
+            let element = TypeParameter { owner, index: 0 };
+            return Some(Signature {
+                inferred_parameters: vec![element],
+                explicit_parameters: Vec::new(),
+                receiver: Some((
+                    None,
+                    Type::Named {
+                        symbol: owner,
+                        arguments: vec![Type::Parameter(element)],
+                    },
+                )),
+                parameters: Vec::new(),
+                return_type: Type::Primitive(Primitive::UInt32),
+            });
         }
         if Some(owner) == self.library.gpu
             && matches!(self.symbol_name(method), "NewArray" | "NewAtomicArray")

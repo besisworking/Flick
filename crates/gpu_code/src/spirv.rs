@@ -16,6 +16,7 @@ pub(crate) mod op {
     pub const TYPE_INT: u16 = 21;
     pub const TYPE_FLOAT: u16 = 22;
     pub const TYPE_VECTOR: u16 = 23;
+    pub const TYPE_ARRAY: u16 = 28;
     pub const TYPE_RUNTIME_ARRAY: u16 = 29;
     pub const TYPE_STRUCT: u16 = 30;
     pub const TYPE_POINTER: u16 = 32;
@@ -92,6 +93,7 @@ pub(crate) mod op {
     pub const BITWISE_XOR: u16 = 198;
     pub const BITWISE_AND: u16 = 199;
     pub const NOT: u16 = 200;
+    pub const CONTROL_BARRIER: u16 = 224;
     pub const ATOMIC_LOAD: u16 = 227;
     pub const ATOMIC_STORE: u16 = 228;
     pub const ATOMIC_EXCHANGE: u16 = 229;
@@ -139,6 +141,7 @@ pub(crate) mod built_in {
 pub(crate) mod storage {
     pub const INPUT: u32 = 1;
     pub const OUTPUT: u32 = 3;
+    pub const WORKGROUP: u32 = 4;
     pub const PRIVATE: u32 = 6;
     pub const FUNCTION: u32 = 7;
     pub const PUSH_CONSTANT: u32 = 9;
