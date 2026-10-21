@@ -931,6 +931,7 @@ impl Translator<'_, '_> {
             Operation::CallIndirect { callee, arguments } => {
                 self.translate_call(Callee::Indirect(*callee), arguments, &result_type)?
             }
+            Operation::PointerCast { pointer } => Some(self.value(*pointer)?),
             Operation::FunctionAddress { function } => {
                 let reference = self.external.callees[function];
                 Some(self.builder.ins().func_addr(self.pointer, reference))

@@ -60,6 +60,7 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::TextHash { .. }
         | Operation::TextBytes { .. }
         | Operation::FunctionAddress { .. }
+        | Operation::PointerCast { .. }
         | Operation::TextParse { .. }
         | Operation::Math { .. }
         | Operation::MakeVector { .. }

@@ -130,6 +130,86 @@ impl Checker<'_> {
         }
     }
 
+    /// `frame.NewDynamic(circle)` → `Result<dynamic Shape, MemoryError>`: копия значения в
+    /// регионе и таблица его методов. Какой контракт — из ожидаемого типа
+    /// (`dynamic Shape shape = try frame.NewDynamic(circle)`).
+    fn new_dynamic_call(
+        &mut self,
+        arguments: &[Argument],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let contract = match expected.map(|expected| self.underlying(expected)) {
+            Some(Type::Named {
+                symbol,
+                arguments: expected_arguments,
+            }) if Some(symbol) == self.library.result => match expected_arguments.first() {
+                Some(Type::Dynamic(contract)) => Some(*contract),
+                _ => None,
+            },
+            Some(Type::Dynamic(contract)) => Some(contract),
+            _ => None,
+        };
+        let [argument] = arguments else {
+            self.error(span, "`NewDynamic` takes one value".to_string(), None);
+            self.check_loose_arguments(arguments);
+            return Type::Error;
+        };
+        let value_type = self.check_expression(&argument.value, None);
+        let Some(contract) = contract else {
+            self.error(
+                span,
+                "the contract of `NewDynamic` is not known here".to_string(),
+                Some(
+                    "write the type: `dynamic Shape shape = try frame.NewDynamic(circle)`"
+                        .to_string(),
+                ),
+            );
+            return Type::Error;
+        };
+        if value_type.is_error() {
+            return Type::Error;
+        }
+        let contract_name = self.symbol_name(contract);
+        let fulfills = matches!(self.underlying(&value_type), Type::Named { symbol, .. }
+            if self.fulfillments.contains(&(symbol, contract)));
+        if !fulfills {
+            let message = format!(
+                "`{}` does not fulfill `{contract_name}`, so it cannot be a `dynamic {contract_name}`",
+                self.describe(&value_type)
+            );
+            self.error(
+                argument.value.span,
+                message,
+                Some(format!(
+                    "add `fulfills {contract_name}` to an `extend {}` block",
+                    self.describe(&value_type)
+                )),
+            );
+            return Type::Error;
+        }
+        if self.is_resource(&value_type) {
+            self.error(
+                argument.value.span,
+                "a resource cannot be a `dynamic` value yet".to_string(),
+                None,
+            );
+        }
+        match (self.library.result, self.library.memory_error) {
+            (Some(result), Some(memory_error)) => Type::Named {
+                symbol: result,
+                arguments: vec![
+                    Type::Dynamic(contract),
+                    Type::Named {
+                        symbol: memory_error,
+                        arguments: Vec::new(),
+                    },
+                ],
+            },
+            _ => Type::Error,
+        }
+    }
+
     /// Вызов функции-значения: `less(a, b)`, `this.compare(a, b)`.
     pub(crate) fn function_value_call(
         &mut self,
@@ -379,6 +459,9 @@ impl Checker<'_> {
                 .method_signature(method, owner)
                 .map_or(Type::Error, |signature| signature.return_type);
         }
+        if Some(owner) == self.library.region && method_name == "NewDynamic" {
+            return self.new_dynamic_call(arguments, expected, span);
+        }
         let signature = if CONVERSION_METHODS.contains(&method_name.as_str()) {
             None
         } else {
@@ -472,6 +555,8 @@ impl Checker<'_> {
                 _ => None,
             },
             Type::Primitive(primitive) => self.primitive_symbols.get(primitive).copied(),
+            // `shape.Area()` у `dynamic Shape`: методы контракта.
+            Type::Dynamic(contract) => Some(*contract),
             _ => None,
         }
     }

@@ -44,6 +44,8 @@
 - Тип функции: `[realtime|may_block|touches_hardware] function Результат(Тип, ...)`, у
   параметров можно указать способ передачи: `function void(exclusive Particle)`.
   Переменная такого типа объявляется как обычная: `function boolean(int32, int32) less = IsLess`.
+- Тип `dynamic Контракт`: значение любого типа, который выполняет контракт
+  (`dynamic Shape shape = try frame.NewDynamic(circle)`).
 - Методы объявляются в блоке `extend Тип { ... }`; внутри — только функции. Первый параметр
   метода может быть `[exclusive|shared|owned] this` (без типа). `this` вне `extend` или
   не первым — ошибка; `extend` внутри `extend` — ошибка. В выражениях `this` — значение,

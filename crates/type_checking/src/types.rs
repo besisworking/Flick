@@ -25,6 +25,9 @@ pub enum Type {
     RegisterValue { block: SymbolId, register: usize },
     /// Функция как значение: `realtime function boolean(int32, int32)`.
     Function(Box<FunctionType>),
+    /// `dynamic Shape`: значение любого типа, который выполняет контракт (символ
+    /// контракта). Методы вызываются через таблицу во время выполнения.
+    Dynamic(SymbolId),
     /// Тип выражения, в котором уже найдена ошибка. Совместим с чем угодно,
     /// чтобы одна ошибка не порождала цепочку следующих.
     Error,

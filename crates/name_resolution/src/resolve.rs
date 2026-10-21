@@ -227,7 +227,20 @@ impl Resolver<'_> {
         let segments: Vec<&Name> = type_reference.path.segments.iter().collect();
         if let Some((symbol, consumed)) = self.resolve_path(&segments, PathPosition::Type) {
             let kind = self.kind_of(symbol);
-            if !kind.is_type() {
+            if type_reference.is_dynamic {
+                if kind != SymbolKind::Contract {
+                    self.error(
+                        type_reference.path.span,
+                        format!(
+                            "`dynamic` needs a contract, but `{}` is {} {}",
+                            type_reference.path.to_dotted_string(),
+                            article(kind.description()),
+                            kind.description()
+                        ),
+                        Some("write `dynamic Shape`, where `Shape` is a `contract`".to_string()),
+                    );
+                }
+            } else if !kind.is_type() {
                 self.error(
                     type_reference.path.span,
                     format!(

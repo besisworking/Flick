@@ -706,6 +706,14 @@ impl<'a> Checker<'a> {
             // Имя не найдено: об этом уже сообщил анализ имён.
             return Type::Error;
         };
+        if type_reference.is_dynamic {
+            // Не контракт — об этом сообщил анализ имён.
+            return if self.symbol_kind(*symbol) == SymbolKind::Contract {
+                Type::Dynamic(*symbol)
+            } else {
+                Type::Error
+            };
+        }
         self.named_type(*symbol, arguments, type_reference.span)
     }
 

@@ -2443,3 +2443,48 @@ fn function_values_keep_their_effects() {
         ]
     );
 }
+
+#[test]
+fn dynamic_values_need_a_contract_their_type_fulfills() {
+    assert_eq!(
+        analyze_one(&[
+            "contract Shape",
+            "{",
+            "    function float32 Area(this)",
+            "}",
+            "",
+            "struct Circle",
+            "{",
+            "    float32 radius",
+            "}",
+            "",
+            "struct Plain",
+            "{",
+            "    int32 value",
+            "}",
+            "",
+            "extend Circle fulfills Shape",
+            "{",
+            "    function float32 Area(this)",
+            "    {",
+            "        return this.radius",
+            "    }",
+            "}",
+            "",
+            "function Result<int32, MemoryError> Errors()",
+            "{",
+            "    region frame capacity 1024",
+            "    {",
+            "        let unknown = try frame.NewDynamic(Circle{radius: 1.0})",
+            "        dynamic Shape wrong = try frame.NewDynamic(Plain{value: 1})",
+            "        return ok(0)",
+            "    }",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: the contract of `NewDynamic` is not known here",
+            "error: `Plain` does not fulfill `Shape`, so it cannot be a `dynamic Shape`",
+        ]
+    );
+}

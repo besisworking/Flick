@@ -361,6 +361,7 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
                 .get(function.0)
                 .map_or("?", |function| function.name.as_str())
         ),
+        Operation::PointerCast { pointer } => format!("pointer_cast v{}", pointer.0),
         Operation::CallIndirect { callee, arguments } => {
             format!("call_indirect v{}({})", callee.0, values(arguments))
         }

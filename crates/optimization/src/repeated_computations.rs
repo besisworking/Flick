@@ -98,6 +98,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::TextHash { .. }
         | Operation::TextBytes { .. }
         | Operation::FunctionAddress { .. }
+        | Operation::PointerCast { .. }
         | Operation::TextParse { .. }
         | Operation::Math { .. }
         | Operation::MakeVector { .. }

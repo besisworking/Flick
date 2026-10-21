@@ -791,6 +791,7 @@ impl<'module> Machine<'module> {
                 self.allocate_in_region(&region, elements, &element_type, *result)
             }
             Operation::FunctionAddress { function } => Ok(Value::Function(*function)),
+            Operation::PointerCast { pointer } => get(values, *pointer),
             // Вызовы и `parallel` выполняет `advance`: у них свой стек.
             Operation::Call { .. }
             | Operation::CallIndirect { .. }

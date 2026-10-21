@@ -1009,6 +1009,22 @@ impl Lowerer<'_> {
                 result_type,
             );
         };
+        // `shape.Area()` у `dynamic Shape`: вызов через адрес из значения.
+        if let SymbolKind::Method { owner } = self.program.symbol(target).kind
+            && self.program.symbol(owner).kind == SymbolKind::Contract
+            && let ExpressionKind::Member { object, .. } = &callee.kind
+            && let Type::Dynamic(contract) = self.expression_type(state, object)
+        {
+            return self.lower_dynamic_call(
+                state,
+                contract,
+                target,
+                object,
+                arguments,
+                expression,
+                result_type,
+            );
+        }
         let target_symbol = self.program.symbol(target);
         if target_symbol.location.is_none() {
             return self.lower_builtin_method(
@@ -1118,7 +1134,7 @@ impl Lowerer<'_> {
     }
 
     /// `exclusive` — указатель на место, остальное — значение.
-    fn lower_argument(
+    pub(crate) fn lower_argument(
         &mut self,
         state: &mut FunctionState,
         value: &Expression,
@@ -1401,136 +1417,24 @@ impl Lowerer<'_> {
                 ..
             }),
             Some(memory_error),
-            Some(array_symbol),
-            Some(result_symbol),
         ) = (
             result_arguments.first().cloned(),
             result_arguments.get(1).cloned(),
-            self.array_symbol,
-            self.result_symbol,
         )
         else {
             return unsupported(expression.span, "`NewAtomic` of an unknown type");
         };
-        let array_result = Type::Named {
-            symbol: result_symbol,
-            arguments: vec![
-                Type::Named {
-                    symbol: array_symbol,
-                    arguments: cell_arguments.clone(),
-                },
-                memory_error,
-            ],
-        };
-        let array_layout = self.enum_layout(&array_result, expression.span)?;
-        let cell_type = self.lower_type(&cell_arguments[0], expression.span)?;
-
-        let region = self.lower_expression(state, object)?;
         let initial = self.lower_expression(state, &initial.value)?;
-        let one = self.constant(
+        self.allocate_cell(
             state,
-            Constant::Integer(1),
-            IrType::Integer(IntegerType::INDEX),
-        );
-        let allocated = self.append(
-            state,
-            Operation::RegionAllocateArray {
-                region,
-                count: one,
-                initial,
-                result: array_layout,
-            },
-            IrType::Enum(array_layout),
-        );
-        let array_ok = self.result_variant(array_layout, "Ok");
-        let array_error = self.result_variant(array_layout, "Error");
-        let cell_ok = self.result_variant(atomic_result, "Ok");
-        let cell_error = self.result_variant(atomic_result, "Error");
-        let tag = self.append(
-            state,
-            Operation::VariantTag { value: allocated },
-            IrType::Integer(IntegerType::TAG),
-        );
-        let ok_number = self.constant(
-            state,
-            Constant::Integer(array_ok as i128),
-            IrType::Integer(IntegerType::TAG),
-        );
-        let is_ok = self.append(
-            state,
-            Operation::Compare {
-                comparison: Comparison::Equal,
-                left: tag,
-                right: ok_number,
-            },
-            IrType::Boolean,
-        );
-        let ok_block = state.builder.create_block();
-        let error_block = state.builder.create_block();
-        let join = state.builder.create_block();
-        let result = state
-            .builder
-            .add_block_parameter(join, IrType::Enum(atomic_result));
-        state.builder.terminate(Terminator::Branch {
-            condition: is_ok,
-            if_true: ok_block,
-            if_false: error_block,
-        });
-
-        state.builder.switch_to(ok_block);
-        let array = self.append(
-            state,
-            Operation::ExtractVariantField {
-                value: allocated,
-                variant: array_ok,
-                field: 0,
-            },
-            IrType::Array(Box::new(cell_type.clone())),
-        );
-        let zero = self.constant(
-            state,
-            Constant::Integer(0),
-            IrType::Integer(IntegerType::INDEX),
-        );
-        let cell = self.append(
-            state,
-            Operation::ArrayElementAddress { array, index: zero },
-            IrType::pointer_to(cell_type),
-        );
-        let made = self.append(
-            state,
-            Operation::MakeVariant {
-                layout: atomic_result,
-                variant: cell_ok,
-                payload: vec![cell],
-            },
-            IrType::Enum(atomic_result),
-        );
-        state.builder.jump(join, vec![made]);
-
-        state.builder.switch_to(error_block);
-        let error_type = self.module.enums[array_layout.0].variants[array_error].payload[0].clone();
-        let reason = self.append(
-            state,
-            Operation::ExtractVariantField {
-                value: allocated,
-                variant: array_error,
-                field: 0,
-            },
-            error_type,
-        );
-        let failed = self.append(
-            state,
-            Operation::MakeVariant {
-                layout: atomic_result,
-                variant: cell_error,
-                payload: vec![reason],
-            },
-            IrType::Enum(atomic_result),
-        );
-        state.builder.jump(join, vec![failed]);
-        state.builder.switch_to(join);
-        Ok(result)
+            object,
+            initial,
+            &cell_arguments[0],
+            memory_error,
+            atomic_result,
+            expression.span,
+            &mut |_, _, cell| Ok(cell),
+        )
     }
 
     /// `counter.Load()`, `counter.WrappingAdd(1)`, `flag.CompareExchange(false, true)`.
@@ -1750,6 +1654,9 @@ impl Lowerer<'_> {
                 },
                 result_type,
             ));
+        }
+        if name == "NewDynamic" {
+            return self.lower_new_dynamic(state, callee, arguments, expression, result_type);
         }
         if name == "NewAtomic" {
             return self.lower_new_atomic(state, callee, arguments, expression, result_type);

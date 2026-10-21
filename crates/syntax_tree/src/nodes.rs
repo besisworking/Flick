@@ -51,6 +51,9 @@ pub struct TypeReference {
     /// Тип функции: `realtime function boolean(int32, int32)`. Тогда `path` — слово
     /// `function`, а `arguments` пусты.
     pub function: Option<Box<FunctionTypeReference>>,
+    /// `dynamic Shape`: любое значение, которое выполняет контракт `Shape` (путь — к
+    /// контракту); какой у него тип, известно только во время выполнения.
+    pub is_dynamic: bool,
     pub span: Span,
 }
 

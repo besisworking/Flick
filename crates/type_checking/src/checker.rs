@@ -828,6 +828,7 @@ pub(crate) fn describe_type(
         Type::RegisterValue { block, .. } => {
             format!("value of a `{}` register", program.symbol(*block).name)
         }
+        Type::Dynamic(contract) => format!("dynamic {}", program.symbol(*contract).name),
         Type::Function(function) => {
             let parameters: Vec<String> = function
                 .parameters

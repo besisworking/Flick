@@ -15,6 +15,7 @@
 //!   блоки убираются, цепочки склеиваются.
 
 mod constants;
+mod dynamic;
 mod expressions;
 mod lowerer;
 mod patterns;

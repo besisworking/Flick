@@ -274,7 +274,8 @@ impl<'a> FunctionChecker<'a> {
             | Type::Range(_)
             | Type::RegisterValue { .. }
             | Type::Function(_) => false,
-            Type::Parameter(_) | Type::Error => true,
+            // `dynamic` указывает на копию значения в регионе.
+            Type::Parameter(_) | Type::Error | Type::Dynamic(_) => true,
             Type::Named { symbol, arguments } => {
                 let name = self.name_of(*symbol);
                 if self.program.symbol(*symbol).location.is_none()
@@ -893,7 +894,10 @@ impl<'a> FunctionChecker<'a> {
 
         if let Some(target) = target
             && self.program.symbol(target).location.is_none()
-            && matches!(self.name_of(target), "NewArray" | "NewAtomic")
+            && matches!(
+                self.name_of(target),
+                "NewArray" | "NewAtomic" | "NewDynamic"
+            )
         {
             return self.new_array_origins(receiver, arguments, span, regions);
         }

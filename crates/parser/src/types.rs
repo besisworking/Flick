@@ -27,6 +27,14 @@ impl Parser<'_> {
         {
             return self.parse_function_type();
         }
+        // `dynamic Shape`: значение любого типа, который выполняет контракт.
+        if token.kind == TokenKind::Keyword(Keyword::Dynamic) {
+            self.advance();
+            let mut contract = self.parse_type()?;
+            contract.is_dynamic = true;
+            contract.span = Span::new(token.span.start, contract.span.end);
+            return Ok(contract);
+        }
         let mut segments = match token.kind {
             TokenKind::Keyword(Keyword::Void) => {
                 self.advance();
@@ -37,6 +45,7 @@ impl Parser<'_> {
                     },
                     arguments: Vec::new(),
                     function: None,
+                    is_dynamic: false,
                     span: token.span,
                 });
             }
@@ -68,6 +77,7 @@ impl Parser<'_> {
             path,
             arguments,
             function: None,
+            is_dynamic: false,
             span: Span::new(start, self.previous_end()),
         })
     }
@@ -105,6 +115,7 @@ impl Parser<'_> {
                 span: function_token.span,
             },
             arguments: Vec::new(),
+            is_dynamic: false,
             function: Some(Box::new(FunctionTypeReference {
                 effects,
                 return_type,

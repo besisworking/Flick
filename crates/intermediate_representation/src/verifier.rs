@@ -918,6 +918,13 @@ impl FunctionVerifier<'_> {
                 }));
                 self.expect_result(&result_type, &expected);
             }
+            Operation::PointerCast { pointer } => {
+                if !matches!(self.value_type(*pointer), IrType::Pointer(_))
+                    || !matches!(result_type, IrType::Pointer(_))
+                {
+                    self.error("`pointer_cast` turns a pointer into a pointer".to_string());
+                }
+            }
             Operation::CallIndirect { callee, arguments } => {
                 let IrType::Function(signature) = self.value_type(*callee).clone() else {
                     self.error(format!("v{} is not a function", callee.0));

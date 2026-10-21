@@ -334,6 +334,11 @@ pub enum Operation {
     FunctionAddress {
         function: FunctionId,
     },
+    /// Тот же адрес как указатель на другой тип: значение `dynamic` хранит адрес копии
+    /// без типа (`ptr<unit>`), а переходник метода возвращает ему тип.
+    PointerCast {
+        pointer: ValueId,
+    },
     /// Вызов функции-значения: какая функция — известно только во время выполнения.
     CallIndirect {
         callee: ValueId,
@@ -508,6 +513,7 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::Unary { operand, .. } => visit(operand),
         Operation::KeepValue { value } => visit(value),
         Operation::FunctionAddress { .. } => {}
+        Operation::PointerCast { pointer } => visit(pointer),
         Operation::CallIndirect { callee, arguments } => {
             visit(callee);
             arguments.iter_mut().for_each(visit);

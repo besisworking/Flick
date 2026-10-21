@@ -103,7 +103,7 @@ impl Parser<'_> {
             // `function boolean(int32, int32) less = IsLess`: переменная типа функции.
             TokenKind::Keyword(Keyword::Function)
             | TokenKind::Keyword(
-                Keyword::Realtime | Keyword::MayBlock | Keyword::TouchesHardware,
+                Keyword::Realtime | Keyword::MayBlock | Keyword::TouchesHardware | Keyword::Dynamic,
             ) => {
                 let declared_type = self.parse_type()?;
                 self.parse_variable_declaration(false, Some(declared_type))?

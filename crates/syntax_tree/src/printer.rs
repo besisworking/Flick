@@ -39,6 +39,9 @@ pub fn render_type(type_reference: &TypeReference) -> String {
         );
     }
     let path = type_reference.path.to_dotted_string();
+    if type_reference.is_dynamic {
+        return format!("dynamic {path}");
+    }
     if type_reference.arguments.is_empty() {
         return path;
     }

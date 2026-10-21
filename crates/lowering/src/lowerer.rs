@@ -88,6 +88,10 @@ pub(crate) struct Lowerer<'a> {
     diagnostics: Vec<Vec<Diagnostic>>,
     tests: Vec<FunctionId>,
     benchmarks: Vec<FunctionId>,
+    /// Раскладка `dynamic Contract` для каждого контракта.
+    pub(crate) dynamic_layouts: HashMap<SymbolId, intermediate_representation::StructId>,
+    /// Переходник `dynamic` для каждого метода-реализации.
+    pub(crate) dynamic_thunks: HashMap<FunctionId, FunctionId>,
     /// Функция IR для каждой константы: её значение считает компилятор (`constants.rs`).
     constant_functions: HashMap<SymbolId, FunctionId>,
     pending_constants: Vec<(SymbolId, FunctionId)>,
@@ -128,6 +132,8 @@ impl<'a> Lowerer<'a> {
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
             tests: Vec::new(),
             benchmarks: Vec::new(),
+            dynamic_layouts: HashMap::new(),
+            dynamic_thunks: HashMap::new(),
             constant_functions: HashMap::new(),
             pending_constants: Vec::new(),
             constants_to_evaluate: Vec::new(),
@@ -516,6 +522,7 @@ impl<'a> Lowerer<'a> {
             Type::Named { symbol, arguments } => self.lower_named_type(*symbol, arguments, span),
             Type::Parameter(_) => unsupported(span, "a type parameter without a concrete type"),
             Type::Range(_) => unsupported(span, "a range used as a value"),
+            Type::Dynamic(contract) => Ok(IrType::Struct(self.dynamic_layout(*contract, span)?)),
             Type::Function(function) => {
                 let mut parameters = Vec::new();
                 for (passing, parameter) in &function.parameters {
@@ -697,7 +704,7 @@ impl<'a> Lowerer<'a> {
 }
 
 /// Тип параметра в IR: `exclusive` передаётся указателем.
-fn passed_type(passing: Option<PassingMode>, value_type: IrType) -> IrType {
+pub(crate) fn passed_type(passing: Option<PassingMode>, value_type: IrType) -> IrType {
     if passing == Some(PassingMode::Exclusive) {
         IrType::pointer_to(value_type)
     } else {

@@ -313,6 +313,7 @@ impl Parser<'_> {
                 },
                 arguments: Vec::new(),
                 function: None,
+                is_dynamic: false,
                 span: test_token.span,
             },
             name,
