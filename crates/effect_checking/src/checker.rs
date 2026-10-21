@@ -162,11 +162,13 @@ impl<'a> EffectChecker<'a> {
         }
         let mut effects = EffectSet::from_declaration(&declaration.effects);
         // Проверка может готовить данные как угодно, в том числе ждать (вывод, файлы).
+        // Проверки и замеры могут ждать и изображать железо (порты, прерывания).
         if matches!(
             declaration.kind,
             syntax_tree::FunctionKind::Test | syntax_tree::FunctionKind::Benchmark
         ) {
             effects.may_block = true;
+            effects.touches_hardware = true;
         }
         self.functions.push(FunctionEntry {
             file,
@@ -475,6 +477,7 @@ impl<'a> EffectChecker<'a> {
                             realtime: function.effects.realtime,
                             may_block: function.effects.may_block,
                             touches_hardware: function.effects.touches_hardware,
+                            interrupt_handler: function.effects.interrupt_handler,
                             ..EffectSet::default()
                         };
                         let value_name = match &callee.kind {
@@ -666,6 +669,20 @@ impl<'a> EffectChecker<'a> {
         };
         let caller = self.functions[caller_index].effects;
         let caller_name = self.functions[caller_index].display_name.clone();
+        // Обработчик прерывания вызывает процессор; проверка может вызвать его сама —
+        // так она изображает прерывание.
+        let caller_is_test =
+            self.functions[caller_index].declaration.kind == syntax_tree::FunctionKind::Test;
+        if callee.interrupt_handler && !caller_is_test {
+            self.error(
+                span,
+                format!("`{callee_name}` is an interrupt handler: only the processor calls it"),
+                Some(
+                    "give it to the kernel's interrupt table; a `test` may call it to simulate an interrupt"
+                        .to_string(),
+                ),
+            );
+        }
 
         if caller.compile_time && !callee.compile_time {
             self.error(

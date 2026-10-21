@@ -140,9 +140,9 @@ fn realtime_loops_are_bounded() {
             "        break",
             "    }",
             "}",
-            "interrupt_handler function void OnTimer(boolean pending)",
+            "interrupt_handler function void OnTimer(InterruptFrame frame)",
             "{",
-            "    while (pending)",
+            "    while (frame.flags > 0)",
             "    {",
             "    }",
             "}",
@@ -260,7 +260,7 @@ fn a_module_with_permissions_may_use_hardware() {
             "    {",
             "    }",
             "}",
-            "interrupt_handler touches_hardware function void OnDevice()",
+            "interrupt_handler touches_hardware function void OnDevice(InterruptFrame frame)",
             "{",
             "    Acknowledge()",
             "}",
@@ -548,5 +548,25 @@ fn hardware_operations_need_their_permissions() {
             "error: using device memory needs the permission `dma_memory`, but module `drivers.disk` does not list it",
             "error: using device memory needs the permission `dma_memory`, but module `drivers.disk` does not list it",
         ]
+    );
+}
+
+#[test]
+fn only_the_processor_and_tests_call_interrupt_handlers() {
+    assert_eq!(
+        short(messages_of(&[
+            "interrupt_handler function void OnTimer(InterruptFrame frame)",
+            "{",
+            "}",
+            "function void Wrong(InterruptFrame frame)",
+            "{",
+            "    OnTimer(frame)",
+            "}",
+            "test TimerTicks",
+            "{",
+            "    OnTimer(InterruptFrame{instructionPointer: 0, codeSegment: 8, flags: 2, stackPointer: 0, stackSegment: 16})",
+            "}",
+        ])),
+        vec!["error: `OnTimer` is an interrupt handler: only the processor calls it"]
     );
 }

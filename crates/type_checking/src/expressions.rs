@@ -464,7 +464,17 @@ impl Checker<'_> {
             && function.parameters.len() == target.parameters.len()
         {
             if !effects.fits(target.effects) {
-                let reason = if target.effects.realtime && !effects.realtime {
+                let reason = if effects.interrupt_handler != target.effects.interrupt_handler {
+                    if effects.interrupt_handler {
+                        format!(
+                            "`{name}` is an interrupt handler, so the function value must be `interrupt_handler`"
+                        )
+                    } else {
+                        format!(
+                            "`{name}` is not an interrupt handler, but the function value must be"
+                        )
+                    }
+                } else if target.effects.realtime && !effects.realtime {
                     format!("`{name}` is not `realtime`, but the function value must be")
                 } else if effects.may_block && !target.effects.may_block {
                     format!("`{name}` may block, so the function value must be `may_block`")

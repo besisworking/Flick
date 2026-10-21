@@ -74,6 +74,13 @@ impl Checker<'_> {
             }
         }
         self.current_return_type = signature.return_type.clone();
+        if declaration
+            .effects
+            .iter()
+            .any(|effect| effect.kind == syntax_tree::EffectKind::InterruptHandler)
+        {
+            self.check_interrupt_handler_signature(declaration, &signature);
+        }
         self.check_block(&declaration.body);
 
         let return_type = &signature.return_type;
@@ -382,6 +389,55 @@ impl Checker<'_> {
                 self.describe(&value_type)
             );
             self.warning(expression.span, message, None);
+        }
+    }
+
+    /// Обработчик прерывания получает то, что процессор кладёт в стек: `InterruptFrame`
+    /// и, у некоторых исключений, код ошибки (`uint64`). Результата нет: вернуться можно
+    /// только туда, где процессор прервал работу.
+    fn check_interrupt_handler_signature(
+        &mut self,
+        declaration: &FunctionDeclaration,
+        signature: &crate::checker::Signature,
+    ) {
+        let frame = self.library.interrupt_frame.map(|symbol| Type::Named {
+            symbol,
+            arguments: Vec::new(),
+        });
+        let parameter_types: Vec<&Type> = signature
+            .parameters
+            .iter()
+            .map(|parameter| &parameter.field_type)
+            .collect();
+        let fits = match parameter_types.as_slice() {
+            [first] => Some(*first) == frame.as_ref(),
+            [first, second] => {
+                Some(*first) == frame.as_ref() && **second == Type::Primitive(Primitive::UInt64)
+            }
+            _ => false,
+        } && signature
+            .parameters
+            .iter()
+            .all(|parameter| matches!(parameter.passing, None | Some(PassingMode::Shared)));
+        if !fits || signature.receiver.is_some() {
+            self.error(
+                declaration.name.span,
+                format!(
+                    "interrupt handler `{}` takes `InterruptFrame frame` and, for some exceptions, `uint64 errorCode`",
+                    declaration.name.text
+                ),
+                Some("these are what the processor puts on the stack".to_string()),
+            );
+        }
+        if !signature.return_type.is_void() && !signature.return_type.is_error() {
+            self.error(
+                declaration.return_type.span,
+                format!(
+                    "interrupt handler `{}` cannot return a value",
+                    declaration.name.text
+                ),
+                Some("return to the interrupted code with `void`".to_string()),
+            );
         }
     }
 

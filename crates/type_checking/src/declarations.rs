@@ -423,6 +423,7 @@ impl<'a> Checker<'a> {
                 EffectKind::Realtime => effects.realtime = true,
                 EffectKind::MayBlock => effects.may_block = true,
                 EffectKind::TouchesHardware => effects.touches_hardware = true,
+                EffectKind::InterruptHandler => effects.interrupt_handler = true,
                 _ => {}
             }
         }
@@ -725,11 +726,12 @@ impl<'a> Checker<'a> {
                 EffectKind::Realtime => effects.realtime = true,
                 EffectKind::MayBlock => effects.may_block = true,
                 EffectKind::TouchesHardware => effects.touches_hardware = true,
+                EffectKind::InterruptHandler => effects.interrupt_handler = true,
                 other => self.error(
                     effect.span,
                     format!("`{}` cannot describe a function value", other.keyword()),
                     Some(
-                        "a function value may be `realtime`, `may_block` or `touches_hardware`"
+                        "a function value may be `realtime`, `may_block`, `touches_hardware` or `interrupt_handler`"
                             .to_string(),
                     ),
                 ),

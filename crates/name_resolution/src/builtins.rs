@@ -27,8 +27,9 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 14] = [
+pub(crate) const LIBRARY_TYPES: [&str; 15] = [
     "Console",
+    "InterruptFrame",
     "Port",
     "Benchmark",
     "Hash",

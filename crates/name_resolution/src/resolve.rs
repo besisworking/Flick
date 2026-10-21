@@ -157,9 +157,18 @@ impl Resolver<'_> {
             };
             self.declare_local(&this, SymbolKind::Receiver, false);
         }
+        // Параметры обработчика прерывания задаёт процессор: не нужны — не беда.
+        let is_interrupt_handler = declaration
+            .effects
+            .iter()
+            .any(|effect| effect.kind == syntax_tree::EffectKind::InterruptHandler);
         for parameter in &declaration.parameters {
             self.resolve_type(&parameter.type_reference);
-            self.declare_local(&parameter.name, SymbolKind::Parameter, true);
+            self.declare_local(
+                &parameter.name,
+                SymbolKind::Parameter,
+                !is_interrupt_handler,
+            );
         }
         self.loop_depth = 0;
         self.resolve_block(&declaration.body);

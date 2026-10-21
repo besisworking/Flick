@@ -47,6 +47,8 @@ pub struct FunctionEffects {
     pub realtime: bool,
     pub may_block: bool,
     pub touches_hardware: bool,
+    /// Обработчик прерывания: такие значения отдают ядру, вызывает их только процессор.
+    pub interrupt_handler: bool,
 }
 
 impl FunctionEffects {
@@ -56,6 +58,7 @@ impl FunctionEffects {
         (!target.realtime || self.realtime)
             && (!self.may_block || target.may_block)
             && (!self.touches_hardware || target.touches_hardware)
+            && self.interrupt_handler == target.interrupt_handler
     }
 
     pub fn words(self) -> String {
@@ -68,6 +71,9 @@ impl FunctionEffects {
         }
         if self.touches_hardware {
             words.push_str("touches_hardware ");
+        }
+        if self.interrupt_handler {
+            words.push_str("interrupt_handler ");
         }
         words
     }

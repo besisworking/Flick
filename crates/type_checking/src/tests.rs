@@ -2562,3 +2562,36 @@ fn ports_pass_eight_sixteen_or_thirty_two_bits() {
         ]
     );
 }
+
+#[test]
+fn interrupt_handlers_take_what_the_processor_gives() {
+    assert_eq!(
+        analyze_one(&[
+            "interrupt_handler function void OnTimer(InterruptFrame frame)",
+            "{",
+            "    let address = frame.instructionPointer",
+            "}",
+            "interrupt_handler function void OnFault(InterruptFrame frame, uint64 errorCode)",
+            "{",
+            "}",
+            "interrupt_handler function int32 Bad(int32 value)",
+            "{",
+            "    return value",
+            "}",
+            "function void Install(interrupt_handler function void(InterruptFrame) handler)",
+            "{",
+            "}",
+            "function void Setup()",
+            "{",
+            "    Install(OnTimer)",
+            "    function void(InterruptFrame) plain = OnTimer",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: interrupt handler `Bad` cannot return a value",
+            "error: interrupt handler `Bad` takes `InterruptFrame frame` and, for some exceptions, `uint64 errorCode`",
+            "error: `OnTimer` is an interrupt handler, so the function value must be `interrupt_handler`",
+        ]
+    );
+}

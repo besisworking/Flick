@@ -129,6 +129,7 @@ pub(crate) struct LibraryTypes {
     pub(crate) benchmark: Option<SymbolId>,
     pub(crate) dma_region: Option<SymbolId>,
     pub(crate) port: Option<SymbolId>,
+    pub(crate) interrupt_frame: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -300,6 +301,28 @@ impl<'a> Checker<'a> {
                 }
                 "Port" => {
                     self.library.port = Some(symbol_id);
+                    0
+                }
+                // Что процессор кладёт в стек при прерывании (x86-64): адрес команды,
+                // сегмент кода, флаги, указатель стека, сегмент стека.
+                "InterruptFrame" => {
+                    self.library.interrupt_frame = Some(symbol_id);
+                    let fields = [
+                        "instructionPointer",
+                        "codeSegment",
+                        "flags",
+                        "stackPointer",
+                        "stackSegment",
+                    ]
+                    .iter()
+                    .map(|name| {
+                        FieldInfo::new(
+                            Some((*name).to_string()),
+                            Type::Primitive(Primitive::UInt64),
+                        )
+                    })
+                    .collect();
+                    self.struct_fields.insert(symbol_id, fields);
                     0
                 }
                 // Память устройства — ресурс: один владелец, `Release` забирает её.
