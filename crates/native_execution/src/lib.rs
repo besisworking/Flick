@@ -165,10 +165,11 @@ fn region_memory(capacity: usize) -> RegionMemory {
     }
     let is_large = size >= LARGE_PAGE_SIZE;
     let (size, alignment) = if is_large {
-        (
-            size.div_ceil(LARGE_PAGE_SIZE) * LARGE_PAGE_SIZE,
-            LARGE_PAGE_SIZE,
-        )
+        // Ёмкость больше адресного пространства — нехватка памяти, а не переполнение.
+        let Some(size) = size.checked_next_multiple_of(LARGE_PAGE_SIZE) else {
+            flick_runtime_trap(RuntimeTrap::OutOfMemory as i32);
+        };
+        (size, LARGE_PAGE_SIZE)
     } else {
         (size, REGION_ALIGNMENT)
     };
@@ -184,7 +185,8 @@ fn region_memory(capacity: usize) -> RegionMemory {
         advise_large_pages(start, size);
     }
     // Правило B: память отображается заранее — первое касание каждой страницы происходит
-    // здесь, а не посреди кадра. Регион начинается нулями, как в интерпретаторе.
+    // здесь, а не посреди кадра. (Память из запаса не обнуляется: язык не даёт прочитать
+    // байты региона, которые программа не записала.)
     // SAFETY: `[start, start + size)` выделен выше и принадлежит только этому блоку.
     unsafe {
         std::ptr::write_bytes(start, 0, size);
