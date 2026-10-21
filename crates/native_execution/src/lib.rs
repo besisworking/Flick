@@ -85,8 +85,52 @@ struct RuntimeRegion {
     /// `[адрес памяти, занято, ёмкость]` — раскладка, которую ожидает `machine_code`.
     header: Box<[u64; 3]>,
     /// Память региона. Её адрес хранится в заголовке; сама память живёт здесь.
-    memory: Vec<u8>,
+    memory: RegionMemory,
 }
+
+/// Блок памяти региона: выровнен по 64 байтам, а большой (от 2 МБ) — по 2 МБ, чтобы
+/// система могла отдать его большими страницами (правило B): меньше промахов TLB.
+struct RegionMemory {
+    start: *mut u8,
+    layout: std::alloc::Layout,
+}
+
+impl RegionMemory {
+    fn len(&self) -> usize {
+        self.layout.size()
+    }
+}
+
+impl Drop for RegionMemory {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: `start` выделен `std::alloc::alloc` с этой же раскладкой и освобождается
+        // ровно один раз — здесь.
+        unsafe { std::alloc::dealloc(self.start, self.layout) };
+    }
+}
+
+/// Размер большой страницы x86-64.
+const LARGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
+
+/// Просит Linux отдать память большими страницами (`madvise(MADV_HUGEPAGE)`). Если
+/// система не может — память остаётся обычной, это не ошибка.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn advise_large_pages(start: *mut u8, size: usize) {
+    unsafe extern "C" {
+        fn madvise(address: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+    }
+    const MADV_HUGEPAGE: i32 = 14;
+    // SAFETY: `[start, start + size)` — наша выделенная память, выровненная по странице;
+    // совет не меняет её содержимое и не освобождает её.
+    unsafe {
+        madvise(start.cast(), size, MADV_HUGEPAGE);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_large_pages(_start: *mut u8, _size: usize) {}
 
 thread_local! {
     /// Живые регионы по адресу их заголовка. Освобождение удаляет запись.
@@ -95,11 +139,9 @@ thread_local! {
     /// Память освобождённых регионов, готовая к повторному использованию. Регион кадра,
     /// создаваемый каждый кадр, берёт уже «прогретую» память отсюда: создание становится
     /// почти бесплатным, а система не тратит время на выдачу и возврат страниц.
-    static FREE_MEMORY: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FREE_MEMORY: std::cell::RefCell<Vec<RegionMemory>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Размер страницы, которую «прогревает» создание региона (правило B).
-const PAGE_SIZE: usize = 4096;
 /// Начало данных региона выровнено по строке кэша процессора: выравнивание внутри региона
 /// (до 16 байт у векторов SIMD) считается от начала, поэтому оно становится настоящим.
 const REGION_ALIGNMENT: usize = 64;
@@ -107,9 +149,9 @@ const REGION_ALIGNMENT: usize = 64;
 const FREE_MEMORY_LIMIT: usize = 16;
 
 /// Память для региона: из запаса, если там есть подходящий блок, иначе новая.
-/// В памяти есть запас на выравнивание начала: `aligned_start` находит его.
-fn region_memory(capacity: usize) -> Vec<u8> {
-    let size = capacity.saturating_add(REGION_ALIGNMENT);
+#[allow(unsafe_code)]
+fn region_memory(capacity: usize) -> RegionMemory {
+    let size = capacity.max(1);
     let reused = FREE_MEMORY.with(|free| {
         let mut free = free.borrow_mut();
         let position = free.iter().position(|memory| memory.len() >= size)?;
@@ -118,25 +160,39 @@ fn region_memory(capacity: usize) -> Vec<u8> {
     if let Some(memory) = reused {
         return memory;
     }
-    let mut memory = Vec::new();
-    if memory.try_reserve_exact(size).is_err() {
+    let is_large = size >= LARGE_PAGE_SIZE;
+    let (size, alignment) = if is_large {
+        (
+            size.div_ceil(LARGE_PAGE_SIZE) * LARGE_PAGE_SIZE,
+            LARGE_PAGE_SIZE,
+        )
+    } else {
+        (size, REGION_ALIGNMENT)
+    };
+    let Ok(layout) = std::alloc::Layout::from_size_align(size, alignment) else {
+        flick_runtime_trap(RuntimeTrap::OutOfMemory as i32);
+    };
+    // SAFETY: размер не нулевой; память освобождает `RegionMemory::drop` с этой раскладкой.
+    let start = unsafe { std::alloc::alloc(layout) };
+    if start.is_null() {
         flick_runtime_trap(RuntimeTrap::OutOfMemory as i32);
     }
-    memory.resize(size, 0u8);
-    // Правило B: память отображается заранее — первое касание каждой страницы происходит
-    // здесь, а не посреди кадра. `black_box` не даёт компилятору убрать запись нуля в ноль.
-    for page in memory.chunks_mut(PAGE_SIZE) {
-        page[0] = std::hint::black_box(0);
+    if is_large {
+        advise_large_pages(start, size);
     }
-    memory
+    // Правило B: память отображается заранее — первое касание каждой страницы происходит
+    // здесь, а не посреди кадра. Регион начинается нулями, как в интерпретаторе.
+    // SAFETY: `[start, start + size)` выделен выше и принадлежит только этому блоку.
+    unsafe {
+        std::ptr::write_bytes(start, 0, size);
+    }
+    RegionMemory { start, layout }
 }
 
 extern "C" fn flick_runtime_region_create(capacity: u64) -> *mut u64 {
     let capacity = usize::try_from(capacity).unwrap_or(usize::MAX);
-    let mut memory = region_memory(capacity);
-    let base = memory.as_mut_ptr();
-    // Сдвиг до ближайшего адреса, кратного выравниванию; запас под него уже есть в памяти.
-    let start = base.wrapping_add(base.align_offset(REGION_ALIGNMENT));
+    let memory = region_memory(capacity);
+    let start = memory.start;
     let mut header = Box::new([start as u64, 0, capacity as u64]);
     let address = header.as_mut_ptr();
     REGIONS.with(|regions| {
