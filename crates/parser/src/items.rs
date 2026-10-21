@@ -5,9 +5,9 @@ use source_files::Span;
 use syntax_tree::{
     BitField, BitPosition, Block, ConstantDeclaration, ContractDeclaration, Effect, EffectKind,
     EnumDeclaration, EnumVariant, ExtendDeclaration, FieldDeclaration, FunctionDeclaration,
-    FunctionKind, Item, ItemKind, Name, NumberLiteral, Parameter, Path, Receiver, RegisterAccess,
-    RegisterDeclaration, RegistersDeclaration, StructDeclaration, TypeAliasDeclaration,
-    TypeReference, VariantField,
+    FunctionKind, Item, ItemKind, KernelDeclaration, Name, NumberLiteral, Parameter, Path,
+    Receiver, RegisterAccess, RegisterDeclaration, RegistersDeclaration, StructDeclaration,
+    TypeAliasDeclaration, TypeReference, VariantField,
 };
 
 use crate::parser::{Abort, ParseResult, Parser};
@@ -64,7 +64,7 @@ impl Parser<'_> {
             TokenKind::Keyword(Keyword::Extend) => ItemKind::Extend(self.parse_extend()?),
             TokenKind::Keyword(Keyword::Contract) => ItemKind::Contract(self.parse_contract()?),
             kind if effect_kind(kind).is_some() => ItemKind::Function(self.parse_function()?),
-            TokenKind::Identifier if self.is_cleanup_word() => {
+            TokenKind::Identifier if self.is_cleanup_word() || self.is_kernel_word() => {
                 ItemKind::Function(self.parse_function()?)
             }
             // `test` — слово только здесь: `test Name` и блок. В остальных местах это
@@ -229,6 +229,12 @@ impl Parser<'_> {
     /// Всё, кроме тела: эффекты, `function`/`task`, тип результата, имя, параметры.
     /// Тело остаётся пустым — его читает `parse_function` (у методов контракта его нет).
     fn parse_function_signature(&mut self) -> ParseResult<FunctionDeclaration> {
+        // `kernel(64)` — слово только здесь: ядро видеокарты и размер группы.
+        let kernel = if self.is_kernel_word() {
+            Some(self.parse_kernel_declaration()?)
+        } else {
+            None
+        };
         // `cleanup` — слово только перед `function` (или эффектами) метода.
         let mut is_cleanup = self.is_cleanup_word();
         if is_cleanup {
@@ -305,7 +311,57 @@ impl Parser<'_> {
             body,
             expects_stop: false,
             is_cleanup,
+            kernel,
         })
+    }
+
+    fn is_kernel_word(&self) -> bool {
+        let token = self.current();
+        token.kind == TokenKind::Identifier
+            && self.text_of(token) == "kernel"
+            && self.nth(1).kind == TokenKind::LeftParenthesis
+    }
+
+    /// `kernel(64)`, `kernel(8, 8)`, `kernel(4, 4, 4)`.
+    fn parse_kernel_declaration(&mut self) -> ParseResult<KernelDeclaration> {
+        let start = self.advance().span.start; // `kernel`
+        let (sizes, _) = self.parse_bracketed(
+            TokenKind::LeftParenthesis,
+            "`(`",
+            TokenKind::RightParenthesis,
+            "`)`",
+            |parser| {
+                let token = parser.current();
+                if token.kind != TokenKind::IntegerLiteral {
+                    return Err(parser.error_expected("the number of threads in a group"));
+                }
+                parser.advance();
+                let text: String = parser
+                    .text_of(token)
+                    .chars()
+                    .filter(|character| *character != '_')
+                    .collect();
+                Ok((text.parse::<u32>().ok(), token.span))
+            },
+        )?;
+        let span = Span::new(start, self.previous_end());
+        let mut group_size = Vec::new();
+        for (size, size_span) in sizes {
+            match size {
+                Some(size) if size > 0 => group_size.push(size),
+                _ => {
+                    self.report_error(size_span, "a group size is a positive decimal number", None)
+                }
+            }
+        }
+        if !(1..=3).contains(&group_size.len()) {
+            self.report_error(
+                span,
+                "a kernel group has 1, 2 or 3 dimensions: `kernel(64)`, `kernel(8, 8)`",
+                None,
+            );
+        }
+        Ok(KernelDeclaration { group_size, span })
     }
 
     fn is_cleanup_word(&self) -> bool {
@@ -353,6 +409,7 @@ impl Parser<'_> {
             body,
             expects_stop,
             is_cleanup: false,
+            kernel: None,
         })
     }
 

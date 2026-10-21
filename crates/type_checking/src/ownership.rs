@@ -700,6 +700,11 @@ impl Checker<'_> {
         let target = self.call_targets.get(&self.location(call.span)).copied();
         // Ресурс, уже отданный этому вызову (для проверки `try` в следующих аргументах).
         let mut given: Option<Span> = None;
+        let is_gpu_run = target.is_some_and(|target| {
+            self.symbol_name(target) == "Run"
+                && matches!(self.symbol_kind(target), SymbolKind::Method { owner }
+                    if Some(owner) == self.library.gpu)
+        });
         // Свои функции — из `functions`, встроенные методы (`buffer.Release()`) — по владельцу.
         let signature = target.and_then(|target| {
             self.functions
@@ -736,10 +741,11 @@ impl Checker<'_> {
                 };
                 parameter.and_then(|parameter| parameter.passing)
             });
-            // Встроенные функции и варианты (`Option.Some(x)`) забирают значение.
+            // Встроенные функции и варианты (`Option.Some(x)`) забирают значение; запуск ядра
+            // (`Gpu.Run`) массивы только одалживает.
             let takes = match passing {
                 Some(passing) => passing == Some(PassingMode::Owned),
-                None => true,
+                None => !is_gpu_run,
             };
             self.check_try_after_given(walk, given, &argument.value);
             self.walk_expression(walk, &argument.value, takes);

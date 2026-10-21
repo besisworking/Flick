@@ -15,6 +15,8 @@ use type_checking::TypedProgram;
 
 use crate::effects::EffectSet;
 
+mod gpu;
+
 /// Функция, задача или метод программы.
 struct FunctionEntry<'a> {
     file: FileId,
@@ -161,6 +163,10 @@ impl<'a> EffectChecker<'a> {
             self.function_by_symbol.insert(symbol, index);
         }
         let mut effects = EffectSet::from_declaration(&declaration.effects);
+        // Ядро видеокарты — `realtime`-код: ограниченное время, без ожидания и рекурсии.
+        if declaration.kernel.is_some() {
+            effects.realtime = true;
+        }
         // Проверка может готовить данные как угодно, в том числе ждать (вывод, файлы).
         // Проверки и замеры могут ждать и изображать железо (порты, прерывания).
         if matches!(
@@ -559,7 +565,9 @@ impl<'a> EffectChecker<'a> {
                     }
                     self.walk_expression(callee, context);
                 }
-                for argument in arguments {
+                // `Gpu.Run(Scale, ...)`: ядро называется, но не становится функцией-значением.
+                let skip = usize::from(self.typed.gpu_runs.contains_key(&location));
+                for argument in arguments.iter().skip(skip) {
                     self.walk_expression(&argument.value, context);
                 }
             }
@@ -664,6 +672,16 @@ impl<'a> EffectChecker<'a> {
                     ..EffectSet::default()
                 };
             }
+            // Запуск ядра ждёт видеокарту; память видеокарты выдаёт система.
+            if owner.location.is_none() && owner.name == "Gpu" {
+                return EffectSet {
+                    may_block: symbol.name == "Run",
+                    ..EffectSet::default()
+                };
+            }
+            if owner.location.is_none() && owner.name == "GpuArray" && symbol.name == "Release" {
+                return EffectSet::default();
+            }
             // Память устройства выдаёт система: как создание региона, это не `realtime`.
             if owner.location.is_none()
                 && owner.name == "DmaRegion"
@@ -683,9 +701,19 @@ impl<'a> EffectChecker<'a> {
         };
         if let Some(Resolution::Reference(symbol)) = self.program.resolutions.get(&location)
             && let Some(&index) = self.function_by_symbol.get(symbol)
-            && !self.taken_as_values.contains(&index)
         {
-            self.taken_as_values.push(index);
+            if self.functions[index].declaration.kernel.is_some() {
+                let name = self.functions[index].display_name.clone();
+                self.error(
+                    span,
+                    format!("kernel `{name}` cannot be a function value"),
+                    Some(format!("start it with `Gpu.Run({name}, ...)`")),
+                );
+                return;
+            }
+            if !self.taken_as_values.contains(&index) {
+                self.taken_as_values.push(index);
+            }
         }
     }
 
@@ -706,6 +734,17 @@ impl<'a> EffectChecker<'a> {
             }
         }
         let callee_index = self.function_by_symbol.get(&target).copied();
+        if let Some(index) = callee_index
+            && self.functions[index].declaration.kernel.is_some()
+        {
+            let name = self.functions[index].display_name.clone();
+            self.error(
+                span,
+                format!("`{name}` is a kernel: it runs on the GPU, so it is started, not called"),
+                Some(format!("start it with `Gpu.Run({name}, threads, ...)`")),
+            );
+            return;
+        }
         let callee = callee_index.map_or_else(
             || self.builtin_effects(target),
             |index| self.functions[index].effects,

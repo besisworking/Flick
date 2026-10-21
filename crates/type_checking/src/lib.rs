@@ -69,6 +69,10 @@ pub struct TypedProgram {
     pub cursor_methods: BTreeMap<Location, SymbolId>,
     /// Где компилятор сам освобождает ресурсы (методы `cleanup`).
     pub cleanups: Cleanups,
+    /// Ядра видеокарты (`kernel(64) function ...`) и размеры их групп потоков.
+    pub kernels: HashMap<SymbolId, Vec<u32>>,
+    /// `Gpu.Run(ядро, ...)`: место вызова → ядро.
+    pub gpu_runs: BTreeMap<Location, SymbolId>,
     /// Сообщения для каждого файла: `diagnostics[file.0]`.
     pub diagnostics: Vec<Vec<Diagnostic>>,
 }

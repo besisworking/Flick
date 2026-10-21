@@ -36,6 +36,7 @@ pub fn check_effects(
     checker.collect_functions();
     checker.check_declared_effects();
     checker.check_bodies();
+    checker.check_gpu_code();
     checker.check_realtime_recursion();
     checker.check_constants();
     checker.check_contract_implementations();

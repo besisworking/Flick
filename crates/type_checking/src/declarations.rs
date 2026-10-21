@@ -72,8 +72,132 @@ impl<'a> Checker<'a> {
         self.check_fulfillments(files);
         self.check_resource_declarations(files);
         self.register_cleanup_declarations(files);
+        self.check_kernel_declarations(files);
         self.reject_distinct_cycles();
         self.reject_infinite_types();
+    }
+
+    /// `kernel(64) function void Scale(GpuThread thread, ...)`: функция верхнего уровня без
+    /// результата; первый параметр — `GpuThread`, дальше массивы `GpuArray<T>` (`shared` —
+    /// читать, `exclusive` — писать свой элемент) и значения.
+    fn check_kernel_declarations(&mut self, files: &[name_resolution::ProgramFile]) {
+        for (index, file) in files.iter().enumerate() {
+            self.current_file = FileId(index);
+            if file.tree.module.is_none() {
+                continue;
+            }
+            for item in &file.tree.items {
+                match &item.kind {
+                    ItemKind::Function(function) => {
+                        if let Some(kernel) = &function.kernel {
+                            self.check_kernel_declaration(function, kernel);
+                        }
+                    }
+                    ItemKind::Extend(declaration) => {
+                        for method in &declaration.methods {
+                            if let ItemKind::Function(function) = &method.kind
+                                && let Some(kernel) = &function.kernel
+                            {
+                                self.error(
+                                    kernel.span,
+                                    "a kernel is a function, not a method".to_string(),
+                                    Some("declare it outside `extend`".to_string()),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn check_kernel_declaration(
+        &mut self,
+        function: &syntax_tree::FunctionDeclaration,
+        kernel: &syntax_tree::KernelDeclaration,
+    ) {
+        let Some(symbol) = self.symbol_at(function.name.span) else {
+            return;
+        };
+        let Some(signature) = self.functions.get(&symbol).cloned() else {
+            return;
+        };
+        let name = &function.name.text;
+        let threads: u64 = kernel
+            .group_size
+            .iter()
+            .map(|size| u64::from(*size))
+            .product();
+        if threads > 1024 {
+            self.error(
+                kernel.span,
+                format!("a group of {threads} threads is too large: at most 1024"),
+                Some("1024 threads per group is what every Vulkan GPU supports".to_string()),
+            );
+        }
+        if function.kind != syntax_tree::FunctionKind::Function
+            || !function.type_parameters.is_empty()
+            || !signature.return_type.is_void()
+        {
+            self.error(
+                function.name.span,
+                format!("kernel `{name}` must be a `function void` without type parameters"),
+                Some("a kernel writes its results into `GpuArray` parameters".to_string()),
+            );
+        }
+        for effect in &function.effects {
+            if effect.kind != syntax_tree::EffectKind::Realtime {
+                self.error(
+                    effect.span,
+                    format!("a kernel cannot be `{}`", effect.kind.keyword()),
+                    Some(
+                        "kernel code is `realtime`: it runs on the GPU in bounded time".to_string(),
+                    ),
+                );
+            }
+        }
+        let is_thread = |checker: &Self, value_type: &Type| {
+            matches!(checker.underlying(value_type), Type::Named { symbol, .. }
+                if Some(symbol) == checker.library.gpu_thread)
+        };
+        match (function.parameters.first(), signature.parameters.first()) {
+            (Some(parameter), Some(info))
+                if parameter.passing.is_none() && is_thread(self, &info.field_type) => {}
+            _ => self.error(
+                function.name.span,
+                format!("the first parameter of kernel `{name}` is `GpuThread thread`"),
+                Some("it tells each thread which element is its own".to_string()),
+            ),
+        }
+        for (parameter, info) in function
+            .parameters
+            .iter()
+            .zip(&signature.parameters)
+            .skip(1)
+        {
+            let is_array = self.gpu_array_element(&info.field_type).is_some();
+            let allowed = match parameter.passing {
+                None | Some(syntax_tree::PassingMode::Shared) => true,
+                Some(syntax_tree::PassingMode::Exclusive) => is_array,
+                Some(syntax_tree::PassingMode::Owned) => false,
+            };
+            if !allowed {
+                self.error(
+                    parameter.span,
+                    format!(
+                        "kernel parameter `{}` can only be `shared`{}",
+                        parameter.name.text,
+                        if is_array { " or `exclusive`" } else { "" }
+                    ),
+                    Some(
+                        "values are copied to every thread; arrays are read (`shared`) or written element by element (`exclusive`)"
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+        self.kernels.insert(symbol, kernel.group_size.clone());
     }
 
     /// `cleanup function void Close(owned this)`: один на тип-ресурс, забирает `this`, без

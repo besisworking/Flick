@@ -2752,3 +2752,47 @@ fn cleanup_methods_and_release_rules() {
         ]
     );
 }
+
+#[test]
+fn kernels_are_declared_and_started_by_rules() {
+    assert_eq!(
+        analyze_one(&[
+            "kernel(64) function void Copy(GpuThread thread, exclusive GpuArray<float32> target, shared GpuArray<float32> source)",
+            "{",
+            "    target[thread.index] = source[thread.index]",
+            "}",
+            "",
+            "kernel(32, 64) function int32 TooBig(GpuThread thread, owned GpuArray<float32> numbers)",
+            "{",
+            "    return 0",
+            "}",
+            "",
+            "kernel(8) function void NoThread(exclusive GpuArray<float32> numbers)",
+            "{",
+            "}",
+            "",
+            "function void NotKernel()",
+            "{",
+            "}",
+            "",
+            "may_block function Result<void, GpuError> Start()",
+            "{",
+            "    var numbers = try Gpu.NewArray(16, 1.0)",
+            "    try Gpu.Run(Copy, 16, numbers, numbers)",
+            "    try Gpu.Run(NotKernel, 16)",
+            "    let first = numbers[0]",
+            "    return ok()",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: a group of 2048 threads is too large: at most 1024",
+            "error: kernel `TooBig` must be a `function void` without type parameters",
+            "error: kernel parameter `numbers` can only be `shared` or `exclusive`",
+            "error: the first parameter of kernel `NoThread` is `GpuThread thread`",
+            "error: `numbers` is passed to `Copy` twice, and the kernel writes into it",
+            "error: `Gpu.Run` starts a kernel: its first argument is a function declared `kernel(...)`",
+            "error: elements of a `GpuArray` are indexed only inside a kernel",
+        ]
+    );
+}

@@ -133,6 +133,10 @@ pub(crate) struct LibraryTypes {
     pub(crate) file: Option<SymbolId>,
     pub(crate) file_error: Option<SymbolId>,
     pub(crate) clock: Option<SymbolId>,
+    pub(crate) gpu: Option<SymbolId>,
+    pub(crate) gpu_array: Option<SymbolId>,
+    pub(crate) gpu_thread: Option<SymbolId>,
+    pub(crate) gpu_error: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -190,6 +194,12 @@ pub(crate) struct Checker<'a> {
     pub(crate) hardware_depth: usize,
     /// Методы `cleanup` и места, где компилятор освобождает ресурсы.
     pub(crate) cleanups: crate::Cleanups,
+    /// Ядра видеокарты и размеры их групп потоков.
+    pub(crate) kernels: HashMap<SymbolId, Vec<u32>>,
+    /// `Gpu.Run(ядро, ...)`: место вызова → ядро.
+    pub(crate) gpu_runs: BTreeMap<Location, SymbolId>,
+    /// Проверяется тело ядра видеокарты.
+    pub(crate) in_kernel: bool,
 }
 
 impl<'a> Checker<'a> {
@@ -239,6 +249,9 @@ impl<'a> Checker<'a> {
             registers: HashMap::new(),
             hardware_depth: 0,
             cleanups: crate::Cleanups::default(),
+            kernels: HashMap::new(),
+            gpu_runs: BTreeMap::new(),
+            in_kernel: false,
         };
         checker.declare_library_types();
         checker
@@ -319,6 +332,44 @@ impl<'a> Checker<'a> {
                 }
                 "Clock" => {
                     self.library.clock = Some(symbol_id);
+                    0
+                }
+                "Gpu" => {
+                    self.library.gpu = Some(symbol_id);
+                    0
+                }
+                "GpuError" => {
+                    self.library.gpu_error = Some(symbol_id);
+                    0
+                }
+                // Массив в памяти видеокарты — ресурс: освобождается сам, когда кончается
+                // владелец.
+                "GpuArray" => {
+                    self.library.gpu_array = Some(symbol_id);
+                    self.resource_types.insert(symbol_id);
+                    if let Some(&release) = self
+                        .program
+                        .methods
+                        .get(&symbol_id)
+                        .and_then(|methods| methods.get("Release"))
+                    {
+                        self.cleanups.methods.insert(symbol_id, release);
+                    }
+                    1
+                }
+                // Номер потока ядра (все поля — `uint32`).
+                "GpuThread" => {
+                    self.library.gpu_thread = Some(symbol_id);
+                    let fields = ["index", "x", "y", "z", "localIndex", "groupIndex"]
+                        .iter()
+                        .map(|name| {
+                            FieldInfo::new(
+                                Some((*name).to_string()),
+                                Type::Primitive(Primitive::UInt32),
+                            )
+                        })
+                        .collect();
+                    self.struct_fields.insert(symbol_id, fields);
                     0
                 }
                 // Что процессор кладёт в стек при прерывании (x86-64): адрес команды,
@@ -451,6 +502,7 @@ impl<'a> Checker<'a> {
             self.library.wait_error,
             self.library.text_error,
             self.library.file_error,
+            self.library.gpu_error,
         ]
         .into_iter()
         .flatten()
@@ -507,6 +559,8 @@ impl<'a> Checker<'a> {
             contract_implementations: self.contract_implementations,
             cursor_methods: self.cursor_methods,
             cleanups: self.cleanups,
+            kernels: self.kernels,
+            gpu_runs: self.gpu_runs,
             diagnostics: self.diagnostics,
         }
     }
@@ -776,6 +830,16 @@ impl<'a> Checker<'a> {
                         && arguments.iter().any(|argument| self.is_resource(argument)))
             }
             _ => false,
+        }
+    }
+
+    /// Тип элементов `GpuArray<T>`.
+    pub(crate) fn gpu_array_element(&self, value_type: &Type) -> Option<Type> {
+        match self.underlying(value_type) {
+            Type::Named { symbol, arguments } if Some(symbol) == self.library.gpu_array => {
+                arguments.into_iter().next()
+            }
+            _ => None,
         }
     }
 

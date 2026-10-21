@@ -565,7 +565,12 @@ fn render_function_signature(declaration: &FunctionDeclaration) -> String {
     } else {
         ""
     };
-    let effects: String = std::iter::once(cleanup.to_string())
+    let kernel = declaration.kernel.as_ref().map_or(String::new(), |kernel| {
+        let sizes: Vec<String> = kernel.group_size.iter().map(u32::to_string).collect();
+        format!("kernel({}) ", sizes.join(", "))
+    });
+    let effects: String = std::iter::once(kernel)
+        .chain(std::iter::once(cleanup.to_string()))
         .chain(
             declaration
                 .effects

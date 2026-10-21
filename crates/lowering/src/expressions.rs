@@ -436,6 +436,19 @@ impl Lowerer<'_> {
             // Срез — новая ручка, а не место в памяти.
             ExpressionKind::Index { index, .. } if is_range(index) => Ok(None),
             ExpressionKind::Index { object, index } => {
+                let object_type = self.expression_type(state, object);
+                if self.is_gpu_array_type(&object_type) {
+                    // `numbers[thread.index]` в ядре: элемент массива видеокарты.
+                    let gpu_array = self.lower_expression(state, object)?;
+                    let index = self.lower_expression(state, index)?;
+                    let element_type = self.expression_ir_type(state, expression)?;
+                    return Ok(Some(self.gpu_element_address(
+                        state,
+                        gpu_array,
+                        index,
+                        element_type,
+                    )));
+                }
                 let array = self.lower_expression(state, object)?;
                 let index = self.lower_expression(state, index)?;
                 let element_type = self.expression_ir_type(state, expression)?;
@@ -1609,6 +1622,21 @@ impl Lowerer<'_> {
         {
             self.lower_expectation(state, &name, arguments, expression)?;
             return Ok(self.constant(state, Constant::Unit, IrType::Unit));
+        }
+        if let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).location.is_none()
+            && matches!(self.program.symbol(owner).name.as_str(), "Gpu" | "GpuArray")
+        {
+            let owner_name = self.program.symbol(owner).name.clone();
+            return self.lower_gpu_method(
+                state,
+                &owner_name,
+                &name,
+                callee,
+                arguments,
+                expression,
+                result_type,
+            );
         }
         if name == "NewArray" {
             return self.lower_new_array(state, callee, arguments, expression, result_type);

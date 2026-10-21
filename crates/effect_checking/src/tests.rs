@@ -625,3 +625,48 @@ fn assembly_needs_its_permission() {
         ]
     );
 }
+
+#[test]
+fn kernels_run_gpu_code_only() {
+    assert_eq!(
+        short(messages_of(&[
+            "realtime function float32 Twice(float32 value)",
+            "{",
+            "    return value * 2.0",
+            "}",
+            "",
+            "function float32 Slow(float32 value)",
+            "{",
+            "    return value",
+            "}",
+            "",
+            "realtime function uint64 Wide(uint32 value)",
+            "{",
+            "    return uint64.From(value)",
+            "}",
+            "",
+            "kernel(64) function void Good(GpuThread thread, exclusive GpuArray<float32> numbers, shared GpuArray<float32> weights)",
+            "{",
+            "    numbers[thread.index] = Twice(numbers[thread.index]) * weights[0]",
+            "}",
+            "",
+            "kernel(64) function void Bad(GpuThread thread, exclusive GpuArray<float32> numbers)",
+            "{",
+            "    numbers[thread.index + 1] = Slow(1.0)",
+            "    let wide = Wide(thread.index)",
+            "}",
+            "",
+            "function void Caller(GpuThread thread, exclusive GpuArray<float32> numbers, GpuArray<float32> weights)",
+            "{",
+            "    Good(thread, numbers, weights)",
+            "}",
+        ])),
+        vec![
+            "error: `Wide` runs on the GPU (kernel `Bad` calls it), so it cannot use `uint64`",
+            "error: kernel `Bad` writes into `numbers`, so each thread uses only its own element: `numbers[thread.index]`",
+            "error: `Bad` is `realtime`, but it calls `Slow`, which is not",
+            "error: kernel `Bad` runs on the GPU, so it cannot use `uint64`",
+            "error: `Good` is a kernel: it runs on the GPU, so it is started, not called",
+        ]
+    );
+}

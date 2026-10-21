@@ -18,6 +18,7 @@ mod cleanup;
 mod constants;
 mod dynamic;
 mod expressions;
+mod gpu;
 mod hardware;
 mod lowerer;
 mod patterns;

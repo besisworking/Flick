@@ -81,7 +81,9 @@ impl Checker<'_> {
         {
             self.check_interrupt_handler_signature(declaration, &signature);
         }
+        self.in_kernel = declaration.kernel.is_some();
         self.check_block(&declaration.body);
+        self.in_kernel = false;
 
         let return_type = &signature.return_type;
         if !return_type.is_void()

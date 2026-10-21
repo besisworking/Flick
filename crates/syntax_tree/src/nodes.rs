@@ -218,6 +218,16 @@ pub struct FunctionDeclaration {
     /// `cleanup function void Close(owned this)`: метод, который освобождает ресурс. Его
     /// вызывает и сам компилятор, когда владелец ресурса кончается.
     pub is_cleanup: bool,
+    /// `kernel(64) function void Scale(GpuThread thread, ...)`: вычислительное ядро
+    /// видеокарты и размер его группы потоков.
+    pub kernel: Option<KernelDeclaration>,
+}
+
+/// `kernel(x, y, z)`: размер группы потоков ядра (1–3 числа).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelDeclaration {
+    pub group_size: Vec<u32>,
+    pub span: Span,
 }
 
 /// Параметр `this` метода и способ его передачи.

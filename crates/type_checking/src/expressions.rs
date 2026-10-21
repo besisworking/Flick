@@ -69,6 +69,22 @@ impl Checker<'_> {
                     self.check_expression(index, Some(&Type::index()));
                     return Type::Error;
                 }
+                if let Some(element) = self.gpu_array_element(&object_type) {
+                    // Элементы массива видеокарты — по номеру `uint32`, и только в ядре: на
+                    // процессоре массив читают и пишут `Read`/`Write`.
+                    self.check_expression_against(index, &Type::Primitive(Primitive::UInt32));
+                    if !self.in_kernel {
+                        self.error(
+                            expression.span,
+                            "elements of a `GpuArray` are indexed only inside a kernel".to_string(),
+                            Some(
+                                "on the processor use `array.Read(i)` and `array.Write(i, value)`"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                    return element;
+                }
                 match self.array_element(&object_type) {
                     // `values[start..end]`: срез — ручка на часть тех же элементов.
                     Some(_) if is_range(index) => {

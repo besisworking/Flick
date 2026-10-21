@@ -1036,6 +1036,8 @@ impl<'a> FunctionChecker<'a> {
                 self.name_of(target),
                 "NewArray" | "NewAtomic" | "NewDynamic"
             )
+            && matches!(self.program.symbol(target).kind,
+                SymbolKind::Method { owner } if self.name_of(owner) == "Region")
         {
             return self.new_array_origins(receiver, arguments, span, regions);
         }

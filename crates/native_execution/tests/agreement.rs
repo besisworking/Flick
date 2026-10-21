@@ -2755,3 +2755,73 @@ fn match_arms_partitions_and_explicit_dynamic() {
     ]);
     assert_eq!(assert_agreement(&module, "game.Go", &[Vec::new()]), 1);
 }
+
+/// Ядро видеокарты без видеокарты: `Gpu.Run` обходит сетку потоков, у каждого — свой
+/// `GpuThread`; число потоков не кратно размеру группы. Интерпретатор и машинный код
+/// согласны, ответ совпадает с расчётом по формулам `gpu-v1.md`.
+#[test]
+fn kernels_run_on_the_processor() {
+    let module = compile_one(&[
+        "realtime function uint32 Encode(GpuThread thread)",
+        "{",
+        "    return thread.x + 100 * thread.y + 10000 * thread.localIndex + 1000000 * thread.groupIndex",
+        "}",
+        "",
+        "kernel(4, 2) function void Record(GpuThread thread, exclusive GpuArray<uint32> codes, shared GpuArray<uint32> offsets)",
+        "{",
+        "    codes[thread.index] = Encode(thread) + offsets[thread.index % offsets.Count()]",
+        "}",
+        "",
+        "may_block function Result<uint64, GpuError> Run(uint32 width, uint32 height)",
+        "{",
+        "    uint32 seven = 7",
+        "    uint32 zero = 0",
+        "    var codes = try Gpu.NewArray(width * height, seven)",
+        "    let offsets = try Gpu.NewArray(3, zero)",
+        "    try Gpu.Run(Record, width, height, codes, offsets)",
+        "    mutable uint64 total = 0",
+        "    for (let i in 0..width * height)",
+        "    {",
+        "        total = total + uint64.From(codes.Read(i))",
+        "    }",
+        "    return ok(total)",
+        "}",
+        "",
+        "may_block function uint64 Go(uint32 width, uint32 height)",
+        "{",
+        "    return match (Run(width, height))",
+        "    {",
+        "        Ok(total) => total",
+        "        Error(_) => 0",
+        "    }",
+        "}",
+    ]);
+    let expected = |width: u64, height: u64| -> u64 {
+        let groups_x = width.div_ceil(4);
+        let mut total = 0;
+        for y in 0..height {
+            for x in 0..width {
+                let local = (x % 4) + (y % 2) * 4;
+                let group = (x / 4) + (y / 2) * groups_x;
+                total += x + 100 * y + 10000 * local + 1_000_000 * group;
+            }
+        }
+        total
+    };
+    for (width, height) in [(10u64, 3u64), (4, 2), (1, 1), (9, 5)] {
+        assert_eq!(
+            Machine::new(&module)
+                .call_by_name(
+                    "game.Go",
+                    vec![Value::Integer(width.into()), Value::Integer(height.into())]
+                )
+                .unwrap(),
+            Value::Integer(expected(width, height).into()),
+            "{width}×{height}"
+        );
+    }
+    assert_eq!(
+        assert_agreement(&module, "game.Go", &integer_pairs(&[10, 3, 4, 2, 9, 5])),
+        36
+    );
+}

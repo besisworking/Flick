@@ -27,8 +27,11 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 17] = [
+pub(crate) const LIBRARY_TYPES: [&str; 20] = [
     "Console",
+    "Gpu",
+    "GpuArray",
+    "GpuThread",
     "File",
     "Clock",
     "InterruptFrame",
@@ -91,6 +94,15 @@ pub(crate) const FILE_ERROR_VARIANTS: [&str; 5] = [
 /// `File.Exists(path)`, `File.Delete(path)`; чтение — методы региона `frame.ReadFile(path)`
 /// и `frame.ReadTextFile(path)` (новые данные — в регионе).
 pub(crate) const FILE_METHODS: [&str; 4] = ["Write", "WriteText", "Exists", "Delete"];
+
+/// Видеокарта (`gpu-v1.md`): `Gpu.NewArray(count, initial)` — массив в её памяти,
+/// `Gpu.Run(ядро, потоков, аргументы...)` — запуск ядра.
+pub(crate) const GPU_METHODS: [&str; 2] = ["NewArray", "Run"];
+/// Массив видеокарты на процессоре: `Read(i)`, `Write(i, value)`, `Count()`, `Release()`.
+pub(crate) const GPU_ARRAY_METHODS: [&str; 4] = ["Read", "Write", "Count", "Release"];
+/// Ошибки видеокарты: нет памяти, устройство пропало.
+pub(crate) const GPU_ERROR_TYPE: &str = "GpuError";
+pub(crate) const GPU_ERROR_VARIANTS: [&str; 2] = ["OutOfMemory", "DeviceLost"];
 
 /// Время: `Clock.Nanoseconds()` — монотонное время, `Clock.Sleep(microseconds)` — ждать.
 pub(crate) const CLOCK_METHODS: [&str; 2] = ["Nanoseconds", "Sleep"];

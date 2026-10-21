@@ -377,6 +377,9 @@ impl Checker<'_> {
         if Some(owner) == self.library.benchmark {
             return self.keep_call(arguments, span);
         }
+        if Some(owner) == self.library.gpu && method_name == "Run" {
+            return self.gpu_run_call(arguments, expected, span);
+        }
         let Some(signature) = self.method_signature(method, owner) else {
             self.check_loose_arguments(arguments);
             return Type::Error;
@@ -698,6 +701,31 @@ impl Checker<'_> {
         }
         if Some(owner) == self.library.file || Some(owner) == self.library.clock {
             return self.system_method_signature(method, owner);
+        }
+        if Some(owner) == self.library.gpu_array {
+            return self.gpu_array_method_signature(method, owner);
+        }
+        if Some(owner) == self.library.gpu && self.symbol_name(method) == "NewArray" {
+            let element = TypeParameter {
+                owner: method,
+                index: 0,
+            };
+            return Some(Signature {
+                inferred_parameters: vec![element],
+                explicit_parameters: vec![element],
+                receiver: None,
+                parameters: vec![
+                    FieldInfo::new(
+                        Some("count".to_string()),
+                        Type::Primitive(Primitive::UInt32),
+                    ),
+                    FieldInfo::new(Some("initial".to_string()), Type::Parameter(element)),
+                ],
+                return_type: self.gpu_result(Type::Named {
+                    symbol: self.library.gpu_array?,
+                    arguments: vec![Type::Parameter(element)],
+                })?,
+            });
         }
         if Some(owner) == self.library.port {
             let element = TypeParameter {
@@ -1157,6 +1185,170 @@ impl Checker<'_> {
     }
 
     /// `counter.Load()`, `counter.WrappingAdd(1)`: значение ячейки `Atomic<T>` — `T`.
+    /// `Gpu.Run(Scale, 1024, numbers, 2.0)`: ядро, число потоков по каждому измерению его
+    /// группы, затем аргументы ядра после `GpuThread`. Массивы ядро одалживает на время
+    /// запуска; один массив нельзя дать запуску дважды, если хотя бы раз он `exclusive`.
+    fn gpu_run_call(
+        &mut self,
+        arguments: &[Argument],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let kernel = arguments.first().and_then(|first| {
+            let name_span = match &first.value.kind {
+                ExpressionKind::Name(name) => name.span,
+                ExpressionKind::Member { member, .. } => member.span,
+                _ => return None,
+            };
+            match self.resolution(name_span) {
+                Some(name_resolution::Resolution::Reference(symbol))
+                    if self.kernels.contains_key(symbol) =>
+                {
+                    Some(*symbol)
+                }
+                _ => None,
+            }
+        });
+        let Some(kernel) = kernel else {
+            let at = arguments.first().map_or(span, |first| first.value.span);
+            self.error(
+                at,
+                "`Gpu.Run` starts a kernel: its first argument is a function declared `kernel(...)`"
+                    .to_string(),
+                Some("`Gpu.Run(Scale, 1024, numbers, 2.0)`".to_string()),
+            );
+            self.check_loose_arguments(arguments.get(1..).unwrap_or_default());
+            return Type::Error;
+        };
+        self.gpu_runs.insert(self.location(span), kernel);
+        let dimensions = self.kernels[&kernel].len();
+        let Some(kernel_signature) = self.functions.get(&kernel).cloned() else {
+            return Type::Error;
+        };
+        let count_names: &[&str] = match dimensions {
+            1 => &["threads"],
+            2 => &["width", "height"],
+            _ => &["width", "height", "depth"],
+        };
+        let mut parameters: Vec<FieldInfo> = count_names
+            .iter()
+            .map(|name| {
+                FieldInfo::new(
+                    Some((*name).to_string()),
+                    Type::Primitive(Primitive::UInt32),
+                )
+            })
+            .collect();
+        parameters.extend(kernel_signature.parameters.iter().skip(1).cloned());
+        let Some(return_type) = self.gpu_result(Type::void()) else {
+            return Type::Error;
+        };
+        let signature = Signature {
+            inferred_parameters: Vec::new(),
+            explicit_parameters: Vec::new(),
+            receiver: None,
+            parameters,
+            return_type,
+        };
+        let kernel_name = self.symbol_name(kernel).to_string();
+        let result = self.check_call_arguments(
+            &signature,
+            &format!("Gpu.Run({kernel_name})"),
+            &[],
+            &arguments[1..],
+            expected,
+            span,
+            Inference::new(Vec::new()),
+        );
+        // Гонки: массив, в который ядро пишет, больше никак не передаётся этому запуску.
+        let mut passed: Vec<(SymbolId, bool, Span)> = Vec::new();
+        for (argument, parameter) in arguments[1 + dimensions.min(arguments.len() - 1)..]
+            .iter()
+            .zip(kernel_signature.parameters.iter().skip(1))
+        {
+            if self.gpu_array_element(&parameter.field_type).is_none() {
+                continue;
+            }
+            let ExpressionKind::Name(name) = &argument.value.kind else {
+                continue;
+            };
+            let Some(symbol) = self.symbol_at(name.span) else {
+                continue;
+            };
+            let writes = parameter.passing == Some(PassingMode::Exclusive);
+            if let Some((_, other_writes, _)) = passed.iter().find(|(other, _, _)| *other == symbol)
+                && (writes || *other_writes)
+            {
+                self.error(
+                    argument.value.span,
+                    format!(
+                        "`{}` is passed to `{kernel_name}` twice, and the kernel writes into it",
+                        name.text
+                    ),
+                    Some(
+                        "threads would read elements that other threads are writing; pass a copy"
+                            .to_string(),
+                    ),
+                );
+            }
+            passed.push((symbol, writes, argument.value.span));
+        }
+        result
+    }
+
+    /// `Result<value, GpuError>`.
+    pub(crate) fn gpu_result(&self, value: Type) -> Option<Type> {
+        Some(Type::Named {
+            symbol: self.library.result?,
+            arguments: vec![
+                value,
+                Type::Named {
+                    symbol: self.library.gpu_error?,
+                    arguments: Vec::new(),
+                },
+            ],
+        })
+    }
+
+    /// `GpuArray<T>` на процессоре: номера элементов — `uint32`, как на видеокарте.
+    fn gpu_array_method_signature(&self, method: SymbolId, owner: SymbolId) -> Option<Signature> {
+        let element_parameter = TypeParameter { owner, index: 0 };
+        let element = Type::Parameter(element_parameter);
+        let index = || {
+            FieldInfo::new(
+                Some("index".to_string()),
+                Type::Primitive(Primitive::UInt32),
+            )
+        };
+        let (passing, parameters, return_type) = match self.symbol_name(method) {
+            "Read" => (None, vec![index()], element.clone()),
+            "Write" => (
+                Some(PassingMode::Exclusive),
+                vec![
+                    index(),
+                    FieldInfo::new(Some("value".to_string()), element.clone()),
+                ],
+                Type::void(),
+            ),
+            "Count" => (None, Vec::new(), Type::Primitive(Primitive::UInt32)),
+            "Release" => (Some(PassingMode::Owned), Vec::new(), Type::void()),
+            _ => return None,
+        };
+        Some(Signature {
+            inferred_parameters: vec![element_parameter],
+            explicit_parameters: Vec::new(),
+            receiver: Some((
+                passing,
+                Type::Named {
+                    symbol: owner,
+                    arguments: vec![element],
+                },
+            )),
+            parameters,
+            return_type,
+        })
+    }
+
     fn atomic_method_signature(&self, method: SymbolId, owner: SymbolId) -> Option<Signature> {
         let element_parameter = TypeParameter { owner, index: 0 };
         let element = Type::Parameter(element_parameter);
