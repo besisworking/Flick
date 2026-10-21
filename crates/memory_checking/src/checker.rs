@@ -269,7 +269,11 @@ impl<'a> FunctionChecker<'a> {
         counts_text: bool,
     ) -> bool {
         match value_type {
-            Type::Primitive(_) | Type::Range(_) | Type::RegisterValue { .. } => false,
+            // Функция-значение — адрес кода, данных у неё нет (замыканий во Flick нет).
+            Type::Primitive(_)
+            | Type::Range(_)
+            | Type::RegisterValue { .. }
+            | Type::Function(_) => false,
             Type::Parameter(_) | Type::Error => true,
             Type::Named { symbol, arguments } => {
                 let name = self.name_of(*symbol);
@@ -732,7 +736,8 @@ impl<'a> FunctionChecker<'a> {
             ExpressionKind::This => self.name_origins(expression.span),
             ExpressionKind::Member { object, member } => {
                 if matches!(self.resolution(member.span), Some(Resolution::Reference(_))) {
-                    return BTreeSet::new();
+                    // Путь к константе, варианту или функции (`File.Open` как значение).
+                    return self.name_origins(member.span);
                 }
                 self.origins_of_projection(object, regions)
             }
@@ -803,6 +808,25 @@ impl<'a> FunctionChecker<'a> {
             }
             kind if kind.is_local() => self.origins.get(&symbol).cloned().unwrap_or_default(),
             SymbolKind::Constant => BTreeSet::from([Origin::Frozen]),
+            // Функция-значение: её вызов не знает обязательств функции, поэтому функция,
+            // которая кладёт данные одного параметра в другой, значением стать не может.
+            SymbolKind::Function | SymbolKind::Method { .. } => {
+                if self
+                    .known_requirements
+                    .get(&symbol)
+                    .is_some_and(|requirements| !requirements.is_empty())
+                {
+                    self.error(
+                        span,
+                        format!(
+                            "`{}` stores data of one parameter in another, so it cannot be a function value",
+                            self.name_of(symbol)
+                        ),
+                        "the call through the value could not check where the data goes; call the function directly",
+                    );
+                }
+                BTreeSet::new()
+            }
             _ => BTreeSet::new(),
         }
     }
@@ -976,9 +1000,16 @@ impl<'a> FunctionChecker<'a> {
                     .position(|parameter| parameter.name.as_deref() == Some(name.text.as_str())),
                 None => (position < signature.parameters.len()).then_some(position),
             });
-            let passing = parameter_index.and_then(|index| {
+            let mut passing = parameter_index.and_then(|index| {
                 signature.and_then(|signature| signature.parameters[index].passing)
             });
+            // Вызов функции-значения: способы передачи — из её типа.
+            if target.is_none()
+                && let Some(Type::Function(function)) = self.expression_type(callee)
+                && let Some((value_passing, _)) = function.parameters.get(position)
+            {
+                passing = *value_passing;
+            }
             passed.push((
                 &argument.value,
                 passing,

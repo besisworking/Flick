@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use name_resolution::SymbolId;
+use syntax_tree::PassingMode;
 
 /// Тип значения.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -22,9 +23,59 @@ pub enum Type {
     /// Прочитанное значение регистра устройства (`controller.controllerStatus.Read()`):
     /// его поля — битовые поля регистра (`status.ready`), всё число — `status.value`.
     RegisterValue { block: SymbolId, register: usize },
+    /// Функция как значение: `realtime function boolean(int32, int32)`.
+    Function(Box<FunctionType>),
     /// Тип выражения, в котором уже найдена ошибка. Совместим с чем угодно,
     /// чтобы одна ошибка не порождала цепочку следующих.
     Error,
+}
+
+/// Тип функции-значения. Способ передачи `shared` хранится как `None` (это одно и то же).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FunctionType {
+    pub effects: FunctionEffects,
+    pub parameters: Vec<(Option<PassingMode>, Type)>,
+    pub return_type: Type,
+}
+
+/// Эффекты, которые важны тому, кто вызывает функцию-значение.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct FunctionEffects {
+    pub realtime: bool,
+    pub may_block: bool,
+    pub touches_hardware: bool,
+}
+
+impl FunctionEffects {
+    /// Можно ли функцию с эффектами `self` положить в значение с эффектами `target`:
+    /// обещание `realtime` нужно сдержать, а ожидание и железо должны быть видны.
+    pub fn fits(self, target: FunctionEffects) -> bool {
+        (!target.realtime || self.realtime)
+            && (!self.may_block || target.may_block)
+            && (!self.touches_hardware || target.touches_hardware)
+    }
+
+    pub fn words(self) -> String {
+        let mut words = String::new();
+        if self.realtime {
+            words.push_str("realtime ");
+        }
+        if self.may_block {
+            words.push_str("may_block ");
+        }
+        if self.touches_hardware {
+            words.push_str("touches_hardware ");
+        }
+        words
+    }
+}
+
+/// `shared` и отсутствие пометки — один способ передачи.
+pub fn normalized_passing(passing: Option<PassingMode>) -> Option<PassingMode> {
+    match passing {
+        Some(PassingMode::Shared) => None,
+        other => other,
+    }
 }
 
 /// Параметр типа: объявление-владелец и номер параметра в его списке `<...>`.
@@ -77,8 +128,35 @@ impl Type {
                         .all(|(first, second)| first.is_compatible_with(second))
             }
             (Type::Range(first), Type::Range(second)) => first.is_compatible_with(second),
+            (Type::Function(first), Type::Function(second)) => {
+                first.effects == second.effects
+                    && first.parameters.len() == second.parameters.len()
+                    && first.parameters.iter().zip(&second.parameters).all(
+                        |((first_passing, first_type), (second_passing, second_type))| {
+                            first_passing == second_passing
+                                && first_type.is_compatible_with(second_type)
+                        },
+                    )
+                    && first.return_type.is_compatible_with(&second.return_type)
+            }
             _ => self == other,
         }
+    }
+
+    /// Применяет `change` к каждому вложенному типу функции-значения.
+    pub(crate) fn map_function(
+        function: &FunctionType,
+        mut change: impl FnMut(&Type) -> Type,
+    ) -> Type {
+        Type::Function(Box::new(FunctionType {
+            effects: function.effects,
+            parameters: function
+                .parameters
+                .iter()
+                .map(|(passing, parameter)| (*passing, change(parameter)))
+                .collect(),
+            return_type: change(&function.return_type),
+        }))
     }
 
     /// Заменяет параметры типа владельца `owner` на значения из `arguments`.
@@ -99,6 +177,9 @@ impl Type {
                     .collect(),
             },
             Type::Range(bound) => Type::Range(Box::new(bound.substitute(owner, arguments))),
+            Type::Function(function) => {
+                Type::map_function(function, |inner| inner.substitute(owner, arguments))
+            }
             _ => self.clone(),
         }
     }
@@ -132,6 +213,16 @@ impl Type {
             Type::Range(bound) => Some(Type::Range(Box::new(
                 bound.substitute_known(owner, arguments)?,
             ))),
+            Type::Function(function) => {
+                let mut missing = false;
+                let result = Type::map_function(function, |inner| {
+                    inner.substitute_known(owner, arguments).unwrap_or_else(|| {
+                        missing = true;
+                        Type::Error
+                    })
+                });
+                (!missing).then_some(result)
+            }
             _ => Some(self.clone()),
         }
     }
@@ -179,6 +270,19 @@ impl Type {
             (Type::Range(expected), Type::Range(actual)) => {
                 expected.infer_parameters(actual, owner, arguments)
             }
+            (Type::Function(expected), Type::Function(actual)) => {
+                expected.effects == actual.effects
+                    && expected.parameters.len() == actual.parameters.len()
+                    && expected.parameters.iter().zip(&actual.parameters).all(
+                        |((expected_passing, expected_type), (actual_passing, actual_type))| {
+                            expected_passing == actual_passing
+                                && expected_type.infer_parameters(actual_type, owner, arguments)
+                        },
+                    )
+                    && expected
+                        .return_type
+                        .infer_parameters(&actual.return_type, owner, arguments)
+            }
             _ => self == actual,
         }
     }
@@ -221,6 +325,16 @@ impl Inference {
                     .collect::<Option<Vec<Type>>>()?,
             }),
             Type::Range(bound) => Some(Type::Range(Box::new(self.apply_known(bound)?))),
+            Type::Function(function) => {
+                let mut missing = false;
+                let result = Type::map_function(function, |inner| {
+                    self.apply_known(inner).unwrap_or_else(|| {
+                        missing = true;
+                        Type::Error
+                    })
+                });
+                (!missing).then_some(result)
+            }
             _ => Some(value_type.clone()),
         }
     }
@@ -239,6 +353,7 @@ impl Inference {
                     .collect(),
             },
             Type::Range(bound) => Type::Range(Box::new(self.apply(bound))),
+            Type::Function(function) => Type::map_function(function, |inner| self.apply(inner)),
             _ => value_type.clone(),
         }
     }
@@ -274,6 +389,17 @@ impl Inference {
                         .all(|(pattern, actual)| self.unify(pattern, actual))
             }
             (Type::Range(pattern), Type::Range(actual)) => self.unify(pattern, actual),
+            // Эффекты сравнивает тот, кто кладёт функцию в значение.
+            (Type::Function(pattern), Type::Function(actual)) => {
+                pattern.parameters.len() == actual.parameters.len()
+                    && pattern.parameters.iter().zip(&actual.parameters).all(
+                        |((pattern_passing, pattern_type), (actual_passing, actual_type))| {
+                            pattern_passing == actual_passing
+                                && self.unify(pattern_type, actual_type)
+                        },
+                    )
+                    && self.unify(&pattern.return_type, &actual.return_type)
+            }
             _ => pattern == actual,
         }
     }

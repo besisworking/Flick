@@ -444,3 +444,33 @@ fn manual_memory_order_needs_a_permission() {
         Vec::<String>::new()
     );
 }
+
+#[test]
+fn calls_of_function_values_follow_their_type() {
+    assert_eq!(
+        short(messages_of(&[
+            "realtime function int32 Apply(realtime function int32(int32) step, int32 value)",
+            "{",
+            "    return step(value)",
+            "}",
+            "realtime function int32 Again(int32 value)",
+            "{",
+            "    realtime function int32(int32) self = Again",
+            "    return Apply(self, value)",
+            "}",
+            "realtime function void CallsBlocking(may_block function void(int32) wait)",
+            "{",
+            "    wait(1)",
+            "}",
+            "function void Plain(touches_hardware function void() poke)",
+            "{",
+            "    poke()",
+            "}",
+        ])),
+        vec![
+            "error: `realtime` functions `Again`, `Apply` call each other in a cycle",
+            "error: `realtime` code cannot call `wait`: it may block",
+            "error: `poke` touches hardware, so `Plain` must be marked `touches_hardware`",
+        ]
+    );
+}

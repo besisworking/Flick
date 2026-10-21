@@ -312,6 +312,7 @@ impl Parser<'_> {
                     span: test_token.span,
                 },
                 arguments: Vec::new(),
+                function: None,
                 span: test_token.span,
             },
             name,
@@ -493,7 +494,7 @@ impl Parser<'_> {
     }
 }
 
-fn effect_kind(kind: TokenKind) -> Option<EffectKind> {
+pub(crate) fn effect_kind(kind: TokenKind) -> Option<EffectKind> {
     match kind {
         TokenKind::Keyword(Keyword::Realtime) => Some(EffectKind::Realtime),
         TokenKind::Keyword(Keyword::MayBlock) => Some(EffectKind::MayBlock),

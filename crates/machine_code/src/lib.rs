@@ -194,7 +194,9 @@ pub fn reachable_functions(module: &Module, entry: FunctionId) -> Vec<FunctionId
 /// Функции, которые вызывает команда: `call` или задачи `parallel`.
 pub(crate) fn called_functions(operation: &Operation) -> Vec<FunctionId> {
     match operation {
-        Operation::Call { function, .. } => vec![*function],
+        Operation::Call { function, .. } | Operation::FunctionAddress { function } => {
+            vec![*function]
+        }
         Operation::Parallel { calls } => calls.iter().map(|call| call.function).collect(),
         _ => Vec::new(),
     }
@@ -229,6 +231,7 @@ pub(crate) fn machine_type(value_type: &IrType, pointer: types::Type) -> Option<
         IrType::Vector(_) => types::F32X4,
         IrType::Pointer(_)
         | IrType::Region
+        | IrType::Function(_)
         | IrType::Struct(_)
         | IrType::Enum(_)
         | IrType::Array(_)
@@ -281,21 +284,43 @@ pub(crate) fn function_signature<M: CodeModule>(
     layout: &DataLayout,
     function: FunctionId,
 ) -> Signature {
-    let pointer = target.target_config().pointer_type();
     let function = &module.functions[function.0];
-    let mut signature = target.make_signature();
+    let parameter_types: Vec<IrType> = function
+        .parameters
+        .iter()
+        .map(|parameter| function.value_type(*parameter).clone())
+        .collect();
+    signature_of_types(
+        target.target_config(),
+        module,
+        layout,
+        &parameter_types,
+        &function.return_type,
+    )
+}
+
+/// Подпись машинного кода для параметров и результата IR — одна и та же у самой функции
+/// и у её вызова через значение.
+pub(crate) fn signature_of_types(
+    frontend: cranelift_codegen::isa::TargetFrontendConfig,
+    module: &Module,
+    layout: &DataLayout,
+    parameter_types: &[IrType],
+    return_type: &IrType,
+) -> Signature {
+    let pointer = frontend.pointer_type();
+    let mut signature = Signature::new(frontend.default_call_conv);
     let machine = |value_type: &IrType| machine_type(value_type, pointer).expect("простой тип");
-    if let Some(fields) = register_fields(module, layout, &function.return_type) {
+    if let Some(fields) = register_fields(module, layout, return_type) {
         for (_, field_type) in fields {
             signature.returns.push(AbiParam::new(machine(&field_type)));
         }
-    } else if is_aggregate(&function.return_type) {
+    } else if is_aggregate(return_type) {
         signature.params.push(AbiParam::new(pointer));
-    } else if let Some(return_type) = machine_type(&function.return_type, pointer) {
-        signature.returns.push(AbiParam::new(return_type));
+    } else if let Some(machine_return) = machine_type(return_type, pointer) {
+        signature.returns.push(AbiParam::new(machine_return));
     }
-    for parameter in &function.parameters {
-        let parameter_type = function.value_type(*parameter);
+    for parameter_type in parameter_types {
         if let Some(fields) = register_fields(module, layout, parameter_type) {
             for (_, field_type) in fields {
                 signature.params.push(AbiParam::new(machine(&field_type)));

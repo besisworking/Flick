@@ -366,22 +366,37 @@ impl<'module> Machine<'module> {
                 if self.steps > STEP_LIMIT {
                     return Err(Trap::TooManySteps);
                 }
-                match &instruction.operation {
+                let direct_or_indirect = match &instruction.operation {
                     Operation::Call {
-                        function: callee,
+                        function,
                         arguments,
-                    } => {
-                        let arguments = arguments
-                            .iter()
-                            .map(|value| get(&frame.values, *value))
-                            .collect::<Result<Vec<Value>, Trap>>()?;
-                        let callee = self.function(*callee)?;
-                        if task.frames.len() >= CALL_DEPTH_LIMIT {
-                            return Err(Trap::TooDeepRecursion);
+                    } => Some((*function, arguments)),
+                    Operation::CallIndirect { callee, arguments } => {
+                        match get(&frame.values, *callee)? {
+                            Value::Function(function) => Some((function, arguments)),
+                            other => {
+                                return Err(Trap::MalformedProgram(format!(
+                                    "{other} is not a function"
+                                )));
+                            }
                         }
-                        task.frames
-                            .push(Frame::new(callee, arguments, Some(instruction.result)));
                     }
+                    _ => None,
+                };
+                if let Some((callee, arguments)) = direct_or_indirect {
+                    let arguments = arguments
+                        .iter()
+                        .map(|value| get(&frame.values, *value))
+                        .collect::<Result<Vec<Value>, Trap>>()?;
+                    let callee = self.function(callee)?;
+                    if task.frames.len() >= CALL_DEPTH_LIMIT {
+                        return Err(Trap::TooDeepRecursion);
+                    }
+                    task.frames
+                        .push(Frame::new(callee, arguments, Some(instruction.result)));
+                    continue;
+                }
+                match &instruction.operation {
                     Operation::Parallel { calls } => {
                         let calls = calls
                             .iter()
@@ -775,8 +790,11 @@ impl<'module> Machine<'module> {
                 let elements = vec![initial; usize::try_from(count).unwrap_or(0)];
                 self.allocate_in_region(&region, elements, &element_type, *result)
             }
+            Operation::FunctionAddress { function } => Ok(Value::Function(*function)),
             // Вызовы и `parallel` выполняет `advance`: у них свой стек.
-            Operation::Call { .. } | Operation::Parallel { .. } => Err(Trap::MalformedProgram(
+            Operation::Call { .. }
+            | Operation::CallIndirect { .. }
+            | Operation::Parallel { .. } => Err(Trap::MalformedProgram(
                 "calls are run by the task loop".to_string(),
             )),
             // У интерпретатора нет настоящих тактов: счётчик — число выполненных шагов.

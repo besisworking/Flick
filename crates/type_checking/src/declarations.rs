@@ -5,13 +5,15 @@ use std::collections::HashSet;
 use name_resolution::{Resolution, SymbolId, SymbolKind};
 use source_files::{FileId, Span};
 use syntax_tree::{
-    BitPosition, ExtendDeclaration, FunctionDeclaration, Item, ItemKind, Name,
-    RegistersDeclaration, TypeParameterDeclaration, TypeReference,
+    BitPosition, EffectKind, ExtendDeclaration, FunctionDeclaration, FunctionKind, Item, ItemKind,
+    Name, RegistersDeclaration, TypeParameterDeclaration, TypeReference,
 };
 
 use crate::checker::{AliasState, Checker, FieldInfo, Signature, VariantInfo};
 use crate::literals::parse_integer;
-use crate::types::{Contract, Primitive, Type, TypeParameter};
+use crate::types::{
+    Contract, FunctionEffects, FunctionType, Primitive, Type, TypeParameter, normalized_passing,
+};
 
 impl<'a> Checker<'a> {
     pub(crate) fn collect_declarations(&mut self) {
@@ -415,6 +417,23 @@ impl<'a> Checker<'a> {
         symbol: SymbolId,
         owner: Option<SymbolId>,
     ) -> Signature {
+        let mut effects = FunctionEffects::default();
+        for effect in &declaration.effects {
+            match effect.kind {
+                EffectKind::Realtime => effects.realtime = true,
+                EffectKind::MayBlock => effects.may_block = true,
+                EffectKind::TouchesHardware => effects.touches_hardware = true,
+                _ => {}
+            }
+        }
+        // Проверки и замеры могут ждать (см. проверку эффектов).
+        if matches!(
+            declaration.kind,
+            FunctionKind::Test | FunctionKind::Benchmark
+        ) {
+            effects.may_block = true;
+        }
+        self.function_effects.insert(symbol, effects);
         let own_parameters: Vec<TypeParameter> = (0..declaration.type_parameters.len())
             .map(|index| TypeParameter {
                 owner: symbol,
@@ -672,6 +691,9 @@ impl<'a> Checker<'a> {
     // ----- Перевод записи типа в тип -----
 
     pub(crate) fn lower_type(&mut self, type_reference: &TypeReference) -> Type {
+        if let Some(function) = &type_reference.function {
+            return self.lower_function_type(function);
+        }
         let arguments: Vec<Type> = type_reference
             .arguments
             .iter()
@@ -685,6 +707,37 @@ impl<'a> Checker<'a> {
             return Type::Error;
         };
         self.named_type(*symbol, arguments, type_reference.span)
+    }
+
+    /// `realtime function boolean(int32, int32)`.
+    fn lower_function_type(&mut self, function: &syntax_tree::FunctionTypeReference) -> Type {
+        let mut effects = FunctionEffects::default();
+        for effect in &function.effects {
+            match effect.kind {
+                EffectKind::Realtime => effects.realtime = true,
+                EffectKind::MayBlock => effects.may_block = true,
+                EffectKind::TouchesHardware => effects.touches_hardware = true,
+                other => self.error(
+                    effect.span,
+                    format!("`{}` cannot describe a function value", other.keyword()),
+                    Some(
+                        "a function value may be `realtime`, `may_block` or `touches_hardware`"
+                            .to_string(),
+                    ),
+                ),
+            }
+        }
+        let parameters = function
+            .parameters
+            .iter()
+            .map(|(passing, parameter)| (normalized_passing(*passing), self.lower_type(parameter)))
+            .collect();
+        let return_type = self.lower_type(&function.return_type);
+        Type::Function(Box::new(FunctionType {
+            effects,
+            parameters,
+            return_type,
+        }))
     }
 
     /// Тип по символу и аргументам типа, с проверкой их числа.

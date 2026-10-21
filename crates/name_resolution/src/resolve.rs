@@ -217,6 +217,13 @@ impl Resolver<'_> {
     // ----- Типы -----
 
     fn resolve_type(&mut self, type_reference: &TypeReference) {
+        if let Some(function) = &type_reference.function {
+            self.resolve_type(&function.return_type);
+            for (_, parameter) in &function.parameters {
+                self.resolve_type(parameter);
+            }
+            return;
+        }
         let segments: Vec<&Name> = type_reference.path.segments.iter().collect();
         if let Some((symbol, consumed)) = self.resolve_path(&segments, PathPosition::Type) {
             let kind = self.kind_of(symbol);

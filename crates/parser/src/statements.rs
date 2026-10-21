@@ -100,6 +100,14 @@ impl Parser<'_> {
                 StatementKind::Continue
             }
             TokenKind::Identifier => self.parse_declaration_or_expression_statement()?,
+            // `function boolean(int32, int32) less = IsLess`: переменная типа функции.
+            TokenKind::Keyword(Keyword::Function)
+            | TokenKind::Keyword(
+                Keyword::Realtime | Keyword::MayBlock | Keyword::TouchesHardware,
+            ) => {
+                let declared_type = self.parse_type()?;
+                self.parse_variable_declaration(false, Some(declared_type))?
+            }
             _ => self.parse_expression_or_assignment()?,
         };
 

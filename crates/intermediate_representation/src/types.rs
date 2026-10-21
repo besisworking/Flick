@@ -24,6 +24,16 @@ pub enum IrType {
     /// один регистр на 4 числа; в памяти `vector2` занимает 8 байт, `vector3` и `vector4` —
     /// 16 байт с выравниванием 16 (у `vector3` четвёртое число — заполнитель).
     Vector(u8),
+    /// Функция как значение: адрес её кода. Параметры — уже в виде передачи (`exclusive` —
+    /// указатель), как у самой функции.
+    Function(Box<FunctionPointerType>),
+}
+
+/// Подпись функции-значения.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FunctionPointerType {
+    pub parameters: Vec<IrType>,
+    pub return_type: IrType,
 }
 
 /// Целое: ширина в битах и знак. `index` — это `u64`.

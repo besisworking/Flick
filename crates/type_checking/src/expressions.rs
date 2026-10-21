@@ -13,7 +13,7 @@ use syntax_tree::{
 
 use crate::checker::{Checker, FieldInfo};
 use crate::literals::{parse_float, parse_integer};
-use crate::types::{Primitive, Type};
+use crate::types::{Inference, Primitive, Type, TypeParameter};
 
 /// Наибольшее целое, которое `float32` и `float64` хранят без потери точности.
 const LARGEST_EXACT_FLOAT32_INTEGER: u128 = 1 << 24;
@@ -365,16 +365,10 @@ impl Checker<'_> {
                 .get(&symbol)
                 .cloned()
                 .unwrap_or(Type::Error),
-            SymbolKind::Method { .. } => {
-                let method_name = self.symbol_name(symbol);
-                self.error(
-                    name.span,
-                    format!("`{method_name}` is a method, not a value"),
-                    Some(format!("call it: `{method_name}(...)`")),
-                );
-                Type::Error
+            SymbolKind::Function | SymbolKind::Method { .. } => {
+                self.function_value(symbol, name.span, expected)
             }
-            SymbolKind::Function | SymbolKind::Task => {
+            SymbolKind::Task => {
                 let function_name = self.symbol_name(symbol);
                 self.error(
                     name.span,
@@ -394,6 +388,99 @@ impl Checker<'_> {
             }
             _ => Type::Error,
         }
+    }
+
+    /// `IsLess` без вызова: функция как значение. Обобщённая функция берёт параметры типа
+    /// из ожидаемого типа (`function int32(int32, int32) pick = Max`).
+    fn function_value(&mut self, symbol: SymbolId, span: Span, expected: Option<&Type>) -> Type {
+        let name = self.symbol_name(symbol);
+        let Some(signature) = self.functions.get(&symbol).cloned() else {
+            return Type::Error;
+        };
+        let is_contract_method = matches!(self.symbol_kind(symbol),
+            SymbolKind::Method { owner } if self.symbol_kind(owner) == SymbolKind::Contract);
+        if signature.receiver.is_some() || is_contract_method {
+            self.error(
+                span,
+                format!("`{name}` works on a value (`this`), so it cannot be a function value"),
+                Some(
+                    "write a function that takes the value as a parameter and calls the method"
+                        .to_string(),
+                ),
+            );
+            return Type::Error;
+        }
+        let effects = self
+            .function_effects
+            .get(&symbol)
+            .copied()
+            .unwrap_or_default();
+        let own_type = Type::Function(Box::new(crate::types::FunctionType {
+            effects,
+            parameters: signature
+                .parameters
+                .iter()
+                .map(|parameter| {
+                    (
+                        crate::types::normalized_passing(parameter.passing),
+                        parameter.field_type.clone(),
+                    )
+                })
+                .collect(),
+            return_type: signature.return_type.clone(),
+        }));
+        let expected_function = match expected {
+            Some(Type::Function(function)) => Some(function.as_ref().clone()),
+            _ => None,
+        };
+        let mut value_type = own_type.clone();
+        if !signature.inferred_parameters.is_empty() {
+            let mut inference = Inference::new(signature.inferred_parameters.clone());
+            let solved = expected.is_some_and(|expected| inference.unify(&own_type, expected))
+                && inference.unknown_parameters().is_empty();
+            if !solved {
+                self.error(
+                    span,
+                    format!("the types of generic function `{name}` are not known here"),
+                    Some(format!(
+                        "give the value a function type: `function int32(int32, int32) choose = {name}`"
+                    )),
+                );
+                return Type::Error;
+            }
+            let values: Vec<(TypeParameter, Type)> = signature
+                .inferred_parameters
+                .iter()
+                .map(|parameter| (*parameter, inference.apply(&Type::Parameter(*parameter))))
+                .collect();
+            self.check_contracts(&values, span, name);
+            let location = self.location(span);
+            self.call_type_arguments.insert(location, values);
+            value_type = inference.apply(&own_type);
+        }
+        // Эффекты функции должны подходить к эффектам значения.
+        if let Some(target) = expected_function
+            && let Type::Function(function) = &value_type
+            && function.parameters.len() == target.parameters.len()
+        {
+            if !effects.fits(target.effects) {
+                let reason = if target.effects.realtime && !effects.realtime {
+                    format!("`{name}` is not `realtime`, but the function value must be")
+                } else if effects.may_block && !target.effects.may_block {
+                    format!("`{name}` may block, so the function value must be `may_block`")
+                } else {
+                    format!(
+                        "`{name}` touches hardware, so the function value must be `touches_hardware`"
+                    )
+                };
+                self.error(span, reason, None);
+                return Type::Error;
+            }
+            let mut adjusted = function.as_ref().clone();
+            adjusted.effects = target.effects;
+            value_type = Type::Function(Box::new(adjusted));
+        }
+        value_type
     }
 
     /// Вариант без данных как значение: `InputEvent.WindowLostFocus`, `Option.None`.

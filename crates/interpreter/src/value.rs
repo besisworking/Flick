@@ -31,6 +31,8 @@ pub enum Value {
     Elements(Vec<Value>),
     /// Память, в которую ещё ничего не записали.
     Uninitialized,
+    /// Функция как значение.
+    Function(intermediate_representation::FunctionId),
 }
 
 /// Адрес: ячейка памяти и путь внутри неё (номера полей и элементов).
@@ -90,6 +92,7 @@ impl fmt::Display for Value {
                 write!(formatter, "[{}]", elements.join(", "))
             }
             Value::Uninitialized => write!(formatter, "?"),
+            Value::Function(function) => write!(formatter, "function {}", function.0),
         }
     }
 }

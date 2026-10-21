@@ -48,11 +48,22 @@ pub struct TypeParameterDeclaration {
 pub struct TypeReference {
     pub path: Path,
     pub arguments: Vec<TypeReference>,
+    /// Тип функции: `realtime function boolean(int32, int32)`. Тогда `path` — слово
+    /// `function`, а `arguments` пусты.
+    pub function: Option<Box<FunctionTypeReference>>,
     pub span: Span,
 }
 
+/// `[эффекты] function Результат(Параметры)`: функция как значение.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionTypeReference {
+    pub effects: Vec<Effect>,
+    pub return_type: TypeReference,
+    pub parameters: Vec<(Option<PassingMode>, TypeReference)>,
+}
+
 /// Как значение передаётся в параметр или цикл (правило C модели памяти).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PassingMode {
     Shared,
     Exclusive,

@@ -120,7 +120,8 @@ fn declare_external_functions<M: CodeModule>(
             match &instruction.operation {
                 Operation::Call {
                     function: callee, ..
-                } => {
+                }
+                | Operation::FunctionAddress { function: callee } => {
                     let Some(id) = compiled.functions.get(callee) else {
                         return Err(format!("calls function {} that was not compiled", callee.0));
                     };
@@ -452,6 +453,13 @@ fn declare_external_functions<M: CodeModule>(
         texts,
         constant_arrays: HashMap::new(),
     })
+}
+
+/// Кого вызывает `call`: известную функцию или функцию-значение.
+#[derive(Clone, Copy)]
+enum Callee {
+    Direct(FunctionId),
+    Indirect(ValueId),
 }
 
 struct Translator<'a, 'b> {
@@ -919,7 +927,14 @@ impl Translator<'_, '_> {
             Operation::Call {
                 function,
                 arguments,
-            } => self.translate_call(*function, arguments, &result_type)?,
+            } => self.translate_call(Callee::Direct(*function), arguments, &result_type)?,
+            Operation::CallIndirect { callee, arguments } => {
+                self.translate_call(Callee::Indirect(*callee), arguments, &result_type)?
+            }
+            Operation::FunctionAddress { function } => {
+                let reference = self.external.callees[function];
+                Some(self.builder.ins().func_addr(self.pointer, reference))
+            }
             Operation::Math {
                 function,
                 arguments,
@@ -1880,11 +1895,10 @@ impl Translator<'_, '_> {
 
     fn translate_call(
         &mut self,
-        function: FunctionId,
+        callee: Callee,
         arguments: &[ValueId],
         result_type: &IrType,
     ) -> TranslationResult<Option<Value>> {
-        let callee = self.external.callees[&function];
         let mut machine_arguments = Vec::new();
         let result_fields = register_fields(self.module, self.layout, result_type);
         let result_slot = if is_aggregate(result_type) && result_fields.is_none() {
@@ -1895,7 +1909,29 @@ impl Translator<'_, '_> {
             None
         };
         machine_arguments.extend(self.machine_arguments(arguments)?);
-        let call = self.builder.ins().call(callee, &machine_arguments);
+        let call = match callee {
+            Callee::Direct(function) => {
+                let reference = self.external.callees[&function];
+                self.builder.ins().call(reference, &machine_arguments)
+            }
+            Callee::Indirect(value) => {
+                let IrType::Function(pointer_type) = self.ir_type(value).clone() else {
+                    return Err(format!("v{} is not a function", value.0));
+                };
+                let signature = crate::signature_of_types(
+                    self.frontend,
+                    self.module,
+                    self.layout,
+                    &pointer_type.parameters,
+                    &pointer_type.return_type,
+                );
+                let signature = self.builder.import_signature(signature);
+                let address = self.value(value)?;
+                self.builder
+                    .ins()
+                    .call_indirect(signature, address, &machine_arguments)
+            }
+        };
         if result_slot.is_some() {
             return Ok(result_slot);
         }

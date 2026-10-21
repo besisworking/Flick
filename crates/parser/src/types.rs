@@ -3,7 +3,9 @@
 
 use lexer::{Keyword, TokenKind};
 use source_files::Span;
-use syntax_tree::{PassingMode, Path, TypeParameterDeclaration, TypeReference};
+use syntax_tree::{
+    Effect, FunctionTypeReference, PassingMode, Path, TypeParameterDeclaration, TypeReference,
+};
 
 use crate::parser::{ParseResult, Parser};
 
@@ -20,6 +22,11 @@ pub(crate) fn passing_mode(kind: TokenKind) -> Option<PassingMode> {
 impl Parser<'_> {
     pub(crate) fn parse_type(&mut self) -> ParseResult<TypeReference> {
         let token = self.current();
+        if token.kind == TokenKind::Keyword(Keyword::Function)
+            || crate::items::effect_kind(token.kind).is_some()
+        {
+            return self.parse_function_type();
+        }
         let mut segments = match token.kind {
             TokenKind::Keyword(Keyword::Void) => {
                 self.advance();
@@ -29,6 +36,7 @@ impl Parser<'_> {
                         span: token.span,
                     },
                     arguments: Vec::new(),
+                    function: None,
                     span: token.span,
                 });
             }
@@ -59,6 +67,49 @@ impl Parser<'_> {
         Ok(TypeReference {
             path,
             arguments,
+            function: None,
+            span: Span::new(start, self.previous_end()),
+        })
+    }
+
+    /// `realtime function boolean(int32, int32)`: тип функции-значения. Эффекты — те же
+    /// слова, что у объявлений; параметры — типы со способом передачи, без имён.
+    fn parse_function_type(&mut self) -> ParseResult<TypeReference> {
+        let start = self.current().span.start;
+        let mut effects = Vec::new();
+        while let Some(kind) = crate::items::effect_kind(self.current().kind) {
+            let token = self.advance();
+            effects.push(Effect {
+                kind,
+                span: token.span,
+            });
+        }
+        let function_token = self.expect(TokenKind::Keyword(Keyword::Function), "`function`")?;
+        let return_type = self.parse_type()?;
+        let (parameters, _) = self.parse_bracketed(
+            TokenKind::LeftParenthesis,
+            "`(`",
+            TokenKind::RightParenthesis,
+            "`)`",
+            |parser| {
+                let passing = passing_mode(parser.current().kind);
+                if passing.is_some() {
+                    parser.advance();
+                }
+                Ok((passing, parser.parse_type()?))
+            },
+        )?;
+        Ok(TypeReference {
+            path: Path {
+                segments: vec![self.name_from_token(function_token)],
+                span: function_token.span,
+            },
+            arguments: Vec::new(),
+            function: Some(Box::new(FunctionTypeReference {
+                effects,
+                return_type,
+                parameters,
+            })),
             span: Span::new(start, self.previous_end()),
         })
     }

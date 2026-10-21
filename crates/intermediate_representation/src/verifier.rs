@@ -903,6 +903,39 @@ impl FunctionVerifier<'_> {
                 let return_type = callee.return_type.clone();
                 self.expect_result(&result_type, &return_type);
             }
+            Operation::FunctionAddress { function } => {
+                let Some(callee) = self.module.functions.get(function.0) else {
+                    self.error(format!("function {} does not exist", function.0));
+                    return;
+                };
+                let expected = IrType::Function(Box::new(crate::FunctionPointerType {
+                    parameters: callee
+                        .parameters
+                        .iter()
+                        .map(|parameter| callee.value_type(*parameter).clone())
+                        .collect(),
+                    return_type: callee.return_type.clone(),
+                }));
+                self.expect_result(&result_type, &expected);
+            }
+            Operation::CallIndirect { callee, arguments } => {
+                let IrType::Function(signature) = self.value_type(*callee).clone() else {
+                    self.error(format!("v{} is not a function", callee.0));
+                    return;
+                };
+                if signature.parameters.len() != arguments.len() {
+                    self.error(format!(
+                        "v{} takes {} argument(s), got {}",
+                        callee.0,
+                        signature.parameters.len(),
+                        arguments.len()
+                    ));
+                }
+                for (argument, parameter_type) in arguments.iter().zip(&signature.parameters) {
+                    self.expect_type(*argument, parameter_type, "the argument");
+                }
+                self.expect_result(&result_type, &signature.return_type);
+            }
         }
     }
 

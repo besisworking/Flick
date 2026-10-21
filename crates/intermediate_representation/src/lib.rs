@@ -27,7 +27,7 @@ pub use builder::FunctionBuilder;
 pub use cleanup::{simplify_control_flow, simplify_module};
 pub use layout::{DataLayout, EnumPlacement, POINTER_SIZE, StructPlacement, TypeLayout};
 pub use printer::{render_module, render_type};
-pub use types::{IntegerType, IrType};
+pub use types::{FunctionPointerType, IntegerType, IrType};
 pub use verifier::{VerificationError, verify_module};
 
 /// Номер функции в `Module::functions`.
@@ -330,6 +330,15 @@ pub enum Operation {
         function: FunctionId,
         arguments: Vec<ValueId>,
     },
+    /// Адрес функции как значение (`function boolean(int32, int32) less = IsLess`).
+    FunctionAddress {
+        function: FunctionId,
+    },
+    /// Вызов функции-значения: какая функция — известно только во время выполнения.
+    CallIndirect {
+        callee: ValueId,
+        arguments: Vec<ValueId>,
+    },
     /// Новый регион ёмкостью `capacity` байт (`index`). Память берётся у системы сразу
     /// и «прогревается»; если система не дала память — остановка программы.
     RegionCreate {
@@ -498,6 +507,11 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         | Operation::PauseProcessor => {}
         Operation::Unary { operand, .. } => visit(operand),
         Operation::KeepValue { value } => visit(value),
+        Operation::FunctionAddress { .. } => {}
+        Operation::CallIndirect { callee, arguments } => {
+            visit(callee);
+            arguments.iter_mut().for_each(visit);
+        }
         Operation::Binary { left, right, .. } | Operation::Compare { left, right, .. } => {
             visit(left);
             visit(right);

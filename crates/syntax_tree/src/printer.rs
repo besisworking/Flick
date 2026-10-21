@@ -18,6 +18,26 @@ pub fn render_tree(tree: &SyntaxTree) -> String {
 }
 
 pub fn render_type(type_reference: &TypeReference) -> String {
+    if let Some(function) = &type_reference.function {
+        let effects: String = function
+            .effects
+            .iter()
+            .map(|effect| format!("{} ", effect.kind.keyword()))
+            .collect();
+        let parameters: Vec<String> = function
+            .parameters
+            .iter()
+            .map(|(passing, parameter)| match passing {
+                Some(passing) => format!("{} {}", passing.keyword(), render_type(parameter)),
+                None => render_type(parameter),
+            })
+            .collect();
+        return format!(
+            "{effects}function {}({})",
+            render_type(&function.return_type),
+            parameters.join(", ")
+        );
+    }
     let path = type_reference.path.to_dotted_string();
     if type_reference.arguments.is_empty() {
         return path;

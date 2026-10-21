@@ -32,7 +32,7 @@ use name_resolution::{Location, ProgramFile, ResolvedProgram, SymbolId};
 pub use checker::{FieldInfo, Signature, VariantInfo};
 pub use registers::{BitFieldInfo, RegisterInfo, RegisterOperation, WHOLE_REGISTER_FIELD};
 pub use render::render_types;
-pub use types::{Contract, Primitive, Type, TypeParameter};
+pub use types::{Contract, FunctionEffects, FunctionType, Primitive, Type, TypeParameter};
 
 /// Результат проверки типов.
 #[derive(Debug)]

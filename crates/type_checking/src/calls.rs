@@ -113,6 +113,9 @@ impl Checker<'_> {
                     }
                 } else if target.is_some() || !matches!(callee.kind, ExpressionKind::Name(_)) {
                     let callee_type = self.check_expression(callee, None);
+                    if let Type::Function(function) = self.underlying(&callee_type) {
+                        return self.function_value_call(&function, arguments, expected, span);
+                    }
                     if !callee_type.is_error() {
                         let message = format!(
                             "a value of type `{}` cannot be called",
@@ -125,6 +128,40 @@ impl Checker<'_> {
                 Type::Error
             }
         }
+    }
+
+    /// Вызов функции-значения: `less(a, b)`, `this.compare(a, b)`.
+    pub(crate) fn function_value_call(
+        &mut self,
+        function: &crate::types::FunctionType,
+        arguments: &[Argument],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let signature = Signature {
+            inferred_parameters: Vec::new(),
+            explicit_parameters: Vec::new(),
+            receiver: None,
+            parameters: function
+                .parameters
+                .iter()
+                .map(|(passing, parameter_type)| FieldInfo {
+                    name: None,
+                    field_type: parameter_type.clone(),
+                    passing: *passing,
+                })
+                .collect(),
+            return_type: function.return_type.clone(),
+        };
+        self.check_call_arguments(
+            &signature,
+            "this function",
+            &[],
+            arguments,
+            expected,
+            span,
+            Inference::new(Vec::new()),
+        )
     }
 
     /// Аргументы вызова, о котором уже сообщено как об ошибке: проверяются, чтобы найти ошибки внутри.
@@ -305,6 +342,17 @@ impl Checker<'_> {
                 .copied()
         });
         let (Some(owner), Some(method)) = (owner, method) else {
+            // `this.compare(a, b)`: поле с функцией-значением.
+            if self.has_field(&object_type, &member.text) {
+                let field_type = self.field_type(&object_type, member);
+                if let Type::Function(function) = self.underlying(&field_type) {
+                    // Тип самого поля — для перевода в IR: вызывается прочитанное значение.
+                    let callee_span = Span::new(object.span.start, member.span.end);
+                    let location = self.location(callee_span);
+                    self.expression_types.insert(location, field_type.clone());
+                    return self.function_value_call(&function, arguments, expected, span);
+                }
+            }
             let type_name = self.describe(&object_type);
             let message = if self.has_field(&object_type, &member.text) {
                 format!(

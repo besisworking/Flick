@@ -255,6 +255,7 @@ impl Parser<'_> {
                             let type_reference = TypeReference {
                                 path,
                                 arguments: type_arguments,
+                                function: None,
                                 span: Span::new(expression.span.start, self.previous_end()),
                             };
                             self.parse_value_literal(type_reference)?
@@ -271,6 +272,7 @@ impl Parser<'_> {
                     let type_reference = TypeReference {
                         path,
                         arguments: Vec::new(),
+                        function: None,
                         span: expression.span,
                     };
                     expression = self.parse_value_literal(type_reference)?;

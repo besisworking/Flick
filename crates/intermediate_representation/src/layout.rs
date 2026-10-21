@@ -115,7 +115,7 @@ fn scalar_layout(value_type: &IrType) -> Option<TypeLayout> {
         }
         IrType::Float32 => (4, 4),
         IrType::Float64 => (8, 8),
-        IrType::Pointer(_) | IrType::Region => (POINTER_SIZE, POINTER_SIZE),
+        IrType::Pointer(_) | IrType::Region | IrType::Function(_) => (POINTER_SIZE, POINTER_SIZE),
         IrType::Array(_) | IrType::Text => (2 * POINTER_SIZE, POINTER_SIZE),
         IrType::Vector(2) => (8, 8),
         IrType::Vector(_) => (16, 16),

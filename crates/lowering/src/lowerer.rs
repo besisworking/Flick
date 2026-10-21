@@ -516,6 +516,20 @@ impl<'a> Lowerer<'a> {
             Type::Named { symbol, arguments } => self.lower_named_type(*symbol, arguments, span),
             Type::Parameter(_) => unsupported(span, "a type parameter without a concrete type"),
             Type::Range(_) => unsupported(span, "a range used as a value"),
+            Type::Function(function) => {
+                let mut parameters = Vec::new();
+                for (passing, parameter) in &function.parameters {
+                    let parameter = self.lower_type(parameter, span)?;
+                    parameters.push(passed_type(*passing, parameter));
+                }
+                let return_type = self.lower_type(&function.return_type, span)?;
+                Ok(IrType::Function(Box::new(
+                    intermediate_representation::FunctionPointerType {
+                        parameters,
+                        return_type,
+                    },
+                )))
+            }
             Type::RegisterValue { block, register } => {
                 match self
                     .typed

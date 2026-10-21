@@ -66,6 +66,18 @@ pub fn render_type(module: &Module, value_type: &IrType) -> String {
             .map_or_else(|| format!("enum{}", id.0), |layout| layout.name.clone()),
         IrType::Array(element) => format!("array<{}>", render_type(module, element)),
         IrType::Pointer(target) => format!("ptr<{}>", render_type(module, target)),
+        IrType::Function(signature) => {
+            let parameters: Vec<String> = signature
+                .parameters
+                .iter()
+                .map(|parameter| render_type(module, parameter))
+                .collect();
+            format!(
+                "fn({}) -> {}",
+                parameters.join(", "),
+                render_type(module, &signature.return_type)
+            )
+        }
     }
 }
 
@@ -342,6 +354,16 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::TimestampCounterFrequency => "timestamp_counter_frequency".to_string(),
         Operation::PauseProcessor => "pause_processor".to_string(),
         Operation::KeepValue { value } => format!("keep v{}", value.0),
+        Operation::FunctionAddress { function } => format!(
+            "function_address {}",
+            module
+                .functions
+                .get(function.0)
+                .map_or("?", |function| function.name.as_str())
+        ),
+        Operation::CallIndirect { callee, arguments } => {
+            format!("call_indirect v{}({})", callee.0, values(arguments))
+        }
         Operation::DeviceRead { address, offset } => {
             format!("device_read v{} + {offset:#x}", address.0)
         }

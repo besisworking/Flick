@@ -45,6 +45,11 @@ pub(crate) struct EffectChecker<'a> {
     current_file: FileId,
     /// Вызовы между функциями с ограниченным временем: вызывающая, вызываемая.
     bounded_calls: Vec<(usize, usize)>,
+    /// Функции, ставшие значениями (`less = IsLess`): их может вызвать любой вызов
+    /// функции-значения.
+    taken_as_values: Vec<usize>,
+    /// Функции с ограниченным временем, которые вызывают функции-значения.
+    bounded_value_callers: Vec<usize>,
 }
 
 impl<'a> EffectChecker<'a> {
@@ -64,6 +69,8 @@ impl<'a> EffectChecker<'a> {
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
             current_file: FileId(0),
             bounded_calls: Vec::new(),
+            taken_as_values: Vec::new(),
+            bounded_value_callers: Vec::new(),
         }
     }
 
@@ -414,9 +421,12 @@ impl<'a> EffectChecker<'a> {
             | ExpressionKind::FloatLiteral(_)
             | ExpressionKind::StringLiteral(_)
             | ExpressionKind::BooleanLiteral(_)
-            | ExpressionKind::Name(_)
             | ExpressionKind::This => {}
-            ExpressionKind::Member { object, .. } => self.walk_expression(object, context),
+            ExpressionKind::Name(name) => self.note_function_value(name.span),
+            ExpressionKind::Member { object, member } => {
+                self.note_function_value(member.span);
+                self.walk_expression(object, context);
+            }
             ExpressionKind::Call {
                 callee, arguments, ..
             } => {
@@ -426,8 +436,44 @@ impl<'a> EffectChecker<'a> {
                 };
                 if let Some(&target) = self.typed.call_targets.get(&location) {
                     self.check_call(expression.span, target, context);
+                    // Имя вызываемой функции — не функция-значение.
+                    if let ExpressionKind::Member { object, .. } = &callee.kind {
+                        self.walk_expression(object, context);
+                    }
+                } else {
+                    let callee_location = Location {
+                        file: self.current_file,
+                        span: callee.span,
+                    };
+                    if let Some(type_checking::Type::Function(function)) =
+                        self.typed.expression_types.get(&callee_location)
+                    {
+                        let effects = EffectSet {
+                            realtime: function.effects.realtime,
+                            may_block: function.effects.may_block,
+                            touches_hardware: function.effects.touches_hardware,
+                            ..EffectSet::default()
+                        };
+                        let value_name = match &callee.kind {
+                            ExpressionKind::Name(name) => name.text.clone(),
+                            ExpressionKind::Member { member, .. } => member.text.clone(),
+                            _ => "this function value".to_string(),
+                        };
+                        self.check_call_effects(
+                            expression.span,
+                            effects,
+                            None,
+                            value_name,
+                            context,
+                        );
+                        if let Context::Function(caller) = context
+                            && self.functions[caller].effects.is_bounded()
+                        {
+                            self.bounded_value_callers.push(caller);
+                        }
+                    }
+                    self.walk_expression(callee, context);
                 }
-                self.walk_expression(callee, context);
                 for argument in arguments {
                     self.walk_expression(&argument.value, context);
                 }
@@ -525,6 +571,20 @@ impl<'a> EffectChecker<'a> {
         EffectSet::builtin()
     }
 
+    /// `IsLess` без вызова: функция становится значением.
+    fn note_function_value(&mut self, span: Span) {
+        let location = Location {
+            file: self.current_file,
+            span,
+        };
+        if let Some(Resolution::Reference(symbol)) = self.program.resolutions.get(&location)
+            && let Some(&index) = self.function_by_symbol.get(symbol)
+            && !self.taken_as_values.contains(&index)
+        {
+            self.taken_as_values.push(index);
+        }
+    }
+
     fn check_call(&mut self, span: Span, target: SymbolId, context: Context) {
         self.check_memory_ordering_permission(span, target);
         let callee_index = self.function_by_symbol.get(&target).copied();
@@ -533,7 +593,17 @@ impl<'a> EffectChecker<'a> {
             |index| self.functions[index].effects,
         );
         let callee_name = self.callee_name(target);
+        self.check_call_effects(span, callee, callee_index, callee_name, context);
+    }
 
+    fn check_call_effects(
+        &mut self,
+        span: Span,
+        callee: EffectSet,
+        callee_index: Option<usize>,
+        callee_name: String,
+        context: Context,
+    ) {
         let Context::Function(caller_index) = context else {
             if let Context::Constant(constant_name) = context
                 && !callee.compile_time
@@ -689,6 +759,14 @@ impl<'a> EffectChecker<'a> {
     /// функции) запрещена. Ищем циклы в графе вызовов (алгоритм Тарьяна).
     pub(crate) fn check_realtime_recursion(&mut self) {
         let count = self.functions.len();
+        // Вызов функции-значения может прийти в любую функцию, ставшую значением.
+        for &caller in &self.bounded_value_callers {
+            for &callee in &self.taken_as_values {
+                if self.functions[callee].effects.is_bounded() {
+                    self.bounded_calls.push((caller, callee));
+                }
+            }
+        }
         let mut successors: Vec<Vec<usize>> = vec![Vec::new(); count];
         let mut calls_itself = vec![false; count];
         for &(caller, callee) in &self.bounded_calls {

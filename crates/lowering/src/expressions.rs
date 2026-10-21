@@ -244,6 +244,23 @@ impl Lowerer<'_> {
                     IrType::Enum(layout),
                 ))
             }
+            // Функция как значение: адрес её копии (у обобщённой — для типов, которые
+            // вывела проверка типов).
+            SymbolKind::Function | SymbolKind::Method { .. } => {
+                let location = Location {
+                    file: state.file,
+                    span: name.span,
+                };
+                let mut substitution = Substitution::new();
+                if let Some(recorded) = self.typed.call_type_arguments.get(&location) {
+                    for (parameter, argument) in recorded {
+                        substitution.insert(*parameter, substitute(argument, &state.substitution));
+                    }
+                }
+                let function = self.request_function(symbol, &substitution);
+                let value_type = self.expression_ir_type(state, expression)?;
+                Ok(self.append(state, Operation::FunctionAddress { function }, value_type))
+            }
             _ => unsupported(name.span, format!("using `{}` as a value", name.text)),
         }
     }
@@ -957,6 +974,31 @@ impl Lowerer<'_> {
             return Ok(value);
         }
         let result_type = self.expression_ir_type(state, expression)?;
+        // `less(a, b)`, `this.compare(a, b)`: вызов функции-значения.
+        if !self.typed.call_targets.contains_key(&location)
+            && let Type::Function(function) = self.expression_type(state, callee)
+        {
+            let callee_value = match &callee.kind {
+                ExpressionKind::Member { object, member }
+                    if self.resolution(state.file, member.span).is_none() =>
+                {
+                    self.lower_field_read(state, object, member, callee)?
+                }
+                _ => self.lower_expression(state, callee)?,
+            };
+            let mut lowered_arguments = Vec::new();
+            for (argument, (passing, _)) in arguments.iter().zip(&function.parameters) {
+                lowered_arguments.push(self.lower_argument(state, &argument.value, *passing)?);
+            }
+            return Ok(self.append(
+                state,
+                Operation::CallIndirect {
+                    callee: callee_value,
+                    arguments: lowered_arguments,
+                },
+                result_type,
+            ));
+        }
         let Some(&target) = self.typed.call_targets.get(&location) else {
             // Конструктор варианта: `InputEvent.MouseMoved(1, 2)`.
             return self.lower_variant_constructor(

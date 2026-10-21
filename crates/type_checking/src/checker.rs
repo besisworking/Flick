@@ -137,6 +137,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) struct_fields: HashMap<SymbolId, Vec<FieldInfo>>,
     /// Закрытые поля структур (без `public`): видны только модулю структуры.
     pub(crate) private_fields: HashSet<(SymbolId, String)>,
+    /// Эффекты каждой функции и метода: нужны, когда функция становится значением.
+    pub(crate) function_effects: HashMap<SymbolId, crate::types::FunctionEffects>,
     /// Типы-ресурсы (`resource struct`, `resource enum`): у значения один владелец.
     pub(crate) resource_types: HashSet<SymbolId>,
     /// Проверяется выражение константы: его считает компилятор, поэтому в таблицах `[...]`
@@ -189,6 +191,7 @@ impl<'a> Checker<'a> {
             struct_fields: HashMap::new(),
             private_fields: HashSet::new(),
             resource_types: HashSet::new(),
+            function_effects: HashMap::new(),
             is_in_constant: false,
             fulfillments: HashSet::new(),
             contract_implementations: HashMap::new(),
@@ -824,6 +827,25 @@ pub(crate) fn describe_type(
         ),
         Type::RegisterValue { block, .. } => {
             format!("value of a `{}` register", program.symbol(*block).name)
+        }
+        Type::Function(function) => {
+            let parameters: Vec<String> = function
+                .parameters
+                .iter()
+                .map(|(passing, parameter)| {
+                    let described = describe_type(program, type_parameter_names, parameter);
+                    match passing {
+                        Some(passing) => format!("{} {described}", passing.keyword()),
+                        None => described,
+                    }
+                })
+                .collect();
+            format!(
+                "{}function {}({})",
+                function.effects.words(),
+                describe_type(program, type_parameter_names, &function.return_type),
+                parameters.join(", ")
+            )
         }
         Type::Error => "{unknown}".to_string(),
     }

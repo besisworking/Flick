@@ -2377,3 +2377,69 @@ fn resources_are_declared_and_stay_out_of_generic_code() {
         ]
     );
 }
+
+#[test]
+fn function_values_keep_their_effects() {
+    assert_eq!(
+        analyze_one(&[
+            "function boolean Slow(int32 a, int32 b)",
+            "{",
+            "    return a < b",
+            "}",
+            "",
+            "may_block function void Wait(int32 a)",
+            "{",
+            "    Console.PrintLine(a)",
+            "}",
+            "",
+            "struct Point",
+            "{",
+            "    int32 x",
+            "}",
+            "",
+            "extend Point",
+            "{",
+            "    function int32 X(this)",
+            "    {",
+            "        return this.x",
+            "    }",
+            "}",
+            "",
+            "realtime function int32 Apply(realtime function int32(int32) step, int32 value)",
+            "{",
+            "    return step(value)",
+            "}",
+            "",
+            "realtime function int32 Again(int32 value)",
+            "{",
+            "    realtime function int32(int32) self = Again",
+            "    return Apply(self, value)",
+            "}",
+            "",
+            "function T Larger<Comparable T>(T first, T second)",
+            "{",
+            "    return first",
+            "}",
+            "",
+            "function void Errors()",
+            "{",
+            "    realtime function boolean(int32, int32) fast = Slow",
+            "    function void(int32) wait = Wait",
+            "    let pick = Larger",
+            "    let method = Point.X",
+            "}",
+            "",
+            "realtime function void CallsBlocking(may_block function void(int32) wait)",
+            "{",
+            "    wait(1)",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `Slow` is not `realtime`, but the function value must be",
+            "error: `Wait` may block, so the function value must be `may_block`",
+            "error: the types of generic function `Larger` are not known here",
+            "error: `X` works on a value (`this`), so it cannot be a function value",
+        ]
+    );
+}

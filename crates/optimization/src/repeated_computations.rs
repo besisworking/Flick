@@ -97,6 +97,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::TextByteCount { .. }
         | Operation::TextHash { .. }
         | Operation::TextBytes { .. }
+        | Operation::FunctionAddress { .. }
         | Operation::TextParse { .. }
         | Operation::Math { .. }
         | Operation::MakeVector { .. }
@@ -108,6 +109,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::Load { .. }
         | Operation::Store { .. }
         | Operation::Call { .. }
+        | Operation::CallIndirect { .. }
         | Operation::ArrayCount { .. }
         | Operation::ArrayElementAddress { .. }
         | Operation::ArraySlice { .. }

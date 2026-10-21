@@ -2206,3 +2206,82 @@ fn tasks_wait_for_each_other_through_atomic_cells() {
     );
     assert_eq!(assert_agreement(&module, "game.Run", &[Vec::new()]), 1);
 }
+
+/// Функции как значения: параметр, поле структуры, переменная, обобщённая функция.
+#[test]
+fn functions_are_values() {
+    let module = compile_one(&[
+        "realtime function boolean IsLess(int32 left, int32 right)",
+        "{",
+        "    return left < right",
+        "}",
+        "",
+        "realtime function boolean IsGreater(int32 left, int32 right)",
+        "{",
+        "    return left > right",
+        "}",
+        "",
+        "function void Double(exclusive int32 value)",
+        "{",
+        "    value = value * 2",
+        "}",
+        "",
+        "struct Sorter",
+        "{",
+        "    public realtime function boolean(int32, int32) compare",
+        "}",
+        "",
+        "extend Sorter",
+        "{",
+        "    function int32 Pick(this, int32 a, int32 b)",
+        "    {",
+        "        if (this.compare(a, b))",
+        "        {",
+        "            return a",
+        "        }",
+        "        return b",
+        "    }",
+        "}",
+        "",
+        "realtime function int32 Best(Array<int32> values, realtime function boolean(int32, int32) better)",
+        "{",
+        "    mutable int32 best = values[0]",
+        "    for (let value in values)",
+        "    {",
+        "        if (better(value, best))",
+        "        {",
+        "            best = value",
+        "        }",
+        "    }",
+        "    return best",
+        "}",
+        "",
+        "function T Larger<Comparable T>(T first, T second)",
+        "{",
+        "    if (first > second)",
+        "    {",
+        "        return first",
+        "    }",
+        "    return second",
+        "}",
+        "",
+        "function int32 Go()",
+        "{",
+        "    let numbers = [5, 3, 9, 1, 7]",
+        "    let smallest = Best(numbers, IsLess)",
+        "    let largest = Best(numbers, IsGreater)",
+        "    let sorter = Sorter{compare: IsGreater}",
+        "    function void(exclusive int32) change = Double",
+        "    mutable int32 value = 21",
+        "    change(value)",
+        "    function int32(int32, int32) biggest = Larger",
+        "    return smallest * 1000 + largest * 100 + sorter.Pick(4, 6) * 10 + biggest(value, 3) - 42",
+        "}",
+    ]);
+    assert_eq!(assert_agreement(&module, "game.Go", &[Vec::new()]), 1);
+    let id = module.function_by_name("game.Go").unwrap();
+    assert_eq!(
+        Machine::new(&module).call(id, Vec::new()).unwrap(),
+        Value::Integer(1960)
+    );
+}

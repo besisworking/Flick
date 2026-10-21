@@ -118,6 +118,8 @@ function engine.math.SumOfSquares(v0: i64) -> i64
 | `constant_array [v…]` | постоянная таблица: элементы — значения, известные при компиляции; в машинном коде — данные программы только для чтения |
 | `region_copy_array r, a` | копия элементов массива в регионе: `Result<Array<T>, MemoryError>` |
 | `call f(…)` | вызов функции (или копии обобщённой) |
+| `function_address f` | функция как значение: тип `fn(параметры) -> результат` |
+| `call_indirect v(…)` | вызов функции-значения |
 | `region_create`, `region_release`, `region_allocate_array` | регионы (`memory-v1.md`) |
 | `square_root`, `absolute`, `floor`, `ceiling`, `round`, `truncate`, `minimum`, `maximum` | математика дробных; для векторов — по каждому числу |
 | `dot a, b` | скалярное произведение векторов: `((x·x′ + y·y′) + z·z′) + w·w′` — порядок задан, ответ не зависит от процессора |

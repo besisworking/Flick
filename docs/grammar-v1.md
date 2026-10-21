@@ -41,6 +41,9 @@
 - Эффекты (`realtime`, `may_block`, `touches_hardware`, `compile_time`, `interrupt_handler`)
   стоят перед `function`/`task`; повтор одного эффекта — ошибка (объявление сохраняется).
 - Параметр: `[exclusive|shared|owned] Type name`.
+- Тип функции: `[realtime|may_block|touches_hardware] function Результат(Тип, ...)`, у
+  параметров можно указать способ передачи: `function void(exclusive Particle)`.
+  Переменная такого типа объявляется как обычная: `function boolean(int32, int32) less = IsLess`.
 - Методы объявляются в блоке `extend Тип { ... }`; внутри — только функции. Первый параметр
   метода может быть `[exclusive|shared|owned] this` (без типа). `this` вне `extend` или
   не первым — ошибка; `extend` внутри `extend` — ошибка. В выражениях `this` — значение,

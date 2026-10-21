@@ -59,6 +59,7 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::TextByteCount { .. }
         | Operation::TextHash { .. }
         | Operation::TextBytes { .. }
+        | Operation::FunctionAddress { .. }
         | Operation::TextParse { .. }
         | Operation::Math { .. }
         | Operation::MakeVector { .. }
@@ -101,6 +102,7 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::AtomicCompareExchange { .. }
         | Operation::Store { .. }
         | Operation::Call { .. }
+        | Operation::CallIndirect { .. }
         | Operation::RegionCreate { .. }
         | Operation::RegionRelease { .. }
         | Operation::RegionAllocateArray { .. }
