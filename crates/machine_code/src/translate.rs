@@ -1544,6 +1544,19 @@ impl Translator<'_, '_> {
                     intermediate_representation::AtomicOperation::Exchange => {
                         cranelift_codegen::ir::AtomicRmwOp::Xchg
                     }
+                    intermediate_representation::AtomicOperation::Minimum
+                    | intermediate_representation::AtomicOperation::Maximum => {
+                        let signed =
+                            matches!(&result_type, IrType::Integer(integer) if integer.is_signed);
+                        let is_minimum =
+                            *operation == intermediate_representation::AtomicOperation::Minimum;
+                        match (is_minimum, signed) {
+                            (true, true) => cranelift_codegen::ir::AtomicRmwOp::Smin,
+                            (true, false) => cranelift_codegen::ir::AtomicRmwOp::Umin,
+                            (false, true) => cranelift_codegen::ir::AtomicRmwOp::Smax,
+                            (false, false) => cranelift_codegen::ir::AtomicRmwOp::Umax,
+                        }
+                    }
                 };
                 Some(self.builder.ins().atomic_rmw(
                     machine,

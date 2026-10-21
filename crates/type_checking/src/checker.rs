@@ -135,6 +135,7 @@ pub(crate) struct LibraryTypes {
     pub(crate) clock: Option<SymbolId>,
     pub(crate) gpu: Option<SymbolId>,
     pub(crate) gpu_array: Option<SymbolId>,
+    pub(crate) gpu_atomic_array: Option<SymbolId>,
     pub(crate) gpu_thread: Option<SymbolId>,
     pub(crate) gpu_error: Option<SymbolId>,
 }
@@ -349,6 +350,20 @@ impl<'a> Checker<'a> {
                 // владелец.
                 "GpuArray" => {
                     self.library.gpu_array = Some(symbol_id);
+                    self.resource_types.insert(symbol_id);
+                    if let Some(&release) = self
+                        .program
+                        .methods
+                        .get(&symbol_id)
+                        .and_then(|methods| methods.get("Release"))
+                    {
+                        self.cleanups.methods.insert(symbol_id, release);
+                    }
+                    1
+                }
+                // Массив счётчиков видеокарты — тоже ресурс.
+                "GpuAtomicArray" => {
+                    self.library.gpu_atomic_array = Some(symbol_id);
                     self.resource_types.insert(symbol_id);
                     if let Some(&release) = self
                         .program
@@ -841,6 +856,16 @@ impl<'a> Checker<'a> {
     pub(crate) fn gpu_array_element(&self, value_type: &Type) -> Option<Type> {
         match self.underlying(value_type) {
             Type::Named { symbol, arguments } if Some(symbol) == self.library.gpu_array => {
+                arguments.into_iter().next()
+            }
+            _ => None,
+        }
+    }
+
+    /// Тип элементов `GpuAtomicArray<T>`.
+    pub(crate) fn gpu_atomic_array_element(&self, value_type: &Type) -> Option<Type> {
+        match self.underlying(value_type) {
+            Type::Named { symbol, arguments } if Some(symbol) == self.library.gpu_atomic_array => {
                 arguments.into_iter().next()
             }
             _ => None,

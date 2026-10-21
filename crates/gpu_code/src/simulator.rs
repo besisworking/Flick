@@ -54,7 +54,12 @@ enum Pointer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum MemoryArea {
-    Buffer { set: u32, binding: u32 },
+    /// Буфер (набор, привязка) и переменная, через которую к нему пришли.
+    Buffer {
+        set: u32,
+        binding: u32,
+        variable: u32,
+    },
     PushConstants,
 }
 
@@ -80,6 +85,8 @@ pub struct Simulator {
     array_strides: HashMap<u32, u32>,
     built_ins: HashMap<u32, u32>,
     locations: HashMap<u32, u32>,
+    /// Переменные с `NonWritable`: запись в их буфер — ошибка модуля.
+    read_only: Vec<u32>,
     bindings: HashMap<u32, (u32, u32)>,
     functions: HashMap<u32, FunctionBody>,
     entry_points: HashMap<String, (u32, [u32; 3])>,
@@ -147,6 +154,7 @@ impl Simulator {
             array_strides: HashMap::new(),
             built_ins: HashMap::new(),
             locations: HashMap::new(),
+            read_only: Vec::new(),
             bindings: HashMap::new(),
             functions: HashMap::new(),
             entry_points: HashMap::new(),
@@ -208,6 +216,7 @@ impl Simulator {
                     decoration::LOCATION => {
                         simulator.locations.insert(operands[0], operands[2]);
                     }
+                    decoration::NON_WRITABLE => simulator.read_only.push(operands[0]),
                     decoration::DESCRIPTOR_SET => {
                         simulator.bindings.entry(operands[0]).or_insert((0, 0)).0 = operands[2];
                     }
@@ -775,7 +784,11 @@ impl Machine<'_, '_> {
             storage::STORAGE_BUFFER => {
                 let (set, binding) = self.simulator.bindings.get(&id).copied().unwrap_or((0, 0));
                 Pointer::Memory {
-                    buffer: MemoryArea::Buffer { set, binding },
+                    buffer: MemoryArea::Buffer {
+                        set,
+                        binding,
+                        variable: id,
+                    },
                     offset: 0,
                     type_id: pointee,
                 }
@@ -909,6 +922,49 @@ impl Machine<'_, '_> {
                 };
                 let value = self.get(operands[1])?;
                 self.store(&pointer, value)?;
+            }
+            op::ATOMIC_LOAD => {
+                let pointer = self.atomic_pointer(operands[2], operands[3], &[operands[4]])?;
+                let value = self.load(&pointer)?;
+                self.set(operands[1], value);
+            }
+            op::ATOMIC_STORE => {
+                let pointer = self.atomic_pointer(operands[0], operands[1], &[operands[2]])?;
+                let value = self.get(operands[3])?;
+                self.store(&pointer, value)?;
+            }
+            op::ATOMIC_EXCHANGE
+            | op::ATOMIC_I_ADD
+            | op::ATOMIC_I_SUB
+            | op::ATOMIC_S_MIN
+            | op::ATOMIC_U_MIN
+            | op::ATOMIC_S_MAX
+            | op::ATOMIC_U_MAX => {
+                let pointer = self.atomic_pointer(operands[2], operands[3], &[operands[4]])?;
+                let previous = word(&self.load(&pointer)?)?;
+                let value = word(&self.get(operands[5])?)?;
+                let updated = match opcode {
+                    op::ATOMIC_EXCHANGE => value,
+                    op::ATOMIC_I_ADD => previous.wrapping_add(value),
+                    op::ATOMIC_I_SUB => previous.wrapping_sub(value),
+                    op::ATOMIC_S_MIN => (previous as i32).min(value as i32) as u32,
+                    op::ATOMIC_U_MIN => previous.min(value),
+                    op::ATOMIC_S_MAX => (previous as i32).max(value as i32) as u32,
+                    _ => previous.max(value),
+                };
+                self.store(&pointer, Value::Word(updated))?;
+                self.set(operands[1], Value::Word(previous));
+            }
+            op::ATOMIC_COMPARE_EXCHANGE => {
+                let pointer =
+                    self.atomic_pointer(operands[2], operands[3], &[operands[4], operands[5]])?;
+                let previous = word(&self.load(&pointer)?)?;
+                let desired = word(&self.get(operands[6])?)?;
+                let expected = word(&self.get(operands[7])?)?;
+                if previous == expected {
+                    self.store(&pointer, Value::Word(desired))?;
+                }
+                self.set(operands[1], Value::Word(previous));
             }
             op::ACCESS_CHAIN => {
                 let Value::Pointer(base) = self.get(operands[2])? else {
@@ -1221,25 +1277,33 @@ impl Machine<'_, '_> {
     fn memory(&self, area: MemoryArea) -> SimulationResult<&[u8]> {
         match area {
             MemoryArea::PushConstants => Ok(self.push_constants),
-            MemoryArea::Buffer { set: 1, binding: 0 } => Ok(&self.trap_buffer),
-            MemoryArea::Buffer { set: 0, binding } => self
+            MemoryArea::Buffer {
+                set: 1, binding: 0, ..
+            } => Ok(&self.trap_buffer),
+            MemoryArea::Buffer {
+                set: 0, binding, ..
+            } => self
                 .buffers
                 .get(binding as usize)
                 .map(Vec::as_slice)
                 .ok_or_else(|| format!("no buffer at binding {binding}")),
-            MemoryArea::Buffer { set, binding } => Err(format!("no buffer {set}:{binding}")),
+            MemoryArea::Buffer { set, binding, .. } => Err(format!("no buffer {set}:{binding}")),
         }
     }
 
     fn memory_mut(&mut self, area: MemoryArea) -> SimulationResult<&mut Vec<u8>> {
         match area {
             MemoryArea::PushConstants => Err("push constants are read-only".to_string()),
-            MemoryArea::Buffer { set: 1, binding: 0 } => Ok(&mut self.trap_buffer),
-            MemoryArea::Buffer { set: 0, binding } => self
+            MemoryArea::Buffer {
+                set: 1, binding: 0, ..
+            } => Ok(&mut self.trap_buffer),
+            MemoryArea::Buffer {
+                set: 0, binding, ..
+            } => self
                 .buffers
                 .get_mut(binding as usize)
                 .ok_or_else(|| format!("no buffer at binding {binding}")),
-            MemoryArea::Buffer { set, binding } => Err(format!("no buffer {set}:{binding}")),
+            MemoryArea::Buffer { set, binding, .. } => Err(format!("no buffer {set}:{binding}")),
         }
     }
 
@@ -1355,6 +1419,36 @@ impl Machine<'_, '_> {
         })
     }
 
+    /// Указатель неделимой операции: 32-битное целое в буфере; область — устройство или
+    /// группа, порядок памяти — без ограничений (`Relaxed`) или с ними.
+    fn atomic_pointer(
+        &self,
+        pointer: u32,
+        scope: u32,
+        semantics: &[u32],
+    ) -> SimulationResult<Pointer> {
+        let Value::Pointer(pointer) = self.get(pointer)? else {
+            return Err("an atomic operation through a non-pointer".to_string());
+        };
+        let type_id = match &pointer {
+            Pointer::Memory { type_id, .. } => *type_id,
+            Pointer::Variable { .. } => {
+                return Err("an atomic operation on a variable".to_string());
+            }
+        };
+        if !matches!(self.simulator.type_of(type_id)?, Type::Int { .. }) {
+            return Err("an atomic operation on a non-integer".to_string());
+        }
+        // Области SPIR-V: 1 — устройство, 2 — группа.
+        if !matches!(self.word(scope)?, 1 | 2) {
+            return Err("an atomic operation with an unexpected scope".to_string());
+        }
+        for semantics in semantics {
+            self.word(*semantics)?;
+        }
+        Ok(pointer)
+    }
+
     fn store(&mut self, pointer: &Pointer, value: Value) -> SimulationResult<()> {
         match pointer {
             Pointer::Variable { id, frame, path } => {
@@ -1384,6 +1478,17 @@ impl Machine<'_, '_> {
                 offset,
                 type_id,
             } => {
+                if let MemoryArea::Buffer {
+                    set,
+                    binding,
+                    variable,
+                } = buffer
+                    && self.simulator.read_only.contains(variable)
+                {
+                    return Err(format!(
+                        "a write into the `NonWritable` buffer (set {set}, binding {binding})"
+                    ));
+                }
                 let mut bytes = std::mem::take(self.memory_mut(*buffer)?);
                 let result = self.write_bytes(&mut bytes, *offset, *type_id, &value);
                 *self.memory_mut(*buffer)? = bytes;
@@ -1486,6 +1591,7 @@ fn result_id(opcode: u16, operands: &[u32]) -> Option<u32> {
         | op::DECORATE
         | op::MEMBER_DECORATE
         | op::STORE
+        | op::ATOMIC_STORE
         | op::FUNCTION_END
         | op::SELECTION_MERGE
         | op::LOOP_MERGE

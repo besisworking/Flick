@@ -578,11 +578,14 @@ impl<'m> Generator<'m> {
         let mut values: Vec<(usize, IrType)> = Vec::new();
         let mut kinds: Vec<Option<(usize, bool)>> = Vec::new();
         for (position, parameter_type) in parameter_types.iter().enumerate().skip(1) {
-            let (pointee, is_written) = match parameter_type {
+            let (pointee, is_pointer) = match parameter_type {
                 IrType::Pointer(pointee) => (&**pointee, true),
                 other => (other, false),
             };
             if let Some(element) = self.gpu_array_element(pointee) {
+                let is_atomic = matches!(pointee, IrType::Struct(id)
+                    if module.structs[id.0].name == "GpuAtomicArray");
+                let is_written = is_pointer || is_atomic;
                 let stride = self.layout.layout_of(&element).size as u32;
                 self.require_buffer_type(&element, &name)?;
                 let element_id = self.external_type(&element)?;
@@ -605,7 +608,7 @@ impl<'m> Generator<'m> {
                     self.decorate(variable, &[decoration::NON_WRITABLE]);
                 }
                 self.name(variable, &format!("{name}.array{binding}"));
-                kinds.push(Some((buffers.len(), is_written)));
+                kinds.push(Some((buffers.len(), is_pointer)));
                 buffers.push(Buffer {
                     variable,
                     element: element.clone(),
@@ -614,6 +617,7 @@ impl<'m> Generator<'m> {
                     element,
                     stride,
                     is_written,
+                    is_atomic,
                 });
             } else {
                 if matches!(parameter_type, IrType::Pointer(_)) {
@@ -811,8 +815,8 @@ impl<'m> Generator<'m> {
             .insert(function.parameters[0], Value::Id(thread));
         for (position, kind) in kinds.iter().enumerate() {
             let parameter = function.parameters[position + 1];
-            if let Some((buffer, is_written)) = kind {
-                let value = if *is_written {
+            if let Some((buffer, is_pointer)) = kind {
+                let value = if *is_pointer {
                     Value::BufferPointer(*buffer)
                 } else {
                     Value::Buffer(*buffer)
@@ -1189,7 +1193,7 @@ impl<'m> Generator<'m> {
             return None;
         };
         let layout = &self.module.structs[id.0];
-        if layout.name != "GpuArray" {
+        if layout.name != "GpuArray" && layout.name != "GpuAtomicArray" {
             return None;
         }
         match layout.fields.get(1) {
@@ -1494,6 +1498,78 @@ impl<'m> Generator<'m> {
         }
     }
 
+    /// Неделимая операция с элементом `GpuAtomicArray`. Область — всё устройство, порядок
+    /// памяти — самый слабый: другие данные потоки ядра друг другу не показывают (свой
+    /// элемент `exclusive`-массива, `shared` — только чтение), так что упорядочивать
+    /// нечего, кроме самой ячейки.
+    fn emit_atomic(
+        &mut self,
+        state: &mut FunctionState,
+        operation: &Operation,
+        pointer: u32,
+        result_type: &IrType,
+    ) -> Result<Value> {
+        use intermediate_representation::AtomicOperation;
+        let scope = self.uint_constant(1);
+        let relaxed = self.uint_constant(0);
+        match operation {
+            Operation::AtomicLoad { .. } => {
+                let type_id = self.ir_type(result_type)?;
+                Ok(Value::Id(self.emit(
+                    state,
+                    op::ATOMIC_LOAD,
+                    type_id,
+                    &[pointer, scope, relaxed],
+                )))
+            }
+            Operation::AtomicStore { value, .. } => {
+                let value = self.id(state, *value)?;
+                instruction(
+                    &mut state.words,
+                    op::ATOMIC_STORE,
+                    &[pointer, scope, relaxed, value],
+                );
+                Ok(Value::Unit)
+            }
+            Operation::AtomicUpdate {
+                operation, value, ..
+            } => {
+                let signed = matches!(result_type, IrType::Integer(integer) if integer.is_signed);
+                let opcode = match (operation, signed) {
+                    (AtomicOperation::WrappingAdd, _) => op::ATOMIC_I_ADD,
+                    (AtomicOperation::WrappingSubtract, _) => op::ATOMIC_I_SUB,
+                    (AtomicOperation::Exchange, _) => op::ATOMIC_EXCHANGE,
+                    (AtomicOperation::Minimum, true) => op::ATOMIC_S_MIN,
+                    (AtomicOperation::Minimum, false) => op::ATOMIC_U_MIN,
+                    (AtomicOperation::Maximum, true) => op::ATOMIC_S_MAX,
+                    (AtomicOperation::Maximum, false) => op::ATOMIC_U_MAX,
+                };
+                let type_id = self.ir_type(result_type)?;
+                let value = self.id(state, *value)?;
+                Ok(Value::Id(self.emit(
+                    state,
+                    opcode,
+                    type_id,
+                    &[pointer, scope, relaxed, value],
+                )))
+            }
+            Operation::AtomicCompareExchange {
+                expected, desired, ..
+            } => {
+                let type_id = self.ir_type(result_type)?;
+                let expected = self.id(state, *expected)?;
+                let desired = self.id(state, *desired)?;
+                Ok(Value::Id(self.emit(
+                    state,
+                    op::ATOMIC_COMPARE_EXCHANGE,
+                    type_id,
+                    &[pointer, scope, relaxed, relaxed, desired, expected],
+                )))
+            }
+            _ => Err("not an atomic operation".to_string()),
+        }
+    }
+
     /// `if (condition) { ловушка }` — развилка со своей точкой слияния.
     fn trap_if(&mut self, state: &mut FunctionState, condition: u32, code: u32) {
         let trap = self.new_id();
@@ -1727,6 +1803,21 @@ impl<'m> Generator<'m> {
                 }
                 instruction(&mut state.words, op::STORE, &[id, value]);
                 Ok(Value::Unit)
+            }
+            Operation::AtomicLoad { pointer, .. }
+            | Operation::AtomicStore { pointer, .. }
+            | Operation::AtomicUpdate { pointer, .. }
+            | Operation::AtomicCompareExchange { pointer, .. } => {
+                let Value::Pointer {
+                    id: pointer_id,
+                    class: storage::STORAGE_BUFFER,
+                } = self.value(state, *pointer)?
+                else {
+                    return Err(format!(
+                        "`{name}`: atomic operations on the GPU work on `GpuAtomicArray` elements"
+                    ));
+                };
+                self.emit_atomic(state, operation, pointer_id, &result_type)
             }
             Operation::FieldAddress { pointer, field } => {
                 let Value::Pointer { id, class } = self.value(state, *pointer)? else {

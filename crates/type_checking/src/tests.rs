@@ -2847,3 +2847,32 @@ fn shaders_are_declared_by_rules() {
         ]
     );
 }
+
+#[test]
+fn gpu_atomic_arrays_follow_rules() {
+    assert_eq!(
+        analyze_one(&[
+            "kernel(64) function void Count(GpuThread thread, shared GpuAtomicArray<uint32> counts, exclusive GpuAtomicArray<int32> wrong, GpuAtomicArray<float32> floats)",
+            "{",
+            "    counts.WrappingAdd(thread.index % 4, 1)",
+            "    let direct = counts[0]",
+            "}",
+            "",
+            "may_block function Result<void, GpuError> Start()",
+            "{",
+            "    let counts = try Gpu.NewAtomicArray(4, uint32.From(0))",
+            "    let floats = try Gpu.NewAtomicArray(4, 1.5)",
+            "    counts.Store(0, 5)",
+            "    let five = counts.Load(0)",
+            "    return ok()",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: kernel parameter `wrong` is a `GpuAtomicArray`, so it is `shared`",
+            "error: `GpuAtomicArray` holds `int32` or `uint32`, not `float32`",
+            "error: elements of a `GpuAtomicArray` change only through its atomic operations",
+            "error: `GpuAtomicArray` holds `int32` or `uint32`, not `float32`",
+        ]
+    );
+}

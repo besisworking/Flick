@@ -2831,3 +2831,95 @@ fn kernels_run_on_the_processor() {
         36
     );
 }
+
+/// Счётчики видеокарты на процессоре: гистограмма, наименьшее и наибольшее, обмен по
+/// условию. Ответ не зависит от порядка потоков, поэтому его можно сверить с формулой.
+#[test]
+fn gpu_atomic_arrays_run_on_the_processor() {
+    let module = compile_one(&[
+        "kernel(64) function void Count(GpuThread thread, shared GpuArray<uint32> values, shared GpuAtomicArray<uint32> histogram, shared GpuAtomicArray<int32> extremes)",
+        "{",
+        "    let value = values[thread.index]",
+        "    let previous = histogram.WrappingAdd(value % 8, 1)",
+        "    let signed = int32.WrappingFrom(value) - 50",
+        "    extremes.Minimum(0, signed)",
+        "    extremes.Maximum(1, signed)",
+        "    // Первый поток, увидевший 0 в ячейке 2, ставит туда 1 — ровно один раз.",
+        "    if (extremes.CompareExchange(2, 0, 1) == 0)",
+        "    {",
+        "        extremes.WrappingAdd(3, 1)",
+        "    }",
+        "    extremes.WrappingSubtract(4, int32.WrappingFrom(previous - previous))",
+        "    extremes.Exchange(5, 9)",
+        "}",
+        "",
+        "may_block function Result<uint64, GpuError> Run(uint32 count)",
+        "{",
+        "    uint32 zero = 0",
+        "    int32 none = 0",
+        "    var values = try Gpu.NewArray(count, zero)",
+        "    for (let i in 0..count)",
+        "    {",
+        "        values.Write(i, i * 7 % 101)",
+        "    }",
+        "    let histogram = try Gpu.NewAtomicArray(8, zero)",
+        "    let extremes = try Gpu.NewAtomicArray(6, none)",
+        "    try Gpu.Run(Count, count, values, histogram, extremes)",
+        "    mutable uint64 total = 0",
+        "    for (let bucket in 0..histogram.Count())",
+        "    {",
+        "        total = total * 3 + uint64.From(histogram.Load(bucket))",
+        "    }",
+        "    total = total * 1000 + uint64.From(uint32.WrappingFrom(extremes.Load(0) + 100))",
+        "    total = total * 1000 + uint64.From(uint32.WrappingFrom(extremes.Load(1) + 100))",
+        "    total = total * 10 + uint64.From(uint32.WrappingFrom(extremes.Load(3)))",
+        "    total = total * 10 + uint64.From(uint32.WrappingFrom(extremes.Load(5)))",
+        "    return ok(total)",
+        "}",
+        "",
+        "may_block function uint64 Go(uint32 count)",
+        "{",
+        "    return match (Run(count))",
+        "    {",
+        "        Ok(total) => total",
+        "        Error(_) => 0",
+        "    }",
+        "}",
+    ]);
+    let expected = |count: u64| -> u64 {
+        let values: Vec<u64> = (0..count).map(|i| i * 7 % 101).collect();
+        let mut total = 0u64;
+        for bucket in 0..8 {
+            let in_bucket = values.iter().filter(|value| *value % 8 == bucket).count() as u64;
+            total = total.wrapping_mul(3).wrapping_add(in_bucket);
+        }
+        let signed: Vec<i64> = values.iter().map(|value| *value as i64 - 50).collect();
+        let minimum = signed.iter().copied().min().unwrap_or(0).min(0);
+        let maximum = signed.iter().copied().max().unwrap_or(0).max(0);
+        total = total * 1000 + (minimum + 100) as u64;
+        total = total * 1000 + (maximum + 100) as u64;
+        total = total * 10 + u64::from(count > 0);
+        total * 10 + if count > 0 { 9 } else { 0 }
+    };
+    for count in [1u64, 5, 100, 130] {
+        assert_eq!(
+            Machine::new(&module)
+                .call_by_name("game.Go", vec![Value::Integer(count.into())])
+                .unwrap(),
+            Value::Integer(expected(count).into()),
+            "{count} threads"
+        );
+    }
+    assert_eq!(
+        assert_agreement(
+            &module,
+            "game.Go",
+            &[
+                vec![Value::Integer(1)],
+                vec![Value::Integer(100)],
+                vec![Value::Integer(130)]
+            ]
+        ),
+        3
+    );
+}

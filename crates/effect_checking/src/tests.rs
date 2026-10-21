@@ -704,3 +704,25 @@ fn shaders_run_gpu_code_only() {
         ]
     );
 }
+
+#[test]
+fn gpu_atomic_arrays_stay_in_the_kernel() {
+    assert_eq!(
+        short(messages_of(&[
+            "realtime function void Helper(GpuAtomicArray<uint32> counts)",
+            "{",
+            "}",
+            "",
+            "kernel(64) function void Count(GpuThread thread, shared GpuAtomicArray<uint32> counts)",
+            "{",
+            "    counts.WrappingAdd(0, 1)",
+            "    let total = counts.Count()",
+            "    Helper(counts)",
+            "}",
+        ])),
+        vec![
+            "error: `Helper` runs on the GPU (kernel `Count` calls it), so it cannot take a `GpuAtomicArray`",
+            "error: kernel `Count` uses `counts` only through its atomic operations: `counts.WrappingAdd(i, 1)`",
+        ]
+    );
+}

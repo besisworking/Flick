@@ -93,10 +93,11 @@ pub(crate) struct Lowerer<'a> {
     dma_region_symbol: Option<SymbolId>,
     pub(crate) dma_layout_id: Option<intermediate_representation::StructId>,
     pub(crate) gpu_array_symbol: Option<SymbolId>,
+    pub(crate) gpu_atomic_array_symbol: Option<SymbolId>,
     pub(crate) gpu_thread_symbol: Option<SymbolId>,
     pub(crate) memory_error_symbol: Option<SymbolId>,
     /// Раскладка `GpuArray<T>` для каждого типа элементов.
-    pub(crate) gpu_array_layouts: Vec<(IrType, intermediate_representation::StructId)>,
+    pub(crate) gpu_array_layouts: Vec<(IrType, bool, intermediate_representation::StructId)>,
     diagnostics: Vec<Vec<Diagnostic>>,
     tests: Vec<FunctionId>,
     benchmarks: Vec<FunctionId>,
@@ -147,6 +148,7 @@ impl<'a> Lowerer<'a> {
             dma_region_symbol: builtin("DmaRegion"),
             dma_layout_id: None,
             gpu_array_symbol: builtin("GpuArray"),
+            gpu_atomic_array_symbol: builtin("GpuAtomicArray"),
             gpu_thread_symbol: builtin("GpuThread"),
             memory_error_symbol: builtin("MemoryError"),
             gpu_array_layouts: Vec::new(),
@@ -632,9 +634,10 @@ impl<'a> Lowerer<'a> {
         if Some(symbol) == self.dma_region_symbol {
             return Ok(IrType::Struct(self.dma_layout()));
         }
-        if Some(symbol) == self.gpu_array_symbol {
+        if Some(symbol) == self.gpu_array_symbol || Some(symbol) == self.gpu_atomic_array_symbol {
             let element = self.lower_type(&arguments[0], span)?;
-            return Ok(IrType::Struct(self.gpu_array_layout(element)));
+            let atomic = Some(symbol) == self.gpu_atomic_array_symbol;
+            return Ok(IrType::Struct(self.gpu_array_layout(element, atomic)));
         }
         // Регистры устройства — адрес начала их блока.
         if Some(symbol) == self.device_registers_symbol {

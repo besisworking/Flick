@@ -436,6 +436,32 @@ impl Checker<'_> {
                 return Type::Error;
             }
         }
+        // Неделимые операции видеокарты — над 32-битными целыми.
+        if Some(owner) == self.library.gpu
+            && method_name == "NewAtomicArray"
+            && let Type::Named {
+                arguments: parts, ..
+            } = &result
+            && let Some(element) = parts
+                .first()
+                .and_then(|array| self.gpu_atomic_array_element(array))
+            && !element.is_error()
+            && !matches!(
+                self.underlying_primitive(&element),
+                Some(Primitive::Int32 | Primitive::UInt32)
+            )
+        {
+            let message = format!(
+                "`GpuAtomicArray` holds `int32` or `uint32`, not `{}`",
+                self.describe(&element)
+            );
+            self.error(
+                span,
+                message,
+                Some("GPU atomic operations work on 32-bit integers".to_string()),
+            );
+            return Type::Error;
+        }
         result
     }
 
@@ -705,10 +731,20 @@ impl Checker<'_> {
         if Some(owner) == self.library.gpu_array {
             return self.gpu_array_method_signature(method, owner);
         }
-        if Some(owner) == self.library.gpu && self.symbol_name(method) == "NewArray" {
+        if Some(owner) == self.library.gpu_atomic_array {
+            return self.gpu_atomic_array_method_signature(method, owner);
+        }
+        if Some(owner) == self.library.gpu
+            && matches!(self.symbol_name(method), "NewArray" | "NewAtomicArray")
+        {
             let element = TypeParameter {
                 owner: method,
                 index: 0,
+            };
+            let array = if self.symbol_name(method) == "NewArray" {
+                self.library.gpu_array?
+            } else {
+                self.library.gpu_atomic_array?
             };
             return Some(Signature {
                 inferred_parameters: vec![element],
@@ -722,7 +758,7 @@ impl Checker<'_> {
                     FieldInfo::new(Some("initial".to_string()), Type::Parameter(element)),
                 ],
                 return_type: self.gpu_result(Type::Named {
-                    symbol: self.library.gpu_array?,
+                    symbol: array,
                     arguments: vec![Type::Parameter(element)],
                 })?,
             });
@@ -1329,6 +1365,54 @@ impl Checker<'_> {
                     FieldInfo::new(Some("value".to_string()), element.clone()),
                 ],
                 Type::void(),
+            ),
+            "Count" => (None, Vec::new(), Type::Primitive(Primitive::UInt32)),
+            "Release" => (Some(PassingMode::Owned), Vec::new(), Type::void()),
+            _ => return None,
+        };
+        Some(Signature {
+            inferred_parameters: vec![element_parameter],
+            explicit_parameters: Vec::new(),
+            receiver: Some((
+                passing,
+                Type::Named {
+                    symbol: owner,
+                    arguments: vec![element],
+                },
+            )),
+            parameters,
+            return_type,
+        })
+    }
+
+    /// `GpuAtomicArray<T>`: те же операции, что у `Atomic<T>`, с номером элемента
+    /// (`uint32`) впереди.
+    fn gpu_atomic_array_method_signature(
+        &self,
+        method: SymbolId,
+        owner: SymbolId,
+    ) -> Option<Signature> {
+        let element_parameter = TypeParameter { owner, index: 0 };
+        let element = Type::Parameter(element_parameter);
+        let index = FieldInfo::new(
+            Some("index".to_string()),
+            Type::Primitive(Primitive::UInt32),
+        );
+        let value = || FieldInfo::new(Some("value".to_string()), element.clone());
+        let (passing, parameters, return_type) = match self.symbol_name(method) {
+            "Load" => (None, vec![index], element.clone()),
+            "Store" => (None, vec![index, value()], Type::void()),
+            "Exchange" | "WrappingAdd" | "WrappingSubtract" | "Minimum" | "Maximum" => {
+                (None, vec![index, value()], element.clone())
+            }
+            "CompareExchange" => (
+                None,
+                vec![
+                    index,
+                    FieldInfo::new(Some("expected".to_string()), element.clone()),
+                    FieldInfo::new(Some("desired".to_string()), element.clone()),
+                ],
+                element.clone(),
             ),
             "Count" => (None, Vec::new(), Type::Primitive(Primitive::UInt32)),
             "Release" => (Some(PassingMode::Owned), Vec::new(), Type::void()),

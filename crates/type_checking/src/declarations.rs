@@ -333,6 +333,41 @@ impl<'a> Checker<'a> {
             .skip(1)
         {
             let is_array = self.gpu_array_element(&info.field_type).is_some();
+            if let Some(element) = self.gpu_atomic_array_element(&info.field_type) {
+                if !matches!(
+                    parameter.passing,
+                    None | Some(syntax_tree::PassingMode::Shared)
+                ) {
+                    self.error(
+                        parameter.span,
+                        format!(
+                            "kernel parameter `{}` is a `GpuAtomicArray`, so it is `shared`",
+                            parameter.name.text
+                        ),
+                        Some(
+                            "all threads change its elements together, each operation is indivisible"
+                                .to_string(),
+                        ),
+                    );
+                }
+                if !element.is_error()
+                    && !matches!(
+                        self.underlying_primitive(&element),
+                        Some(Primitive::Int32 | Primitive::UInt32)
+                    )
+                {
+                    let message = format!(
+                        "`GpuAtomicArray` holds `int32` or `uint32`, not `{}`",
+                        self.describe(&element)
+                    );
+                    self.error(
+                        parameter.span,
+                        message,
+                        Some("GPU atomic operations work on 32-bit integers".to_string()),
+                    );
+                }
+                continue;
+            }
             let allowed = match parameter.passing {
                 None | Some(syntax_tree::PassingMode::Shared) => true,
                 Some(syntax_tree::PassingMode::Exclusive) => is_array,

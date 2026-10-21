@@ -131,7 +131,9 @@ impl Lowerer<'_> {
         if let Type::Named { symbol, arguments } = &value_type
             && let Some(&method) = self.typed.cleanups.methods.get(symbol)
         {
-            if Some(*symbol) == self.gpu_array_symbol {
+            if Some(*symbol) == self.gpu_array_symbol
+                || Some(*symbol) == self.gpu_atomic_array_symbol
+            {
                 self.release_gpu_array(state, value);
                 return Ok(());
             }

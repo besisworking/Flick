@@ -1144,7 +1144,9 @@ fn write_gpu_module(
                 "  set 0, binding {binding}: array of {} (stride {} bytes){}\n",
                 intermediate_representation::render_type(module, &array.element),
                 array.stride,
-                if array.is_written {
+                if array.is_atomic {
+                    ", atomic counters"
+                } else if array.is_written {
                     ", written"
                 } else {
                     ", read only"

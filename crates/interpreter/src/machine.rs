@@ -718,6 +718,12 @@ impl<'module> Machine<'module> {
                             intermediate_representation::AtomicOperation::WrappingAdd => {
                                 old + change
                             }
+                            intermediate_representation::AtomicOperation::Minimum => {
+                                *old.min(change)
+                            }
+                            intermediate_representation::AtomicOperation::Maximum => {
+                                *old.max(change)
+                            }
                             _ => old - change,
                         };
                         Value::Integer(integer.wrap(exact))

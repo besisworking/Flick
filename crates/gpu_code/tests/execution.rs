@@ -701,3 +701,97 @@ fn shader_traps_are_recorded() {
     let trap = run(u32::MAX).trap.expect("an overflow trap");
     assert_eq!(trap.code, trap_codes::OVERFLOW);
 }
+
+/// `GpuAtomicArray`: неделимые операции видеокарты. Буфер счётчиков записываемый,
+/// `shared`-массив — только для чтения (исполнитель проверяет и это); итог не зависит от
+/// порядка потоков.
+#[test]
+fn atomic_arrays_count_on_the_gpu() {
+    let (_, program, simulator) = compile(&[
+        "kernel(64) function void Count(GpuThread thread, shared GpuArray<uint32> values, shared GpuAtomicArray<uint32> histogram, shared GpuAtomicArray<int32> extremes)",
+        "{",
+        "    let value = values[thread.index]",
+        "    histogram.WrappingAdd(value % 8, 1)",
+        "    let signed = int32.WrappingFrom(value) - 50",
+        "    extremes.Minimum(0, signed)",
+        "    extremes.Maximum(1, signed)",
+        "    if (extremes.CompareExchange(2, 0, 1) == 0)",
+        "    {",
+        "        extremes.WrappingAdd(3, 1)",
+        "    }",
+        "    extremes.WrappingSubtract(4, 2)",
+        "    extremes.Exchange(5, 9)",
+        "    if (thread.index == 0)",
+        "    {",
+        "        histogram.Store(8, 77)",
+        "    }",
+        "    histogram.Minimum(9, value)",
+        "    histogram.Maximum(10, value)",
+        "}",
+    ]);
+    let arrays = &program.kernels[0].arrays;
+    let flags: Vec<(bool, bool)> = arrays
+        .iter()
+        .map(|array| (array.is_written, array.is_atomic))
+        .collect();
+    assert_eq!(flags, [(false, false), (true, true), (true, true)]);
+    let count = 150u32;
+    let values: Vec<u32> = (0..count).map(|i| i * 7 % 101).collect();
+    let mut histogram = vec![0u32; 11];
+    histogram[9] = u32::MAX;
+    let mut buffers = vec![words(&values), words(&histogram), words(&[0; 6])];
+    let push = launch(&program, "game.Count", [count, 1, 1], &[]);
+    let trap = simulator
+        .run(Dispatch {
+            kernel: "game.Count",
+            threads: [count, 1, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(trap, None);
+    let histogram = read_words(&buffers[1]);
+    for bucket in 0..8 {
+        let expected = values.iter().filter(|value| **value % 8 == bucket).count() as u32;
+        assert_eq!(histogram[bucket as usize], expected, "bucket {bucket}");
+    }
+    assert_eq!(histogram[8], 77);
+    assert_eq!(histogram[9], *values.iter().min().unwrap());
+    assert_eq!(histogram[10], *values.iter().max().unwrap());
+    let extremes: Vec<i32> = read_words(&buffers[2])
+        .into_iter()
+        .map(|word| word as i32)
+        .collect();
+    let minimum = values.iter().map(|value| *value as i32 - 50).min().unwrap();
+    let maximum = values.iter().map(|value| *value as i32 - 50).max().unwrap();
+    assert_eq!(
+        extremes,
+        [minimum.min(0), maximum.max(0), 1, 1, -2 * count as i32, 9]
+    );
+
+    // Элемент за концом — ловушка, а не запись в чужую память.
+    let (_, program, simulator) = compile(&[
+        "kernel(8) function void Outside(GpuThread thread, shared GpuAtomicArray<uint32> counts)",
+        "{",
+        "    counts.WrappingAdd(thread.index, 1)",
+        "}",
+    ]);
+    let mut buffers = vec![words(&[0; 4])];
+    let push = launch(&program, "game.Outside", [6, 1, 1], &[]);
+    let trap = simulator
+        .run(Dispatch {
+            kernel: "game.Outside",
+            threads: [6, 1, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        trap,
+        Some(GpuTrap {
+            code: trap_codes::INDEX_OUT_OF_BOUNDS,
+            thread: 4
+        })
+    );
+    assert_eq!(read_words(&buffers[0]), [1, 1, 1, 1]);
+}

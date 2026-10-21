@@ -27,6 +27,8 @@ struct GpuWalk {
     thread: Option<SymbolId>,
     /// Массивы-параметры ядра: символ и пишет ли в него ядро (`exclusive`).
     arrays: Vec<(SymbolId, bool)>,
+    /// Массивы счётчиков (`GpuAtomicArray`): только через их неделимые операции.
+    atomic_arrays: Vec<SymbolId>,
     /// Функции, которые вызывает эта функция (дальше проверяются и они).
     callees: Vec<usize>,
     /// Больше нуля — внутри выражения, о котором уже сказано.
@@ -89,6 +91,7 @@ impl EffectChecker<'_> {
             root_word,
             thread: None,
             arrays: Vec::new(),
+            atomic_arrays: Vec::new(),
             callees: Vec::new(),
             quiet: 0,
         };
@@ -105,13 +108,20 @@ impl EffectChecker<'_> {
                 continue;
             }
             if self.is_gpu_array(parameter_type) {
-                if is_kernel {
+                if is_kernel && self.is_named_builtin(parameter_type, "GpuAtomicArray") {
+                    walk.atomic_arrays.push(symbol);
+                } else if is_kernel {
                     walk.arrays
                         .push((symbol, parameter.passing == Some(PassingMode::Exclusive)));
                 } else {
+                    let array_word = if self.is_named_builtin(parameter_type, "GpuAtomicArray") {
+                        "GpuAtomicArray"
+                    } else {
+                        "GpuArray"
+                    };
                     errors.push((
                         Some(parameter.span),
-                        format!("`{name}` runs on the GPU ({root_word} `{kernel_name}` calls it), so it cannot take a `GpuArray`"),
+                        format!("`{name}` runs on the GPU ({root_word} `{kernel_name}` calls it), so it cannot take a `{array_word}`"),
                         "only the kernel itself indexes its arrays; pass the elements instead".to_string(),
                         Vec::new(),
                     ));
@@ -277,7 +287,17 @@ impl EffectChecker<'_> {
         match &expression.kind {
             ExpressionKind::Name(path_name) => {
                 if let Some(symbol) = self.referenced(file, path_name.span) {
-                    if walk.arrays.iter().any(|(array, _)| *array == symbol) {
+                    if walk.atomic_arrays.contains(&symbol) {
+                        found.push((
+                            expression.span,
+                            format!(
+                                "kernel `{name}` uses `{}` only through its atomic operations: `{}.WrappingAdd(i, 1)`",
+                                path_name.text, path_name.text
+                            ),
+                            "a `GpuAtomicArray` cannot be copied or passed on inside the GPU code"
+                                .to_string(),
+                        ));
+                    } else if walk.arrays.iter().any(|(array, _)| *array == symbol) {
                         found.push((
                             expression.span,
                             format!(
@@ -335,6 +355,7 @@ impl EffectChecker<'_> {
                         let is_array_count = matches!(&object.kind, ExpressionKind::Name(array_name)
                         if self.referenced(file, array_name.span).is_some_and(|symbol| {
                             walk.arrays.iter().any(|(array, _)| *array == symbol)
+                                || walk.atomic_arrays.contains(&symbol)
                         }));
                         if !is_array_count {
                             self.gpu_expression(file, object, walk, name, found);
@@ -418,7 +439,10 @@ impl EffectChecker<'_> {
                 let owner = self.program.symbol(owner);
                 owner.location.is_none()
                     && (PRIMITIVE_NAMES.contains(&owner.name.as_str())
-                        || (owner.name == "GpuArray" && symbol.name == "Count" && walk.is_kernel))
+                        || (owner.name == "GpuArray" && symbol.name == "Count" && walk.is_kernel)
+                        || (owner.name == "GpuAtomicArray"
+                            && symbol.name != "Release"
+                            && walk.is_kernel))
             }
             // Варианты перечислений (`Option.Some(x)`) — просто значения.
             SymbolKind::EnumVariant { .. } => true,
@@ -453,10 +477,16 @@ impl EffectChecker<'_> {
         }
     }
 
+    /// `GpuArray` или `GpuAtomicArray`: память, общая с процессором.
     fn is_gpu_array(&self, value_type: &Type) -> bool {
+        self.is_named_builtin(value_type, "GpuArray")
+            || self.is_named_builtin(value_type, "GpuAtomicArray")
+    }
+
+    fn is_named_builtin(&self, value_type: &Type, name: &str) -> bool {
         matches!(value_type, Type::Named { symbol, .. }
             if self.program.symbol(*symbol).location.is_none()
-                && self.program.symbol(*symbol).name == "GpuArray")
+                && self.program.symbol(*symbol).name == name)
     }
 
     /// Что в типе видеокарта не умеет (название для сообщения) или `None`.

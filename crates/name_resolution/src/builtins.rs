@@ -27,10 +27,11 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 20] = [
+pub(crate) const LIBRARY_TYPES: [&str; 21] = [
     "Console",
     "Gpu",
     "GpuArray",
+    "GpuAtomicArray",
     "GpuThread",
     "File",
     "Clock",
@@ -97,9 +98,23 @@ pub(crate) const FILE_METHODS: [&str; 4] = ["Write", "WriteText", "Exists", "Del
 
 /// Видеокарта (`gpu-v1.md`): `Gpu.NewArray(count, initial)` — массив в её памяти,
 /// `Gpu.Run(ядро, потоков, аргументы...)` — запуск ядра.
-pub(crate) const GPU_METHODS: [&str; 2] = ["NewArray", "Run"];
+pub(crate) const GPU_METHODS: [&str; 3] = ["NewArray", "NewAtomicArray", "Run"];
 /// Массив видеокарты на процессоре: `Read(i)`, `Write(i, value)`, `Count()`, `Release()`.
 pub(crate) const GPU_ARRAY_METHODS: [&str; 4] = ["Read", "Write", "Count", "Release"];
+/// Массив счётчиков видеокарты: каждая операция с элементом неделима — и в ядре, и на
+/// процессоре. Прежнее значение возвращают все, кроме `Load` и `Store`.
+pub(crate) const GPU_ATOMIC_ARRAY_METHODS: [&str; 10] = [
+    "Load",
+    "Store",
+    "Exchange",
+    "CompareExchange",
+    "WrappingAdd",
+    "WrappingSubtract",
+    "Minimum",
+    "Maximum",
+    "Count",
+    "Release",
+];
 /// Ошибки видеокарты: нет памяти, устройство пропало.
 pub(crate) const GPU_ERROR_TYPE: &str = "GpuError";
 pub(crate) const GPU_ERROR_VARIANTS: [&str; 2] = ["OutOfMemory", "DeviceLost"];

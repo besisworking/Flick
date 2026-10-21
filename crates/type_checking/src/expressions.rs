@@ -85,6 +85,16 @@ impl Checker<'_> {
                     }
                     return element;
                 }
+                if self.gpu_atomic_array_element(&object_type).is_some() {
+                    self.check_expression_against(index, &Type::Primitive(Primitive::UInt32));
+                    self.error(
+                        expression.span,
+                        "elements of a `GpuAtomicArray` change only through its atomic operations"
+                            .to_string(),
+                        Some("`counts.Load(i)`, `counts.WrappingAdd(i, 1)`".to_string()),
+                    );
+                    return Type::Error;
+                }
                 match self.array_element(&object_type) {
                     // `values[start..end]`: срез — ручка на часть тех же элементов.
                     Some(_) if is_range(index) => {

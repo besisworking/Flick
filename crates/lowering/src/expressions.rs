@@ -1600,7 +1600,10 @@ impl Lowerer<'_> {
         }
         if let SymbolKind::Method { owner } = self.program.symbol(method).kind
             && self.program.symbol(owner).location.is_none()
-            && matches!(self.program.symbol(owner).name.as_str(), "Gpu" | "GpuArray")
+            && matches!(
+                self.program.symbol(owner).name.as_str(),
+                "Gpu" | "GpuArray" | "GpuAtomicArray"
+            )
         {
             let owner_name = self.program.symbol(owner).name.clone();
             return self.lower_gpu_method(

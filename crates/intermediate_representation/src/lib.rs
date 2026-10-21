@@ -985,6 +985,9 @@ pub enum AtomicOperation {
     WrappingAdd,
     WrappingSubtract,
     Exchange,
+    /// Меньшее из прежнего и нового (знаковое или нет — по типу целого).
+    Minimum,
+    Maximum,
 }
 
 /// Почему программа останавливается командой `trap`.

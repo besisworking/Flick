@@ -360,12 +360,13 @@ impl Checker<'_> {
         }
     }
 
-    /// `counter.WrappingAdd(1)`: прежнее значение атомарной ячейки часто не нужно.
+    /// `counter.WrappingAdd(1)`, `counts.WrappingAdd(i, 1)`: прежнее значение атомарной
+    /// ячейки часто не нужно.
     fn is_atomic_update(&self, expression: &Expression) -> bool {
         let location = self.location(expression.span);
         self.call_targets.get(&location).is_some_and(|target| {
             matches!(self.symbol_kind(*target), SymbolKind::Method { owner }
-                if Some(owner) == self.library.atomic)
+                if Some(owner) == self.library.atomic || Some(owner) == self.library.gpu_atomic_array)
         })
     }
 

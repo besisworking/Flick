@@ -679,7 +679,10 @@ impl<'a> EffectChecker<'a> {
                     ..EffectSet::default()
                 };
             }
-            if owner.location.is_none() && owner.name == "GpuArray" && symbol.name == "Release" {
+            if owner.location.is_none()
+                && matches!(owner.name.as_str(), "GpuArray" | "GpuAtomicArray")
+                && symbol.name == "Release"
+            {
                 return EffectSet::default();
             }
             // Память устройства выдаёт система: как создание региона, это не `realtime`.

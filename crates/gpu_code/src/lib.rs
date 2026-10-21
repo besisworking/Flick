@@ -91,6 +91,8 @@ pub struct ArrayBinding {
     /// Размер элемента в байтах (шаг массива).
     pub stride: u32,
     pub is_written: bool,
+    /// `GpuAtomicArray`: потоки меняют элементы неделимыми операциями.
+    pub is_atomic: bool,
 }
 
 /// Переводит ядра (функция и размер группы) и шейдеры в модуль SPIR-V. Ошибка — словами:
