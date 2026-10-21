@@ -218,6 +218,7 @@ dependencies = [
  "diagnostics",
  "effect_checking",
  "formatter",
+ "gpu_code",
  "intermediate_representation",
  "interpreter",
  "lexer",
@@ -284,6 +285,20 @@ dependencies = [
  "hashbrown 0.16.1",
  "indexmap",
  "stable_deref_trait",
+]
+
+[[package]]
+name = "gpu_code"
+version = "0.1.0"
+dependencies = [
+ "diagnostics",
+ "intermediate_representation",
+ "interpreter",
+ "lowering",
+ "name_resolution",
+ "parser",
+ "source_files",
+ "type_checking",
 ]
 
 [[package]]

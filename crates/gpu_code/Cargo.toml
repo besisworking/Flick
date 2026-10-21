@@ -1,0 +1,22 @@
+[package]
+name = "gpu_code"
+version.workspace = true
+edition.workspace = true
+
+# Свой генератор SPIR-V (`docs/gpu-v1.md`): ядра видеокарты из IR, без сторонних библиотек.
+[dependencies]
+intermediate_representation = { path = "../intermediate_representation" }
+
+[dev-dependencies]
+# Для проверок: программа на Flick переводится в IR, ядра — в SPIR-V, и модуль выполняется
+# своим исполнителем SPIR-V (`tests/execution.rs`) рядом с интерпретатором IR.
+interpreter = { path = "../interpreter" }
+diagnostics = { path = "../diagnostics" }
+source_files = { path = "../source_files" }
+parser = { path = "../parser" }
+name_resolution = { path = "../name_resolution" }
+type_checking = { path = "../type_checking" }
+lowering = { path = "../lowering" }
+
+[lints]
+workspace = true

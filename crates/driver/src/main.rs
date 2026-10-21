@@ -55,6 +55,9 @@ Usage:
                          machine code; the answers must agree
                          name: only tests whose full name contains it
                          --interpreter runs the tests with the interpreter only
+  flick gpu <path> <output.spv>
+                         translate the program's kernels (`kernel(...) function`) to a
+                         SPIR-V module for Vulkan and describe what each kernel takes
   flick format [--check] <path>
                          bring the files to one style (indentation, spaces, blank lines);
                          --check only lists the files that would change
@@ -72,6 +75,12 @@ fn main() -> ExitCode {
             run_on_program(path, &ProgramOutput::DiagnosticsOnly)
         }
         [command, path] if command == "types" => run_on_program(path, &ProgramOutput::Types),
+        [command, path, output] if command == "gpu" => run_on_program(
+            path,
+            &ProgramOutput::Gpu {
+                output: output.clone(),
+            },
+        ),
         [command, path] if command == "names" => run_on_program(path, &ProgramOutput::Names),
         [command, path] if command == "ir" => {
             run_on_program(path, &ProgramOutput::Ir { is_optimized: true })
@@ -182,6 +191,10 @@ enum ProgramOutput {
     Ir {
         is_optimized: bool,
     },
+    /// Перевести ядра видеокарты в SPIR-V и записать модуль в файл `output`.
+    Gpu {
+        output: String,
+    },
     /// Перевести в IR и выполнить функцию.
     Run(RunOptions),
     /// Перевести в IR и запустить все проверки.
@@ -222,6 +235,7 @@ impl ProgramOutput {
         matches!(
             self,
             ProgramOutput::Ir { .. }
+                | ProgramOutput::Gpu { .. }
                 | ProgramOutput::Run(_)
                 | ProgramOutput::Test { .. }
                 | ProgramOutput::Benchmark { .. }
@@ -296,6 +310,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     let output = match output_kind {
         ProgramOutput::DiagnosticsOnly
         | ProgramOutput::Ir { .. }
+        | ProgramOutput::Gpu { .. }
         | ProgramOutput::Run(_)
         | ProgramOutput::Test { .. }
         | ProgramOutput::Benchmark { .. } => String::new(),
@@ -390,6 +405,9 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     let tests = lowered.tests;
     let tests_that_stop = lowered.tests_that_stop;
     let benchmarks = lowered.benchmarks;
+    if let ProgramOutput::Gpu { output } = output_kind {
+        return write_gpu_module(&lowered.module, &lowered.kernels, output);
+    }
     let mut module = lowered.module;
     // Структура ветвлений (для генератора SPIR-V) — свойство перевода; в отладочной
     // сборке она проверяется у каждой программы, включая библиотеку и проверки.
@@ -1077,4 +1095,61 @@ fn print_to_standard_output(text: &str) -> Option<ExitCode> {
             Some(ExitCode::from(2))
         }
     }
+}
+
+/// `flick gpu`: модуль SPIR-V с ядрами программы и описание того, что каждое ядро ждёт.
+fn write_gpu_module(
+    module: &Module,
+    kernels: &[(intermediate_representation::FunctionId, [u32; 3])],
+    output: &str,
+) -> ExitCode {
+    if kernels.is_empty() {
+        eprintln!(
+            "error: the program has no kernels (`kernel(64) function void Name(GpuThread thread, ...)`)"
+        );
+        return ExitCode::FAILURE;
+    }
+    let program = match gpu_code::generate(module, kernels) {
+        Ok(program) => program,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bytes: Vec<u8> = program
+        .words
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    if let Err(error) = std::fs::write(output, bytes) {
+        eprintln!("error: cannot write `{output}`: {error}");
+        return ExitCode::FAILURE;
+    }
+    let mut text = format!(
+        "{output}: SPIR-V 1.3, {} words, {} kernel(s)\n",
+        program.words.len(),
+        program.kernels.len()
+    );
+    for kernel in &program.kernels {
+        let [x, y, z] = kernel.group_size;
+        text.push_str(&format!("\nkernel {} (group {x}×{y}×{z})\n", kernel.name));
+        for (binding, array) in kernel.arrays.iter().enumerate() {
+            text.push_str(&format!(
+                "  set 0, binding {binding}: array of {} (stride {} bytes){}\n",
+                intermediate_representation::render_type(module, &array.element),
+                array.stride,
+                if array.is_written {
+                    ", written"
+                } else {
+                    ", read only"
+                }
+            ));
+        }
+        text.push_str(&format!(
+            "  push constants: {} bytes (thread counts at 0, 4, 8; values at {:?})\n",
+            kernel.push_constant_size, kernel.value_offsets
+        ));
+        text.push_str("  set 1, binding 0: trap record {code, thread}\n");
+    }
+    print_to_standard_output(&text).unwrap_or(ExitCode::SUCCESS)
 }

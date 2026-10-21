@@ -24,6 +24,7 @@ lowering = { path = "../lowering" }
 optimization = { path = "../optimization" }
 interpreter = { path = "../interpreter" }
 native_execution = { path = "../native_execution" }
+gpu_code = { path = "../gpu_code" }
 standard_library = { path = "../standard_library" }
 
 [lints]

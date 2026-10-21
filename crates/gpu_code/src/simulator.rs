@@ -1,0 +1,1342 @@
+//! Исполнитель SPIR-V на процессоре: выполняет модули, которые строит этот генератор, —
+//! поток за потоком, по правилам Vulkan. Нужен проверкам (видеокарты в среде сборки нет) и
+//! как эталон: то же ядро на процессоре (IR) и в SPIR-V должно давать те же байты.
+//!
+//! Он же проверяет форму модуля: ид объявлены один раз, у каждого условного перехода есть
+//! точка слияния, типы операндов сходятся с командами.
+
+use std::collections::HashMap;
+
+use crate::spirv::{built_in, decoration, glsl, op, storage};
+
+/// Ошибка модуля или исполнения.
+pub type SimulationResult<T> = Result<T, String>;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Type {
+    Void,
+    Bool,
+    Int { signed: bool },
+    Float,
+    Vector { element: u32, count: u32 },
+    Struct(Vec<u32>),
+    RuntimeArray(u32),
+    Pointer { class: u32, pointee: u32 },
+    Function,
+}
+
+/// Значение во время исполнения. Целые хранятся битами (`u32`).
+#[derive(Debug, Clone, PartialEq)]
+enum Value {
+    Bool(bool),
+    Word(u32),
+    Float(f32),
+    Composite(Vec<Value>),
+    Pointer(Pointer),
+    Undefined,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Pointer {
+    /// Переменная функции или потока и путь внутрь неё (номера полей).
+    Variable {
+        id: u32,
+        frame: usize,
+        path: Vec<u32>,
+    },
+    /// Байт в буфере (набор, привязка) или в константах запуска и тип значения там.
+    Memory {
+        buffer: MemoryArea,
+        offset: usize,
+        type_id: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum MemoryArea {
+    Buffer { set: u32, binding: u32 },
+    PushConstants,
+}
+
+#[derive(Debug, Clone)]
+struct Instruction {
+    opcode: u16,
+    operands: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FunctionBody {
+    parameters: Vec<u32>,
+    /// Блоки: метка и команды (без самой метки).
+    blocks: Vec<(u32, Vec<Instruction>)>,
+}
+
+/// Разобранный модуль.
+pub struct Simulator {
+    types: HashMap<u32, Type>,
+    constants: HashMap<u32, Value>,
+    globals: HashMap<u32, (u32, u32)>,
+    member_offsets: HashMap<(u32, u32), u32>,
+    array_strides: HashMap<u32, u32>,
+    built_ins: HashMap<u32, u32>,
+    bindings: HashMap<u32, (u32, u32)>,
+    functions: HashMap<u32, FunctionBody>,
+    entry_points: HashMap<String, (u32, [u32; 3])>,
+    glsl_set: u32,
+}
+
+/// Запуск ядра: буферы (байты по привязкам набора 0), константы запуска, число потоков.
+pub struct Dispatch<'a> {
+    pub kernel: &'a str,
+    pub threads: [u32; 3],
+    pub buffers: &'a mut [Vec<u8>],
+    pub push_constants: &'a [u8],
+}
+
+/// Ловушка, записанная потоком: код (`trap_codes`) и номер потока.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuTrap {
+    pub code: u32,
+    pub thread: u32,
+}
+
+struct Machine<'s, 'b> {
+    simulator: &'s Simulator,
+    buffers: &'b mut [Vec<u8>],
+    push_constants: &'b [u8],
+    trap_buffer: Vec<u8>,
+    /// Переменные потока (Private, Input) и кадры вызовов.
+    private: HashMap<u32, Value>,
+    frames: Vec<HashMap<u32, Value>>,
+    steps: u64,
+}
+
+impl Simulator {
+    /// Разбирает модуль и проверяет его форму.
+    pub fn new(words: &[u32]) -> SimulationResult<Simulator> {
+        if words.len() < 5 || words[0] != 0x0723_0203 {
+            return Err("not a SPIR-V module".to_string());
+        }
+        let bound = words[3];
+        let mut simulator = Simulator {
+            types: HashMap::new(),
+            constants: HashMap::new(),
+            globals: HashMap::new(),
+            member_offsets: HashMap::new(),
+            array_strides: HashMap::new(),
+            built_ins: HashMap::new(),
+            bindings: HashMap::new(),
+            functions: HashMap::new(),
+            entry_points: HashMap::new(),
+            glsl_set: 0,
+        };
+        let mut defined: HashMap<u32, u16> = HashMap::new();
+        let mut entry_names: Vec<(u32, String)> = Vec::new();
+        let mut local_sizes: HashMap<u32, [u32; 3]> = HashMap::new();
+        let mut current_function: Option<(u32, FunctionBody)> = None;
+        let mut position = 5;
+        while position < words.len() {
+            let word = words[position];
+            let count = (word >> 16) as usize;
+            let opcode = (word & 0xFFFF) as u16;
+            if count == 0 || position + count > words.len() {
+                return Err(format!("a broken instruction at word {position}"));
+            }
+            let operands = words[position + 1..position + count].to_vec();
+            position += count;
+            // Результат команды — новый ид.
+            if let Some(result) = result_id(opcode, &operands) {
+                if result == 0 || result >= bound {
+                    return Err(format!("id {result} is outside the bound {bound}"));
+                }
+                if defined.insert(result, opcode).is_some() {
+                    return Err(format!("id {result} is defined twice"));
+                }
+            }
+            let instruction = Instruction {
+                opcode,
+                operands: operands.clone(),
+            };
+            match opcode {
+                op::EXT_INST_IMPORT => simulator.glsl_set = operands[0],
+                op::ENTRY_POINT => {
+                    let name = decode_string(&operands[2..]);
+                    entry_names.push((operands[1], name));
+                }
+                op::EXECUTION_MODE if operands.get(1) == Some(&17) => {
+                    local_sizes.insert(operands[0], [operands[2], operands[3], operands[4]]);
+                }
+                op::DECORATE => match operands[1] {
+                    decoration::ARRAY_STRIDE => {
+                        simulator.array_strides.insert(operands[0], operands[2]);
+                    }
+                    decoration::BUILT_IN => {
+                        simulator.built_ins.insert(operands[0], operands[2]);
+                    }
+                    decoration::DESCRIPTOR_SET => {
+                        simulator.bindings.entry(operands[0]).or_insert((0, 0)).0 = operands[2];
+                    }
+                    decoration::BINDING => {
+                        simulator.bindings.entry(operands[0]).or_insert((0, 0)).1 = operands[2];
+                    }
+                    _ => {}
+                },
+                op::MEMBER_DECORATE if operands[2] == decoration::OFFSET => {
+                    simulator
+                        .member_offsets
+                        .insert((operands[0], operands[1]), operands[3]);
+                }
+                op::TYPE_VOID => {
+                    simulator.types.insert(operands[0], Type::Void);
+                }
+                op::TYPE_BOOL => {
+                    simulator.types.insert(operands[0], Type::Bool);
+                }
+                op::TYPE_INT => {
+                    if operands[1] != 32 {
+                        return Err("only 32-bit integers".to_string());
+                    }
+                    simulator.types.insert(
+                        operands[0],
+                        Type::Int {
+                            signed: operands[2] == 1,
+                        },
+                    );
+                }
+                op::TYPE_FLOAT => {
+                    simulator.types.insert(operands[0], Type::Float);
+                }
+                op::TYPE_VECTOR => {
+                    simulator.types.insert(
+                        operands[0],
+                        Type::Vector {
+                            element: operands[1],
+                            count: operands[2],
+                        },
+                    );
+                }
+                op::TYPE_STRUCT => {
+                    simulator
+                        .types
+                        .insert(operands[0], Type::Struct(operands[1..].to_vec()));
+                }
+                op::TYPE_RUNTIME_ARRAY => {
+                    simulator
+                        .types
+                        .insert(operands[0], Type::RuntimeArray(operands[1]));
+                }
+                op::TYPE_POINTER => {
+                    simulator.types.insert(
+                        operands[0],
+                        Type::Pointer {
+                            class: operands[1],
+                            pointee: operands[2],
+                        },
+                    );
+                }
+                op::TYPE_FUNCTION => {
+                    simulator.types.insert(operands[0], Type::Function);
+                }
+                op::CONSTANT => {
+                    let value = match simulator.types.get(&operands[0]) {
+                        Some(Type::Float) => Value::Float(f32::from_bits(operands[2])),
+                        _ => Value::Word(operands[2]),
+                    };
+                    simulator.constants.insert(operands[1], value);
+                }
+                op::CONSTANT_TRUE | op::CONSTANT_FALSE => {
+                    simulator
+                        .constants
+                        .insert(operands[1], Value::Bool(opcode == op::CONSTANT_TRUE));
+                }
+                op::UNDEF if current_function.is_none() => {
+                    simulator.constants.insert(operands[1], Value::Undefined);
+                }
+                op::VARIABLE if current_function.is_none() => {
+                    simulator
+                        .globals
+                        .insert(operands[1], (operands[0], operands[2]));
+                }
+                op::FUNCTION => {
+                    current_function = Some((operands[1], FunctionBody::default()));
+                }
+                op::FUNCTION_PARAMETER => {
+                    if let Some((_, body)) = &mut current_function {
+                        body.parameters.push(operands[1]);
+                    }
+                }
+                op::LABEL => {
+                    if let Some((_, body)) = &mut current_function {
+                        body.blocks.push((operands[0], Vec::new()));
+                    }
+                }
+                op::FUNCTION_END => {
+                    if let Some((id, body)) = current_function.take() {
+                        simulator.functions.insert(id, body);
+                    }
+                }
+                _ => {
+                    if let Some((_, body)) = &mut current_function {
+                        let Some((_, block)) = body.blocks.last_mut() else {
+                            return Err("an instruction outside a block".to_string());
+                        };
+                        block.push(instruction);
+                    }
+                }
+            }
+        }
+        for (function, name) in entry_names {
+            let size = local_sizes.get(&function).copied().unwrap_or([1, 1, 1]);
+            simulator.entry_points.insert(name, (function, size));
+        }
+        simulator.check_structure()?;
+        Ok(simulator)
+    }
+
+    /// У каждого условного перехода — точка слияния; переходы ведут к меткам функции.
+    fn check_structure(&self) -> SimulationResult<()> {
+        for (id, body) in &self.functions {
+            let labels: Vec<u32> = body.blocks.iter().map(|(label, _)| *label).collect();
+            // Предшественники каждого блока: у `OpPhi` — ровно по значению от каждого.
+            let mut predecessors: HashMap<u32, Vec<u32>> = HashMap::new();
+            for (label, instructions) in &body.blocks {
+                if let Some(last) = instructions.last() {
+                    let targets: &[u32] = match last.opcode {
+                        op::BRANCH => &last.operands[0..1],
+                        op::BRANCH_CONDITIONAL => &last.operands[1..3],
+                        _ => &[],
+                    };
+                    for target in targets {
+                        predecessors.entry(*target).or_default().push(*label);
+                    }
+                }
+            }
+            if body
+                .blocks
+                .first()
+                .is_some_and(|(entry, _)| predecessors.contains_key(entry))
+            {
+                return Err(format!(
+                    "the entry block of function {id} is a branch target"
+                ));
+            }
+            for (index, (label, instructions)) in body.blocks.iter().enumerate() {
+                let mut phis_allowed = true;
+                for instruction in instructions {
+                    match instruction.opcode {
+                        op::PHI => {
+                            if !phis_allowed {
+                                return Err(format!(
+                                    "block {label}: `OpPhi` after other instructions"
+                                ));
+                            }
+                            let mut parents: Vec<u32> = instruction.operands[2..]
+                                .chunks(2)
+                                .map(|pair| pair[1])
+                                .collect();
+                            let mut expected = predecessors.get(label).cloned().unwrap_or_default();
+                            parents.sort_unstable();
+                            expected.sort_unstable();
+                            expected.dedup();
+                            if parents != expected {
+                                return Err(format!(
+                                    "block {label}: `OpPhi` parents {parents:?} are not its predecessors {expected:?}"
+                                ));
+                            }
+                        }
+                        op::VARIABLE if index != 0 => {
+                            return Err(format!(
+                                "block {label}: a function variable outside the entry block"
+                            ));
+                        }
+                        _ => phis_allowed = false,
+                    }
+                }
+            }
+            for (label, instructions) in &body.blocks {
+                let Some(last) = instructions.last() else {
+                    return Err(format!("block {label} of function {id} is empty"));
+                };
+                let before = instructions
+                    .len()
+                    .checked_sub(2)
+                    .map(|index| &instructions[index]);
+                match last.opcode {
+                    op::BRANCH_CONDITIONAL => {
+                        if !matches!(
+                            before.map(|instruction| instruction.opcode),
+                            Some(op::SELECTION_MERGE | op::LOOP_MERGE)
+                        ) {
+                            return Err(format!(
+                                "block {label}: a conditional branch without a merge instruction"
+                            ));
+                        }
+                        for target in &last.operands[1..3] {
+                            if !labels.contains(target) {
+                                return Err(format!("block {label}: a branch to an unknown label"));
+                            }
+                        }
+                    }
+                    op::BRANCH => {
+                        if !labels.contains(&last.operands[0]) {
+                            return Err(format!("block {label}: a branch to an unknown label"));
+                        }
+                    }
+                    op::RETURN | op::RETURN_VALUE | op::UNREACHABLE => {}
+                    other => {
+                        return Err(format!("block {label} ends with opcode {other}"));
+                    }
+                }
+                for instruction in instructions {
+                    if matches!(instruction.opcode, op::SELECTION_MERGE | op::LOOP_MERGE) {
+                        let count = if instruction.opcode == op::LOOP_MERGE {
+                            2
+                        } else {
+                            1
+                        };
+                        for target in &instruction.operands[..count] {
+                            if !labels.contains(target) {
+                                return Err(format!(
+                                    "block {label}: a merge into an unknown label"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Размер группы ядра.
+    pub fn group_size(&self, kernel: &str) -> Option<[u32; 3]> {
+        self.entry_points.get(kernel).map(|(_, size)| *size)
+    }
+
+    /// Выполняет ядро по всей сетке потоков. Ответ — первая ловушка (по номеру потока).
+    pub fn run(&self, dispatch: Dispatch) -> SimulationResult<Option<GpuTrap>> {
+        let Some(&(entry, size)) = self.entry_points.get(dispatch.kernel) else {
+            return Err(format!("there is no kernel `{}`", dispatch.kernel));
+        };
+        let groups: Vec<u32> = (0..3)
+            .map(|axis| dispatch.threads[axis].div_ceil(size[axis]).max(1))
+            .collect();
+        let mut machine = Machine {
+            simulator: self,
+            buffers: dispatch.buffers,
+            push_constants: dispatch.push_constants,
+            trap_buffer: vec![0; 8],
+            private: HashMap::new(),
+            frames: Vec::new(),
+            steps: 0,
+        };
+        let mut first_trap: Option<GpuTrap> = None;
+        for group_z in 0..groups[2] {
+            for group_y in 0..groups[1] {
+                for group_x in 0..groups[0] {
+                    for local_z in 0..size[2] {
+                        for local_y in 0..size[1] {
+                            for local_x in 0..size[0] {
+                                let global = [
+                                    group_x * size[0] + local_x,
+                                    group_y * size[1] + local_y,
+                                    group_z * size[2] + local_z,
+                                ];
+                                let local_index =
+                                    local_x + local_y * size[0] + local_z * size[0] * size[1];
+                                machine.trap_buffer = vec![0; 8];
+                                machine.start_invocation(
+                                    global,
+                                    local_index,
+                                    [group_x, group_y, group_z],
+                                    [groups[0], groups[1], groups[2]],
+                                );
+                                machine.call(entry, Vec::new())?;
+                                let code = u32::from_le_bytes(
+                                    machine.trap_buffer[0..4].try_into().unwrap_or([0; 4]),
+                                );
+                                if code != 0 {
+                                    let thread = u32::from_le_bytes(
+                                        machine.trap_buffer[4..8].try_into().unwrap_or([0; 4]),
+                                    );
+                                    let trap = GpuTrap { code, thread };
+                                    if first_trap.is_none_or(|first| thread < first.thread) {
+                                        first_trap = Some(trap);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(first_trap)
+    }
+
+    fn type_of(&self, id: u32) -> SimulationResult<&Type> {
+        self.types
+            .get(&id)
+            .ok_or_else(|| format!("unknown type {id}"))
+    }
+
+    fn member_offset(&self, struct_id: u32, member: u32) -> SimulationResult<usize> {
+        self.member_offsets
+            .get(&(struct_id, member))
+            .map(|offset| *offset as usize)
+            .ok_or_else(|| format!("member {member} of struct {struct_id} has no offset"))
+    }
+}
+
+impl Machine<'_, '_> {
+    fn start_invocation(
+        &mut self,
+        global: [u32; 3],
+        local: u32,
+        group: [u32; 3],
+        groups: [u32; 3],
+    ) {
+        self.private.clear();
+        for (&variable, &(type_id, class)) in &self.simulator.globals {
+            let value = match self.simulator.built_ins.get(&variable) {
+                Some(&built_in::GLOBAL_INVOCATION_ID) => words(&global),
+                Some(&built_in::LOCAL_INVOCATION_INDEX) => Value::Word(local),
+                Some(&built_in::WORKGROUP_ID) => words(&group),
+                Some(&built_in::NUM_WORKGROUPS) => words(&groups),
+                _ if class == storage::PRIVATE => {
+                    let pointee = match self.simulator.types.get(&type_id) {
+                        Some(Type::Pointer { pointee, .. }) => *pointee,
+                        _ => 0,
+                    };
+                    self.zero(pointee)
+                }
+                _ => continue,
+            };
+            self.private.insert(variable, value);
+        }
+    }
+
+    fn zero(&self, type_id: u32) -> Value {
+        match self.simulator.types.get(&type_id) {
+            Some(Type::Bool) => Value::Bool(false),
+            Some(Type::Float) => Value::Float(0.0),
+            Some(Type::Vector { element, count }) => {
+                Value::Composite((0..*count).map(|_| self.zero(*element)).collect())
+            }
+            Some(Type::Struct(members)) => {
+                Value::Composite(members.iter().map(|member| self.zero(*member)).collect())
+            }
+            _ => Value::Word(0),
+        }
+    }
+
+    fn call(&mut self, function: u32, arguments: Vec<Value>) -> SimulationResult<Value> {
+        let simulator = self.simulator;
+        let Some(body) = simulator.functions.get(&function) else {
+            return Err(format!("unknown function {function}"));
+        };
+        if self.frames.len() > 256 {
+            return Err("calls are nested too deeply (recursion?)".to_string());
+        }
+        let mut frame: HashMap<u32, Value> = HashMap::new();
+        for (parameter, argument) in body.parameters.iter().zip(arguments) {
+            frame.insert(*parameter, argument);
+        }
+        self.frames.push(frame);
+        let result = self.run_blocks(body);
+        self.frames.pop();
+        result
+    }
+
+    fn run_blocks(&mut self, body: &FunctionBody) -> SimulationResult<Value> {
+        let simulator = self.simulator;
+        let mut block_index = 0;
+        let mut previous_label = 0;
+        loop {
+            let (label, instructions) = &body.blocks[block_index];
+            let mut next: Option<u32> = None;
+            for instruction in instructions {
+                self.steps += 1;
+                if self.steps > 50_000_000 {
+                    return Err("the kernel runs too long".to_string());
+                }
+                let operands = &instruction.operands;
+                match instruction.opcode {
+                    op::PHI => {
+                        let mut chosen = None;
+                        for pair in operands[2..].chunks(2) {
+                            if pair[1] == previous_label {
+                                chosen = Some(self.get(pair[0])?);
+                            }
+                        }
+                        let Some(value) = chosen else {
+                            return Err(format!(
+                                "phi {} has no value from {previous_label}",
+                                operands[1]
+                            ));
+                        };
+                        self.set(operands[1], value);
+                    }
+                    op::SELECTION_MERGE | op::LOOP_MERGE => {}
+                    op::BRANCH => next = Some(operands[0]),
+                    op::BRANCH_CONDITIONAL => {
+                        let condition = self.boolean(operands[0])?;
+                        next = Some(if condition { operands[1] } else { operands[2] });
+                    }
+                    op::RETURN => return Ok(Value::Undefined),
+                    op::RETURN_VALUE => return self.get(operands[0]),
+                    op::UNREACHABLE => return Err("reached `OpUnreachable`".to_string()),
+                    _ => self.execute(instruction)?,
+                }
+            }
+            let Some(next_label) = next else {
+                return Err(format!("block {label} falls through"));
+            };
+            previous_label = *label;
+            block_index = body
+                .blocks
+                .iter()
+                .position(|(candidate, _)| *candidate == next_label)
+                .ok_or_else(|| format!("no block {next_label}"))?;
+            let _ = simulator;
+        }
+    }
+
+    fn set(&mut self, id: u32, value: Value) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.insert(id, value);
+        }
+    }
+
+    fn get(&self, id: u32) -> SimulationResult<Value> {
+        if let Some(value) = self.frames.last().and_then(|frame| frame.get(&id)) {
+            return Ok(value.clone());
+        }
+        if let Some(value) = self.simulator.constants.get(&id) {
+            return Ok(value.clone());
+        }
+        if self.simulator.globals.contains_key(&id) {
+            return Ok(Value::Pointer(self.global_pointer(id)?));
+        }
+        Err(format!("value {id} is used before it is defined"))
+    }
+
+    fn global_pointer(&self, id: u32) -> SimulationResult<Pointer> {
+        let (type_id, class) = self.simulator.globals[&id];
+        let Type::Pointer { pointee, .. } = self.simulator.type_of(type_id)?.clone() else {
+            return Err("a variable that is not a pointer".to_string());
+        };
+        Ok(match class {
+            storage::STORAGE_BUFFER => {
+                let (set, binding) = self.simulator.bindings.get(&id).copied().unwrap_or((0, 0));
+                Pointer::Memory {
+                    buffer: MemoryArea::Buffer { set, binding },
+                    offset: 0,
+                    type_id: pointee,
+                }
+            }
+            storage::PUSH_CONSTANT => Pointer::Memory {
+                buffer: MemoryArea::PushConstants,
+                offset: 0,
+                type_id: pointee,
+            },
+            _ => Pointer::Variable {
+                id,
+                frame: usize::MAX,
+                path: Vec::new(),
+            },
+        })
+    }
+
+    fn word(&self, id: u32) -> SimulationResult<u32> {
+        match self.get(id)? {
+            Value::Word(word) => Ok(word),
+            Value::Undefined => Ok(0),
+            other => Err(format!("{id} is not an integer: {other:?}")),
+        }
+    }
+
+    fn float(&self, id: u32) -> SimulationResult<f32> {
+        match self.get(id)? {
+            Value::Float(value) => Ok(value),
+            Value::Undefined => Ok(0.0),
+            other => Err(format!("{id} is not a float: {other:?}")),
+        }
+    }
+
+    fn boolean(&self, id: u32) -> SimulationResult<bool> {
+        match self.get(id)? {
+            Value::Bool(value) => Ok(value),
+            other => Err(format!("{id} is not a boolean: {other:?}")),
+        }
+    }
+
+    fn is_float_type(&self, type_id: u32) -> bool {
+        match self.simulator.types.get(&type_id) {
+            Some(Type::Float) => true,
+            Some(Type::Vector { element, .. }) => self.is_float_type(*element),
+            _ => false,
+        }
+    }
+
+    fn is_signed(&self, type_id: u32) -> bool {
+        matches!(
+            self.simulator.types.get(&type_id),
+            Some(Type::Int { signed: true })
+        )
+    }
+
+    /// Поэлементная операция над числами или векторами.
+    fn lanes(&self, value: Value) -> Vec<Value> {
+        match value {
+            Value::Composite(parts) => parts,
+            other => vec![other],
+        }
+    }
+
+    fn map2(
+        &self,
+        type_id: u32,
+        left: u32,
+        right: u32,
+        function: &dyn Fn(&Value, &Value) -> SimulationResult<Value>,
+    ) -> SimulationResult<Value> {
+        let left = self.get(left)?;
+        let right = self.get(right)?;
+        let vector = matches!(
+            self.simulator.types.get(&type_id),
+            Some(Type::Vector { .. })
+        );
+        if vector {
+            let left = self.lanes(left);
+            let right = self.lanes(right);
+            let mut parts = Vec::new();
+            for (left, right) in left.iter().zip(&right) {
+                parts.push(function(left, right)?);
+            }
+            Ok(Value::Composite(parts))
+        } else {
+            function(&left, &right)
+        }
+    }
+
+    fn execute(&mut self, instruction: &Instruction) -> SimulationResult<()> {
+        let operands = &instruction.operands;
+        let opcode = instruction.opcode;
+        let float = |value: &Value| match value {
+            Value::Float(value) => Ok(*value),
+            Value::Undefined => Ok(0.0),
+            other => Err(format!("not a float: {other:?}")),
+        };
+        let word = |value: &Value| match value {
+            Value::Word(value) => Ok(*value),
+            Value::Undefined => Ok(0),
+            other => Err(format!("not an integer: {other:?}")),
+        };
+        match opcode {
+            op::VARIABLE => {
+                let Type::Pointer { pointee, .. } = self.simulator.type_of(operands[0])?.clone()
+                else {
+                    return Err("a variable that is not a pointer".to_string());
+                };
+                let zero = self.zero(pointee);
+                let frame = self.frames.len() - 1;
+                self.set(
+                    operands[1],
+                    Value::Pointer(Pointer::Variable {
+                        id: operands[1],
+                        frame,
+                        path: Vec::new(),
+                    }),
+                );
+                self.frames[frame].insert(variable_key(operands[1]), zero);
+            }
+            op::LOAD => {
+                let Value::Pointer(pointer) = self.get(operands[2])? else {
+                    return Err("loading through a non-pointer".to_string());
+                };
+                let value = self.load(&pointer)?;
+                self.set(operands[1], value);
+            }
+            op::STORE => {
+                let Value::Pointer(pointer) = self.get(operands[0])? else {
+                    return Err("storing through a non-pointer".to_string());
+                };
+                let value = self.get(operands[1])?;
+                self.store(&pointer, value)?;
+            }
+            op::ACCESS_CHAIN => {
+                let Value::Pointer(base) = self.get(operands[2])? else {
+                    return Err("an access chain of a non-pointer".to_string());
+                };
+                let mut indices = Vec::new();
+                for index in &operands[3..] {
+                    indices.push(self.word(*index)?);
+                }
+                let pointer = self.access(base, &indices)?;
+                self.set(operands[1], Value::Pointer(pointer));
+            }
+            op::ARRAY_LENGTH => {
+                let Value::Pointer(Pointer::Memory {
+                    buffer, type_id, ..
+                }) = self.get(operands[2])?
+                else {
+                    return Err("array length of a non-buffer".to_string());
+                };
+                let Type::Struct(members) = self.simulator.type_of(type_id)?.clone() else {
+                    return Err("array length of a non-struct".to_string());
+                };
+                let array = members[operands[3] as usize];
+                let stride = *self
+                    .simulator
+                    .array_strides
+                    .get(&array)
+                    .ok_or("no array stride")? as usize;
+                let offset = self.simulator.member_offset(type_id, operands[3])?;
+                let bytes = self.memory(buffer)?.len();
+                let count = bytes.saturating_sub(offset) / stride.max(1);
+                self.set(operands[1], Value::Word(count as u32));
+            }
+            op::COMPOSITE_CONSTRUCT => {
+                let mut parts = Vec::new();
+                for part in &operands[2..] {
+                    parts.push(self.get(*part)?);
+                }
+                self.set(operands[1], Value::Composite(parts));
+            }
+            op::COMPOSITE_EXTRACT => {
+                let mut value = self.get(operands[2])?;
+                for index in &operands[3..] {
+                    value = match value {
+                        Value::Composite(parts) => parts
+                            .get(*index as usize)
+                            .cloned()
+                            .ok_or("an extract out of range")?,
+                        Value::Undefined => Value::Undefined,
+                        other => return Err(format!("extract from {other:?}")),
+                    };
+                }
+                self.set(operands[1], value);
+            }
+            op::COMPOSITE_INSERT => {
+                let part = self.get(operands[2])?;
+                let mut value = self.get(operands[3])?;
+                if let Value::Composite(parts) = &mut value
+                    && let Some(slot) = parts.get_mut(operands[4] as usize)
+                {
+                    *slot = part;
+                }
+                self.set(operands[1], value);
+            }
+            op::FUNCTION_CALL => {
+                let mut arguments = Vec::new();
+                for argument in &operands[3..] {
+                    arguments.push(self.get(*argument)?);
+                }
+                let result = self.call(operands[2], arguments)?;
+                self.set(operands[1], result);
+            }
+            op::EXT_INST => {
+                if operands[2] != self.simulator.glsl_set {
+                    return Err("an unknown instruction set".to_string());
+                }
+                let function = operands[3];
+                let argument = self.get(operands[4])?;
+                let apply = |value: f32| match function {
+                    glsl::TRUNC => Ok(value.trunc()),
+                    glsl::FLOOR => Ok(value.floor()),
+                    glsl::CEIL => Ok(value.ceil()),
+                    glsl::ROUND_EVEN => Ok(value.round_ties_even()),
+                    glsl::F_ABS => Ok(value.abs()),
+                    glsl::SQRT => Ok(value.sqrt()),
+                    other => Err(format!("GLSL.std.450 function {other}")),
+                };
+                let result = match argument {
+                    Value::Composite(parts) => {
+                        let mut results = Vec::new();
+                        for part in parts {
+                            results.push(Value::Float(apply(float(&part)?)?));
+                        }
+                        Value::Composite(results)
+                    }
+                    value => Value::Float(apply(float(&value)?)?),
+                };
+                self.set(operands[1], result);
+            }
+            op::BITCAST => {
+                let value = self.get(operands[2])?;
+                let target_float = self.is_float_type(operands[0]);
+                let result = match (value, target_float) {
+                    (Value::Float(value), false) => Value::Word(value.to_bits()),
+                    (Value::Word(bits), true) => Value::Float(f32::from_bits(bits)),
+                    (value, _) => value,
+                };
+                self.set(operands[1], result);
+            }
+            op::CONVERT_S_TO_F => {
+                let value = self.word(operands[2])? as i32;
+                self.set(operands[1], Value::Float(value as f32));
+            }
+            op::CONVERT_U_TO_F => {
+                let value = self.word(operands[2])?;
+                self.set(operands[1], Value::Float(value as f32));
+            }
+            op::CONVERT_F_TO_S => {
+                let value = self.float(operands[2])?;
+                self.set(operands[1], Value::Word((value as i32) as u32));
+            }
+            op::CONVERT_F_TO_U => {
+                let value = self.float(operands[2])?;
+                self.set(operands[1], Value::Word(value as u32));
+            }
+            op::S_NEGATE => {
+                let value = self.word(operands[2])?;
+                self.set(
+                    operands[1],
+                    Value::Word((value as i32).wrapping_neg() as u32),
+                );
+            }
+            op::F_NEGATE => {
+                let value = self.get(operands[2])?;
+                let negated = match value {
+                    Value::Composite(parts) => {
+                        let mut results = Vec::new();
+                        for part in parts {
+                            results.push(Value::Float(-float(&part)?));
+                        }
+                        Value::Composite(results)
+                    }
+                    value => Value::Float(-float(&value)?),
+                };
+                self.set(operands[1], negated);
+            }
+            op::NOT => {
+                let value = self.word(operands[2])?;
+                self.set(operands[1], Value::Word(!value));
+            }
+            op::LOGICAL_NOT => {
+                let value = self.boolean(operands[2])?;
+                self.set(operands[1], Value::Bool(!value));
+            }
+            op::I_ADD
+            | op::I_SUB
+            | op::I_MUL
+            | op::U_DIV
+            | op::S_DIV
+            | op::U_MOD
+            | op::S_REM
+            | op::BITWISE_AND
+            | op::BITWISE_OR
+            | op::BITWISE_XOR
+            | op::SHIFT_LEFT_LOGICAL
+            | op::SHIFT_RIGHT_LOGICAL
+            | op::SHIFT_RIGHT_ARITHMETIC => {
+                let left = self.word(operands[2])?;
+                let right = self.word(operands[3])?;
+                let result = match opcode {
+                    op::I_ADD => left.wrapping_add(right),
+                    op::I_SUB => left.wrapping_sub(right),
+                    op::I_MUL => left.wrapping_mul(right),
+                    op::U_DIV => left
+                        .checked_div(right)
+                        .ok_or("division by zero in OpUDiv")?,
+                    op::S_DIV => (left as i32)
+                        .checked_div(right as i32)
+                        .ok_or("undefined OpSDiv")? as u32,
+                    op::U_MOD => left
+                        .checked_rem(right)
+                        .ok_or("division by zero in OpUMod")?,
+                    op::S_REM => (left as i32)
+                        .checked_rem(right as i32)
+                        .ok_or("undefined OpSRem")? as u32,
+                    op::BITWISE_AND => left & right,
+                    op::BITWISE_OR => left | right,
+                    op::BITWISE_XOR => left ^ right,
+                    op::SHIFT_LEFT_LOGICAL => left.checked_shl(right).ok_or("shift too large")?,
+                    op::SHIFT_RIGHT_LOGICAL => left.checked_shr(right).ok_or("shift too large")?,
+                    _ => (left as i32).checked_shr(right).ok_or("shift too large")? as u32,
+                };
+                self.set(operands[1], Value::Word(result));
+            }
+            op::I_ADD_CARRY | op::I_SUB_BORROW | op::U_MUL_EXTENDED | op::S_MUL_EXTENDED => {
+                let left = self.word(operands[2])?;
+                let right = self.word(operands[3])?;
+                let (low, high) = match opcode {
+                    op::I_ADD_CARRY => {
+                        let (sum, carry) = left.overflowing_add(right);
+                        (sum, u32::from(carry))
+                    }
+                    op::I_SUB_BORROW => {
+                        let (difference, borrow) = left.overflowing_sub(right);
+                        (difference, u32::from(borrow))
+                    }
+                    op::U_MUL_EXTENDED => {
+                        let product = u64::from(left) * u64::from(right);
+                        (product as u32, (product >> 32) as u32)
+                    }
+                    _ => {
+                        let product = i64::from(left as i32) * i64::from(right as i32);
+                        (product as u32, (product >> 32) as u32)
+                    }
+                };
+                self.set(
+                    operands[1],
+                    Value::Composite(vec![Value::Word(low), Value::Word(high)]),
+                );
+            }
+            op::F_ADD | op::F_SUB | op::F_MUL | op::F_DIV | op::F_REM => {
+                let result = self.map2(operands[0], operands[2], operands[3], &|left, right| {
+                    let (left, right) = (float(left)?, float(right)?);
+                    Ok(Value::Float(match opcode {
+                        op::F_ADD => left + right,
+                        op::F_SUB => left - right,
+                        op::F_MUL => left * right,
+                        op::F_DIV => left / right,
+                        _ => left % right,
+                    }))
+                })?;
+                self.set(operands[1], result);
+            }
+            op::IS_NAN | op::IS_INF => {
+                let value = self.float(operands[2])?;
+                let result = if opcode == op::IS_NAN {
+                    value.is_nan()
+                } else {
+                    value.is_infinite()
+                };
+                self.set(operands[1], Value::Bool(result));
+            }
+            op::LOGICAL_EQUAL | op::LOGICAL_NOT_EQUAL | op::LOGICAL_AND | op::LOGICAL_OR => {
+                let left = self.boolean(operands[2])?;
+                let right = self.boolean(operands[3])?;
+                let result = match opcode {
+                    op::LOGICAL_EQUAL => left == right,
+                    op::LOGICAL_NOT_EQUAL => left != right,
+                    op::LOGICAL_AND => left && right,
+                    _ => left || right,
+                };
+                self.set(operands[1], Value::Bool(result));
+            }
+            op::SELECT => {
+                let condition = self.boolean(operands[2])?;
+                let value = self.get(if condition { operands[3] } else { operands[4] })?;
+                self.set(operands[1], value);
+            }
+            op::I_EQUAL
+            | op::I_NOT_EQUAL
+            | op::U_LESS_THAN
+            | op::U_LESS_THAN_EQUAL
+            | op::U_GREATER_THAN
+            | op::U_GREATER_THAN_EQUAL
+            | op::S_LESS_THAN
+            | op::S_LESS_THAN_EQUAL
+            | op::S_GREATER_THAN
+            | op::S_GREATER_THAN_EQUAL => {
+                let left = word(&self.get(operands[2])?)?;
+                let right = word(&self.get(operands[3])?)?;
+                let (signed_left, signed_right) = (left as i32, right as i32);
+                let result = match opcode {
+                    op::I_EQUAL => left == right,
+                    op::I_NOT_EQUAL => left != right,
+                    op::U_LESS_THAN => left < right,
+                    op::U_LESS_THAN_EQUAL => left <= right,
+                    op::U_GREATER_THAN => left > right,
+                    op::U_GREATER_THAN_EQUAL => left >= right,
+                    op::S_LESS_THAN => signed_left < signed_right,
+                    op::S_LESS_THAN_EQUAL => signed_left <= signed_right,
+                    op::S_GREATER_THAN => signed_left > signed_right,
+                    _ => signed_left >= signed_right,
+                };
+                self.set(operands[1], Value::Bool(result));
+            }
+            op::F_ORD_EQUAL
+            | op::F_UNORD_NOT_EQUAL
+            | op::F_ORD_LESS_THAN
+            | op::F_ORD_LESS_THAN_EQUAL
+            | op::F_ORD_GREATER_THAN
+            | op::F_ORD_GREATER_THAN_EQUAL => {
+                let left = self.float(operands[2])?;
+                let right = self.float(operands[3])?;
+                let result = match opcode {
+                    op::F_ORD_EQUAL => left == right,
+                    op::F_UNORD_NOT_EQUAL => left != right,
+                    op::F_ORD_LESS_THAN => left < right,
+                    op::F_ORD_LESS_THAN_EQUAL => left <= right,
+                    op::F_ORD_GREATER_THAN => left > right,
+                    _ => left >= right,
+                };
+                self.set(operands[1], Value::Bool(result));
+            }
+            other => return Err(format!("opcode {other} is not supported by the simulator")),
+        }
+        let _ = self.is_signed(0);
+        Ok(())
+    }
+
+    fn memory(&self, area: MemoryArea) -> SimulationResult<&[u8]> {
+        match area {
+            MemoryArea::PushConstants => Ok(self.push_constants),
+            MemoryArea::Buffer { set: 1, binding: 0 } => Ok(&self.trap_buffer),
+            MemoryArea::Buffer { set: 0, binding } => self
+                .buffers
+                .get(binding as usize)
+                .map(Vec::as_slice)
+                .ok_or_else(|| format!("no buffer at binding {binding}")),
+            MemoryArea::Buffer { set, binding } => Err(format!("no buffer {set}:{binding}")),
+        }
+    }
+
+    fn memory_mut(&mut self, area: MemoryArea) -> SimulationResult<&mut Vec<u8>> {
+        match area {
+            MemoryArea::PushConstants => Err("push constants are read-only".to_string()),
+            MemoryArea::Buffer { set: 1, binding: 0 } => Ok(&mut self.trap_buffer),
+            MemoryArea::Buffer { set: 0, binding } => self
+                .buffers
+                .get_mut(binding as usize)
+                .ok_or_else(|| format!("no buffer at binding {binding}")),
+            MemoryArea::Buffer { set, binding } => Err(format!("no buffer {set}:{binding}")),
+        }
+    }
+
+    fn access(&self, base: Pointer, indices: &[u32]) -> SimulationResult<Pointer> {
+        match base {
+            Pointer::Variable {
+                id,
+                frame,
+                mut path,
+            } => {
+                path.extend_from_slice(indices);
+                Ok(Pointer::Variable { id, frame, path })
+            }
+            Pointer::Memory {
+                buffer,
+                mut offset,
+                mut type_id,
+            } => {
+                for index in indices {
+                    match self.simulator.type_of(type_id)?.clone() {
+                        Type::Struct(members) => {
+                            offset += self.simulator.member_offset(type_id, *index)?;
+                            type_id = members[*index as usize];
+                        }
+                        Type::RuntimeArray(element) => {
+                            let stride = *self
+                                .simulator
+                                .array_strides
+                                .get(&type_id)
+                                .ok_or("no array stride")?;
+                            offset += *index as usize * stride as usize;
+                            type_id = element;
+                        }
+                        Type::Vector { element, .. } => {
+                            offset += 4 * *index as usize;
+                            type_id = element;
+                        }
+                        other => return Err(format!("an access chain into {other:?}")),
+                    }
+                }
+                Ok(Pointer::Memory {
+                    buffer,
+                    offset,
+                    type_id,
+                })
+            }
+        }
+    }
+
+    fn load(&self, pointer: &Pointer) -> SimulationResult<Value> {
+        match pointer {
+            Pointer::Variable { id, frame, path } => {
+                let mut value = if *frame == usize::MAX {
+                    self.private
+                        .get(id)
+                        .cloned()
+                        .ok_or("an unknown thread variable")?
+                } else {
+                    self.frames[*frame]
+                        .get(&variable_key(*id))
+                        .cloned()
+                        .ok_or("an unknown function variable")?
+                };
+                for index in path {
+                    value = match value {
+                        Value::Composite(parts) => parts
+                            .get(*index as usize)
+                            .cloned()
+                            .ok_or("a member out of range")?,
+                        other => return Err(format!("member of {other:?}")),
+                    };
+                }
+                Ok(value)
+            }
+            Pointer::Memory {
+                buffer,
+                offset,
+                type_id,
+            } => {
+                let bytes = self.memory(*buffer)?;
+                self.read_bytes(bytes, *offset, *type_id)
+            }
+        }
+    }
+
+    fn read_bytes(&self, bytes: &[u8], offset: usize, type_id: u32) -> SimulationResult<Value> {
+        let read_word = |offset: usize| -> SimulationResult<u32> {
+            bytes
+                .get(offset..offset + 4)
+                .map(|slice| u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+                .ok_or_else(|| format!("a read outside the buffer at byte {offset}"))
+        };
+        Ok(match self.simulator.type_of(type_id)?.clone() {
+            Type::Int { .. } => Value::Word(read_word(offset)?),
+            Type::Float => Value::Float(f32::from_bits(read_word(offset)?)),
+            Type::Bool => Value::Bool(read_word(offset)? != 0),
+            Type::Vector { count, .. } => {
+                let mut parts = Vec::new();
+                for lane in 0..count as usize {
+                    parts.push(Value::Float(f32::from_bits(read_word(offset + 4 * lane)?)));
+                }
+                Value::Composite(parts)
+            }
+            Type::Struct(members) => {
+                let mut parts = Vec::new();
+                for (index, member) in members.iter().enumerate() {
+                    let member_offset = self.simulator.member_offset(type_id, index as u32)?;
+                    parts.push(self.read_bytes(bytes, offset + member_offset, *member)?);
+                }
+                Value::Composite(parts)
+            }
+            other => return Err(format!("reading {other:?} from memory")),
+        })
+    }
+
+    fn store(&mut self, pointer: &Pointer, value: Value) -> SimulationResult<()> {
+        match pointer {
+            Pointer::Variable { id, frame, path } => {
+                let slot = if *frame == usize::MAX {
+                    self.private
+                        .get_mut(id)
+                        .ok_or("an unknown thread variable")?
+                } else {
+                    self.frames[*frame]
+                        .get_mut(&variable_key(*id))
+                        .ok_or("an unknown function variable")?
+                };
+                let mut target = slot;
+                for index in path {
+                    target = match target {
+                        Value::Composite(parts) => parts
+                            .get_mut(*index as usize)
+                            .ok_or("a member out of range")?,
+                        other => return Err(format!("member of {other:?}")),
+                    };
+                }
+                *target = value;
+                Ok(())
+            }
+            Pointer::Memory {
+                buffer,
+                offset,
+                type_id,
+            } => {
+                let mut bytes = std::mem::take(self.memory_mut(*buffer)?);
+                let result = self.write_bytes(&mut bytes, *offset, *type_id, &value);
+                *self.memory_mut(*buffer)? = bytes;
+                result
+            }
+        }
+    }
+
+    fn write_bytes(
+        &self,
+        bytes: &mut [u8],
+        offset: usize,
+        type_id: u32,
+        value: &Value,
+    ) -> SimulationResult<()> {
+        let mut write_word = |offset: usize, word: u32| -> SimulationResult<()> {
+            let slice = bytes
+                .get_mut(offset..offset + 4)
+                .ok_or_else(|| format!("a write outside the buffer at byte {offset}"))?;
+            slice.copy_from_slice(&word.to_le_bytes());
+            Ok(())
+        };
+        match (self.simulator.type_of(type_id)?.clone(), value) {
+            (_, Value::Undefined) => Ok(()),
+            (Type::Int { .. }, Value::Word(word)) => write_word(offset, *word),
+            (Type::Float, Value::Float(number)) => write_word(offset, number.to_bits()),
+            (Type::Vector { .. }, Value::Composite(parts)) => {
+                for (lane, part) in parts.iter().enumerate() {
+                    if let Value::Float(number) = part {
+                        write_word(offset + 4 * lane, number.to_bits())?;
+                    }
+                }
+                Ok(())
+            }
+            (Type::Struct(members), Value::Composite(parts)) => {
+                for (index, (member, part)) in members.iter().zip(parts).enumerate() {
+                    let member_offset = self.simulator.member_offset(type_id, index as u32)?;
+                    self.write_bytes(bytes, offset + member_offset, *member, part)?;
+                }
+                Ok(())
+            }
+            (target, value) => Err(format!("writing {value:?} as {target:?}")),
+        }
+    }
+}
+
+/// Значение переменной функции хранится в кадре под этим ключом (ид указателя занят самим
+/// указателем).
+fn variable_key(id: u32) -> u32 {
+    id | 0x8000_0000
+}
+
+fn words(values: &[u32; 3]) -> Value {
+    Value::Composite(values.iter().map(|value| Value::Word(*value)).collect())
+}
+
+fn decode_string(words: &[u32]) -> String {
+    let mut bytes = Vec::new();
+    'outer: for word in words {
+        for byte in word.to_le_bytes() {
+            if byte == 0 {
+                break 'outer;
+            }
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Ид результата команды, если он у неё есть.
+fn result_id(opcode: u16, operands: &[u32]) -> Option<u32> {
+    match opcode {
+        op::EXT_INST_IMPORT
+        | op::TYPE_VOID
+        | op::TYPE_BOOL
+        | op::TYPE_INT
+        | op::TYPE_FLOAT
+        | op::TYPE_VECTOR
+        | op::TYPE_RUNTIME_ARRAY
+        | op::TYPE_STRUCT
+        | op::TYPE_POINTER
+        | op::TYPE_FUNCTION
+        | op::LABEL => operands.first().copied(),
+        op::NAME
+        | op::MEMORY_MODEL
+        | op::ENTRY_POINT
+        | op::EXECUTION_MODE
+        | op::CAPABILITY
+        | op::DECORATE
+        | op::MEMBER_DECORATE
+        | op::STORE
+        | op::FUNCTION_END
+        | op::SELECTION_MERGE
+        | op::LOOP_MERGE
+        | op::BRANCH
+        | op::BRANCH_CONDITIONAL
+        | op::RETURN
+        | op::RETURN_VALUE
+        | op::UNREACHABLE => None,
+        _ => operands.get(1).copied(),
+    }
+}
