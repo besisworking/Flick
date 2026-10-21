@@ -302,6 +302,7 @@ impl Checker<'_> {
                 self.check_block(body);
                 self.check_parallel_block(body);
             }
+            StatementKind::Assembly(assembly) => self.check_assembly(assembly, statement.span),
             StatementKind::Hardware(body) => {
                 self.hardware_depth += 1;
                 self.check_block(body);
@@ -389,6 +390,72 @@ impl Checker<'_> {
                 self.describe(&value_type)
             );
             self.warning(expression.span, message, None);
+        }
+    }
+
+    /// Ассемблерная вставка: только в `hardware`; регистры — 64-битные регистры общего
+    /// назначения, кроме `rsp` и `rbp` (стек и кадр принадлежат компилятору); каждый
+    /// регистр — один раз; входы — целые, выходы — изменяемые места для целых.
+    fn check_assembly(&mut self, assembly: &syntax_tree::AssemblyStatement, span: Span) {
+        const REGISTERS: [&str; 14] = [
+            "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+            "r14", "r15",
+        ];
+        self.require_hardware_block(span);
+        let mut seen: Vec<&str> = Vec::new();
+        for operand in &assembly.operands {
+            let register = operand.register.text.as_str();
+            if !REGISTERS.contains(&register) {
+                let help = if matches!(register, "rsp" | "rbp") {
+                    "the stack and frame pointers belong to the compiler".to_string()
+                } else {
+                    format!("use a 64-bit general register: {}", REGISTERS.join(", "))
+                };
+                self.error(
+                    operand.register.span,
+                    format!("`{register}` cannot be an operand of `assembly`"),
+                    Some(help),
+                );
+            } else if seen.contains(&register) {
+                self.error(
+                    operand.register.span,
+                    format!("register `{register}` is named twice in `assembly`"),
+                    Some("for a register that is read and written use `inout`".to_string()),
+                );
+            } else {
+                seen.push(register);
+            }
+            let Some(value) = &operand.value else {
+                continue;
+            };
+            let value_type = self.check_expression(value, None);
+            if !value_type.is_error()
+                && !self
+                    .underlying_primitive(&value_type)
+                    .is_some_and(Primitive::is_integer)
+            {
+                let message = format!(
+                    "a register of `assembly` holds an integer, not `{}`",
+                    self.describe(&value_type)
+                );
+                self.error(value.span, message, None);
+            }
+            if matches!(
+                operand.kind,
+                syntax_tree::AssemblyOperandKind::Out | syntax_tree::AssemblyOperandKind::InOut
+            ) {
+                self.require_changeable(
+                    value,
+                    Some("`assembly` writes the register into it".to_string()),
+                );
+            }
+        }
+        if assembly.instructions.is_empty() {
+            self.error(
+                span,
+                "`assembly` has no commands".to_string(),
+                Some("write the commands in quotes, one per line".to_string()),
+            );
         }
     }
 

@@ -365,6 +365,13 @@ impl Resolver<'_> {
             StatementKind::Hardware(body) | StatementKind::Parallel(body) => {
                 self.resolve_block(body)
             }
+            StatementKind::Assembly(assembly) => {
+                for operand in &assembly.operands {
+                    if let Some(value) = &operand.value {
+                        self.resolve_expression(value);
+                    }
+                }
+            }
             StatementKind::Region(region) => {
                 // Ёмкость считается до появления региона: в ней имя региона ещё не видно.
                 self.resolve_expression(&region.capacity);

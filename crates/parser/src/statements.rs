@@ -3,8 +3,9 @@
 use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
-    Block, ElseBranch, ExpressionKind, ForStatement, IfStatement, LoopVariable, RegionStatement,
-    Statement, StatementKind, VariableDeclaration, WhileStatement,
+    AssemblyOperand, AssemblyOperandKind, AssemblyStatement, Block, ElseBranch, ExpressionKind,
+    ForStatement, IfStatement, LoopVariable, RegionStatement, Statement, StatementKind,
+    VariableDeclaration, WhileStatement,
 };
 
 use crate::parser::{Abort, ParseResult, Parser};
@@ -98,6 +99,9 @@ impl Parser<'_> {
             TokenKind::Keyword(Keyword::Continue) => {
                 self.advance();
                 StatementKind::Continue
+            }
+            TokenKind::Identifier if self.is_assembly_start() => {
+                StatementKind::Assembly(self.parse_assembly()?)
             }
             TokenKind::Identifier => self.parse_declaration_or_expression_statement()?,
             // `function boolean(int32, int32) less = IsLess`: переменная типа функции.
@@ -285,6 +289,91 @@ impl Parser<'_> {
 
     /// `region frame capacity 16 * Megabyte` и блок. Слово `capacity` — не ключевое:
     /// оно особое только здесь, а в остальном коде остаётся обычным именем.
+    /// `assembly {` или `assembly (in ...`/`(out ...`/`(clobber ...`: слово `assembly` —
+    /// только здесь, иначе это обычное имя (например, вызов функции `assembly(x)`).
+    fn is_assembly_start(&self) -> bool {
+        if self.text_of(self.current()) != "assembly" {
+            return false;
+        }
+        match self.nth(1).kind {
+            // Скобка блока может стоять на следующей строке.
+            TokenKind::LeftBrace => true,
+            TokenKind::Newline => self.nth(2).kind == TokenKind::LeftBrace,
+            TokenKind::LeftParenthesis => match self.nth(2).kind {
+                TokenKind::Keyword(Keyword::In) | TokenKind::RightParenthesis => true,
+                TokenKind::Identifier => {
+                    matches!(self.text_of(self.nth(2)), "out" | "inout" | "clobber")
+                        && self.nth(3).kind == TokenKind::Identifier
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// `assembly (in rcx = index, out rax = low, out rdx = high) { "rdmsr" }`.
+    fn parse_assembly(&mut self) -> ParseResult<AssemblyStatement> {
+        self.advance(); // `assembly`
+        let operands = if self.at(TokenKind::LeftParenthesis) {
+            let (operands, _) = self.parse_bracketed(
+                TokenKind::LeftParenthesis,
+                "`(`",
+                TokenKind::RightParenthesis,
+                "`)`",
+                |parser| {
+                    let token = parser.current();
+                    let kind = match token.kind {
+                        TokenKind::Keyword(Keyword::In) => AssemblyOperandKind::In,
+                        TokenKind::Identifier => match parser.text_of(token) {
+                            "out" => AssemblyOperandKind::Out,
+                            "inout" => AssemblyOperandKind::InOut,
+                            "clobber" => AssemblyOperandKind::Clobber,
+                            _ => {
+                                return Err(parser.error_expected(
+                                    "`in`, `out`, `inout` or `clobber` and a register",
+                                ));
+                            }
+                        },
+                        _ => {
+                            return Err(parser.error_expected(
+                                "`in`, `out`, `inout` or `clobber` and a register",
+                            ));
+                        }
+                    };
+                    parser.advance();
+                    let register = parser.expect_identifier()?;
+                    let value = if kind == AssemblyOperandKind::Clobber {
+                        None
+                    } else {
+                        parser.expect(TokenKind::Assign, "`=`")?;
+                        Some(parser.parse_expression()?)
+                    };
+                    Ok(AssemblyOperand {
+                        kind,
+                        register,
+                        value,
+                    })
+                },
+            )?;
+            operands
+        } else {
+            Vec::new()
+        };
+        let (instructions, _) = self.parse_braced_lines(|parser| {
+            let token = parser.current();
+            if token.kind != TokenKind::StringLiteral {
+                return Err(parser.error_expected("a command of the processor in quotes"));
+            }
+            parser.advance();
+            let text = parser.text_of(token);
+            Ok((text[1..text.len() - 1].to_string(), token.span))
+        })?;
+        Ok(AssemblyStatement {
+            operands,
+            instructions,
+        })
+    }
+
     fn parse_region_statement(&mut self) -> ParseResult<RegionStatement> {
         self.advance(); // `region`
         let name = self.expect_identifier()?;

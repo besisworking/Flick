@@ -361,6 +361,47 @@ pub enum StatementKind {
     /// `parallel { Task(a)  Task(b) }`: вызовы задач, которые не мешают друг другу и могут
     /// выполняться одновременно (`concurrency-v1.md`, раздел 3).
     Parallel(Block),
+    /// `assembly (in rcx = index, out rax = low) { "rdmsr" }`: команды процессора как
+    /// есть, с явными входами, выходами и затронутыми регистрами.
+    Assembly(AssemblyStatement),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssemblyStatement {
+    pub operands: Vec<AssemblyOperand>,
+    /// Строки команд (синтаксис Intel), каждая со своим местом в тексте.
+    pub instructions: Vec<(String, Span)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssemblyOperand {
+    pub kind: AssemblyOperandKind,
+    pub register: Name,
+    /// Значение входа или место выхода; у `clobber` — нет.
+    pub value: Option<Expression>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssemblyOperandKind {
+    /// `in rcx = value`: значение кладётся в регистр перед командами.
+    In,
+    /// `out rax = place`: после команд регистр пишется в место.
+    Out,
+    /// `inout rax = place`: и то и другое.
+    InOut,
+    /// `clobber rdx`: команды портят регистр.
+    Clobber,
+}
+
+impl AssemblyOperandKind {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            AssemblyOperandKind::In => "in",
+            AssemblyOperandKind::Out => "out",
+            AssemblyOperandKind::InOut => "inout",
+            AssemblyOperandKind::Clobber => "clobber",
+        }
+    }
 }
 
 /// Объявление переменной. Все четыре записи (`let`, `var`, `Type`, `mutable Type`)

@@ -2595,3 +2595,47 @@ fn interrupt_handlers_take_what_the_processor_gives() {
         ]
     );
 }
+
+#[test]
+fn assembly_names_registers_once_and_writes_changeable_places() {
+    assert_eq!(
+        analyze_one(&[
+            "touches_hardware function uint64 ReadModelSpecificRegister(uint32 index)",
+            "{",
+            "    mutable uint64 low = 0",
+            "    mutable uint64 high = 0",
+            "    hardware",
+            "    {",
+            "        assembly (in rcx = index, out rax = low, out rdx = high)",
+            "        {",
+            "            \"rdmsr\"",
+            "        }",
+            "    }",
+            "    return (high << 32) | low",
+            "}",
+            "",
+            "touches_hardware function void Bad(uint32 index)",
+            "{",
+            "    let fixed = 0",
+            "    hardware",
+            "    {",
+            "        assembly (in rsp = index, out rax = fixed, in rcx = 1.5, clobber rcx)",
+            "        {",
+            "            \"nop\"",
+            "        }",
+            "        assembly ()",
+            "        {",
+            "        }",
+            "    }",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `rsp` cannot be an operand of `assembly`",
+            "error: `assembly` writes the register into it, but `fixed` is declared with `let`",
+            "error: a register of `assembly` holds an integer, not `float32`",
+            "error: register `rcx` is named twice in `assembly`",
+            "error: `assembly` has no commands",
+        ]
+    );
+}

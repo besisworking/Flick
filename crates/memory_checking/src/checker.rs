@@ -670,6 +670,14 @@ impl<'a> FunctionChecker<'a> {
                 self.walk_block(body, regions)
             }
             StatementKind::Parallel(body) => self.walk_parallel(body, regions),
+            // Регистры — целые числа: данных, на которые они бы указывали, нет.
+            StatementKind::Assembly(assembly) => {
+                for operand in &assembly.operands {
+                    if let Some(value) = &operand.value {
+                        self.origins_of(value, regions);
+                    }
+                }
+            }
             StatementKind::Return(Some(value)) => {
                 let origins = self.origins_of(value, regions);
                 self.reject_region_copy(value);

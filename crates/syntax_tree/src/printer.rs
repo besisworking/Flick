@@ -468,6 +468,27 @@ impl Printer {
                 self.line("parallel");
                 self.indented(|printer| printer.block(body));
             }
+            StatementKind::Assembly(assembly) => {
+                let operands: Vec<String> = assembly
+                    .operands
+                    .iter()
+                    .map(|operand| match &operand.value {
+                        Some(value) => format!(
+                            "{} {} = {}",
+                            operand.kind.keyword(),
+                            operand.register.text,
+                            render_top_level(value)
+                        ),
+                        None => format!("{} {}", operand.kind.keyword(), operand.register.text),
+                    })
+                    .collect();
+                self.line(&format!("assembly ({})", operands.join(", ")));
+                self.indented(|printer| {
+                    for (instruction, _) in &assembly.instructions {
+                        printer.line(&format!("{instruction:?}"));
+                    }
+                });
+            }
             StatementKind::Region(region) => {
                 self.line(&format!(
                     "region {} capacity {}",

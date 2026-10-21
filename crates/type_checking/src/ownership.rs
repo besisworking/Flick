@@ -223,6 +223,13 @@ impl Checker<'_> {
             StatementKind::Hardware(body) | StatementKind::Parallel(body) => {
                 self.walk_block(walk, body);
             }
+            StatementKind::Assembly(assembly) => {
+                for operand in &assembly.operands {
+                    if let Some(value) = &operand.value {
+                        self.walk_expression(walk, value, false);
+                    }
+                }
+            }
             StatementKind::Region(region) => {
                 self.walk_expression(walk, &region.capacity, false);
                 self.walk_block(walk, &region.body);

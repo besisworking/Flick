@@ -171,6 +171,9 @@ extend Box<T>                                          // параметры т�
 `hardware { … }`, `match (…) { … }`, `region имя capacity выражение { … }`,
 `parallel { вызовы задач }`.
 
+- `assembly (in rcx = x, out rax = y, inout rbx = z, clobber rdx) { "команда" ... }` —
+  команды процессора внутри `hardware`; `assembly`, `out`, `inout`, `clobber` — слова
+  только здесь.
 - `region`: `capacity` — не ключевое слово, а слово на своём месте (его можно использовать
   как имя в другом месте). Ёмкость — выражение типа `index`.
 

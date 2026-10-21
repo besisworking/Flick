@@ -570,3 +570,32 @@ fn only_the_processor_and_tests_call_interrupt_handlers() {
         vec!["error: `OnTimer` is an interrupt handler: only the processor calls it"]
     );
 }
+
+#[test]
+fn assembly_needs_its_permission() {
+    let text = lines(&[
+        "module kernel.cpu",
+        "",
+        "hardware_permissions",
+        "{",
+        "    port_io",
+        "}",
+        "",
+        "touches_hardware function void Halt()",
+        "{",
+        "    hardware",
+        "    {",
+        "        assembly",
+        "        {",
+        "            \"hlt\"",
+        "        }",
+        "    }",
+        "}",
+    ]);
+    assert_eq!(
+        short(effect_messages(&[("cpu.flick", &text)])),
+        vec![
+            "error: using `assembly` needs the permission `inline_assembly`, but module `kernel.cpu` does not list it"
+        ]
+    );
+}

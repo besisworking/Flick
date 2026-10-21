@@ -141,6 +141,14 @@ impl Lowerer<'_> {
             // Аргументы всех задач вычисляются по порядку записи, затем одна команда
             // `parallel` запускает задачи одновременно (проверка памяти гарантирует, что
             // они не мешают друг другу).
+            // Команды процессора как есть умеет вставлять только свой генератор кода
+            // (этап 2); временный генератор (Cranelift) и интерпретатор их не выполняют.
+            StatementKind::Assembly(_) => {
+                return unsupported(
+                    statement.span,
+                    "`assembly` (it needs the Flick code generator of stage 2)",
+                );
+            }
             StatementKind::Parallel(body) => {
                 let mut calls = Vec::new();
                 for task_statement in &body.statements {

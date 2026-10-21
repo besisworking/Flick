@@ -410,6 +410,14 @@ impl<'a> EffectChecker<'a> {
             // вызывающего. Сам блок разрешён и в `realtime`: задачи раздаются уже
             // арендованным ядрам, без запросов к системе.
             StatementKind::Parallel(body) => self.walk_block(body, context),
+            StatementKind::Assembly(assembly) => {
+                self.require_permission(statement.span, "inline_assembly", "`assembly`");
+                for operand in &assembly.operands {
+                    if let Some(value) = &operand.value {
+                        self.walk_expression(value, context);
+                    }
+                }
+            }
             StatementKind::Region(region) => {
                 // Правило G: создание региона — запрос памяти у системы, его время не ограничено.
                 // Выделение внутри уже созданного региона — сдвиг указателя, оно разрешено.
