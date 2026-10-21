@@ -474,3 +474,41 @@ fn calls_of_function_values_follow_their_type() {
         ]
     );
 }
+
+#[test]
+fn realtime_loops_over_cursors_are_bounded() {
+    assert_eq!(
+        short(messages_of(&[
+            "struct Countdown",
+            "{",
+            "    int32 left",
+            "}",
+            "extend Countdown",
+            "{",
+            "    realtime function Option<int32> Next(exclusive this)",
+            "    {",
+            "        if (this.left == 0)",
+            "        {",
+            "            return Option.None",
+            "        }",
+            "        this.left = this.left - 1",
+            "        return Option.Some(this.left)",
+            "    }",
+            "}",
+            "realtime function int32 Sum(Countdown countdown)",
+            "{",
+            "    mutable int32 total = 0",
+            "    for (let value in countdown)",
+            "    {",
+            "        total = total + value",
+            "    }",
+            "    for (let value in countdown) maximum_iterations 10",
+            "    {",
+            "        total = total + value",
+            "    }",
+            "    return total",
+            "}",
+        ])),
+        vec!["error: a loop over a cursor in `realtime` code needs `maximum_iterations`"]
+    );
+}

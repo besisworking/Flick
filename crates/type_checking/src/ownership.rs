@@ -187,6 +187,9 @@ impl Checker<'_> {
             }
             StatementKind::For(for_statement) => {
                 self.walk_expression(walk, &for_statement.iterable, false);
+                if let Some(maximum) = &for_statement.maximum_iterations {
+                    self.walk_expression(walk, maximum, false);
+                }
                 self.walk_loop(walk, &for_statement.body, None, true);
             }
             StatementKind::While(while_statement) => {

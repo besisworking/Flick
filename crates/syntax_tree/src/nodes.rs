@@ -389,6 +389,9 @@ pub enum ElseBranch {
 pub struct ForStatement {
     pub variable: LoopVariable,
     pub iterable: Expression,
+    /// `for (x in cursor) maximum_iterations 64`: обещание числа шагов (нужно `realtime`
+    /// для цикла по курсору: его длину компилятор не знает).
+    pub maximum_iterations: Option<Expression>,
     pub body: Block,
 }
 

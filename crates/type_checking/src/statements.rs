@@ -1,6 +1,6 @@
 //! Тела функций: команды, `match` и шаблоны.
 
-use name_resolution::{Resolution, SymbolKind};
+use name_resolution::{Resolution, SymbolId, SymbolKind};
 use source_files::{FileId, Span};
 use syntax_tree::{
     Block, ElseBranch, Expression, ExpressionKind, FunctionDeclaration, IfStatement, ItemKind,
@@ -228,9 +228,22 @@ impl Checker<'_> {
                         );
                     }
                     Type::Primitive(Primitive::UInt32)
+                } else if let Some((method, element)) = self.cursor_element(&iterable_type) {
+                    // Курсор отдаёт копии элементов: менять через переменную цикла нечего.
+                    if variable.passing == Some(PassingMode::Exclusive) {
+                        self.error(
+                            for_statement.iterable.span,
+                            "a cursor gives copies of its elements, so `exclusive` cannot change them"
+                                .to_string(),
+                            Some("change the collection through its methods".to_string()),
+                        );
+                    }
+                    let location = self.location(for_statement.iterable.span);
+                    self.cursor_methods.insert(location, method);
+                    element
                 } else {
                     let message = format!(
-                        "`for` goes over an `Array`, a range `first..last` or `text.Characters()`, found `{}`",
+                        "`for` goes over an `Array`, a range `first..last`, `text.Characters()` or a cursor (a type with `Next(exclusive this)` giving `Option`), found `{}`",
                         self.describe(&iterable_type)
                     );
                     self.error(for_statement.iterable.span, message, None);
@@ -238,6 +251,9 @@ impl Checker<'_> {
                 };
 
                 let variable = &for_statement.variable;
+                if let Some(maximum) = &for_statement.maximum_iterations {
+                    self.check_expression_against(maximum, &Type::index());
+                }
                 let variable_type = match &variable.declared_type {
                     Some(declared_type) => {
                         let declared = self.lower_type(declared_type);
@@ -366,6 +382,33 @@ impl Checker<'_> {
                 self.describe(&value_type)
             );
             self.warning(expression.span, message, None);
+        }
+    }
+
+    /// Курсор: у типа есть метод `Next(exclusive this)` без параметров, который даёт
+    /// `Option<E>` — следующий элемент или `None` в конце. Возвращает метод и `E`.
+    pub(crate) fn cursor_element(&self, value_type: &Type) -> Option<(SymbolId, Type)> {
+        let Type::Named { symbol, arguments } = self.underlying(value_type) else {
+            return None;
+        };
+        let owner = self.method_owner(&Type::Named {
+            symbol,
+            arguments: arguments.clone(),
+        })?;
+        let method = *self.program.methods.get(&owner)?.get("Next")?;
+        let signature = self.method_signature(method, owner)?;
+        if !matches!(signature.receiver, Some((Some(PassingMode::Exclusive), _)))
+            || !signature.parameters.is_empty()
+        {
+            return None;
+        }
+        let returned = signature.return_type.substitute(owner, &arguments);
+        match returned {
+            Type::Named {
+                symbol: option,
+                arguments: element,
+            } if Some(option) == self.library.option => Some((method, element.first()?.clone())),
+            _ => None,
         }
     }
 

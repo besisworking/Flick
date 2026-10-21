@@ -340,6 +340,29 @@ impl<'a> EffectChecker<'a> {
             StatementKind::If(if_statement) => self.walk_if(if_statement, context),
             StatementKind::For(for_statement) => {
                 self.walk_expression(&for_statement.iterable, context);
+                let location = Location {
+                    file: self.current_file,
+                    span: for_statement.iterable.span,
+                };
+                // Цикл по курсору вызывает его `Next` на каждом шаге; сколько шагов —
+                // компилятор не знает.
+                if let Some(&next) = self.typed.cursor_methods.get(&location) {
+                    self.check_call(for_statement.iterable.span, next, context);
+                    if effects.is_bounded() && for_statement.maximum_iterations.is_none() {
+                        let word = self.bounded_word(context);
+                        self.error(
+                            statement.span,
+                            format!("a loop over a cursor in `{word}` code needs `maximum_iterations`"),
+                            Some(
+                                "bound the loop: `for (let item in cursor) maximum_iterations 1000`"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                }
+                if let Some(maximum_iterations) = &for_statement.maximum_iterations {
+                    self.walk_expression(maximum_iterations, context);
+                }
                 self.walk_block(&for_statement.body, context);
             }
             StatementKind::While(while_statement) => {

@@ -427,8 +427,14 @@ impl Printer {
                         format!("{} {}", render_type(declared), variable.name.text)
                     }
                 };
+                let limit = for_statement
+                    .maximum_iterations
+                    .as_ref()
+                    .map_or(String::new(), |limit| {
+                        format!(" maximum_iterations {}", render_top_level(limit))
+                    });
                 self.line(&format!(
-                    "for ({passing}{binding} in {})",
+                    "for ({passing}{binding} in {}){limit}",
                     render_top_level(&for_statement.iterable)
                 ));
                 self.indented(|printer| printer.block(&for_statement.body));

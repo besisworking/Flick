@@ -141,3 +141,46 @@ extend HashMap<K, V>
         this.count = 0
     }
 }
+
+/// Пара таблицы: ключ и значение.
+public struct HashMapEntry<K, V>
+{
+    public K key
+    public V value
+}
+
+/// Курсор таблицы: занятые места по порядку мест (порядок не связан с порядком вставки).
+public struct HashMapCursor<K, V>
+{
+    Array<K> keys
+    Array<V> values
+    Array<uint8> states
+    index position
+}
+
+extend HashMap<K, V>
+{
+    /// Все пары таблицы: `for (let entry in scores.Entries())`. Проход — по всем местам
+    /// (их вдвое больше ёмкости).
+    public realtime function HashMapCursor<K, V> Entries(this)
+    {
+        return HashMapCursor<K, V>{keys: this.keys, values: this.values, states: this.states, position: 0}
+    }
+}
+
+extend HashMapCursor<K, V>
+{
+    public realtime function Option<HashMapEntry<K, V>> Next(exclusive this)
+    {
+        while (this.position < this.states.count) maximum_iterations this.states.count
+        {
+            let slot = this.position
+            this.position = this.position + 1
+            if (this.states[slot] == 1)
+            {
+                return Option.Some(HashMapEntry<K, V>{key: this.keys[slot], value: this.values[slot]})
+            }
+        }
+        return Option.None
+    }
+}

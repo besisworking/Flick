@@ -546,7 +546,7 @@ impl Checker<'_> {
     }
 
     /// Тип, в котором ищутся методы значения: сама структура или встроенный тип примитива.
-    fn method_owner(&self, value_type: &Type) -> Option<SymbolId> {
+    pub(crate) fn method_owner(&self, value_type: &Type) -> Option<SymbolId> {
         match value_type {
             Type::Named { symbol, .. } => Some(*symbol),
             // `shape.Area()` при `<Shape T>`: методы ищутся в контракте.
@@ -568,7 +568,7 @@ impl Checker<'_> {
     }
 
     /// Сигнатура метода из `extend` или встроенного метода целых чисел.
-    fn method_signature(&self, method: SymbolId, owner: SymbolId) -> Option<Signature> {
+    pub(crate) fn method_signature(&self, method: SymbolId, owner: SymbolId) -> Option<Signature> {
         if let Some(signature) = self.functions.get(&method) {
             return Some(signature.clone());
         }

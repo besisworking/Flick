@@ -302,3 +302,53 @@ test HashOfEqualValuesIsEqual
     Test.Expect(Hash.Of(true) != Hash.Of(false))
     Test.Expect(Hash.Of(Option.Some(1)) != Hash.Of(Option.Some(2)))
 }
+
+test CursorsGoOverQueuesAndTables
+{
+    region frame capacity 4096
+    {
+        match (RingQueue.Create(frame, 4, 0))
+        {
+            Ok(created) =>
+            {
+                var queue = created
+                for (int32 value in 1..6)
+                {
+                    let _ = queue.Push(value)
+                    if (queue.IsFull())
+                    {
+                        let _ = queue.Pop()
+                    }
+                }
+                mutable int32 order = 0
+                for (let value in queue.Items()) maximum_iterations 4
+                {
+                    order = order * 10 + value
+                }
+                Test.ExpectEqual(order, 345)
+            }
+            Error(_) => Test.Expect(false)
+        }
+        match (HashMap.Create(frame, 8, 0, 0))
+        {
+            Ok(created) =>
+            {
+                var squares = created
+                for (int32 number in 1..5)
+                {
+                    let _ = squares.Insert(number, number * number)
+                }
+                mutable int32 keys = 0
+                mutable int32 values = 0
+                for (let entry in squares.Entries())
+                {
+                    keys = keys + entry.key
+                    values = values + entry.value
+                }
+                Test.ExpectEqual(keys, 10)
+                Test.ExpectEqual(values, 30)
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

@@ -263,26 +263,184 @@ impl Lowerer<'_> {
 
     /// `while (условие) maximum_iterations N`: превышение границы останавливает программу —
     /// граница здесь обещание, а не способ выйти из цикла.
+    /// `for (let item in cursor)`: копия курсора в скрытом месте; на каждом шаге —
+    /// `Next` (ему передаётся адрес копии), `Some(item)` — тело, `None` — выход.
+    fn lower_cursor_for(
+        &mut self,
+        state: &mut FunctionState,
+        for_statement: &ForStatement,
+        next: name_resolution::SymbolId,
+    ) -> LoweringResult<()> {
+        let span = for_statement.iterable.span;
+        let cursor_type = self.expression_type(state, &for_statement.iterable);
+        let type_checking::Type::Named {
+            symbol: owner,
+            arguments: owner_arguments,
+        } = &cursor_type
+        else {
+            return unsupported(span, "a cursor of an unknown type");
+        };
+        let mut substitution = crate::lowerer::Substitution::new();
+        for (index, argument) in owner_arguments.iter().enumerate() {
+            substitution.insert(
+                type_checking::TypeParameter {
+                    owner: *owner,
+                    index,
+                },
+                argument.clone(),
+            );
+        }
+        let next_function = self.request_function(next, &substitution);
+        let Some(signature) = self.typed.functions.get(&next).cloned() else {
+            return unsupported(span, "a cursor without `Next`");
+        };
+        let option_type = crate::lowerer::substitute(&signature.return_type, &substitution);
+        let option_layout = self.enum_layout(&option_type, span)?;
+        let some = self.result_variant(option_layout, "Some");
+        let element_type = self.module.enums[option_layout.0].variants[some].payload[0].clone();
+
+        let cursor = self.lower_expression(state, &for_statement.iterable)?;
+        let Local::Pointer(cursor_slot) = self.store_in_new_slot(state, cursor) else {
+            unreachable!("store_in_new_slot всегда даёт указатель");
+        };
+        let limit = self.iteration_counter(state, for_statement.maximum_iterations.as_ref())?;
+        let header = state.builder.create_block();
+        let body = state.builder.create_block();
+        let exit = state.builder.create_block();
+        state.builder.jump(header, Vec::new());
+        state.builder.switch_to(header);
+        let item = state.builder.append(
+            Operation::Call {
+                function: next_function,
+                arguments: vec![cursor_slot],
+            },
+            IrType::Enum(option_layout),
+        );
+        let tag = state.builder.append(
+            Operation::VariantTag { value: item },
+            IrType::Integer(IntegerType::TAG),
+        );
+        let some_number = state.builder.append(
+            Operation::Constant(Constant::Integer(some as i128)),
+            IrType::Integer(IntegerType::TAG),
+        );
+        let is_some = state.builder.append(
+            Operation::Compare {
+                comparison: Comparison::Equal,
+                left: tag,
+                right: some_number,
+            },
+            IrType::Boolean,
+        );
+        state.builder.terminate(Terminator::Branch {
+            condition: is_some,
+            if_true: body,
+            if_false: exit,
+        });
+
+        state.builder.switch_to(body);
+        self.count_iteration(state, limit);
+        let value = state.builder.append(
+            Operation::ExtractVariantField {
+                value: item,
+                variant: some,
+                field: 0,
+            },
+            element_type,
+        );
+        let variable = &for_statement.variable;
+        let local = if variable.is_mutable {
+            self.store_in_new_slot(state, value)
+        } else {
+            Local::Value(value)
+        };
+        if let Some(symbol) = self.symbol_at(state.file, variable.name.span) {
+            state.locals.insert(symbol, local);
+        }
+        state.loops.push((header, exit, state.regions.len()));
+        self.lower_block(state, &for_statement.body)?;
+        state.loops.pop();
+        state.builder.jump(header, Vec::new());
+        state.builder.switch_to(exit);
+        Ok(())
+    }
+
+    /// Скрытый счётчик шагов для `maximum_iterations`: место и предел.
+    fn iteration_counter(
+        &mut self,
+        state: &mut FunctionState,
+        maximum: Option<&Expression>,
+    ) -> LoweringResult<Option<(ValueId, ValueId)>> {
+        let Some(maximum) = maximum else {
+            return Ok(None);
+        };
+        let limit = self.lower_expression(state, maximum)?;
+        let zero = state.builder.append(
+            Operation::Constant(Constant::Integer(0)),
+            IrType::Integer(IntegerType::INDEX),
+        );
+        let Local::Pointer(slot) = self.store_in_new_slot(state, zero) else {
+            unreachable!("store_in_new_slot всегда даёт указатель");
+        };
+        Ok(Some((slot, limit)))
+    }
+
+    /// Шаг цикла: счётчик + 1; больше предела — остановка `IterationLimitExceeded`.
+    fn count_iteration(&mut self, state: &mut FunctionState, counter: Option<(ValueId, ValueId)>) {
+        let Some((slot, limit)) = counter else {
+            return;
+        };
+        let index = IrType::Integer(IntegerType::INDEX);
+        let current = state
+            .builder
+            .append(Operation::Load { pointer: slot }, index.clone());
+        let one = state
+            .builder
+            .append(Operation::Constant(Constant::Integer(1)), index.clone());
+        let next = state.builder.append(
+            Operation::Binary {
+                operator: BinaryOperator::Add,
+                mode: ArithmeticMode::Checked,
+                left: current,
+                right: one,
+            },
+            index,
+        );
+        state.builder.append(
+            Operation::Store {
+                pointer: slot,
+                value: next,
+            },
+            IrType::Unit,
+        );
+        let exceeded = state.builder.append(
+            Operation::Compare {
+                comparison: Comparison::Greater,
+                left: next,
+                right: limit,
+            },
+            IrType::Boolean,
+        );
+        let trap = state.builder.create_block();
+        let work = state.builder.create_block();
+        state.builder.terminate(Terminator::Branch {
+            condition: exceeded,
+            if_true: trap,
+            if_false: work,
+        });
+        state.builder.switch_to(trap);
+        state
+            .builder
+            .terminate(Terminator::Trap(TrapCode::IterationLimitExceeded));
+        state.builder.switch_to(work);
+    }
+
     fn lower_while(
         &mut self,
         state: &mut FunctionState,
         while_statement: &WhileStatement,
     ) -> LoweringResult<()> {
-        let counter = match &while_statement.maximum_iterations {
-            Some(maximum) => {
-                let limit = self.lower_expression(state, maximum)?;
-                let zero = state.builder.append(
-                    Operation::Constant(Constant::Integer(0)),
-                    IrType::Integer(IntegerType::INDEX),
-                );
-                let Local::Pointer(slot) = self.store_in_new_slot(state, zero) else {
-                    unreachable!("store_in_new_slot всегда даёт указатель");
-                };
-                Some((slot, limit))
-            }
-            None => None,
-        };
-
+        let counter = self.iteration_counter(state, while_statement.maximum_iterations.as_ref())?;
         let header = state.builder.create_block();
         let body = state.builder.create_block();
         let exit = state.builder.create_block();
@@ -296,51 +454,7 @@ impl Lowerer<'_> {
         });
 
         state.builder.switch_to(body);
-        if let Some((slot, limit)) = counter {
-            let index = IrType::Integer(IntegerType::INDEX);
-            let current = state
-                .builder
-                .append(Operation::Load { pointer: slot }, index.clone());
-            let one = state
-                .builder
-                .append(Operation::Constant(Constant::Integer(1)), index.clone());
-            let next = state.builder.append(
-                Operation::Binary {
-                    operator: BinaryOperator::Add,
-                    mode: ArithmeticMode::Checked,
-                    left: current,
-                    right: one,
-                },
-                index,
-            );
-            state.builder.append(
-                Operation::Store {
-                    pointer: slot,
-                    value: next,
-                },
-                IrType::Unit,
-            );
-            let exceeded = state.builder.append(
-                Operation::Compare {
-                    comparison: Comparison::Greater,
-                    left: next,
-                    right: limit,
-                },
-                IrType::Boolean,
-            );
-            let trap = state.builder.create_block();
-            let work = state.builder.create_block();
-            state.builder.terminate(Terminator::Branch {
-                condition: exceeded,
-                if_true: trap,
-                if_false: work,
-            });
-            state.builder.switch_to(trap);
-            state
-                .builder
-                .terminate(Terminator::Trap(TrapCode::IterationLimitExceeded));
-            state.builder.switch_to(work);
-        }
+        self.count_iteration(state, counter);
         state.loops.push((header, exit, state.regions.len()));
         self.lower_block(state, &while_statement.body)?;
         state.loops.pop();
@@ -355,6 +469,13 @@ impl Lowerer<'_> {
         state: &mut FunctionState,
         for_statement: &ForStatement,
     ) -> LoweringResult<()> {
+        let iterable_location = name_resolution::Location {
+            file: state.file,
+            span: for_statement.iterable.span,
+        };
+        if let Some(&next) = self.typed.cursor_methods.get(&iterable_location) {
+            return self.lower_cursor_for(state, for_statement, next);
+        }
         let index_type = IrType::Integer(IntegerType::INDEX);
         let over_characters = matches!(
             self.expression_type(state, &for_statement.iterable),
@@ -394,6 +515,7 @@ impl Lowerer<'_> {
         let Local::Pointer(counter) = self.store_in_new_slot(state, start) else {
             unreachable!("store_in_new_slot всегда даёт указатель");
         };
+        let limit = self.iteration_counter(state, for_statement.maximum_iterations.as_ref())?;
         // Сколько байтов у текущего символа: шаг цикла по символам.
         let character_width = if over_characters {
             let one = state.builder.append(
@@ -432,6 +554,7 @@ impl Lowerer<'_> {
         });
 
         state.builder.switch_to(body);
+        self.count_iteration(state, limit);
         let variable = &for_statement.variable;
         let local = match array {
             Some(bytes) if let Some(width) = character_width => {

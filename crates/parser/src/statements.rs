@@ -269,10 +269,16 @@ impl Parser<'_> {
             ))
         })?;
 
+        let maximum_iterations = if self.eat_keyword(Keyword::MaximumIterations).is_some() {
+            Some(self.parse_expression()?)
+        } else {
+            None
+        };
         let body = self.parse_block()?;
         Ok(ForStatement {
             variable,
             iterable,
+            maximum_iterations,
             body,
         })
     }

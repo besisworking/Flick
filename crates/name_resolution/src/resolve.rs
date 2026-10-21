@@ -308,6 +308,9 @@ impl Resolver<'_> {
             StatementKind::If(if_statement) => self.resolve_if(if_statement),
             StatementKind::For(for_statement) => {
                 self.resolve_expression(&for_statement.iterable);
+                if let Some(maximum) = &for_statement.maximum_iterations {
+                    self.resolve_expression(maximum);
+                }
                 self.push_scope();
                 if let Some(declared_type) = &for_statement.variable.declared_type {
                     self.resolve_type(declared_type);

@@ -65,6 +65,8 @@ pub struct TypedProgram {
     /// Метод своего контракта → методы типов, которые выполняют контракт. Нужно проверке
     /// эффектов и памяти: вызов через контракт может прийти в любой из них.
     pub contract_implementations: HashMap<SymbolId, Vec<SymbolId>>,
+    /// Циклы `for` по курсору: место перебираемого выражения → его метод `Next`.
+    pub cursor_methods: BTreeMap<Location, SymbolId>,
     /// Сообщения для каждого файла: `diagnostics[file.0]`.
     pub diagnostics: Vec<Vec<Diagnostic>>,
 }

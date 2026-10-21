@@ -137,6 +137,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) struct_fields: HashMap<SymbolId, Vec<FieldInfo>>,
     /// Закрытые поля структур (без `public`): видны только модулю структуры.
     pub(crate) private_fields: HashSet<(SymbolId, String)>,
+    /// Курсоры циклов `for`: место перебираемого выражения → метод `Next`.
+    pub(crate) cursor_methods: BTreeMap<Location, SymbolId>,
     /// Эффекты каждой функции и метода: нужны, когда функция становится значением.
     pub(crate) function_effects: HashMap<SymbolId, crate::types::FunctionEffects>,
     /// Типы-ресурсы (`resource struct`, `resource enum`): у значения один владелец.
@@ -192,6 +194,7 @@ impl<'a> Checker<'a> {
             private_fields: HashSet::new(),
             resource_types: HashSet::new(),
             function_effects: HashMap::new(),
+            cursor_methods: BTreeMap::new(),
             is_in_constant: false,
             fulfillments: HashSet::new(),
             contract_implementations: HashMap::new(),
@@ -439,6 +442,7 @@ impl<'a> Checker<'a> {
             type_parameters: self.type_parameters,
             registers: self.registers,
             contract_implementations: self.contract_implementations,
+            cursor_methods: self.cursor_methods,
             diagnostics: self.diagnostics,
         }
     }

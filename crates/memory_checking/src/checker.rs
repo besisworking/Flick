@@ -537,6 +537,9 @@ impl<'a> FunctionChecker<'a> {
             StatementKind::If(if_statement) => self.walk_if(if_statement, regions),
             StatementKind::For(for_statement) => {
                 let origins = self.origins_of(&for_statement.iterable, regions);
+                if let Some(maximum) = &for_statement.maximum_iterations {
+                    self.origins_of(maximum, regions);
+                }
                 let iterated_root =
                     place_of(&for_statement.iterable).and_then(|place| self.place_root(&place));
                 if let Some(symbol) = self.declared_at(for_statement.variable.name.span) {

@@ -956,7 +956,7 @@ fn for_goes_over_arrays_and_ranges() {
         analysis.messages(),
         vec![
             "error: the loop variable is declared as `int64`, but the elements are `float32`",
-            "error: `for` goes over an `Array`, a range `first..last` or `text.Characters()`, found `int32`",
+            "error: `for` goes over an `Array`, a range `first..last`, `text.Characters()` or a cursor (a type with `Next(exclusive this)` giving `Option`), found `int32`",
         ]
     );
 }

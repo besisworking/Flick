@@ -176,7 +176,8 @@ extend Box<T>                                          // параметры т�
 
 - `let _ = выражение`: значение вычисляется, имя ему не нужно (например, отступ в регионе
   или ответ, который не важен). То же в цикле: `for (let _ in 0..times)`.
-- `for`: `let x in`, `var x in`, `Type x in`, а также `exclusive|shared|owned Type x in`.
+- `for`: `let x in`, `var x in`, `Type x in`, а также `exclusive|shared|owned Type x in`;
+  после `)` можно обещать число шагов: `for (let x in cursor) maximum_iterations 64`.
 - Ветка `match`: `шаблон => выражение` или `шаблон =>` и блок на следующей строке.
 - Шаблоны: `_`, числа (в том числе отрицательные), строки, `true`/`false`, имя или путь,
   конструктор с вложенными шаблонами `Pair(First(1), _)`.

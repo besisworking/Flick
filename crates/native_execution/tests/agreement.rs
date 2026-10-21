@@ -2374,3 +2374,54 @@ fn dynamic_values_call_the_method_of_their_type() {
         Value::Float(30.0)
     );
 }
+
+/// Цикл по курсору: `Next` на каждом шаге; `maximum_iterations` — обещание числа шагов.
+#[test]
+fn loops_go_over_cursors() {
+    let module = compile_one(&[
+        "struct Countdown",
+        "{",
+        "    int32 left",
+        "}",
+        "extend Countdown",
+        "{",
+        "    realtime function Option<int32> Next(exclusive this)",
+        "    {",
+        "        if (this.left == 0)",
+        "        {",
+        "            return Option.None",
+        "        }",
+        "        this.left = this.left - 1",
+        "        return Option.Some(this.left)",
+        "    }",
+        "}",
+        "realtime function int32 Sum(int32 start, index limit)",
+        "{",
+        "    let countdown = Countdown{left: start}",
+        "    mutable int32 total = 0",
+        "    for (var value in countdown) maximum_iterations limit",
+        "    {",
+        "        value = value * 2",
+        "        if (value == 4)",
+        "        {",
+        "            continue",
+        "        }",
+        "        total = total * 10 + value",
+        "    }",
+        "    return total + countdown.left",
+        "}",
+    ]);
+    let inputs: Vec<Vec<Value>> = [(5, 10), (3, 3), (0, 0), (4, 2)]
+        .iter()
+        .map(|(start, limit)| vec![Value::Integer(*start), Value::Integer(*limit)])
+        .collect();
+    // (4, 2): пятый шаг превышает обещание — остановка, этот набор пропускается.
+    assert_eq!(assert_agreement(&module, "game.Sum", &inputs), 3);
+    let id = module.function_by_name("game.Sum").unwrap();
+    assert_eq!(
+        Machine::new(&module)
+            .call(id, vec![Value::Integer(5), Value::Integer(10)])
+            .unwrap(),
+        Value::Integer(8620 + 5)
+    );
+}

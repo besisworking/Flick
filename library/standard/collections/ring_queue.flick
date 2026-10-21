@@ -97,3 +97,41 @@ extend RingQueue<T>
         this.count = 0
     }
 }
+
+/// Курсор очереди: элементы от самого старого к самому новому. `for (let event in
+/// events.Items())`. Курсор — копия ручки очереди: очередь, изменённая во время прохода,
+/// покажет уже новые элементы.
+public struct RingQueueCursor<T>
+{
+    Array<T> slots
+    index position
+    index remaining
+}
+
+extend RingQueue<T>
+{
+    /// Все элементы по порядку, без извлечения.
+    public realtime function RingQueueCursor<T> Items(this)
+    {
+        return RingQueueCursor<T>{slots: this.slots, position: this.head, remaining: this.count}
+    }
+}
+
+extend RingQueueCursor<T>
+{
+    public realtime function Option<T> Next(exclusive this)
+    {
+        if (this.remaining == 0)
+        {
+            return Option.None
+        }
+        let value = this.slots[this.position]
+        this.position = this.position + 1
+        if (this.position == this.slots.count)
+        {
+            this.position = 0
+        }
+        this.remaining = this.remaining - 1
+        return Option.Some(value)
+    }
+}
