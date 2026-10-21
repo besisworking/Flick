@@ -25,6 +25,8 @@
 | Текст в машинном коде, математика дробных, векторы SIMD (`vector3_float32`) | готовы |
 | Регистры устройств: `At`, `Read`, `Write`, `Modify`, `WriteValue`, `Processor.WaitUntil` | готовы (`docs/hardware-access-v1.md`) |
 | Задачи `parallel` на нескольких ядрах, гонки данных — ошибка компиляции | готовы (`docs/concurrency-v1.md`) |
+| Код для видеокарты: ядра, шейдеры, счётчики, обмен в группе, свой генератор SPIR-V | готов (`docs/gpu-v1.md`) |
+| Редактор: `flick lsp` и расширение VS Code (`editors/vscode`) | готов (`docs/editor-v1.md`) |
 | Объектные файлы, ядро | впереди |
 
 ## Структура
@@ -46,7 +48,11 @@ crates/
   machine_code/   перевод IR в машинный код (Cranelift)
   native_execution/ запуск машинного кода в памяти (единственное место с `unsafe`)
   interpreter/    выполнение IR (проверка смысла программ до появления бэкенда)
+  gpu_code/       перевод IR в SPIR-V для видеокарты и свой исполнитель SPIR-V
+  program_checking/ проверка программы целиком (общая для `flick` и сервера языка)
+  language_server/ сервер языка для редакторов (`flick lsp`)
   driver/         команда `flick`
+editors/vscode/   расширение VS Code: подсветка, ошибки при наборе, типы, переходы
 vendor/           библиотеки Rust (Cranelift и зависимости) для сборки без интернета:
                   включается файлом .cargo/config.toml (образец — cargo-config-vendor.toml)
 docs/             утверждённые проектные документы

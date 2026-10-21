@@ -1,0 +1,462 @@
+//! Сервер языка для редакторов (протокол Language Server Protocol): `flick lsp`.
+//!
+//! Редактор (VS Code и другие) запускает `flick lsp` и говорит с ним через стандартные ввод
+//! и вывод. Сервер умеет:
+//! - сообщения компилятора прямо в тексте — после каждой правки (программа — папка файла);
+//! - тип выражения под курсором;
+//! - переход к объявлению имени;
+//! - приведение файла к одному виду (`flick format`).
+
+mod json;
+mod positions;
+mod protocol;
+
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use diagnostics::Severity;
+use name_resolution::Resolution;
+use program_checking::CheckedProgram;
+use source_files::{FileId, SourceFile};
+
+pub use json::{Json, parse as parse_json};
+use positions::{offset_of, position_of};
+use protocol::{read_message, write_message};
+
+/// Проверенная программа одной папки: её файлы и итог проверки.
+struct Analysis {
+    source_files: Vec<SourceFile>,
+    checked: CheckedProgram,
+}
+
+struct Server {
+    /// Открытые в редакторе файлы: путь → текст (может ещё не быть сохранён).
+    documents: HashMap<PathBuf, String>,
+    /// Последняя проверка каждой папки-программы.
+    analyses: HashMap<PathBuf, Analysis>,
+    /// Файлы, о которых редактору уже сообщали (чтобы стереть исправленное).
+    published: HashSet<PathBuf>,
+    is_shutting_down: bool,
+}
+
+/// Обслуживает редактор, пока тот не закончит (`exit`) или не закроет поток.
+pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()> {
+    let mut server = Server {
+        documents: HashMap::new(),
+        analyses: HashMap::new(),
+        published: HashSet::new(),
+        is_shutting_down: false,
+    };
+    while let Some(text) = read_message(input)? {
+        let Ok(message) = json::parse(&text) else {
+            continue;
+        };
+        let method = message.get("method").and_then(Json::as_text).unwrap_or("");
+        if method == "exit" {
+            return Ok(());
+        }
+        let replies = server.handle(method, &message);
+        for reply in replies {
+            write_message(output, &reply)?;
+        }
+    }
+    Ok(())
+}
+
+impl Server {
+    /// Ответ на запрос и уведомления, которые нужно отправить.
+    fn handle(&mut self, method: &str, message: &Json) -> Vec<Json> {
+        let id = message.get("id").cloned();
+        let params = message.get("params").cloned().unwrap_or(Json::Null);
+        let mut replies = Vec::new();
+        let result = match method {
+            "initialize" => Some(Ok(Json::object(vec![
+                (
+                    "capabilities",
+                    Json::object(vec![
+                        // Редактор присылает весь текст файла при каждой правке.
+                        ("textDocumentSync", Json::number(1)),
+                        ("hoverProvider", Json::Boolean(true)),
+                        ("definitionProvider", Json::Boolean(true)),
+                        ("documentFormattingProvider", Json::Boolean(true)),
+                    ]),
+                ),
+                (
+                    "serverInfo",
+                    Json::object(vec![("name", Json::text("flick"))]),
+                ),
+            ]))),
+            "shutdown" => {
+                self.is_shutting_down = true;
+                Some(Ok(Json::Null))
+            }
+            "textDocument/didOpen" => {
+                if let (Some(path), Some(text)) = (
+                    params
+                        .at(&["textDocument", "uri"])
+                        .and_then(Json::as_text)
+                        .and_then(path_of_uri),
+                    params.at(&["textDocument", "text"]).and_then(Json::as_text),
+                ) {
+                    self.documents.insert(path.clone(), text.to_string());
+                    replies.extend(self.analyze(&path));
+                }
+                None
+            }
+            "textDocument/didChange" => {
+                let path = params
+                    .at(&["textDocument", "uri"])
+                    .and_then(Json::as_text)
+                    .and_then(path_of_uri);
+                // Полный текст: последнее изменение в списке.
+                let text = match params.get("contentChanges") {
+                    Some(Json::Array(changes)) => changes
+                        .last()
+                        .and_then(|change| change.get("text"))
+                        .and_then(Json::as_text),
+                    _ => None,
+                };
+                if let (Some(path), Some(text)) = (path, text) {
+                    self.documents.insert(path.clone(), text.to_string());
+                    replies.extend(self.analyze(&path));
+                }
+                None
+            }
+            "textDocument/didSave" => {
+                if let Some(path) = params
+                    .at(&["textDocument", "uri"])
+                    .and_then(Json::as_text)
+                    .and_then(path_of_uri)
+                {
+                    replies.extend(self.analyze(&path));
+                }
+                None
+            }
+            "textDocument/didClose" => {
+                if let Some(path) = params
+                    .at(&["textDocument", "uri"])
+                    .and_then(Json::as_text)
+                    .and_then(path_of_uri)
+                {
+                    self.documents.remove(&path);
+                }
+                None
+            }
+            "textDocument/hover" => Some(Ok(self.hover(&params).unwrap_or(Json::Null))),
+            "textDocument/definition" => Some(Ok(self.definition(&params).unwrap_or(Json::Null))),
+            "textDocument/formatting" => Some(self.formatting(&params)),
+            _ if id.is_some() => Some(Err((-32601, format!("`{method}` is not supported")))),
+            _ => None,
+        };
+        if let (Some(id), Some(result)) = (id, result) {
+            let mut fields = vec![("jsonrpc", Json::text("2.0")), ("id", id)];
+            match result {
+                Ok(value) => fields.push(("result", value)),
+                Err((code, message)) => fields.push((
+                    "error",
+                    Json::object(vec![
+                        ("code", Json::Number(f64::from(code))),
+                        ("message", Json::text(message)),
+                    ]),
+                )),
+            }
+            replies.insert(0, Json::object(fields));
+        }
+        let _ = self.is_shutting_down;
+        replies
+    }
+
+    /// Проверяет программу файла (его папку) и сообщает редактору итог по каждому файлу.
+    fn analyze(&mut self, path: &Path) -> Vec<Json> {
+        let Some(root) = path.parent().map(Path::to_path_buf) else {
+            return Vec::new();
+        };
+        let mut paths = collect_source_paths(&root);
+        if !paths.contains(&path.to_path_buf()) {
+            paths.push(path.to_path_buf());
+        }
+        let mut source_files = Vec::new();
+        for file_path in &paths {
+            let text = match self.documents.get(file_path) {
+                Some(text) => text.clone(),
+                None => match std::fs::read_to_string(file_path) {
+                    Ok(text) => text,
+                    Err(_) => continue,
+                },
+            };
+            source_files.push(SourceFile::new(file_path.display().to_string(), text));
+        }
+        let user_file_count = source_files.len();
+        program_checking::add_standard_library(&mut source_files);
+        let checked = program_checking::check_program(&source_files);
+        let mut notifications = Vec::new();
+        let mut reported = HashSet::new();
+        for (index, source_file) in source_files.iter().enumerate().take(user_file_count) {
+            let file_path = PathBuf::from(source_file.name());
+            let diagnostics: Vec<Json> = checked.diagnostics[index]
+                .iter()
+                .map(|diagnostic| {
+                    let mut message = diagnostic.message.clone();
+                    if let Some(help) = &diagnostic.help {
+                        message.push_str("\nhelp: ");
+                        message.push_str(help);
+                    }
+                    Json::object(vec![
+                        (
+                            "range",
+                            range_of(
+                                source_file.text(),
+                                diagnostic.span.start,
+                                diagnostic.span.end,
+                            ),
+                        ),
+                        (
+                            "severity",
+                            Json::number(match diagnostic.severity {
+                                Severity::Error => 1,
+                                Severity::Warning => 2,
+                            }),
+                        ),
+                        ("source", Json::text("flick")),
+                        ("message", Json::text(message)),
+                    ])
+                })
+                .collect();
+            notifications.push(publish(&file_path, diagnostics));
+            reported.insert(file_path);
+        }
+        // Файлы этой папки, о которых сообщали раньше, а теперь их нет: стереть.
+        for old in self.published.iter() {
+            if old.parent() == Some(root.as_path()) && !reported.contains(old) {
+                notifications.push(publish(old, Vec::new()));
+            }
+        }
+        self.published
+            .retain(|old| old.parent() != Some(root.as_path()));
+        self.published.extend(reported);
+        self.analyses.insert(
+            root,
+            Analysis {
+                source_files,
+                checked,
+            },
+        );
+        notifications
+    }
+
+    /// Проверка, где лежит файл, номер файла и смещение курсора.
+    fn locate(&self, params: &Json) -> Option<(&Analysis, FileId, usize)> {
+        let path = params
+            .at(&["textDocument", "uri"])
+            .and_then(Json::as_text)
+            .and_then(path_of_uri)?;
+        let line = params.at(&["position", "line"]).and_then(Json::as_index)?;
+        let character = params
+            .at(&["position", "character"])
+            .and_then(Json::as_index)?;
+        let analysis = self.analyses.get(path.parent()?)?;
+        let name = path.display().to_string();
+        let index = analysis
+            .source_files
+            .iter()
+            .position(|file| file.name() == name)?;
+        let offset = offset_of(analysis.source_files[index].text(), line, character);
+        Some((analysis, FileId(index), offset))
+    }
+
+    /// Тип выражения под курсором (самого короткого, которое его накрывает).
+    fn hover(&self, params: &Json) -> Option<Json> {
+        let (analysis, file, offset) = self.locate(params)?;
+        let typed = &analysis.checked.typed;
+        let program = &analysis.checked.program;
+        let (location, value_type) = typed
+            .expression_types
+            .iter()
+            .filter(|(location, _)| {
+                location.file == file
+                    && location.span.start <= offset
+                    && offset <= location.span.end
+            })
+            .min_by_key(|(location, _)| location.span.len())?;
+        let source_file = &analysis.source_files[file.0];
+        let text: String = source_file
+            .slice(location.span)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let shown: String = if text.chars().count() > 60 {
+            format!("{}...", text.chars().take(57).collect::<String>())
+        } else {
+            text
+        };
+        let description = typed.describe_type(program, value_type);
+        Some(Json::object(vec![
+            (
+                "contents",
+                Json::object(vec![
+                    ("kind", Json::text("markdown")),
+                    (
+                        "value",
+                        Json::text(format!("```flick\n{shown} : {description}\n```")),
+                    ),
+                ]),
+            ),
+            (
+                "range",
+                range_of(source_file.text(), location.span.start, location.span.end),
+            ),
+        ]))
+    }
+
+    /// Где объявлено имя под курсором.
+    fn definition(&self, params: &Json) -> Option<Json> {
+        let (analysis, file, offset) = self.locate(params)?;
+        let program = &analysis.checked.program;
+        let (_, resolution) = program
+            .resolutions
+            .iter()
+            .filter(|(location, _)| {
+                location.file == file
+                    && location.span.start <= offset
+                    && offset <= location.span.end
+            })
+            .min_by_key(|(location, _)| location.span.len())?;
+        let symbol = match resolution {
+            Resolution::Reference(symbol) | Resolution::Declaration(symbol) => *symbol,
+            _ => return None,
+        };
+        let target = program.symbol(symbol).location?;
+        let target_file = analysis.source_files.get(target.file.0)?;
+        let target_path = PathBuf::from(target_file.name());
+        // Файлы стандартной библиотеки встроены в компилятор: их на диске может не быть.
+        if !target_path.is_absolute() {
+            return None;
+        }
+        Some(Json::object(vec![
+            ("uri", Json::text(uri_of_path(&target_path))),
+            (
+                "range",
+                range_of(target_file.text(), target.span.start, target.span.end),
+            ),
+        ]))
+    }
+
+    /// Весь файл в одном виде — одна правка на весь текст.
+    fn formatting(&self, params: &Json) -> Result<Json, (i32, String)> {
+        let path = params
+            .at(&["textDocument", "uri"])
+            .and_then(Json::as_text)
+            .and_then(path_of_uri)
+            .ok_or((-32602, "a document without a path".to_string()))?;
+        let text = match self.documents.get(&path) {
+            Some(text) => text.clone(),
+            None => std::fs::read_to_string(&path).map_err(|error| (-32603, error.to_string()))?,
+        };
+        // С ошибками разбора файл не трогается (как у `flick format`).
+        let Ok(formatted) = formatter::format_source(&path.display().to_string(), &text) else {
+            return Ok(Json::Array(Vec::new()));
+        };
+        if formatted == text {
+            return Ok(Json::Array(Vec::new()));
+        }
+        Ok(Json::Array(vec![Json::object(vec![
+            ("range", range_of(&text, 0, text.len())),
+            ("newText", Json::text(formatted)),
+        ])]))
+    }
+}
+
+fn publish(path: &Path, diagnostics: Vec<Json>) -> Json {
+    Json::object(vec![
+        ("jsonrpc", Json::text("2.0")),
+        ("method", Json::text("textDocument/publishDiagnostics")),
+        (
+            "params",
+            Json::object(vec![
+                ("uri", Json::text(uri_of_path(path))),
+                ("diagnostics", Json::Array(diagnostics)),
+            ]),
+        ),
+    ])
+}
+
+fn range_of(text: &str, start: usize, end: usize) -> Json {
+    let point = |offset: usize| {
+        let (line, character) = position_of(text, offset);
+        Json::object(vec![
+            ("line", Json::number(line)),
+            ("character", Json::number(character)),
+        ])
+    };
+    Json::object(vec![("start", point(start)), ("end", point(end))])
+}
+
+/// `.flick`-файлы папки и её вложенных папок.
+fn collect_source_paths(root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "flick")
+            {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
+/// `file:///home/me/game/main.flick` → путь (`file:///C:/game/main.flick` → `C:/game/...`).
+fn path_of_uri(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let bytes = rest.as_bytes();
+    let mut decoded = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(hex) = rest.get(index + 1..index + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(byte);
+            index += 3;
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    let mut path = String::from_utf8(decoded).ok()?;
+    // Windows: `/C:/...`.
+    if path.len() > 2 && path.as_bytes()[0] == b'/' && path.as_bytes()[2] == b':' {
+        path.remove(0);
+    }
+    Some(PathBuf::from(path))
+}
+
+fn uri_of_path(path: &Path) -> String {
+    let text = path.display().to_string().replace('\\', "/");
+    let mut uri = String::from("file://");
+    if !text.starts_with('/') {
+        uri.push('/');
+    }
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~:".contains(&byte) {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
+#[cfg(test)]
+mod tests;

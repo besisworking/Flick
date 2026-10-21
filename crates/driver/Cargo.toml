@@ -17,8 +17,6 @@ parser = { path = "../parser" }
 formatter = { path = "../formatter" }
 name_resolution = { path = "../name_resolution" }
 type_checking = { path = "../type_checking" }
-effect_checking = { path = "../effect_checking" }
-memory_checking = { path = "../memory_checking" }
 intermediate_representation = { path = "../intermediate_representation" }
 lowering = { path = "../lowering" }
 optimization = { path = "../optimization" }
@@ -26,6 +24,8 @@ interpreter = { path = "../interpreter" }
 native_execution = { path = "../native_execution" }
 gpu_code = { path = "../gpu_code" }
 standard_library = { path = "../standard_library" }
+program_checking = { path = "../program_checking" }
+language_server = { path = "../language_server" }
 
 [lints]
 workspace = true

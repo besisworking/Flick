@@ -216,18 +216,18 @@ name = "driver"
 version = "0.1.0"
 dependencies = [
  "diagnostics",
- "effect_checking",
  "formatter",
  "gpu_code",
  "intermediate_representation",
  "interpreter",
+ "language_server",
  "lexer",
  "lowering",
- "memory_checking",
  "name_resolution",
  "native_execution",
  "optimization",
  "parser",
+ "program_checking",
  "source_files",
  "standard_library",
  "syntax_tree",
@@ -341,6 +341,18 @@ name = "interpreter"
 version = "0.1.0"
 dependencies = [
  "intermediate_representation",
+]
+
+[[package]]
+name = "language_server"
+version = "0.1.0"
+dependencies = [
+ "diagnostics",
+ "formatter",
+ "name_resolution",
+ "program_checking",
+ "source_files",
+ "type_checking",
 ]
 
 [[package]]
@@ -480,6 +492,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "program_checking"
+version = "0.1.0"
+dependencies = [
+ "diagnostics",
+ "effect_checking",
+ "memory_checking",
+ "name_resolution",
+ "parser",
+ "source_files",
+ "standard_library",
+ "type_checking",
 ]
 
 [[package]]

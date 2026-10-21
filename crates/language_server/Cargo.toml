@@ -1,0 +1,15 @@
+[package]
+name = "language_server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+source_files = { path = "../source_files" }
+diagnostics = { path = "../diagnostics" }
+name_resolution = { path = "../name_resolution" }
+type_checking = { path = "../type_checking" }
+formatter = { path = "../formatter" }
+program_checking = { path = "../program_checking" }
+
+[lints]
+workspace = true

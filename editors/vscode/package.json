@@ -1,0 +1,50 @@
+{
+  "name": "flick",
+  "displayName": "Flick",
+  "description": "The Flick language: highlighting, errors while typing, types under the cursor, going to declarations, formatting.",
+  "version": "0.1.0",
+  "publisher": "clutch-os",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Formatters"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:flick"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "flick",
+        "aliases": [
+          "Flick"
+        ],
+        "extensions": [
+          ".flick"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "flick",
+        "scopeName": "source.flick",
+        "path": "./syntaxes/flick.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Flick",
+      "properties": {
+        "flick.compilerPath": {
+          "type": "string",
+          "default": "flick",
+          "description": "The `flick` compiler: a name found in PATH or a full path to the program."
+        }
+      }
+    }
+  }
+}

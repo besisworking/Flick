@@ -1,0 +1,157 @@
+//! Разговор с сервером, как его ведёт редактор.
+
+use super::*;
+
+fn frame(message: &str) -> String {
+    format!("Content-Length: {}\r\n\r\n{message}", message.len())
+}
+
+/// Ответы сервера на сообщения по порядку.
+fn talk(messages: &[String]) -> Vec<Json> {
+    let input: String = messages.iter().map(|message| frame(message)).collect();
+    let mut reader = io::BufReader::new(input.as_bytes());
+    let mut output = Vec::new();
+    serve(&mut reader, &mut output).unwrap();
+    let mut replies = Vec::new();
+    let mut rest = io::BufReader::new(output.as_slice());
+    while let Some(text) = read_message(&mut rest).unwrap() {
+        replies.push(json::parse(&text).unwrap());
+    }
+    replies
+}
+
+fn quoted(text: &str) -> String {
+    Json::text(text).render()
+}
+
+#[test]
+fn the_server_checks_explains_and_formats() {
+    let folder = std::env::temp_dir().join(format!("flick-lsp-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("main.flick");
+    let text = "module game\n\nfunction int32 Twice(int32 value)\n{\n    return value * 2\n}\n\nfunction int32 Use()\n{\n    let good = Twice(4)\n    let bad = Twice(true)\n    return good + bad\n}\n";
+    std::fs::write(&path, text).unwrap();
+    let uri = uri_of_path(&path);
+    let replies = talk(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"flick","version":1,"text":{}}}}}}}"#,
+            quoted(&uri),
+            quoted(text)
+        ),
+        // Курсор на `Twice` в строке `let good = Twice(4)` (строка 9, знак 16).
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{{"textDocument":{{"uri":{}}},"position":{{"line":9,"character":16}}}}}}"#,
+            quoted(&uri)
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{{"textDocument":{{"uri":{}}},"position":{{"line":9,"character":16}}}}}}"#,
+            quoted(&uri)
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/didChange","params":{{"textDocument":{{"uri":{},"version":2}},"contentChanges":[{{"text":{}}}]}}}}"#,
+            quoted(&uri),
+            quoted(
+                &text
+                    .replace("Twice(true)", "Twice(5)")
+                    .replace("    return value", "  return value")
+            )
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/formatting","params":{{"textDocument":{{"uri":{}}},"options":{{"tabSize":4,"insertSpaces":true}}}}}}"#,
+            quoted(&uri)
+        ),
+        r#"{"jsonrpc":"2.0","id":6,"method":"textDocument/unknown","params":{}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":7,"method":"shutdown"}"#.to_string(),
+        r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
+    ]);
+    std::fs::remove_dir_all(&folder).ok();
+
+    let reply = |id: usize| {
+        replies
+            .iter()
+            .find(|reply| reply.get("id").and_then(Json::as_index) == Some(id))
+            .unwrap_or_else(|| panic!("no reply {id}"))
+    };
+    assert_eq!(
+        reply(1).at(&["result", "capabilities", "hoverProvider"]),
+        Some(&Json::Boolean(true))
+    );
+    // Первая проверка: одна ошибка в строке 10.
+    let published: Vec<&Json> = replies
+        .iter()
+        .filter(|reply| {
+            reply.get("method").and_then(Json::as_text) == Some("textDocument/publishDiagnostics")
+        })
+        .collect();
+    assert_eq!(published.len(), 2);
+    let Some(Json::Array(first)) = published[0].at(&["params", "diagnostics"]) else {
+        panic!("no diagnostics");
+    };
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(
+        first[0]
+            .at(&["range", "start", "line"])
+            .and_then(Json::as_index),
+        Some(10)
+    );
+    assert!(
+        first[0]
+            .get("message")
+            .and_then(Json::as_text)
+            .unwrap()
+            .contains("int32")
+    );
+    // После правки ошибок нет.
+    assert_eq!(
+        published[1].at(&["params", "diagnostics"]),
+        Some(&Json::Array(Vec::new()))
+    );
+
+    let hover = reply(2)
+        .at(&["result", "contents", "value"])
+        .and_then(Json::as_text)
+        .unwrap();
+    assert!(hover.contains("Twice"), "{hover}");
+    let definition = reply(3).get("result").unwrap();
+    assert_eq!(
+        definition.get("uri").and_then(Json::as_text),
+        Some(uri.as_str())
+    );
+    assert_eq!(
+        definition
+            .at(&["range", "start", "line"])
+            .and_then(Json::as_index),
+        Some(2)
+    );
+
+    let Some(Json::Array(edits)) = reply(5).get("result") else {
+        panic!("no edits");
+    };
+    assert_eq!(edits.len(), 1);
+    assert!(
+        edits[0]
+            .get("newText")
+            .and_then(Json::as_text)
+            .unwrap()
+            .contains("    return value * 2")
+    );
+    assert_eq!(
+        reply(6).at(&["error", "code"]),
+        Some(&Json::Number(-32601.0))
+    );
+    assert_eq!(reply(7).get("result"), Some(&Json::Null));
+}
+
+#[test]
+fn paths_and_uris_convert_both_ways() {
+    let path = PathBuf::from("/home/me/my game/главная.flick");
+    let uri = uri_of_path(&path);
+    assert!(uri.starts_with("file:///home/me/my%20game/"));
+    assert_eq!(path_of_uri(&uri), Some(path));
+    assert_eq!(
+        path_of_uri("file:///C:/game/main.flick"),
+        Some(PathBuf::from("C:/game/main.flick"))
+    );
+}

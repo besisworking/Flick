@@ -10,7 +10,8 @@
 //! машинный код и выполняет её (или выполняет интерпретатором IR),
 //! `flick test [--interpreter] <путь> [часть имени]` запускает проверки (`test Name { ... }`),
 //! `flick benchmark <путь> [часть имени]` замеряет `benchmark Name { ... }`,
-//! `flick format [--check] <путь>` приводит файлы к одному виду.
+//! `flick format [--check] <путь>` приводит файлы к одному виду,
+//! `flick lsp` обслуживает редактор (сообщения, типы, переходы, форматирование).
 //! Остальные команды появятся вместе с генератором машинного кода.
 
 use std::io::{BufWriter, ErrorKind, Write};
@@ -19,15 +20,13 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use diagnostics::{Diagnostic, Severity, has_errors};
-use effect_checking::check_effects;
 use intermediate_representation::{IrType, Module, render_module, verify_module};
 use interpreter::{Machine, Value};
 use lowering::lower_program;
-use memory_checking::check_memory;
-use name_resolution::{ProgramFile, render_resolutions, resolve_names};
+use name_resolution::render_resolutions;
 use native_execution::{CompiledProgram, NativeValue, TRAP_EXIT_CODE};
 use source_files::SourceFile;
-use type_checking::{check_types, render_types};
+use type_checking::render_types;
 
 const USAGE: &str = "\
 flick: the Flick compiler (early development)
@@ -62,6 +61,9 @@ Usage:
   flick format [--check] <path>
                          bring the files to one style (indentation, spaces, blank lines);
                          --check only lists the files that would change
+  flick lsp              serve an editor (Language Server Protocol over standard input
+                         and output): errors while typing, types under the cursor,
+                         going to declarations, formatting
   flick benchmark <path> [name]
                          compile every `benchmark` of the program to machine code and
                          report its best and median time
@@ -112,6 +114,17 @@ fn main() -> ExitCode {
                 name_filter: Some(filter.clone()),
             },
         ),
+        [command] if command == "lsp" => {
+            let mut input = std::io::stdin().lock();
+            let mut output = std::io::stdout().lock();
+            match language_server::serve(&mut input, &mut output) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("error: the editor connection broke: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         [command, rest @ ..] if command == "run" => match parse_run_options(rest) {
             Some((path, run)) => run_on_program(path, &ProgramOutput::Run(run)),
             None => {
@@ -269,44 +282,17 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
             }
         }
     }
-    // Стандартная библиотека добавляется к каждой программе. Если программа сама содержит
-    // модуль `standard.…` (так проверяется сама библиотека), берётся её версия.
+    // Модули самой программы: её проверки и замеры (а не библиотечные).
     let user_modules: std::collections::HashSet<String> = source_files
         .iter()
-        .filter_map(|file| module_of_text(file.text()))
+        .filter_map(|file| program_checking::module_of_text(file.text()))
         .map(str::to_string)
         .collect();
-    for library_file in standard_library::FILES {
-        if standard_library::module_name(library_file)
-            .is_some_and(|module| !user_modules.contains(module))
-        {
-            source_files.push(SourceFile::new(library_file.name, library_file.text));
-        }
-    }
-
-    let parsed_files: Vec<parser::ParsedFile> = source_files.iter().map(parser::parse).collect();
-    let program_files: Vec<ProgramFile> = source_files
-        .iter()
-        .zip(&parsed_files)
-        .map(|(source_file, parsed_file)| ProgramFile {
-            source_file,
-            tree: &parsed_file.tree,
-        })
-        .collect();
-    let program = resolve_names(&program_files);
-    let typed_program = check_types(&program_files, &program);
-    let effect_diagnostics = check_effects(&program_files, &program, &typed_program);
-    // Проверка памяти опирается на типы: при ошибках типов её сообщения были бы ложными.
-    let has_type_errors = typed_program
-        .diagnostics
-        .iter()
-        .chain(&program.diagnostics)
-        .any(|file_diagnostics| has_errors(file_diagnostics));
-    let memory_diagnostics = if has_type_errors {
-        program_files.iter().map(|_| Vec::new()).collect()
-    } else {
-        check_memory(&program_files, &program, &typed_program)
-    };
+    program_checking::add_standard_library(&mut source_files);
+    let checked = program_checking::check_program(&source_files);
+    let program_files = program_checking::program_files(&source_files, &checked.parsed);
+    let program = &checked.program;
+    let typed_program = &checked.typed;
 
     let output = match output_kind {
         ProgramOutput::DiagnosticsOnly
@@ -315,8 +301,8 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         | ProgramOutput::Run(_)
         | ProgramOutput::Test { .. }
         | ProgramOutput::Benchmark { .. } => String::new(),
-        ProgramOutput::Names => render_resolutions(&program, &program_files),
-        ProgramOutput::Types => render_types(&typed_program, &program, &program_files),
+        ProgramOutput::Names => render_resolutions(program, &program_files),
+        ProgramOutput::Types => render_types(typed_program, program, &program_files),
     };
     if let Some(exit_code) = print_to_standard_output(&output) {
         return exit_code;
@@ -324,36 +310,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
 
     let mut error_count = 0;
     let mut warning_count = 0;
-    for (index, source_file) in source_files.iter().enumerate() {
-        // Если в файле есть синтаксические ошибки, часть кода выпала из дерева, и предупреждения
-        // следующих этапов (например, «переменная не используется») были бы ложными.
-        let has_syntax_errors = has_errors(&parsed_files[index].diagnostics);
-        let mut diagnostics: Vec<&Diagnostic> = parsed_files[index]
-            .diagnostics
-            .iter()
-            .chain(
-                program.diagnostics[index]
-                    .iter()
-                    .chain(&typed_program.diagnostics[index])
-                    .chain(&effect_diagnostics[index])
-                    .chain(&memory_diagnostics[index])
-                    .filter(|diagnostic| {
-                        !has_syntax_errors || diagnostic.severity == Severity::Error
-                    })
-                    // Владелец ресурса нужен и без упоминаний: он держит ресурс до конца
-                    // блока, где компилятор его освободит.
-                    .filter(|diagnostic| {
-                        diagnostic.severity == Severity::Error
-                            || !typed_program.cleanups.owner_declarations.contains(
-                                &name_resolution::Location {
-                                    file: source_files::FileId(index),
-                                    span: diagnostic.span,
-                                },
-                            )
-                    }),
-            )
-            .collect();
-        diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
+    for (source_file, diagnostics) in source_files.iter().zip(&checked.diagnostics) {
         for diagnostic in diagnostics {
             eprintln!("\n{}", diagnostic.render(source_file));
             match diagnostic.severity {
@@ -383,7 +340,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let lowered = lower_program(&program_files, &program, &typed_program);
+    let lowered = lower_program(&program_files, program, typed_program);
     let mut is_lowered = true;
     for (source_file, diagnostics) in source_files.iter().zip(&lowered.diagnostics) {
         for diagnostic in diagnostics {
@@ -987,15 +944,6 @@ fn parse_argument(written: &str, parameter_type: &IrType) -> Option<Value> {
         IrType::Text => Some(Value::Text(written.into())),
         _ => None,
     }
-}
-
-/// Имя модуля по тексту файла: слова после `module` в первой значащей строке.
-fn module_of_text(text: &str) -> Option<&str> {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with("//"))
-        .and_then(|line| line.strip_prefix("module "))
-        .map(str::trim)
 }
 
 /// `flick format [--check] <путь>`: приводит файлы к одному виду (`formatter`). С

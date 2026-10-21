@@ -19,6 +19,8 @@ members = [
     "crates/gpu_code",
     "crates/native_execution",
     "crates/standard_library",
+    "crates/program_checking",
+    "crates/language_server",
     "crates/driver",
 ]
 

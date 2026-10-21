@@ -1,0 +1,154 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Flick",
+  "scopeName": "source.flick",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#calls"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.documentation.flick",
+          "match": "///.*$"
+        },
+        {
+          "name": "comment.line.double-slash.flick",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.flick",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.flick",
+          "match": "\\\\[nrt\\\\\"0]"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.flick",
+          "match": "\\b0x[0-9A-Fa-f_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.flick",
+          "match": "\\b0b[01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.flick",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.flick",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(function|task)\\s+([A-Za-z_][A-Za-z0-9_<>, ]*?)\\s+([A-Z][A-Za-z0-9_]*)\\s*(?=[(<])",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.function.flick"
+            },
+            "3": {
+              "name": "entity.name.function.flick"
+            }
+          }
+        },
+        {
+          "match": "\\b(struct|enum|contract|extend|registers|type|distinct)\\s+([A-Z][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.type.flick"
+            },
+            "2": {
+              "name": "entity.name.type.flick"
+            }
+          }
+        },
+        {
+          "match": "\\b(test|benchmark)\\s+([A-Z][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.test.flick"
+            },
+            "2": {
+              "name": "entity.name.function.flick"
+            }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.flick",
+          "match": "\\b(if|else|for|in|while|loop|match|return|break|continue|try|maximum_iterations|parallel|region|hardware|assembly)\\b"
+        },
+        {
+          "name": "keyword.declaration.flick",
+          "match": "\\b(module|import|function|task|struct|enum|resource|type|distinct|registers|let|var|mutable|constant|extend|contract|fulfills|public|hardware_permissions|bit|bits|at|read_only|write_only|write_one_to_clear|cleanup|kernel|vertex|fragment|operator|stops)\\b"
+        },
+        {
+          "name": "storage.modifier.flick",
+          "match": "\\b(shared|exclusive|owned|dynamic|realtime|may_block|touches_hardware|compile_time|interrupt_handler)\\b"
+        },
+        {
+          "name": "constant.language.flick",
+          "match": "\\b(true|false|ok|error)\\b"
+        },
+        {
+          "name": "variable.language.this.flick",
+          "match": "\\bthis\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.primitive.flick",
+          "match": "\\b(void|boolean|int8|int16|int32|int64|uint8|uint16|uint32|uint64|index|float32|float64|vector2_float32|vector3_float32|vector4_float32)\\b"
+        },
+        {
+          "name": "entity.name.type.flick",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b(?!\\s*\\()"
+        }
+      ]
+    },
+    "calls": {
+      "patterns": [
+        {
+          "name": "entity.name.function.call.flick",
+          "match": "\\b[A-Z][A-Za-z0-9_]*(?=\\s*[(<])"
+        }
+      ]
+    }
+  }
+}
