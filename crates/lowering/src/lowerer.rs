@@ -101,6 +101,7 @@ pub(crate) struct Lowerer<'a> {
     tests: Vec<FunctionId>,
     benchmarks: Vec<FunctionId>,
     tests_that_stop: Vec<FunctionId>,
+    kernels: Vec<(FunctionId, [u32; 3])>,
     /// Раскладка `dynamic Contract` для каждого контракта.
     pub(crate) dynamic_layouts: HashMap<SymbolId, intermediate_representation::StructId>,
     /// Переходник `dynamic` для каждого метода-реализации.
@@ -152,6 +153,7 @@ impl<'a> Lowerer<'a> {
             tests: Vec::new(),
             benchmarks: Vec::new(),
             tests_that_stop: Vec::new(),
+            kernels: Vec::new(),
             dynamic_layouts: HashMap::new(),
             dynamic_thunks: HashMap::new(),
             constant_functions: HashMap::new(),
@@ -169,6 +171,7 @@ impl<'a> Lowerer<'a> {
             tests: self.tests,
             benchmarks: self.benchmarks,
             tests_that_stop: self.tests_that_stop,
+            kernels: self.kernels,
             constants: self.constants_to_evaluate,
             diagnostics: self.diagnostics,
         }
@@ -245,6 +248,13 @@ impl<'a> Lowerer<'a> {
             {
                 self.tests_that_stop.push(id);
             }
+            if let Some(group_size) = self.typed.kernels.get(&symbol) {
+                let mut size = [1u32; 3];
+                for (axis, value) in group_size.iter().take(3).enumerate() {
+                    size[axis] = *value;
+                }
+                self.kernels.push((id, size));
+            }
             match self.program.symbol(symbol).kind {
                 SymbolKind::Test => self.tests.push(id),
                 SymbolKind::Benchmark => self.benchmarks.push(id),
@@ -275,6 +285,7 @@ impl<'a> Lowerer<'a> {
             return_type: IrType::Unit,
             blocks: Vec::new(),
             value_types: Vec::new(),
+            constructs: Vec::new(),
         });
         self.constant_functions.insert(symbol, id);
         self.pending_constants.push((symbol, id));
@@ -357,6 +368,7 @@ impl<'a> Lowerer<'a> {
             return_type: IrType::Unit,
             blocks: Vec::new(),
             value_types: Vec::new(),
+            constructs: Vec::new(),
         });
         self.function_instances.insert(key, id);
         let substitution: Substitution = parameters.into_iter().zip(arguments).collect();

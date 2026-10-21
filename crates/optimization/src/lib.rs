@@ -87,6 +87,9 @@ pub fn optimize_function(function: &mut Function) {
     if function.blocks.is_empty() {
         return;
     }
+    // Оптимизации переставляют блоки как удобно: структура для видеокарты описывает код
+    // до них (генератор SPIR-V берёт неоптимизированный IR).
+    function.constructs.clear();
     simplify_control_flow(function);
     promote_memory_to_registers(function);
     simplify_repeatedly(function);

@@ -1,6 +1,8 @@
 //! Удобная сборка функции: новые блоки, новые значения, команды в текущий блок.
 
-use crate::{Block, BlockId, Function, Instruction, IrType, Operation, Terminator, ValueId};
+use crate::{
+    Block, BlockId, Construct, Function, Instruction, IrType, Operation, Terminator, ValueId,
+};
 
 pub struct FunctionBuilder {
     function: Function,
@@ -20,6 +22,7 @@ impl FunctionBuilder {
                 return_type,
                 blocks: Vec::new(),
                 value_types: Vec::new(),
+                constructs: Vec::new(),
             },
             current: BlockId(0),
             is_terminated: Vec::new(),
@@ -113,5 +116,43 @@ impl FunctionBuilder {
 
     pub fn jump(&mut self, target: BlockId, arguments: Vec<ValueId>) {
         self.terminate(Terminator::Jump { target, arguments });
+    }
+
+    /// Условный переход, ветки которого сходятся в `merge` (развилка «если»).
+    pub fn branch(
+        &mut self,
+        condition: ValueId,
+        if_true: BlockId,
+        if_false: BlockId,
+        merge: BlockId,
+    ) {
+        if self.is_current_terminated() {
+            return;
+        }
+        let header = self.current;
+        self.terminate(Terminator::Branch {
+            condition,
+            if_true,
+            if_false,
+        });
+        self.function
+            .constructs
+            .push((header, Construct::Selection { merge }));
+    }
+
+    /// Вход в цикл: текущий блок становится заголовком цикла и переходит в `body`.
+    pub fn enter_loop(&mut self, body: BlockId, merge: BlockId, continue_target: BlockId) {
+        if self.is_current_terminated() {
+            return;
+        }
+        let header = self.current;
+        self.jump(body, Vec::new());
+        self.function.constructs.push((
+            header,
+            Construct::Loop {
+                merge,
+                continue_target,
+            },
+        ));
     }
 }

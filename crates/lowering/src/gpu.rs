@@ -7,7 +7,7 @@
 
 use intermediate_representation::{
     ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, IntegerType, IrType,
-    Operation, StructId, StructLayout, Terminator, ValueId,
+    Operation, StructId, StructLayout, ValueId,
 };
 use name_resolution::Location;
 use source_files::Span;
@@ -477,7 +477,8 @@ impl Lowerer<'_> {
         )
     }
 
-    /// Цикл `for (counter in 0..count)` по `uint32`; тело строит `body`.
+    /// Цикл `for (counter in 0..count)` по `uint32`; тело строит `body`. Счётчик — параметр
+    /// заголовка; блок шага передаёт ему следующее значение.
     fn counted_loop(
         &mut self,
         state: &mut FunctionState,
@@ -488,11 +489,16 @@ impl Lowerer<'_> {
         let _ = span;
         let header = state.builder.create_block();
         let counter = state.builder.add_block_parameter(header, UINT32);
+        let check = state.builder.create_block();
         let inside = state.builder.create_block();
+        let step = state.builder.create_block();
+        let next = state.builder.add_block_parameter(step, UINT32);
         let exit = state.builder.create_block();
         let zero = self.constant(state, Constant::Integer(0), UINT32);
         state.builder.jump(header, vec![zero]);
         state.builder.switch_to(header);
+        state.builder.enter_loop(check, exit, step);
+        state.builder.switch_to(check);
         let more = self.append(
             state,
             Operation::Compare {
@@ -502,15 +508,13 @@ impl Lowerer<'_> {
             },
             IrType::Boolean,
         );
-        state.builder.terminate(Terminator::Branch {
-            condition: more,
-            if_true: inside,
-            if_false: exit,
-        });
+        state.builder.branch(more, inside, exit, inside);
         state.builder.switch_to(inside);
         body(self, state, counter)?;
         let one = self.constant(state, Constant::Integer(1), UINT32);
-        let next = self.u32_binary(state, BinaryOperator::Add, counter, one);
+        let following = self.u32_binary(state, BinaryOperator::Add, counter, one);
+        state.builder.jump(step, vec![following]);
+        state.builder.switch_to(step);
         state.builder.jump(header, vec![next]);
         state.builder.switch_to(exit);
         Ok(())

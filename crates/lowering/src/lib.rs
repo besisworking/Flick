@@ -24,6 +24,7 @@ mod lowerer;
 mod patterns;
 mod registers;
 mod statements;
+mod structured;
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +45,8 @@ pub struct LoweredProgram {
     pub tests_that_stop: Vec<intermediate_representation::FunctionId>,
     /// Замеры (`benchmark`) в порядке объявления.
     pub benchmarks: Vec<intermediate_representation::FunctionId>,
+    /// Ядра видеокарты: функция и размер группы потоков (недостающие измерения — 1).
+    pub kernels: Vec<(intermediate_representation::FunctionId, [u32; 3])>,
     pub diagnostics: Vec<Vec<Diagnostic>>,
 }
 

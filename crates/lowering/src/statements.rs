@@ -114,15 +114,11 @@ impl Lowerer<'_> {
             StatementKind::For(for_statement) => self.lower_for(state, for_statement)?,
             StatementKind::While(while_statement) => self.lower_while(state, while_statement)?,
             StatementKind::Loop(body) => {
-                let body_block = state.builder.create_block();
-                let exit = state.builder.create_block();
-                state.builder.jump(body_block, Vec::new());
-                state.builder.switch_to(body_block);
-                state.loops.push((body_block, exit, state.regions.len()));
+                let (header, step, exit) = self.begin_loop(state);
+                state.loops.push((step, exit, state.regions.len()));
                 self.lower_block(state, body)?;
                 state.loops.pop();
-                state.builder.jump(body_block, Vec::new());
-                state.builder.switch_to(exit);
+                self.end_loop(state, header, step, exit);
             }
             StatementKind::Return(value) => {
                 let value = match value {
@@ -267,11 +263,9 @@ impl Lowerer<'_> {
         let then_block = state.builder.create_block();
         let else_block = state.builder.create_block();
         let join = state.builder.create_block();
-        state.builder.terminate(Terminator::Branch {
-            condition,
-            if_true: then_block,
-            if_false: else_block,
-        });
+        state
+            .builder
+            .branch(condition, then_block, else_block, join);
 
         state.builder.switch_to(then_block);
         self.lower_block(state, &if_statement.then_block)?;
@@ -331,11 +325,8 @@ impl Lowerer<'_> {
             unreachable!("store_in_new_slot всегда даёт указатель");
         };
         let limit = self.iteration_counter(state, for_statement.maximum_iterations.as_ref())?;
-        let header = state.builder.create_block();
+        let (header, step, exit) = self.begin_loop(state);
         let body = state.builder.create_block();
-        let exit = state.builder.create_block();
-        state.builder.jump(header, Vec::new());
-        state.builder.switch_to(header);
         let item = state.builder.append(
             Operation::Call {
                 function: next_function,
@@ -359,11 +350,7 @@ impl Lowerer<'_> {
             },
             IrType::Boolean,
         );
-        state.builder.terminate(Terminator::Branch {
-            condition: is_some,
-            if_true: body,
-            if_false: exit,
-        });
+        state.builder.branch(is_some, body, exit, body);
 
         state.builder.switch_to(body);
         self.count_iteration(state, limit);
@@ -384,12 +371,47 @@ impl Lowerer<'_> {
         if let Some(symbol) = self.symbol_at(state.file, variable.name.span) {
             state.locals.insert(symbol, local);
         }
-        state.loops.push((header, exit, state.regions.len()));
+        state.loops.push((step, exit, state.regions.len()));
         self.lower_block(state, &for_statement.body)?;
         state.loops.pop();
+        self.end_loop(state, header, step, exit);
+        Ok(())
+    }
+
+    /// Начало цикла: заголовок (он только переходит в тело — так требует структура для
+    /// видеокарты), блок перехода к следующему шагу и выход. Текущим становится первый блок
+    /// тела.
+    pub(crate) fn begin_loop(
+        &mut self,
+        state: &mut FunctionState,
+    ) -> (
+        intermediate_representation::BlockId,
+        intermediate_representation::BlockId,
+        intermediate_representation::BlockId,
+    ) {
+        let header = state.builder.create_block();
+        let step = state.builder.create_block();
+        let exit = state.builder.create_block();
+        let first = state.builder.create_block();
+        state.builder.jump(header, Vec::new());
+        state.builder.switch_to(header);
+        state.builder.enter_loop(first, exit, step);
+        state.builder.switch_to(first);
+        (header, step, exit)
+    }
+
+    /// Конец тела цикла: переход к шагу, шаг — снова в заголовок; дальше код после цикла.
+    pub(crate) fn end_loop(
+        &mut self,
+        state: &mut FunctionState,
+        header: intermediate_representation::BlockId,
+        step: intermediate_representation::BlockId,
+        exit: intermediate_representation::BlockId,
+    ) {
+        state.builder.jump(step, Vec::new());
+        state.builder.switch_to(step);
         state.builder.jump(header, Vec::new());
         state.builder.switch_to(exit);
-        Ok(())
     }
 
     /// Скрытый счётчик шагов для `maximum_iterations`: место и предел.
@@ -450,11 +472,7 @@ impl Lowerer<'_> {
         );
         let trap = state.builder.create_block();
         let work = state.builder.create_block();
-        state.builder.terminate(Terminator::Branch {
-            condition: exceeded,
-            if_true: trap,
-            if_false: work,
-        });
+        state.builder.branch(exceeded, trap, work, work);
         state.builder.switch_to(trap);
         state
             .builder
@@ -468,25 +486,17 @@ impl Lowerer<'_> {
         while_statement: &WhileStatement,
     ) -> LoweringResult<()> {
         let counter = self.iteration_counter(state, while_statement.maximum_iterations.as_ref())?;
-        let header = state.builder.create_block();
-        let body = state.builder.create_block();
-        let exit = state.builder.create_block();
-        state.builder.jump(header, Vec::new());
-        state.builder.switch_to(header);
+        let (header, step, exit) = self.begin_loop(state);
         let condition = self.lower_expression(state, &while_statement.condition)?;
-        state.builder.terminate(Terminator::Branch {
-            condition,
-            if_true: body,
-            if_false: exit,
-        });
+        let body = state.builder.create_block();
+        state.builder.branch(condition, body, exit, body);
 
         state.builder.switch_to(body);
         self.count_iteration(state, counter);
-        state.loops.push((header, exit, state.regions.len()));
+        state.loops.push((step, exit, state.regions.len()));
         self.lower_block(state, &while_statement.body)?;
         state.loops.pop();
-        state.builder.jump(header, Vec::new());
-        state.builder.switch_to(exit);
+        self.end_loop(state, header, step, exit);
         Ok(())
     }
 
@@ -557,12 +567,8 @@ impl Lowerer<'_> {
             None
         };
 
-        let header = state.builder.create_block();
+        let (header, step, exit) = self.begin_loop(state);
         let body = state.builder.create_block();
-        let step = state.builder.create_block();
-        let exit = state.builder.create_block();
-        state.builder.jump(header, Vec::new());
-        state.builder.switch_to(header);
         let current = state
             .builder
             .append(Operation::Load { pointer: counter }, counter_type.clone());
@@ -574,11 +580,7 @@ impl Lowerer<'_> {
             },
             IrType::Boolean,
         );
-        state.builder.terminate(Terminator::Branch {
-            condition: is_inside,
-            if_true: body,
-            if_false: exit,
-        });
+        state.builder.branch(is_inside, body, exit, body);
 
         state.builder.switch_to(body);
         self.count_iteration(state, limit);
@@ -767,13 +769,25 @@ impl Lowerer<'_> {
         let three_bytes = state.builder.create_block();
         let four_bytes = state.builder.create_block();
 
+        // Своя точка слияния у каждой развилки: «несколько байтов» и «больше двух».
+        let several_done = state.builder.create_block();
+        let several_code = state
+            .builder
+            .add_block_parameter(several_done, code_type.clone());
+        let several_count = state
+            .builder
+            .add_block_parameter(several_done, index_type.clone());
+        let more_done = state.builder.create_block();
+        let more_code = state
+            .builder
+            .add_block_parameter(more_done, code_type.clone());
+        let more_count = state
+            .builder
+            .add_block_parameter(more_done, index_type.clone());
+
         let first = byte_at(state, 0);
         let is_ascii = below(state, first, 0x80);
-        state.builder.terminate(Terminator::Branch {
-            condition: is_ascii,
-            if_true: one_byte,
-            if_false: several,
-        });
+        state.builder.branch(is_ascii, one_byte, several, decoded);
 
         state.builder.switch_to(one_byte);
         let count = constant(state, 1, &index_type);
@@ -782,25 +796,19 @@ impl Lowerer<'_> {
         state.builder.switch_to(several);
         let second = continuation(state, 1, 0);
         let is_two = below(state, first, 0xE0);
-        state.builder.terminate(Terminator::Branch {
-            condition: is_two,
-            if_true: two_bytes,
-            if_false: more,
-        });
+        state.builder.branch(is_two, two_bytes, more, several_done);
 
         state.builder.switch_to(two_bytes);
         let high = lead(state, first, 0x1F, 6);
         let value = binary(state, BinaryOperator::BitwiseOr, high, second);
         let count = constant(state, 2, &index_type);
-        state.builder.jump(decoded, vec![value, count]);
+        state.builder.jump(several_done, vec![value, count]);
 
         state.builder.switch_to(more);
         let is_three = below(state, first, 0xF0);
-        state.builder.terminate(Terminator::Branch {
-            condition: is_three,
-            if_true: three_bytes,
-            if_false: four_bytes,
-        });
+        state
+            .builder
+            .branch(is_three, three_bytes, four_bytes, more_done);
 
         state.builder.switch_to(three_bytes);
         let high = lead(state, first, 0x0F, 12);
@@ -810,7 +818,7 @@ impl Lowerer<'_> {
         let value = binary(state, BinaryOperator::BitwiseOr, high, middle);
         let value = binary(state, BinaryOperator::BitwiseOr, value, third);
         let count = constant(state, 3, &index_type);
-        state.builder.jump(decoded, vec![value, count]);
+        state.builder.jump(more_done, vec![value, count]);
 
         state.builder.switch_to(four_bytes);
         let high = lead(state, first, 0x07, 18);
@@ -822,7 +830,16 @@ impl Lowerer<'_> {
         let value = binary(state, BinaryOperator::BitwiseOr, value, third);
         let value = binary(state, BinaryOperator::BitwiseOr, value, fourth);
         let count = constant(state, 4, &index_type);
-        state.builder.jump(decoded, vec![value, count]);
+        state.builder.jump(more_done, vec![value, count]);
+
+        state.builder.switch_to(more_done);
+        state
+            .builder
+            .jump(several_done, vec![more_code, more_count]);
+        state.builder.switch_to(several_done);
+        state
+            .builder
+            .jump(decoded, vec![several_code, several_count]);
 
         state.builder.switch_to(decoded);
         state.builder.append(

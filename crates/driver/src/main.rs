@@ -391,6 +391,19 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     let tests_that_stop = lowered.tests_that_stop;
     let benchmarks = lowered.benchmarks;
     let mut module = lowered.module;
+    // Структура ветвлений (для генератора SPIR-V) — свойство перевода; в отладочной
+    // сборке она проверяется у каждой программы, включая библиотеку и проверки.
+    if cfg!(debug_assertions) {
+        for function in &module.functions {
+            if let Err(error) = intermediate_representation::check_structure(function) {
+                eprintln!(
+                    "internal compiler error: `{}` is not structured: {error}",
+                    function.name
+                );
+                return ExitCode::from(3);
+            }
+        }
+    }
     if !matches!(
         output_kind,
         ProgramOutput::Ir {

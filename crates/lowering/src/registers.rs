@@ -255,11 +255,7 @@ impl Lowerer<'_> {
         let result = state
             .builder
             .add_block_parameter(join, integer_type.clone());
-        state.builder.terminate(Terminator::Branch {
-            condition,
-            if_true: one_block,
-            if_false: zero_block,
-        });
+        state.builder.branch(condition, one_block, zero_block, join);
         state.builder.switch_to(one_block);
         let one = self.constant(state, Constant::Integer(1), integer_type.clone());
         state.builder.jump(join, vec![one]);
@@ -297,11 +293,9 @@ impl Lowerer<'_> {
         );
         let trap_block = state.builder.create_block();
         let continue_block = state.builder.create_block();
-        state.builder.terminate(Terminator::Branch {
-            condition: is_too_large,
-            if_true: trap_block,
-            if_false: continue_block,
-        });
+        state
+            .builder
+            .branch(is_too_large, trap_block, continue_block, continue_block);
         state.builder.switch_to(trap_block);
         state
             .builder
@@ -393,22 +387,17 @@ impl Lowerer<'_> {
             counter_type.clone(),
         );
 
-        let loop_block = state.builder.create_block();
+        // Цикл: готово — выход с `Ok`, срок вышел — выход с ошибкой, иначе пауза и снова.
+        let (header, step, join) = self.begin_loop(state);
+        let result = state.builder.add_block_parameter(join, result_type.clone());
         let check_block = state.builder.create_block();
         let wait_block = state.builder.create_block();
         let ready_block = state.builder.create_block();
         let timed_out_block = state.builder.create_block();
-        let join = state.builder.create_block();
-        let result = state.builder.add_block_parameter(join, result_type.clone());
-        state.builder.jump(loop_block, Vec::new());
-
-        state.builder.switch_to(loop_block);
         let is_ready = self.lower_expression(state, &condition.value)?;
-        state.builder.terminate(Terminator::Branch {
-            condition: is_ready,
-            if_true: ready_block,
-            if_false: check_block,
-        });
+        state
+            .builder
+            .branch(is_ready, ready_block, check_block, check_block);
 
         state.builder.switch_to(check_block);
         let now = self.append(state, Operation::ReadTimestampCounter, counter_type);
@@ -421,15 +410,15 @@ impl Lowerer<'_> {
             },
             IrType::Boolean,
         );
-        state.builder.terminate(Terminator::Branch {
-            condition: is_late,
-            if_true: timed_out_block,
-            if_false: wait_block,
-        });
+        state
+            .builder
+            .branch(is_late, timed_out_block, wait_block, wait_block);
 
         state.builder.switch_to(wait_block);
         self.append(state, Operation::PauseProcessor, IrType::Unit);
-        state.builder.jump(loop_block, Vec::new());
+        state.builder.jump(step, Vec::new());
+        state.builder.switch_to(step);
+        state.builder.jump(header, Vec::new());
 
         state.builder.switch_to(ready_block);
         let ok = self.append(

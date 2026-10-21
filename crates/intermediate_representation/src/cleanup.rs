@@ -4,9 +4,31 @@
 //! блоки после `return`, до которых нельзя дойти, и цепочки блоков, соединённых одним
 //! переходом. Здесь они убираются. Смысл программы не меняется.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::{Block, Function, Module, Terminator, ValueId};
+use crate::{Block, BlockId, Construct, Function, Module, Terminator, ValueId};
+
+/// Блоки, на которых держится структура (`Function::constructs`): заголовки, точки
+/// слияния, блоки `continue`. Упрощение их не убирает и не склеивает.
+fn structural_blocks(function: &Function) -> HashSet<usize> {
+    let mut blocks = HashSet::new();
+    for (header, construct) in &function.constructs {
+        blocks.insert(header.0);
+        match construct {
+            Construct::Selection { merge } => {
+                blocks.insert(merge.0);
+            }
+            Construct::Loop {
+                merge,
+                continue_target,
+            } => {
+                blocks.insert(merge.0);
+                blocks.insert(continue_target.0);
+            }
+        }
+    }
+    blocks
+}
 
 /// Упрощает все функции модуля.
 pub fn simplify_module(module: &mut Module) {
@@ -29,6 +51,7 @@ pub fn simplify_control_flow(function: &mut Function) {
 /// Блок без команд и параметров, который только переходит дальше без значений, заменяется
 /// своей целью во всех переходах.
 fn skip_forwarding_blocks(function: &mut Function) {
+    let structural = structural_blocks(function);
     let forwarding: HashMap<usize, usize> = function
         .blocks
         .iter()
@@ -39,7 +62,8 @@ fn skip_forwarding_blocks(function: &mut Function) {
                 if block.instructions.is_empty()
                     && block.parameters.is_empty()
                     && arguments.is_empty()
-                    && target.0 != index =>
+                    && target.0 != index
+                    && !structural.contains(&index) =>
             {
                 Some((index, target.0))
             }
@@ -67,6 +91,7 @@ fn skip_forwarding_blocks(function: &mut Function) {
 /// `A: ... jump B(x)`, и в `B` больше никто не входит → команды `B` дописываются в `A`,
 /// параметр `B` заменяется на `x`.
 fn merge_straight_chains(function: &mut Function) {
+    let structural = structural_blocks(function);
     loop {
         let mut predecessor_count = vec![0usize; function.blocks.len()];
         for block in &function.blocks {
@@ -80,7 +105,11 @@ fn merge_straight_chains(function: &mut Function) {
             .enumerate()
             .find_map(|(index, block)| match &block.terminator {
                 Terminator::Jump { target, .. }
-                    if target.0 != index && target.0 != 0 && predecessor_count[target.0] == 1 =>
+                    if target.0 != index
+                        && target.0 != 0
+                        && predecessor_count[target.0] == 1
+                        && !structural.contains(&index)
+                        && !structural.contains(&target.0) =>
                 {
                     Some((index, target.0))
                 }
@@ -140,7 +169,20 @@ fn remove_unreachable_blocks(function: &mut Function) {
             }
         }
     }
-    let order: Vec<usize> = postorder.into_iter().rev().collect();
+    let mut order: Vec<usize> = postorder.into_iter().rev().collect();
+    // Недостижимая точка слияния остаётся (её требует структура), в конце списка.
+    let mut structural: Vec<usize> = structural_blocks(function).into_iter().collect();
+    structural.sort_unstable();
+    for block in structural {
+        if !is_visited[block] {
+            // Её содержимое никогда не выполнится: только «сюда не дойти».
+            function.blocks[block].instructions.clear();
+            function.blocks[block].parameters.clear();
+            function.blocks[block].terminator = Terminator::Unreachable;
+            order.push(block);
+            is_visited[block] = true;
+        }
+    }
     let mut new_numbers = vec![usize::MAX; block_count];
     for (new_number, old_number) in order.iter().enumerate() {
         new_numbers[*old_number] = new_number;
@@ -162,6 +204,26 @@ fn remove_unreachable_blocks(function: &mut Function) {
             target.0 = new_numbers[target.0];
         }
     }
+    let renumber = |block: BlockId| BlockId(new_numbers[block.0]);
+    function.constructs = std::mem::take(&mut function.constructs)
+        .into_iter()
+        .filter(|(header, _)| new_numbers[header.0] != usize::MAX)
+        .map(|(header, construct)| {
+            let construct = match construct {
+                Construct::Selection { merge } => Construct::Selection {
+                    merge: renumber(merge),
+                },
+                Construct::Loop {
+                    merge,
+                    continue_target,
+                } => Construct::Loop {
+                    merge: renumber(merge),
+                    continue_target: renumber(continue_target),
+                },
+            };
+            (renumber(header), construct)
+        })
+        .collect();
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ mod builder;
 mod cleanup;
 mod layout;
 mod printer;
+mod structure;
 pub mod text_format;
 mod types;
 mod verifier;
@@ -27,6 +28,7 @@ pub use builder::FunctionBuilder;
 pub use cleanup::{simplify_control_flow, simplify_module};
 pub use layout::{DataLayout, EnumPlacement, POINTER_SIZE, StructPlacement, TypeLayout};
 pub use printer::{render_module, render_type};
+pub use structure::{Dominators, check_structure, successors};
 pub use types::{FunctionPointerType, IntegerType, IrType};
 pub use verifier::{VerificationError, verify_module};
 
@@ -98,6 +100,23 @@ pub struct Function {
     pub blocks: Vec<Block>,
     /// Тип каждого значения: `value_types[v.0]`.
     pub value_types: Vec<IrType>,
+    /// Структура ветвлений и циклов, как её построил перевод (до оптимизаций): нужна
+    /// генератору кода видеокарты (SPIR-V требует явных точек слияния). Оптимизации
+    /// меняют блоки и очищают этот список.
+    pub constructs: Vec<(BlockId, Construct)>,
+}
+
+/// Чем является блок в структуре функции.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Construct {
+    /// Блок кончается условным переходом; ветки сходятся в `merge`.
+    Selection { merge: BlockId },
+    /// Заголовок цикла: безусловный переход в тело; выход из цикла — в `merge`, следующий
+    /// шаг — через `continue_target` (единственный блок, который переходит в заголовок).
+    Loop {
+        merge: BlockId,
+        continue_target: BlockId,
+    },
 }
 
 impl Function {

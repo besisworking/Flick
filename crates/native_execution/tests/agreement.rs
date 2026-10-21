@@ -48,6 +48,12 @@ fn compile(files: &[(&str, &str)]) -> Module {
         "lowering failed"
     );
     let mut module = lowered.module;
+    // Структура ветвлений для видеокарты — у каждой функции до оптимизаций.
+    for function in &module.functions {
+        if let Err(error) = intermediate_representation::check_structure(function) {
+            panic!("`{}` is not structured: {error}", function.name);
+        }
+    }
     optimization::optimize_module(&mut module);
     module
 }

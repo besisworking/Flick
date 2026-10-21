@@ -185,11 +185,7 @@ impl Lowerer<'_> {
         );
         let trap = state.builder.create_block();
         let inside = state.builder.create_block();
-        state.builder.terminate(Terminator::Branch {
-            condition: outside,
-            if_true: trap,
-            if_false: inside,
-        });
+        state.builder.branch(outside, trap, inside, inside);
         state.builder.switch_to(trap);
         state
             .builder
@@ -260,11 +256,7 @@ impl Lowerer<'_> {
         let joined = state
             .builder
             .add_block_parameter(join, IrType::Enum(result));
-        state.builder.terminate(Terminator::Branch {
-            condition: is_ok,
-            if_true: ok_block,
-            if_false: error_block,
-        });
+        state.builder.branch(is_ok, ok_block, error_block, join);
 
         state.builder.switch_to(ok_block);
         let address = self.append(

@@ -4,9 +4,7 @@
 //! `dma_release`). Ресурс без своего метода, который держит ресурсы, освобождается по
 //! частям: поля по порядку, у перечисления — данные того варианта, что лежит в значении.
 
-use intermediate_representation::{
-    Comparison, Constant, IntegerType, IrType, Operation, Terminator, ValueId,
-};
+use intermediate_representation::{Comparison, Constant, IntegerType, IrType, Operation, ValueId};
 use name_resolution::{Location, SymbolId};
 use source_files::Span;
 use type_checking::Type;
@@ -201,7 +199,7 @@ impl Lowerer<'_> {
             return Ok(());
         };
         let tag_type = IrType::Integer(IntegerType::TAG);
-        let join = state.builder.create_block();
+        let mut chain = self.chain_start(None);
         for (variant, info) in variants.iter().enumerate() {
             let payload: Vec<Type> = info
                 .payload
@@ -226,14 +224,7 @@ impl Lowerer<'_> {
                 },
                 IrType::Boolean,
             );
-            let clean = state.builder.create_block();
-            let next = state.builder.create_block();
-            state.builder.terminate(Terminator::Branch {
-                condition: is_this_variant,
-                if_true: clean,
-                if_false: next,
-            });
-            state.builder.switch_to(clean);
+            self.chain_case(state, &mut chain, is_this_variant);
             for (field, part_type) in payload.iter().enumerate() {
                 if !typed.needs_cleanup(part_type) {
                     continue;
@@ -249,11 +240,9 @@ impl Lowerer<'_> {
                 );
                 self.clean_value(state, part, part_type, span)?;
             }
-            state.builder.jump(join, Vec::new());
-            state.builder.switch_to(next);
+            self.chain_case_end(state, &chain, None);
         }
-        state.builder.jump(join, Vec::new());
-        state.builder.switch_to(join);
+        self.chain_finish(state, chain, None);
         Ok(())
     }
 

@@ -81,6 +81,21 @@ fn lower(files: &[(&str, &str)]) -> Compiled {
             render_module(module)
         );
     }
+    // Структура ветвлений (нужна генератору SPIR-V) — у каждой функции до оптимизаций.
+    let unstructured: Vec<String> = plain
+        .functions
+        .iter()
+        .filter_map(|function| {
+            intermediate_representation::check_structure(function)
+                .err()
+                .map(|error| format!("{}: {error}", function.name))
+        })
+        .collect();
+    assert!(
+        unstructured.is_empty(),
+        "unstructured control flow: {unstructured:#?}\n{}",
+        render_module(&plain)
+    );
     Compiled { plain, optimized }
 }
 

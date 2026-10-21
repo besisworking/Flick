@@ -1,7 +1,7 @@
 //! Перевод `match`: проверка шаблонов по очереди, привязка переменных, сбор результата.
 
 use intermediate_representation::{
-    BlockId, Comparison, Constant, IntegerType, IrType, Operation, Terminator, ValueId,
+    Comparison, Constant, IntegerType, IrType, Operation, Terminator, ValueId,
 };
 use name_resolution::Resolution;
 use source_files::Span;
@@ -39,18 +39,19 @@ impl Lowerer<'_> {
             let value_type = crate::lowerer::substitute(&value_type, &state.substitution);
             self.lower_type(&value_type, span)?
         };
-        let join = state.builder.create_block();
-        let result = (result_type != IrType::Unit)
-            .then(|| state.builder.add_block_parameter(join, result_type.clone()));
-
+        let result_ir = (result_type != IrType::Unit).then_some(result_type);
+        let mut chain = self.chain_start(result_ir.clone());
         let consuming = self.is_consuming_match(state, span);
         for arm in &match_expression.arms {
-            let next_arm = state.builder.create_block();
+            // Сначала только проверка (без привязок): подходит ли ветка. Затем — развилка,
+            // и уже в ветке достаются данные и привязываются переменные.
+            let matches =
+                self.pattern_condition(state, &arm.pattern, scrutinee, &scrutinee_type)?;
+            self.chain_case(state, &mut chain, matches);
             let outer_parts = state.wildcard_parts.replace(Vec::new());
-            let tested =
-                self.lower_pattern_test(state, &arm.pattern, scrutinee, &scrutinee_type, next_arm);
+            let bound = self.bind_pattern(state, &arm.pattern, scrutinee, &scrutinee_type);
             let parts = std::mem::replace(&mut state.wildcard_parts, outer_parts);
-            tested?;
+            bound?;
             if consuming {
                 // Забранное значение: части, которые шаблон не назвал, освобождаются сразу.
                 for (part, part_type) in parts.unwrap_or_default() {
@@ -61,28 +62,25 @@ impl Lowerer<'_> {
                 MatchArmBody::Expression(expression) => {
                     let value = self.lower_expression(state, expression)?;
                     self.clean_arm_end(state, expression.span)?;
-                    let arguments = if result.is_some() {
-                        vec![value]
-                    } else {
-                        Vec::new()
-                    };
-                    state.builder.jump(join, arguments);
+                    let value = result_ir.is_some().then_some(value);
+                    self.chain_case_end(state, &chain, value);
                 }
                 MatchArmBody::Block(block) => {
                     self.lower_block(state, block)?;
                     self.clean_arm_end(state, block.span)?;
                     // В `match`-значении ветка-блок всегда уходит (`return`, `break`...).
-                    if result.is_none() {
-                        state.builder.jump(join, Vec::new());
-                    } else {
+                    if result_ir.is_some() {
                         state.builder.terminate(Terminator::Unreachable);
                     }
+                    self.chain_case_end(state, &chain, None);
                 }
             }
-            state.builder.switch_to(next_arm);
         }
-        state.builder.terminate(Terminator::Unreachable);
-        state.builder.switch_to(join);
+        // Полнота проверена: после последней ветки сюда не дойти.
+        if result_ir.is_none() {
+            state.builder.terminate(Terminator::Unreachable);
+        }
+        let result = self.chain_finish(state, chain, None);
         Ok(match result {
             Some(result) => result,
             None => state
@@ -91,36 +89,30 @@ impl Lowerer<'_> {
         })
     }
 
-    /// Проверяет шаблон. Если не подходит — переход в `on_failure`; если подходит —
-    /// выполнение продолжается в текущем блоке, переменные шаблона уже привязаны.
-    fn lower_pattern_test(
+    /// Подходит ли значение к шаблону (`boolean`). Данные варианта достаются только
+    /// после проверки его номера.
+    fn pattern_condition(
         &mut self,
         state: &mut FunctionState,
         pattern: &Pattern,
         value: ValueId,
         value_type: &Type,
-        on_failure: BlockId,
-    ) -> LoweringResult<()> {
+    ) -> LoweringResult<ValueId> {
         match &pattern.kind {
             PatternKind::Wildcard => {
-                if let Some(parts) = &mut state.wildcard_parts {
-                    parts.push((value, value_type.clone()));
-                }
-                Ok(())
+                Ok(self.constant(state, Constant::Boolean(true), IrType::Boolean))
             }
             PatternKind::Literal(expression) => {
                 let literal = self.lower_expression(state, expression)?;
-                self.branch_on_equal(state, value, literal, on_failure);
-                Ok(())
+                Ok(self.compare_equal(state, value, literal))
             }
             PatternKind::Name(path) => {
                 let Some(last) = path.segments.last() else {
-                    return Ok(());
+                    return Ok(self.constant(state, Constant::Boolean(true), IrType::Boolean));
                 };
                 match self.resolution(state.file, last.span) {
-                    Some(Resolution::Declaration(binding)) => {
-                        state.locals.insert(*binding, Local::Value(value));
-                        Ok(())
+                    Some(Resolution::Declaration(_)) => {
+                        Ok(self.constant(state, Constant::Boolean(true), IrType::Boolean))
                     }
                     Some(
                         Resolution::Reference(constant)
@@ -130,48 +122,102 @@ impl Lowerer<'_> {
                     ) if !self.is_enum(value_type) => {
                         // `MaximumSpeed => ...`: сравнение с константой.
                         let constant = self.lower_constant(state, *constant, last.span)?;
-                        self.branch_on_equal(state, value, constant, on_failure);
-                        Ok(())
+                        Ok(self.compare_equal(state, value, constant))
                     }
                     _ => {
                         let variant = self.pattern_variant(state, last, value_type)?;
-                        self.branch_on_tag(state, value, variant, on_failure);
-                        Ok(())
+                        Ok(self.is_variant(state, value, variant))
                     }
                 }
+            }
+            PatternKind::Constructor { path, arguments } => {
+                let Some(last) = path.segments.last() else {
+                    return Ok(self.constant(state, Constant::Boolean(true), IrType::Boolean));
+                };
+                let variant = self.pattern_variant(state, last, value_type)?;
+                let is_variant = self.is_variant(state, value, variant);
+                if arguments.iter().all(is_irrefutable) {
+                    return Ok(is_variant);
+                }
+                let payload = self.payload_types(pattern, value_type, variant)?;
+                self.and_then(state, is_variant, &mut |lowerer, state| {
+                    let mut result: Option<ValueId> = None;
+                    for (field, (argument, field_type)) in
+                        arguments.iter().zip(&payload).enumerate()
+                    {
+                        if is_irrefutable(argument) {
+                            continue;
+                        }
+                        let ir_type = lowerer.lower_type(field_type, argument.span)?;
+                        let field_value = state.builder.append(
+                            Operation::ExtractVariantField {
+                                value,
+                                variant,
+                                field,
+                            },
+                            ir_type,
+                        );
+                        result = Some(match result {
+                            None => lowerer.pattern_condition(
+                                state,
+                                argument,
+                                field_value,
+                                field_type,
+                            )?,
+                            Some(previous) => {
+                                lowerer.and_then(state, previous, &mut |lowerer, state| {
+                                    lowerer.pattern_condition(
+                                        state,
+                                        argument,
+                                        field_value,
+                                        field_type,
+                                    )
+                                })?
+                            }
+                        });
+                    }
+                    Ok(result.unwrap_or(is_variant))
+                })
+            }
+        }
+    }
+
+    /// Привязывает переменные подошедшего шаблона (проверки уже позади). Части под `_`
+    /// запоминаются в `wildcard_parts`, если их собирают.
+    fn bind_pattern(
+        &mut self,
+        state: &mut FunctionState,
+        pattern: &Pattern,
+        value: ValueId,
+        value_type: &Type,
+    ) -> LoweringResult<()> {
+        match &pattern.kind {
+            PatternKind::Wildcard => {
+                if let Some(parts) = &mut state.wildcard_parts {
+                    parts.push((value, value_type.clone()));
+                }
+                Ok(())
+            }
+            PatternKind::Literal(_) => Ok(()),
+            PatternKind::Name(path) => {
+                if let Some(last) = path.segments.last()
+                    && let Some(Resolution::Declaration(binding)) =
+                        self.resolution(state.file, last.span)
+                {
+                    state.locals.insert(*binding, Local::Value(value));
+                }
+                Ok(())
             }
             PatternKind::Constructor { path, arguments } => {
                 let Some(last) = path.segments.last() else {
                     return Ok(());
                 };
                 let variant = self.pattern_variant(state, last, value_type)?;
-                self.branch_on_tag(state, value, variant, on_failure);
-                let Type::Named {
-                    symbol: enumeration,
-                    arguments: type_arguments,
-                } = value_type
-                else {
-                    return unsupported(pattern.span, "a pattern on a value that is not an enum");
-                };
-                let payload_types: Vec<Type> = self
-                    .typed
-                    .enum_variants
-                    .get(enumeration)
-                    .and_then(|variants| variants.get(variant))
-                    .map(|info| {
-                        info.payload
-                            .iter()
-                            .map(|field| {
-                                field
-                                    .field_type
-                                    .substitute_parameters(*enumeration, type_arguments)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for (field, (argument, field_type)) in
-                    arguments.iter().zip(&payload_types).enumerate()
-                {
+                let payload = self.payload_types(pattern, value_type, variant)?;
+                for (field, (argument, field_type)) in arguments.iter().zip(&payload).enumerate() {
+                    if matches!(argument.kind, PatternKind::Literal(_)) {
+                        continue;
+                    }
                     let ir_type = self.lower_type(field_type, argument.span)?;
                     let field_value = state.builder.append(
                         Operation::ExtractVariantField {
@@ -181,11 +227,43 @@ impl Lowerer<'_> {
                         },
                         ir_type,
                     );
-                    self.lower_pattern_test(state, argument, field_value, field_type, on_failure)?;
+                    self.bind_pattern(state, argument, field_value, field_type)?;
                 }
                 Ok(())
             }
         }
+    }
+
+    /// Типы данных варианта `variant` (с подставленными параметрами типа).
+    fn payload_types(
+        &self,
+        pattern: &Pattern,
+        value_type: &Type,
+        variant: usize,
+    ) -> LoweringResult<Vec<Type>> {
+        let Type::Named {
+            symbol: enumeration,
+            arguments: type_arguments,
+        } = value_type
+        else {
+            return unsupported(pattern.span, "a pattern on a value that is not an enum");
+        };
+        Ok(self
+            .typed
+            .enum_variants
+            .get(enumeration)
+            .and_then(|variants| variants.get(variant))
+            .map(|info| {
+                info.payload
+                    .iter()
+                    .map(|field| {
+                        field
+                            .field_type
+                            .substitute_parameters(*enumeration, type_arguments)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     fn is_enum(&self, value_type: &Type) -> bool {
@@ -226,13 +304,7 @@ impl Lowerer<'_> {
         }
     }
 
-    fn branch_on_tag(
-        &mut self,
-        state: &mut FunctionState,
-        value: ValueId,
-        variant: usize,
-        on_failure: BlockId,
-    ) {
+    fn is_variant(&mut self, state: &mut FunctionState, value: ValueId, variant: usize) -> ValueId {
         let tag_type = IrType::Integer(IntegerType::TAG);
         let tag = state
             .builder
@@ -241,30 +313,36 @@ impl Lowerer<'_> {
             Operation::Constant(Constant::Integer(variant as i128)),
             tag_type,
         );
-        self.branch_on_equal(state, tag, expected, on_failure);
+        self.compare_equal(state, tag, expected)
     }
 
-    fn branch_on_equal(
+    fn compare_equal(
         &mut self,
         state: &mut FunctionState,
         left: ValueId,
         right: ValueId,
-        on_failure: BlockId,
-    ) {
-        let is_equal = state.builder.append(
+    ) -> ValueId {
+        state.builder.append(
             Operation::Compare {
                 comparison: Comparison::Equal,
                 left,
                 right,
             },
             IrType::Boolean,
-        );
-        let matched = state.builder.create_block();
-        state.builder.terminate(Terminator::Branch {
-            condition: is_equal,
-            if_true: matched,
-            if_false: on_failure,
-        });
-        state.builder.switch_to(matched);
+        )
+    }
+}
+
+/// Шаблон, который подходит всегда: `_` или новая переменная.
+fn is_irrefutable(pattern: &Pattern) -> bool {
+    match &pattern.kind {
+        PatternKind::Wildcard => true,
+        PatternKind::Name(path) => {
+            path.segments.len() == 1
+                && path.segments[0]
+                    .text
+                    .starts_with(|first: char| first.is_lowercase())
+        }
+        _ => false,
     }
 }

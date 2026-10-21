@@ -374,11 +374,7 @@ impl Lowerer<'_> {
         let joined = state
             .builder
             .add_block_parameter(join, IrType::Enum(result));
-        state.builder.terminate(Terminator::Branch {
-            condition: is_ok,
-            if_true: ok_block,
-            if_false: error_block,
-        });
+        state.builder.branch(is_ok, ok_block, error_block, join);
 
         state.builder.switch_to(ok_block);
         let array = self.append(
