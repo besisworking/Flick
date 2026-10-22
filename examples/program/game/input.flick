@@ -60,7 +60,10 @@ public function Result<KeyCode, InputError> DecodeKey(uint32 scanCode)
     return error(InputError.UnknownKey(scanCode))
 }
 
-public function Result<void, InputError> PressByScanCode(exclusive ControllerState state, uint32 scanCode)
+public function Result<void, InputError> PressByScanCode(
+    exclusive ControllerState state,
+    uint32 scanCode
+)
 {
     let key = try DecodeKey(scanCode)
     PressKey(state, key)

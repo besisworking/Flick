@@ -53,7 +53,11 @@ extend Channel<T>
 {
     /// Канал на `capacity` значений (округляется вверх до степени двойки) в регионе `frame`.
     /// `filler` заполняет пустые места (его никто не прочитает).
-    public function Result<Channel<T>, MemoryError> Create(shared Region frame, index capacity, T filler)
+    public function Result<Channel<T>, MemoryError> Create(
+        shared Region frame,
+        index capacity,
+        T filler
+    )
     {
         mutable index size = 1
         while (size < capacity) maximum_iterations 64
@@ -72,8 +76,20 @@ extend Channel<T>
         let read = try frame.NewAtomic(zero)
         let _ = try frame.NewArray(64, padding)
         return ok(Channel<T>{
-            sender: ChannelSender<T>{slots: slots, written: written, read: read, ownWritten: 0, seenRead: 0},
-            receiver: ChannelReceiver<T>{slots: slots, written: written, read: read, ownRead: 0, seenWritten: 0}
+            sender: ChannelSender<T>{
+                slots: slots,
+                written: written,
+                read: read,
+                ownWritten: 0,
+                seenRead: 0
+            },
+            receiver: ChannelReceiver<T>{
+                slots: slots,
+                written: written,
+                read: read,
+                ownRead: 0,
+                seenWritten: 0
+            }
         })
     }
 }

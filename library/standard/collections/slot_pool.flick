@@ -26,7 +26,11 @@ extend SlotPool<T>
 {
     /// Пустой пул на `capacity` объектов в регионе `frame`. `filler` заполняет свободные
     /// места (его никто не прочитает).
-    public function Result<SlotPool<T>, MemoryError> Create(shared Region frame, index capacity, T filler)
+    public function Result<SlotPool<T>, MemoryError> Create(
+        shared Region frame,
+        index capacity,
+        T filler
+    )
     {
         let values = try frame.NewArray(capacity, filler)
         uint32 zero = 0
@@ -38,7 +42,12 @@ extend SlotPool<T>
         {
             free[position] = capacity - 1 - position
         }
-        return ok(SlotPool<T>{values: values, generations: generations, free: free, freeCount: capacity})
+        return ok(SlotPool<T>{
+            values: values,
+            generations: generations,
+            free: free,
+            freeCount: capacity
+        })
     }
 
     public realtime function index Capacity(this)

@@ -9,7 +9,10 @@ public struct Particle
     float32 remainingLifetimeSeconds
 }
 
-public realtime task void AdvanceParticles(exclusive Array<Particle> particles, float32 elapsedSeconds)
+public realtime task void AdvanceParticles(
+    exclusive Array<Particle> particles,
+    float32 elapsedSeconds
+)
 {
     for (exclusive Particle particle in particles)
     {
@@ -67,7 +70,11 @@ public realtime task void SimulateGroup(exclusive Array<Particle> particles, ind
 
 /// Четыре группы частиц по очереди или одновременно (`parallel`): ответ одинаковый,
 /// время — разное. `flick run --time examples/program game.particles.FourGroups 2000 1 true`.
-public function Result<float32, MemoryError> SimulateFourGroups(index steps, index particleCount, boolean together)
+public function Result<float32, MemoryError> SimulateFourGroups(
+    index steps,
+    index particleCount,
+    boolean together
+)
 {
     region groups capacity 16777216
     {

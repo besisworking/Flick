@@ -14,7 +14,10 @@ public struct Projectile
 
 constant index MaximumProjectiles = 4096
 
-public realtime task void AdvanceProjectiles(exclusive Array<Projectile> projectiles, float32 elapsedSeconds)
+public realtime task void AdvanceProjectiles(
+    exclusive Array<Projectile> projectiles,
+    float32 elapsedSeconds
+)
 {
     for (exclusive Projectile projectile in projectiles)
     {
@@ -24,7 +27,11 @@ public realtime task void AdvanceProjectiles(exclusive Array<Projectile> project
     }
 }
 
-public function Option<Projectile> SpawnProjectile(shared Array<Projectile> projectiles, Vector3 origin, Vector3 direction)
+public function Option<Projectile> SpawnProjectile(
+    shared Array<Projectile> projectiles,
+    Vector3 origin,
+    Vector3 direction
+)
 {
     if (projectiles.count >= MaximumProjectiles)
     {
@@ -45,7 +52,10 @@ public function Option<Projectile> SpawnProjectile(shared Array<Projectile> proj
     return Option.Some(projectile)
 }
 
-public realtime task void ProcessInput(exclusive ControllerState state, shared Array<InputEvent> events)
+public realtime task void ProcessInput(
+    exclusive ControllerState state,
+    shared Array<InputEvent> events
+)
 {
     mutable index processed = 0
     while (processed < events.count) maximum_iterations 256

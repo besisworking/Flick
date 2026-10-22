@@ -76,7 +76,10 @@ extend Matrix4
     }
 
     /// Преобразованная точка (или направление, если `w = 0`): `matrix * point`.
-    public operator(*) realtime compile_time function vector4_float32 Transform(this, vector4_float32 point)
+    public operator(*) realtime compile_time function vector4_float32 Transform(
+        this,
+        vector4_float32 point
+    )
     {
         return this.column0.Scaled(point.x) + this.column1.Scaled(point.y) + this.column2.Scaled(point.z) + this.column3.Scaled(point.w)
     }

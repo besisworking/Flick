@@ -1,6 +1,6 @@
-//! `flick format`: один вид кода для всех. Форматер меняет только пробелы и пустые
-//! строки — сами токены и переводы строк остаются на месте (во Flick конец строки —
-//! конец команды, поэтому строки не склеиваются и не разбиваются).
+//! `flick format`: один вид кода для всех. Форматер меняет пробелы и пустые строки, а
+//! слишком длинные строки переносит внутри скобок; сами токены остаются на месте (во
+//! Flick конец строки — конец команды, поэтому строки не склеиваются).
 //!
 //! Правила:
 //! - отступ — 4 пробела на каждый уровень; уровень открывает строка, в которой осталась
@@ -13,7 +13,10 @@
 //! - между остальными токенами пробел остаётся, если он был (несколько — один): `-x` и
 //!   `a - b`, `Array<T>` и `a < b` форматер не различает и не трогает;
 //! - пустых строк подряд — не больше одной; после `{` в конце строки и перед строкой,
-//!   которая начинается с `}`, — ни одной; в конце файла — ровно один перевод строки.
+//!   которая начинается с `}`, — ни одной; в конце файла — ровно один перевод строки;
+//! - строка длиннее `LINE_WIDTH` знаков с отступом переносится по списку в скобках
+//!   (аргументы, параметры, поля литерала): по одному элементу на строке, внутри скобок
+//!   переводы строк ничего не значат. Склеивать строки форматер не будет.
 //!
 //! Перед ответом форматер проверяет себя: дерево программы до и после одинаковое.
 
@@ -81,6 +84,91 @@ fn split_into_lines(text: &str, tokens: &[Token]) -> Vec<Line> {
     lines
 }
 
+/// Самая длинная строка (с отступом), которую форматер оставляет как есть.
+pub const LINE_WIDTH: usize = 100;
+
+/// Строка, слишком длинная для `LINE_WIDTH`, — несколько строк: самый длинный список в
+/// скобках — по элементу на строке. Ответ: строки с уровнями отступа.
+fn wrap_line(text: &str, tokens: &[Token], depth: usize) -> Vec<(usize, Vec<Token>)> {
+    let width = depth * 4 + render_line(text, tokens).chars().count();
+    if width <= LINE_WIDTH {
+        return vec![(depth, tokens.to_vec())];
+    }
+    let Some((open, close)) = widest_list(tokens) else {
+        return vec![(depth, tokens.to_vec())];
+    };
+    let mut lines = wrap_line(text, &tokens[..=open], depth);
+    let mut item = Vec::new();
+    let mut nesting = 0usize;
+    for (index, token) in tokens[open + 1..close].iter().enumerate() {
+        let position = open + 1 + index;
+        if opens_group(tokens, position) {
+            nesting += 1;
+        } else if closes_group(tokens, position, nesting) {
+            nesting = nesting.saturating_sub(1);
+        }
+        item.push(*token);
+        if token.kind == TokenKind::Comma && nesting == 0 {
+            lines.extend(wrap_line(text, &std::mem::take(&mut item), depth + 1));
+        }
+    }
+    if !item.is_empty() {
+        lines.extend(wrap_line(text, &item, depth + 1));
+    }
+    lines.extend(wrap_line(text, &tokens[close..], depth));
+    lines
+}
+
+/// Скобки строки со списком через запятую, закрытые в этой же строке (самый длинный
+/// список).
+fn widest_list(tokens: &[Token]) -> Option<(usize, usize)> {
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let mut found: Option<(usize, usize)> = None;
+    for position in 0..tokens.len() {
+        let kind = tokens[position].kind;
+        if is_opening(kind) || opens_angle(tokens, position) {
+            stack.push((position, false));
+        } else if is_closing(kind) || (closes_angle(tokens, position) && !stack.is_empty()) {
+            // Самый длинный список: внешний длиннее вложенных, из соседних — тот, где
+            // больше текста (`Make(1, 2).Apply(Pair{...})` переносит литерал).
+            if let Some((open, has_comma)) = stack.pop()
+                && has_comma
+                && is_opening(tokens[open].kind)
+                && found.is_none_or(|(first, last)| position - open > last - first)
+            {
+                found = Some((open, position));
+            }
+        } else if kind == TokenKind::Comma
+            && let Some(top) = stack.last_mut()
+        {
+            top.1 = true;
+        }
+    }
+    found
+}
+
+/// Открывает вложенную группу: скобку или `<` типа (`Result<A, B>`: без пробела перед `<`).
+fn opens_group(tokens: &[Token], position: usize) -> bool {
+    is_opening(tokens[position].kind) || opens_angle(tokens, position)
+}
+
+fn closes_group(tokens: &[Token], position: usize, nesting: usize) -> bool {
+    is_closing(tokens[position].kind) || (nesting > 0 && closes_angle(tokens, position))
+}
+
+fn opens_angle(tokens: &[Token], position: usize) -> bool {
+    tokens[position].kind == TokenKind::LessThan
+        && position > 0
+        && tokens[position - 1].kind == TokenKind::Identifier
+        && tokens[position - 1].span.end == tokens[position].span.start
+}
+
+fn closes_angle(tokens: &[Token], position: usize) -> bool {
+    tokens[position].kind == TokenKind::GreaterThan
+        && position > 0
+        && tokens[position - 1].span.end == tokens[position].span.start
+}
+
 fn is_opening(kind: TokenKind) -> bool {
     matches!(
         kind,
@@ -136,11 +224,13 @@ fn format_tokens(text: &str, tokens: &[Token]) -> String {
         if pending_blank_lines > 0 && !previous_opens_block && !starts_with_closing {
             output.push('\n');
         }
-        for _ in 0..depth {
-            output.push_str("    ");
+        for (line_depth, tokens) in wrap_line(text, &line.tokens, depth) {
+            for _ in 0..line_depth {
+                output.push_str("    ");
+            }
+            output.push_str(&render_line(text, &tokens));
+            output.push('\n');
         }
-        output.push_str(&render_line(text, &line.tokens));
-        output.push('\n');
         pending_blank_lines = line.blank_lines_after;
         previous_opens_block = line
             .tokens
@@ -359,6 +449,63 @@ mod tests {
             }
         }
         assert!(checked > 20, "{checked}");
+    }
+
+    #[test]
+    fn long_lines_are_wrapped_inside_brackets() {
+        let source = [
+            "module game",
+            "struct Pair",
+            "{",
+            "    int32 first",
+            "    int32 second",
+            "}",
+            "function Result<Pair, int32> MakeFromManyValues(int32 firstValue, int32 secondValue, int32 thirdValue)",
+            "{",
+            "    let pair = Combine(Pair{first: firstValue + secondValue + thirdValue, second: secondValue}, 1, 2)",
+            "    return ok(pair)",
+            "}",
+            "function Pair Combine(Pair pair, int32 extraFirstValue, int32 extraSecondValue)",
+            "{",
+            "    return Pair{first: pair.first + extraFirstValue, second: pair.second + extraSecondValue}",
+            "}",
+        ];
+        let once = format(&source);
+        assert_eq!(
+            once,
+            [
+                "module game",
+                "struct Pair",
+                "{",
+                "    int32 first",
+                "    int32 second",
+                "}",
+                "function Result<Pair, int32> MakeFromManyValues(",
+                "    int32 firstValue,",
+                "    int32 secondValue,",
+                "    int32 thirdValue",
+                ")",
+                "{",
+                "    let pair = Combine(",
+                "        Pair{first: firstValue + secondValue + thirdValue, second: secondValue},",
+                "        1,",
+                "        2",
+                "    )",
+                "    return ok(pair)",
+                "}",
+                "function Pair Combine(Pair pair, int32 extraFirstValue, int32 extraSecondValue)",
+                "{",
+                "    return Pair{first: pair.first + extraFirstValue, second: pair.second + extraSecondValue}",
+                "}",
+                "",
+            ]
+            .join("\n")
+        );
+        assert!(
+            once.lines()
+                .all(|line| line.chars().count() <= super::LINE_WIDTH)
+        );
+        assert_eq!(format_source("again.flick", &once).unwrap(), once);
     }
 
     #[test]

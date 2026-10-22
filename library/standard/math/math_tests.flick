@@ -56,7 +56,12 @@ test MatricesMoveRotateAndScalePoints
     Test.Expect(Near(result.x, 0.0))
     Test.Expect(Near(result.y, 2.0))
     // Направление (w = 0) не сдвигается.
-    let direction = Matrix4.Translation(5.0, 5.0, 5.0).Transform(vector4_float32{x: 0.0, y: 1.0, z: 0.0, w: 0.0})
+    let direction = Matrix4.Translation(5.0, 5.0, 5.0).Transform(vector4_float32{
+        x: 0.0,
+        y: 1.0,
+        z: 0.0,
+        w: 0.0
+    })
     Test.ExpectEqual(direction.y, 1.0)
     Test.ExpectEqual(direction.x, 0.0)
 }
@@ -74,7 +79,12 @@ test QuaternionsRotateLikeMatrices
     // Поворот на 90° вокруг Z: (1, 2, 3) → (−2, 1, 3).
     Test.Expect(NearVector(turn.Rotate(point), vector3_float32{x: -2.0, y: 1.0, z: 3.0}))
     // То же, что матрица поворота вокруг Z.
-    let byMatrix = Matrix4.RotationAroundZ(HalfPi).Transform(vector4_float32{x: 1.0, y: 2.0, z: 3.0, w: 1.0})
+    let byMatrix = Matrix4.RotationAroundZ(HalfPi).Transform(vector4_float32{
+        x: 1.0,
+        y: 2.0,
+        z: 3.0,
+        w: 1.0
+    })
     let byQuaternion = turn.ToMatrix().Transform(vector4_float32{x: 1.0, y: 2.0, z: 3.0, w: 1.0})
     Test.Expect(Near(byQuaternion.x, byMatrix.x))
     Test.Expect(Near(byQuaternion.y, byMatrix.y))

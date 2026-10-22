@@ -18,7 +18,12 @@ extend HashMap<K, V>
 {
     /// Пустая таблица на `capacity` пар в регионе `frame` (мест вдвое больше, степень
     /// двойки). `keyFiller` и `valueFiller` заполняют свободные места.
-    public function Result<HashMap<K, V>, MemoryError> Create(shared Region frame, index capacity, K keyFiller, V valueFiller)
+    public function Result<HashMap<K, V>, MemoryError> Create(
+        shared Region frame,
+        index capacity,
+        K keyFiller,
+        V valueFiller
+    )
     {
         mutable index slots = 2
         while (slots < capacity * 2) maximum_iterations 64
@@ -164,7 +169,12 @@ extend HashMap<K, V>
     /// (их вдвое больше ёмкости).
     public realtime function HashMapCursor<K, V> Entries(this)
     {
-        return HashMapCursor<K, V>{keys: this.keys, values: this.values, states: this.states, position: 0}
+        return HashMapCursor<K, V>{
+            keys: this.keys,
+            values: this.values,
+            states: this.states,
+            position: 0
+        }
     }
 }
 
@@ -178,7 +188,10 @@ extend HashMapCursor<K, V>
             this.position = this.position + 1
             if (this.states[slot] == 1)
             {
-                return Option.Some(HashMapEntry<K, V>{key: this.keys[slot], value: this.values[slot]})
+                return Option.Some(HashMapEntry<K, V>{
+                    key: this.keys[slot],
+                    value: this.values[slot]
+                })
             }
         }
         return Option.None

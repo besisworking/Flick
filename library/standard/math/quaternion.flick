@@ -10,7 +10,10 @@ public struct Quaternion
 }
 
 /// Векторное произведение: перпендикуляр к `left` и `right` (правило правой руки).
-public realtime compile_time function vector3_float32 Cross(vector3_float32 left, vector3_float32 right)
+public realtime compile_time function vector3_float32 Cross(
+    vector3_float32 left,
+    vector3_float32 right
+)
 {
     return vector3_float32{
         x: left.y * right.z - left.z * right.y,
@@ -29,7 +32,10 @@ extend Quaternion
 
     /// Поворот вокруг оси `axis` (любой ненулевой длины) на угол в радианах — против
     /// часовой стрелки, если смотреть с конца оси.
-    public realtime compile_time function Quaternion AroundAxis(vector3_float32 axis, float32 radians)
+    public realtime compile_time function Quaternion AroundAxis(
+        vector3_float32 axis,
+        float32 radians
+    )
     {
         let direction = axis.Scaled(1.0 / axis.Length())
         let sine = Sine(radians * 0.5)
@@ -72,7 +78,10 @@ extend Quaternion
     }
 
     /// Повёрнутая точка или направление: `rotation * point`.
-    public operator(*) realtime compile_time function vector3_float32 Rotate(this, vector3_float32 point)
+    public operator(*) realtime compile_time function vector3_float32 Rotate(
+        this,
+        vector3_float32 point
+    )
     {
         let axis = vector3_float32{x: this.parts.x, y: this.parts.y, z: this.parts.z}
         let twice = Cross(axis, point).Scaled(2.0)
@@ -82,7 +91,11 @@ extend Quaternion
     /// Поворот на долю `amount` (0 — `this`, 1 — `target`) по кратчайшему пути. Скорость
     /// поворота немного неравномерна (до 10% у поворотов на 180°), зато расчёт короткий и
     /// одинаков на любом процессоре — для анимаций и камер этого достаточно.
-    public realtime compile_time function Quaternion Interpolate(this, Quaternion target, float32 amount)
+    public realtime compile_time function Quaternion Interpolate(
+        this,
+        Quaternion target,
+        float32 amount
+    )
     {
         // `q` и `-q` — один и тот же поворот; берём тот, что ближе, иначе путь — длинный.
         mutable vector4_float32 end = target.parts

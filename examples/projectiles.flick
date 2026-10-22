@@ -10,7 +10,10 @@ struct Projectile
 }
 
 /// Двигает все снаряды и уменьшает их оставшееся время жизни.
-realtime function void AdvanceProjectiles(exclusive Array<Projectile> projectiles, float32 elapsedSeconds)
+realtime function void AdvanceProjectiles(
+    exclusive Array<Projectile> projectiles,
+    float32 elapsedSeconds
+)
 {
     for (exclusive Projectile projectile in projectiles)
     {
@@ -20,7 +23,10 @@ realtime function void AdvanceProjectiles(exclusive Array<Projectile> projectile
 }
 
 // Ищем расстояние до ближайшего снаряда
-function float32 DistanceToNearestProjectile(shared Array<Projectile> projectiles, vector3_float32 origin)
+function float32 DistanceToNearestProjectile(
+    shared Array<Projectile> projectiles,
+    vector3_float32 origin
+)
 {
     var nearestDistance = MaximumSearchDistance
 

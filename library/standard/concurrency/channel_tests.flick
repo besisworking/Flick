@@ -53,7 +53,11 @@ realtime task void SendNumbers(exclusive ChannelSender<uint64> sender, uint64 co
     }
 }
 
-realtime task void SumNumbers(exclusive ChannelReceiver<uint64> receiver, uint64 count, exclusive Array<uint64> answer)
+realtime task void SumNumbers(
+    exclusive ChannelReceiver<uint64> receiver,
+    uint64 count,
+    exclusive Array<uint64> answer
+)
 {
     mutable uint64 received = 0
     mutable uint64 sum = 0

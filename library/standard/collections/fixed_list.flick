@@ -13,7 +13,11 @@ extend FixedList<T>
 {
     /// Пустой список на `capacity` элементов в регионе `frame`. `filler` заполняет
     /// свободные места (его никто не прочитает).
-    public function Result<FixedList<T>, MemoryError> Create(shared Region frame, index capacity, T filler)
+    public function Result<FixedList<T>, MemoryError> Create(
+        shared Region frame,
+        index capacity,
+        T filler
+    )
     {
         let slots = try frame.NewArray(capacity, filler)
         return ok(FixedList<T>{slots: slots, count: 0})

@@ -20,7 +20,11 @@ extend RingQueue<T>
 {
     /// Пустая очередь на `capacity` элементов в регионе `frame`. `filler` — значение, которым
     /// заполняются свободные места (его никто не прочитает).
-    public function Result<RingQueue<T>, MemoryError> Create(shared Region frame, index capacity, T filler)
+    public function Result<RingQueue<T>, MemoryError> Create(
+        shared Region frame,
+        index capacity,
+        T filler
+    )
     {
         let slots = try frame.NewArray(capacity, filler)
         return ok(RingQueue<T>{slots: slots, head: 0, count: 0})
