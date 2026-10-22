@@ -98,13 +98,16 @@ import standard.math.Clamp
 | `Clamp(value, lowest, highest)` | значение в границах (включительно) |
 | `Interpolate(from, to, amount)` | точка между `from` и `to` (`float32`) |
 | `Sine(radians)`, `Cosine(radians)` | `float32`, погрешность < 10⁻⁶; только сложения и умножения — ответ одинаков на любом процессоре, можно в константах |
+| `Tangent(radians)`, `ArcTangent(value)`, `ArcTangent2(y, x)`, `ArcSine(value)`, `ArcCosine(value)` | `float32`, погрешность < 10⁻⁶, тоже только сложения, умножения, деления (и корень у `ArcSine`/`ArcCosine`) — одинаково везде; `ArcTangent2` — угол точки от −π до π |
 | `Pi`, `HalfPi`, `TwoPi` | постоянные |
 
 `Matrix4` — матрица 4×4 по столбцам (`column0`…`column3` — `vector4_float32`):
 `Identity()`, `Translation(x, y, z)`, `Scaling(x, y, z)`, `RotationAroundX/Y/Z(radians)`,
 `matrix * point` (`Transform`; точка — `w = 1`, направление — `w = 0`), `a * b`
-(`Multiply`: сначала `b`, потом `a`). Всё `realtime` и `compile_time`: матрицы-константы считает
-компилятор.
+(`Multiply`: сначала `b`, потом `a`), `Transposed()`, `Inverse()` (`Option`: у сплющивающей
+матрицы обратной нет), камера: `LookAt(eye, target, up)` (мир → пространство камеры, она смотрит
+вдоль −Z) и `Perspective(verticalRadians, aspect, near, far)` (для Vulkan: глубина 0…1, ось Y
+экрана вниз). Всё `realtime` и `compile_time`: матрицы-константы считает компилятор.
 
 `Quaternion` — поворот в 3D четырьмя числами (`parts`: `x, y, z` — ось × синус половины
 угла, `w` — косинус половины угла), без «складывания осей» углов Эйлера:

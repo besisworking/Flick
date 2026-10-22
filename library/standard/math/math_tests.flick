@@ -131,3 +131,90 @@ test QuaternionsInterpolateAlongTheShortPath
     Test.Expect(Near(alsoHalf.x, 0.70710678))
     Test.Expect(Near(alsoHalf.y, 0.70710678))
 }
+
+test InverseTrigonometryMatchesKnownAngles
+{
+    Test.Expect(Near(ArcTangent(1.0), Pi / 4.0))
+    Test.Expect(Near(ArcTangent(-1.0), -Pi / 4.0))
+    Test.Expect(Near(ArcTangent(0.0), 0.0))
+    Test.Expect(Near(ArcTangent(1.73205081), Pi / 3.0))
+    Test.Expect(Near(ArcTangent(1000.0), HalfPi - 0.001))
+    Test.Expect(Near(ArcTangent2(1.0, -1.0), 3.0 * Pi / 4.0))
+    Test.Expect(Near(ArcTangent2(-1.0, -1.0), -3.0 * Pi / 4.0))
+    Test.Expect(Near(ArcTangent2(-2.0, 0.0), -HalfPi))
+    Test.ExpectEqual(ArcTangent2(0.0, 0.0), 0.0)
+    Test.Expect(Near(ArcSine(0.5), Pi / 6.0))
+    Test.Expect(Near(ArcCosine(0.5), Pi / 3.0))
+    Test.Expect(Near(ArcCosine(-1.0), Pi))
+    Test.Expect(Near(Tangent(Pi / 4.0), 1.0))
+    // Туда и обратно на всём круге.
+    for (let step in 0..60)
+    {
+        let angle = float32.NearestFrom(step) * 0.1 - 3.0
+        Test.Expect(Near(ArcTangent2(Sine(angle), Cosine(angle)), angle))
+    }
+}
+
+constant float32 QuarterTurn = ArcTangent(1.0) * 2.0
+
+test InverseTrigonometryWorksInConstants
+{
+    Test.Expect(Near(QuarterTurn, HalfPi))
+}
+
+function boolean NearMatrix(Matrix4 actual, Matrix4 expected)
+{
+    let difference = (actual.column0 - expected.column0).Absolute() + (actual.column1 - expected.column1).Absolute() + (actual.column2 - expected.column2).Absolute() + (actual.column3 - expected.column3).Absolute()
+    return difference.Length() < 0.00001
+}
+
+test MatricesInvertAndTranspose
+{
+    let model = Matrix4.Translation(
+        1.0,
+        -2.0,
+        3.0
+    ) * Matrix4.RotationAroundY(0.7) * Matrix4.Scaling(2.0, 0.5, 4.0)
+    match (model.Inverse())
+    {
+        Some(inverse) =>
+        {
+            Test.Expect(NearMatrix(model * inverse, Matrix4.Identity()))
+            Test.Expect(NearMatrix(inverse * model, Matrix4.Identity()))
+        }
+        None => Test.Expect(false)
+    }
+    // Сплющенная матрица обратной не имеет.
+    let flat = Matrix4.Scaling(1.0, 0.0, 1.0)
+    match (flat.Inverse())
+    {
+        Some(_) => Test.Expect(false)
+        None => Test.Expect(true)
+    }
+    Test.Expect(NearMatrix(model.Transposed().Transposed(), model))
+    Test.ExpectEqual(model.Transposed().column0.y, model.column1.x)
+}
+
+test CamerasLookAndProject
+{
+    let eye = vector3_float32{x: 0.0, y: 2.0, z: 10.0}
+    let target = vector3_float32{x: 0.0, y: 2.0, z: 0.0}
+    let up = vector3_float32{x: 0.0, y: 1.0, z: 0.0}
+    let view = Matrix4.LookAt(eye, target, up)
+    // Глаз — начало координат, цель — прямо впереди (−Z).
+    let seenEye = view * vector4_float32{x: 0.0, y: 2.0, z: 10.0, w: 1.0}
+    Test.Expect(Near(seenEye.x, 0.0) && Near(seenEye.y, 0.0) && Near(seenEye.z, 0.0))
+    let seenTarget = view * vector4_float32{x: 0.0, y: 2.0, z: 0.0, w: 1.0}
+    Test.Expect(Near(seenTarget.z, -10.0))
+    // Точка правее цели — правее и в камере.
+    let seenRight = view * vector4_float32{x: 1.0, y: 2.0, z: 0.0, w: 1.0}
+    Test.Expect(Near(seenRight.x, 1.0))
+    // Глубина: ближняя плоскость — 0, дальняя — 1; верх экрана Vulkan — минус Y.
+    let projection = Matrix4.Perspective(HalfPi, 16.0 / 9.0, 0.1, 100.0)
+    let nearPoint = projection * vector4_float32{x: 0.0, y: 0.0, z: -0.1, w: 1.0}
+    Test.Expect(Near(nearPoint.z / nearPoint.w, 0.0))
+    let farPoint = projection * vector4_float32{x: 0.0, y: 0.0, z: -100.0, w: 1.0}
+    Test.Expect(Near(farPoint.z / farPoint.w, 1.0))
+    let above = projection * vector4_float32{x: 0.0, y: 1.0, z: -1.0, w: 1.0}
+    Test.Expect(Near(above.y / above.w, -1.0))
+}

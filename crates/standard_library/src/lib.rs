@@ -61,6 +61,10 @@ pub const FILES: &[LibraryFile] = &[
         name: "<standard>/math/matrix.flick",
         text: include_str!("../../../library/standard/math/matrix.flick"),
     },
+    LibraryFile {
+        name: "<standard>/math/quaternion.flick",
+        text: include_str!("../../../library/standard/math/quaternion.flick"),
+    },
 ];
 
 /// Имя модуля файла: слова после `module` в первой непустой строке.
@@ -71,4 +75,45 @@ pub fn module_name(file: &LibraryFile) -> Option<&'static str> {
         .find(|line| !line.is_empty() && !line.starts_with("//"))
         .and_then(|line| line.strip_prefix("module "))
         .map(str::trim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FILES;
+
+    /// Каждый файл библиотеки (кроме проверок `*_tests.flick`) встроен в компилятор:
+    /// иначе программы его не видят, хотя `flick test library` его проверяет.
+    #[test]
+    fn every_library_file_is_built_in() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../library/standard");
+        let mut folders = vec![std::path::PathBuf::from(root)];
+        let mut missing = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).expect("папка читается") {
+                let path = entry.expect("запись папки").path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                if !name.ends_with(".flick") || name.ends_with("_tests.flick") {
+                    continue;
+                }
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("файл в папке библиотеки")
+                    .display()
+                    .to_string()
+                    .replace('\\', "/");
+                let built_in = format!("<standard>/{relative}");
+                if !FILES.iter().any(|file| file.name == built_in) {
+                    missing.push(built_in);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "not built in: {missing:?}");
+    }
 }

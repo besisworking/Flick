@@ -95,4 +95,130 @@ extend Matrix4
             column3: this.Transform(other.column3)
         }
     }
+
+    /// Строки становятся столбцами.
+    public realtime compile_time function Matrix4 Transposed(this)
+    {
+        let a = this.column0
+        let b = this.column1
+        let c = this.column2
+        let d = this.column3
+        return Matrix4{
+            column0: vector4_float32{x: a.x, y: b.x, z: c.x, w: d.x},
+            column1: vector4_float32{x: a.y, y: b.y, z: c.y, w: d.y},
+            column2: vector4_float32{x: a.z, y: b.z, z: c.z, w: d.z},
+            column3: vector4_float32{x: a.w, y: b.w, z: c.w, w: d.w}
+        }
+    }
+
+    /// Перспектива для видеокарты (Vulkan): камера смотрит вдоль −Z, +Y — вверх; глубина
+    /// точки на расстоянии `near` — 0, на `far` — 1; ось Y экрана направлена вниз, как у
+    /// Vulkan. `verticalRadians` — угол обзора по вертикали, `aspect` — ширина / высота.
+    public realtime compile_time function Matrix4 Perspective(
+        float32 verticalRadians,
+        float32 aspect,
+        float32 near,
+        float32 far
+    )
+    {
+        let focal = 1.0 / Tangent(verticalRadians * 0.5)
+        let depth = far / (near - far)
+        return Matrix4{
+            column0: vector4_float32{x: focal / aspect, y: 0.0, z: 0.0, w: 0.0},
+            column1: vector4_float32{x: 0.0, y: -focal, z: 0.0, w: 0.0},
+            column2: vector4_float32{x: 0.0, y: 0.0, z: depth, w: -1.0},
+            column3: vector4_float32{x: 0.0, y: 0.0, z: near * depth, w: 0.0}
+        }
+    }
+
+    /// Взгляд камеры: из `eye` на `target`, `up` — примерное направление вверх. Переводит
+    /// мир в пространство камеры (она в начале координат и смотрит вдоль −Z).
+    public realtime compile_time function Matrix4 LookAt(
+        vector3_float32 eye,
+        vector3_float32 target,
+        vector3_float32 up
+    )
+    {
+        let toward = target - eye
+        let forward = toward.Scaled(1.0 / toward.Length())
+        let sideways = Cross(forward, up)
+        let side = sideways.Scaled(1.0 / sideways.Length())
+        let top = Cross(side, forward)
+        return Matrix4{
+            column0: vector4_float32{x: side.x, y: top.x, z: -forward.x, w: 0.0},
+            column1: vector4_float32{x: side.y, y: top.y, z: -forward.y, w: 0.0},
+            column2: vector4_float32{x: side.z, y: top.z, z: -forward.z, w: 0.0},
+            column3: vector4_float32{
+                x: -side.Dot(eye),
+                y: -top.Dot(eye),
+                z: forward.Dot(eye),
+                w: 1.0
+            }
+        }
+    }
+
+    /// Обратная матрица: `matrix * matrix.Inverse()` — `Identity()`. `None`, если обратной
+    /// нет (матрица сплющивает пространство: определитель — ноль).
+    public realtime compile_time function Option<Matrix4> Inverse(this)
+    {
+        // Числа по строкам и столбцам: mRC — строка R, столбец C.
+        let m00 = this.column0.x
+        let m10 = this.column0.y
+        let m20 = this.column0.z
+        let m30 = this.column0.w
+        let m01 = this.column1.x
+        let m11 = this.column1.y
+        let m21 = this.column1.z
+        let m31 = this.column1.w
+        let m02 = this.column2.x
+        let m12 = this.column2.y
+        let m22 = this.column2.z
+        let m32 = this.column2.w
+        let m03 = this.column3.x
+        let m13 = this.column3.y
+        let m23 = this.column3.z
+        let m33 = this.column3.w
+        // Определители 2×2 нижних и верхних пар строк.
+        let low01 = m20 * m31 - m21 * m30
+        let low02 = m20 * m32 - m22 * m30
+        let low03 = m20 * m33 - m23 * m30
+        let low12 = m21 * m32 - m22 * m31
+        let low13 = m21 * m33 - m23 * m31
+        let low23 = m22 * m33 - m23 * m32
+        let high01 = m00 * m11 - m01 * m10
+        let high02 = m00 * m12 - m02 * m10
+        let high03 = m00 * m13 - m03 * m10
+        let high12 = m01 * m12 - m02 * m11
+        let high13 = m01 * m13 - m03 * m11
+        let high23 = m02 * m13 - m03 * m12
+        let determinant = high01 * low23 - high02 * low13 + high03 * low12 + high12 * low03 - high13 * low02 + high23 * low01
+        if (determinant == 0.0)
+        {
+            return Option.None
+        }
+        let scale = 1.0 / determinant
+        // Присоединённая матрица, делённая на определитель.
+        let i00 = (m11 * low23 - m12 * low13 + m13 * low12) * scale
+        let i01 = (-m01 * low23 + m02 * low13 - m03 * low12) * scale
+        let i02 = (m31 * high23 - m32 * high13 + m33 * high12) * scale
+        let i03 = (-m21 * high23 + m22 * high13 - m23 * high12) * scale
+        let i10 = (-m10 * low23 + m12 * low03 - m13 * low02) * scale
+        let i11 = (m00 * low23 - m02 * low03 + m03 * low02) * scale
+        let i12 = (-m30 * high23 + m32 * high03 - m33 * high02) * scale
+        let i13 = (m20 * high23 - m22 * high03 + m23 * high02) * scale
+        let i20 = (m10 * low13 - m11 * low03 + m13 * low01) * scale
+        let i21 = (-m00 * low13 + m01 * low03 - m03 * low01) * scale
+        let i22 = (m30 * high13 - m31 * high03 + m33 * high01) * scale
+        let i23 = (-m20 * high13 + m21 * high03 - m23 * high01) * scale
+        let i30 = (-m10 * low12 + m11 * low02 - m12 * low01) * scale
+        let i31 = (m00 * low12 - m01 * low02 + m02 * low01) * scale
+        let i32 = (-m30 * high12 + m31 * high02 - m32 * high01) * scale
+        let i33 = (m20 * high12 - m21 * high02 + m22 * high01) * scale
+        return Option.Some(Matrix4{
+            column0: vector4_float32{x: i00, y: i10, z: i20, w: i30},
+            column1: vector4_float32{x: i01, y: i11, z: i21, w: i31},
+            column2: vector4_float32{x: i02, y: i12, z: i22, w: i32},
+            column3: vector4_float32{x: i03, y: i13, z: i23, w: i33}
+        })
+    }
 }
