@@ -100,7 +100,7 @@ pub(crate) fn items(analysis: &Analysis, file: FileId, before: &str, offset: usi
     let rest = &before[..before.len() - prefix_length];
     let mut found: BTreeMap<String, (Kind, String)> = BTreeMap::new();
     if let Some(receiver) = rest.strip_suffix('.') {
-        let chain = name_chain(receiver);
+        let chain = access_chain(receiver);
         if !chain.is_empty() {
             members(analysis, file, &chain, offset, &mut found);
         }
@@ -122,12 +122,44 @@ pub(crate) fn items(analysis: &Analysis, file: FileId, before: &str, offset: usi
         .collect()
 }
 
-/// `particle.position` перед точкой → `["particle", "position"]` (вызовы и номера не
-/// разбираются: подсказка только по именам).
-fn name_chain(text: &str) -> Vec<String> {
+/// Шаг цепочки перед точкой: имя, вызов `(...)` или номер `[...]`.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Name(String),
+    Call,
+    Index,
+}
+
+/// `particles[i].Weight().` перед точкой → `particles`, `[…]`, `.Weight`, `(…)`. Пустая
+/// цепочка — если в начале не имя (например, литерал или скобки).
+fn access_chain(text: &str) -> Vec<Step> {
     let mut chain = Vec::new();
-    let mut rest = text;
+    let mut rest = text.trim_end();
     loop {
+        // Скобки в конце: вызов или номер (с вложенными скобками внутри).
+        if let Some(last) = rest.chars().last().filter(|last| matches!(last, ')' | ']')) {
+            let mut depth = 0usize;
+            let mut open = None;
+            for (index, character) in rest.char_indices().rev() {
+                match character {
+                    ')' | ']' | '}' => depth += 1,
+                    '(' | '[' | '{' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            open = Some(index);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(open) = open else {
+                return Vec::new();
+            };
+            chain.push(if last == ')' { Step::Call } else { Step::Index });
+            rest = rest[..open].trim_end();
+            continue;
+        }
         let length = rest
             .chars()
             .rev()
@@ -137,10 +169,10 @@ fn name_chain(text: &str) -> Vec<String> {
         if length == 0 {
             return Vec::new();
         }
-        chain.push(rest[rest.len() - length..].to_string());
+        chain.push(Step::Name(rest[rest.len() - length..].to_string()));
         rest = &rest[..rest.len() - length];
         match rest.strip_suffix('.') {
-            Some(shorter) => rest = shorter,
+            Some(shorter) => rest = shorter.trim_end(),
             None => break,
         }
     }
@@ -157,24 +189,15 @@ enum Target {
 fn members(
     analysis: &Analysis,
     file: FileId,
-    chain: &[String],
+    chain: &[Step],
     offset: usize,
     found: &mut BTreeMap<String, (Kind, String)>,
 ) {
     let program = &analysis.checked.program;
     let typed = &analysis.checked.typed;
-    let Some(mut target) = resolve_first(analysis, file, &chain[0], offset) else {
+    let Some(target) = resolve_chain(analysis, file, chain, offset) else {
         return;
     };
-    for name in &chain[1..] {
-        let Target::Value(value_type) = &target else {
-            return;
-        };
-        let Some(next) = field_type(analysis, value_type, name) else {
-            return;
-        };
-        target = Target::Value(next);
-    }
     match target {
         Target::Value(value_type) => {
             let describe = |field_type: &Type| typed.describe_type(program, field_type);
@@ -302,6 +325,81 @@ fn resolve_first(analysis: &Analysis, file: FileId, name: &str, offset: usize) -
             .map(Target::Value),
         _ => typed.local_types.get(&symbol).cloned().map(Target::Value),
     }
+}
+
+/// Что получается в конце цепочки: поля, вызовы функций и методов, номера массивов.
+fn resolve_chain(
+    analysis: &Analysis,
+    file: FileId,
+    chain: &[Step],
+    offset: usize,
+) -> Option<Target> {
+    let typed = &analysis.checked.typed;
+    let Some(Step::Name(first)) = chain.first() else {
+        return None;
+    };
+    let mut rest = &chain[1..];
+    let mut target = if rest.first() == Some(&Step::Call) {
+        // `MakeParticle().`: что возвращает функция.
+        rest = &rest[1..];
+        let function = resolve_symbol(analysis, file, first, offset)?;
+        Target::Value(typed.functions.get(&function)?.return_type.clone())
+    } else {
+        resolve_first(analysis, file, first, offset)?
+    };
+    while let Some(step) = rest.first() {
+        rest = &rest[1..];
+        target = match (step, target) {
+            (Step::Name(name), target) if rest.first() == Some(&Step::Call) => {
+                rest = &rest[1..];
+                Target::Value(method_result(analysis, &target, name)?)
+            }
+            (Step::Name(name), Target::Value(value_type)) => {
+                Target::Value(field_type(analysis, &value_type, name)?)
+            }
+            (Step::Index, Target::Value(value_type)) => {
+                Target::Value(element_type(analysis, &value_type)?)
+            }
+            (Step::Call, Target::Value(Type::Function(function))) => {
+                Target::Value(function.return_type.clone())
+            }
+            _ => return None,
+        };
+    }
+    Some(target)
+}
+
+/// Тип, у которого ищутся методы: сам тип, тип значения или встроенный тип примитива.
+fn method_owner(analysis: &Analysis, target: &Target) -> Option<SymbolId> {
+    match target {
+        Target::Type(symbol) => Some(*symbol),
+        Target::Value(Type::Named { symbol, .. }) => Some(*symbol),
+        Target::Value(Type::Primitive(primitive)) => builtin_symbol(analysis, primitive.name()),
+        Target::Value(_) => None,
+    }
+}
+
+/// Что возвращает метод `name` (у обобщённого типа — с его аргументами).
+fn method_result(analysis: &Analysis, target: &Target, name: &str) -> Option<Type> {
+    let owner = method_owner(analysis, target)?;
+    let method = analysis.checked.program.methods.get(&owner)?.get(name)?;
+    let returns = &analysis.checked.typed.functions.get(method)?.return_type;
+    Some(match target {
+        Target::Value(Type::Named { symbol, arguments }) => {
+            returns.substitute_parameters(*symbol, arguments)
+        }
+        _ => returns.clone(),
+    })
+}
+
+/// Тип элемента массива (`values[i]`): у `Array<T>` и `GpuArray<T>` — `T`.
+fn element_type(analysis: &Analysis, value_type: &Type) -> Option<Type> {
+    let Type::Named { symbol, arguments } = value_type else {
+        return None;
+    };
+    let name = &analysis.checked.program.symbol(*symbol).name;
+    (matches!(name.as_str(), "Array" | "GpuArray") && arguments.len() == 1)
+        .then(|| arguments[0].clone())
 }
 
 /// Тип поля (или числа вектора) значения.
@@ -462,7 +560,7 @@ pub(crate) fn signature_help(
             _ => {}
         }
     }
-    let chain = name_chain(&before[..open?]);
+    let chain = access_chain(&before[..open?]);
     let callee = callee_of(analysis, file, &chain, offset)?;
     let program = &analysis.checked.program;
     let typed = &analysis.checked.typed;
@@ -508,13 +606,10 @@ pub(crate) fn signature_help(
 }
 
 /// Функция или метод, который называет цепочка имён перед скобкой.
-fn callee_of(
-    analysis: &Analysis,
-    file: FileId,
-    chain: &[String],
-    offset: usize,
-) -> Option<SymbolId> {
-    let (last, receiver) = chain.split_last()?;
+fn callee_of(analysis: &Analysis, file: FileId, chain: &[Step], offset: usize) -> Option<SymbolId> {
+    let (Step::Name(last), receiver) = chain.split_last()? else {
+        return None;
+    };
     if receiver.is_empty() {
         let symbol = resolve_symbol(analysis, file, last, offset)?;
         return matches!(
@@ -523,19 +618,8 @@ fn callee_of(
         )
         .then_some(symbol);
     }
-    let mut target = resolve_first(analysis, file, &receiver[0], offset)?;
-    for name in &receiver[1..] {
-        let Target::Value(value_type) = &target else {
-            return None;
-        };
-        target = Target::Value(field_type(analysis, value_type, name)?);
-    }
-    let owner = match target {
-        Target::Type(symbol) => symbol,
-        Target::Value(Type::Named { symbol, .. }) => symbol,
-        Target::Value(Type::Primitive(primitive)) => builtin_symbol(analysis, primitive.name())?,
-        Target::Value(_) => return None,
-    };
+    let target = resolve_chain(analysis, file, receiver, offset)?;
+    let owner = method_owner(analysis, &target)?;
     analysis
         .checked
         .program

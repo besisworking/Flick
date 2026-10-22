@@ -161,13 +161,17 @@ fn completion_offers_members_and_names() {
     let folder = std::env::temp_dir().join(format!("flick-completion-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let path = folder.join("main.flick");
-    let text = "module game\n\nstruct Particle\n{\n    public vector3_float32 position\n    public float32 mass\n}\n\nextend Particle\n{\n    public function float32 Weight(this)\n    {\n        return this.mass * 9.8\n    }\n\n    public function Particle Still()\n    {\n        return Particle{position: vector3_float32{x: 0.0, y: 0.0, z: 0.0}, mass: 1.0}\n    }\n}\n\nfunction float32 Use(Particle particle)\n{\n    let heavy = particle.mass\n    return heavy\n}\n";
+    let text = "module game\n\nstruct Particle\n{\n    public vector3_float32 position\n    public float32 mass\n}\n\nextend Particle\n{\n    public function float32 Weight(this)\n    {\n        return this.mass * 9.8\n    }\n\n    public function Particle Still()\n    {\n        return Particle{position: vector3_float32{x: 0.0, y: 0.0, z: 0.0}, mass: 1.0}\n    }\n}\n\nfunction float32 Use(Particle particle)\n{\n    let heavy = particle.mass\n    return heavy\n}\n\nfunction Particle Make()\n{\n    return Particle.Still()\n}\n\nfunction float32 Total(Array<Particle> particles)\n{\n    return particles[0].mass\n}\n";
     std::fs::write(&path, text).unwrap();
     let uri = uri_of_path(&path);
     // Правка: недописанная строка — текст не разбирается, подсказки — по прошлой проверке.
     let edited = text.replace(
         "    return heavy\n",
         "    let extra = particle.\n    let far = particle.position.\n    let made = Particle.\n    return he\n",
+    )
+    .replace(
+        "    return particles[0].mass\n",
+        "    let item = particles[0].\n    let spot = Make().position.\n    let still = Particle.Still( ).\n    return 0.0\n",
     );
     let lines: Vec<&str> = edited.lines().collect();
     let line_of = |needle: &str| lines.iter().position(|line| line.contains(needle)).unwrap();
@@ -197,6 +201,17 @@ fn completion_offers_members_and_names() {
         ),
         request(4, line_of("let made"), "    let made = Particle.".len()),
         request(5, line_of("return he"), "    return he".len()),
+        request(6, line_of("let item"), "    let item = particles[0].".len()),
+        request(
+            7,
+            line_of("let spot"),
+            "    let spot = Make().position.".len(),
+        ),
+        request(
+            8,
+            line_of("let still"),
+            "    let still = Particle.Still( ).".len(),
+        ),
         r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
     ]);
     std::fs::remove_dir_all(&folder).ok();
@@ -233,6 +248,11 @@ fn completion_offers_members_and_names() {
             "{expected} in {names:?}"
         );
     }
+    // После номера и вызова — члены того, что они дают.
+    assert_eq!(labels(6), ["Weight", "mass", "position"]);
+    let spot = labels(7);
+    assert!(spot.iter().any(|label| label == "Length"), "{spot:?}");
+    assert_eq!(labels(8), ["Weight", "mass", "position"]);
 }
 
 #[test]
@@ -445,4 +465,25 @@ fn fields_are_found_and_renamed() {
         panic!("no edits");
     };
     assert_eq!(edits.len(), 4);
+}
+
+#[test]
+fn edited_places_map_back_to_the_last_checked_text() {
+    let old = "a\nfirst line\nb\nc\nsecond line\nd\n";
+    // Две правки в разных местах и строка, вставленная выше.
+    let new = "a\ninserted\nfirst li\nb\nc\nsecond line.\nd\n";
+    let place = |text: &str, needle: &str| text.find(needle).unwrap();
+    // Неизменённая строка между правками — то же место.
+    assert_eq!(map_offset(old, new, place(new, "c\n")), place(old, "c\n"));
+    // Изменённая строка: её старое начало плюс общее начало.
+    assert_eq!(
+        map_offset(old, new, place(new, "second line.") + "second line.".len()),
+        place(old, "second line") + "second line".len()
+    );
+    assert_eq!(
+        map_offset(old, new, place(new, "first li") + "first li".len()),
+        place(old, "first line") + "first li".len()
+    );
+    // Конец файла — конец старого.
+    assert_eq!(map_offset(old, new, new.len()), old.len());
 }

@@ -515,34 +515,128 @@ impl Server {
     }
 }
 
-/// Место `offset` нового текста в старом: до правки — то же, после неё — на столько же от
-/// конца, внутри правки — её начало (там, где сейчас пишут).
+/// Место `offset` нового текста в старом. Строки сопоставляются: одинаковые начало и
+/// конец файла, а между ними — общие строки (наибольшая общая подпоследовательность).
+/// На неизменённой строке место то же; на изменённой — начало соответствующей старой
+/// строки плюс общее начало строк (там, где сейчас пишут).
 fn map_offset(old: &str, new: &str, offset: usize) -> usize {
-    let prefix = old
-        .bytes()
-        .zip(new.bytes())
+    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
+    let starts = |lines: &[&str]| -> Vec<usize> {
+        let mut position = 0;
+        lines
+            .iter()
+            .map(|line| {
+                let start = position;
+                position += line.len();
+                start
+            })
+            .collect()
+    };
+    let old_starts = starts(&old_lines);
+    let new_starts = starts(&new_lines);
+    // Строка курсора и место в ней.
+    let line = new_starts
+        .iter()
+        .rposition(|start| *start <= offset)
+        .unwrap_or(0);
+    let column = offset - new_starts.get(line).copied().unwrap_or(0);
+    let cursor_line = new_lines.get(line).copied().unwrap_or("");
+
+    let prefix = old_lines
+        .iter()
+        .zip(&new_lines)
         .take_while(|(left, right)| left == right)
         .count();
-    let suffix = old
-        .bytes()
+    let suffix = old_lines
+        .iter()
         .rev()
-        .zip(new.bytes().rev())
+        .zip(new_lines.iter().rev())
         .take_while(|(left, right)| left == right)
         .count()
-        .min(old.len() - prefix)
-        .min(new.len() - prefix);
-    let mapped = if offset <= prefix {
-        offset
-    } else if offset >= new.len() - suffix {
-        old.len() - (new.len() - offset)
+        .min(old_lines.len() - prefix)
+        .min(new_lines.len() - prefix);
+    // Старая строка, соответствующая строке курсора, и одинакова ли она.
+    let (old_line, same) = if line < prefix {
+        (line, true)
+    } else if line >= new_lines.len() - suffix {
+        (old_lines.len() - (new_lines.len() - line), true)
     } else {
-        prefix
+        let changed_old = &old_lines[prefix..old_lines.len() - suffix];
+        let changed_new = &new_lines[prefix..new_lines.len() - suffix];
+        match common_lines(changed_old, changed_new) {
+            Some(matches) => {
+                let index = line - prefix;
+                match matches[index] {
+                    Some(found) => (prefix + found, true),
+                    // Новая строка: после последней общей строки выше курсора.
+                    None => (
+                        prefix
+                            + matches[..index]
+                                .iter()
+                                .rev()
+                                .find_map(|found| found.map(|found| found + 1))
+                                .unwrap_or(0),
+                        false,
+                    ),
+                }
+            }
+            None => (prefix, false),
+        }
     };
-    let mut mapped = mapped.min(old.len());
+    let Some(old_text) = old_lines.get(old_line) else {
+        return old.len();
+    };
+    let column = if same {
+        column
+    } else {
+        // Общее начало новой и старой строки — до него место точное.
+        old_text
+            .bytes()
+            .zip(cursor_line.bytes())
+            .take_while(|(left, right)| left == right)
+            .count()
+            .min(column)
+    };
+    let mut mapped = (old_starts[old_line] + column).min(old.len());
     while !old.is_char_boundary(mapped) {
         mapped -= 1;
     }
     mapped
+}
+
+/// Для каждой строки `new` — номер такой же строки `old` в наибольшей общей
+/// подпоследовательности. `None`, если частей слишком много для быстрого ответа.
+fn common_lines(old: &[&str], new: &[&str]) -> Option<Vec<Option<usize>>> {
+    if old.len().saturating_mul(new.len()) > 4_000_000 {
+        return None;
+    }
+    let width = new.len() + 1;
+    // `lengths[i * width + j]` — длина общей части `old[i..]` и `new[j..]`.
+    let mut lengths = vec![0u32; (old.len() + 1) * width];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            lengths[i * width + j] = if old[i] == new[j] {
+                lengths[(i + 1) * width + j + 1] + 1
+            } else {
+                lengths[(i + 1) * width + j].max(lengths[i * width + j + 1])
+            };
+        }
+    }
+    let mut matches = vec![None; new.len()];
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() && j < new.len() {
+        if old[i] == new[j] {
+            matches[j] = Some(i);
+            i += 1;
+            j += 1;
+        } else if lengths[(i + 1) * width + j] >= lengths[i * width + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    Some(matches)
 }
 
 /// Место в файле программы для редактора (у встроенных файлов библиотеки места на диске нет).
