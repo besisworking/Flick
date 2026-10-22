@@ -93,6 +93,13 @@ impl Server {
                         ),
                         ("definitionProvider", Json::Boolean(true)),
                         ("referencesProvider", Json::Boolean(true)),
+                        (
+                            "signatureHelpProvider",
+                            Json::object(vec![(
+                                "triggerCharacters",
+                                Json::Array(vec![Json::text("("), Json::text(",")]),
+                            )]),
+                        ),
                         ("renameProvider", Json::Boolean(true)),
                         ("documentFormattingProvider", Json::Boolean(true)),
                     ]),
@@ -160,6 +167,9 @@ impl Server {
             }
             "textDocument/hover" => Some(Ok(self.hover(&params).unwrap_or(Json::Null))),
             "textDocument/completion" => Some(Ok(self.completion(&params))),
+            "textDocument/signatureHelp" => {
+                Some(Ok(self.signature_help(&params).unwrap_or(Json::Null)))
+            }
             "textDocument/definition" => Some(Ok(self.definition(&params).unwrap_or(Json::Null))),
             "textDocument/formatting" => Some(self.formatting(&params)),
             "textDocument/references" => Some(Ok(self
@@ -272,6 +282,31 @@ impl Server {
         }
         self.analyses.insert(root, analysis);
         notifications
+    }
+
+    /// Подпись функции, аргументы которой сейчас пишут, и номер текущего аргумента.
+    fn signature_help(&self, params: &Json) -> Option<Json> {
+        let path = params
+            .at(&["textDocument", "uri"])
+            .and_then(Json::as_text)
+            .and_then(path_of_uri)?;
+        let line = params.at(&["position", "line"]).and_then(Json::as_index)?;
+        let character = params
+            .at(&["position", "character"])
+            .and_then(Json::as_index)?;
+        let analysis = self.parsed_analyses.get(&path)?;
+        let text = match self.documents.get(&path) {
+            Some(text) => text.clone(),
+            None => std::fs::read_to_string(&path).ok()?,
+        };
+        let name = path.display().to_string();
+        let index = analysis
+            .source_files
+            .iter()
+            .position(|file| file.name() == name)?;
+        let offset = offset_of(&text, line, character);
+        let parsed_offset = map_offset(analysis.source_files[index].text(), &text, offset);
+        completion::signature_help(analysis, FileId(index), &text[..offset], parsed_offset)
     }
 
     /// Подсказки при наборе: имена в области видимости или, после `.`, поля и методы.

@@ -302,3 +302,82 @@ fn references_and_rename_cover_the_whole_program() {
     assert!(reply(6).get("error").is_some());
     assert!(reply(7).get("error").is_some());
 }
+
+#[test]
+fn signature_help_shows_the_parameter_being_written() {
+    let folder = std::env::temp_dir().join(format!("flick-signature-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("main.flick");
+    let text = "module game\n\nstruct Particle\n{\n    public float32 mass\n}\n\nextend Particle\n{\n    public function float32 Pushed(this, float32 force, float32 seconds)\n    {\n        return this.mass * force * seconds\n    }\n}\n\nfunction float32 Mix(float32 first, float32 second)\n{\n    return first + second\n}\n\nfunction float32 Use(Particle particle)\n{\n    return Mix(1.0, 2.0)\n}\n";
+    std::fs::write(&path, text).unwrap();
+    let uri = uri_of_path(&path);
+    let edited = text.replace(
+        "    return Mix(1.0, 2.0)\n",
+        "    let first = Mix(1.0, \n    let second = particle.Pushed(2.0, Mix(3.0, 4.0), \n    return first\n",
+    );
+    let lines: Vec<&str> = edited.lines().collect();
+    let line_of = |needle: &str| lines.iter().position(|line| line.contains(needle)).unwrap();
+    let request = |id: usize, line: usize, character: usize| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/signatureHelp","params":{{"textDocument":{{"uri":{}}},"position":{{"line":{line},"character":{character}}}}}}}"#,
+            quoted(&uri)
+        )
+    };
+    let replies = talk(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"flick","version":1,"text":{}}}}}}}"#,
+            quoted(&uri),
+            quoted(text)
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":{},"version":2}},"contentChanges":[{{"text":{}}}]}}}}"#,
+            quoted(&uri),
+            quoted(&edited)
+        ),
+        request(2, line_of("let first"), "    let first = Mix(1.0, ".len()),
+        request(
+            3,
+            line_of("let second"),
+            "    let second = particle.Pushed(2.0, Mix(3.0, 4.0), ".len(),
+        ),
+        request(4, line_of("return first"), "    return first".len()),
+        r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
+    ]);
+    std::fs::remove_dir_all(&folder).ok();
+    let reply = |id: usize| {
+        replies
+            .iter()
+            .find(|reply| reply.get("id").and_then(Json::as_index) == Some(id))
+            .unwrap()
+            .get("result")
+            .unwrap()
+            .clone()
+    };
+    let label = |result: &Json| {
+        let Some(Json::Array(signatures)) = result.get("signatures") else {
+            panic!("no signatures in {result:?}");
+        };
+        signatures[0]
+            .get("label")
+            .and_then(Json::as_text)
+            .unwrap()
+            .to_string()
+    };
+    let mix = reply(2);
+    assert_eq!(
+        label(&mix),
+        "function float32 Mix(float32 first, float32 second)"
+    );
+    assert_eq!(mix.get("activeParameter").and_then(Json::as_index), Some(1));
+    let pushed = reply(3);
+    assert_eq!(
+        label(&pushed),
+        "function float32 Pushed(float32 force, float32 seconds)"
+    );
+    assert_eq!(
+        pushed.get("activeParameter").and_then(Json::as_index),
+        Some(2)
+    );
+    assert_eq!(reply(4), Json::Null);
+}

@@ -239,6 +239,34 @@ function activate(context) {
       },
       "."
     ),
+    vscode.languages.registerSignatureHelpProvider(
+      "flick",
+      {
+        async provideSignatureHelp(document, position) {
+          sendChange(document);
+          const result = await server.request("textDocument/signatureHelp", {
+            textDocument: { uri: document.uri.toString() },
+            position: { line: position.line, character: position.character },
+          });
+          if (!result) {
+            return null;
+          }
+          const help = new vscode.SignatureHelp();
+          help.signatures = result.signatures.map((signature) => {
+            const information = new vscode.SignatureInformation(signature.label);
+            information.parameters = signature.parameters.map(
+              (parameter) => new vscode.ParameterInformation(parameter.label)
+            );
+            return information;
+          });
+          help.activeSignature = result.activeSignature;
+          help.activeParameter = result.activeParameter;
+          return help;
+        },
+      },
+      "(",
+      ","
+    ),
     vscode.languages.registerReferenceProvider("flick", {
       async provideReferences(document, position) {
         sendChange(document);

@@ -237,12 +237,17 @@ fn add_methods(
     }
 }
 
-/// Первое имя цепочки: ближайшее объявление или упоминание до курсора, иначе тип.
-fn resolve_first(analysis: &Analysis, file: FileId, name: &str, offset: usize) -> Option<Target> {
+/// Имя в этом месте: ближайшее объявление или упоминание до курсора, иначе объявление
+/// верхнего уровня с таким именем, иначе встроенное.
+fn resolve_symbol(
+    analysis: &Analysis,
+    file: FileId,
+    name: &str,
+    offset: usize,
+) -> Option<SymbolId> {
     let program = &analysis.checked.program;
-    let typed = &analysis.checked.typed;
     let text = analysis.source_files[file.0].text();
-    let symbol = program
+    program
         .resolutions
         .iter()
         .filter(|(location, _)| {
@@ -258,7 +263,32 @@ fn resolve_first(analysis: &Analysis, file: FileId, name: &str, offset: usize) -
         })
         .max_by_key(|(start, _)| *start)
         .map(|(_, symbol)| symbol)
-        .or_else(|| builtin_symbol(analysis, name))?;
+        .or_else(|| {
+            program
+                .symbols
+                .iter()
+                .position(|symbol| {
+                    symbol.name == name
+                        && symbol.module.is_some()
+                        && matches!(
+                            symbol.kind,
+                            SymbolKind::Function
+                                | SymbolKind::Task
+                                | SymbolKind::Struct
+                                | SymbolKind::Enum
+                                | SymbolKind::Constant
+                        )
+                })
+                .map(SymbolId)
+        })
+        .or_else(|| builtin_symbol(analysis, name))
+}
+
+/// Первое имя цепочки: значение или тип.
+fn resolve_first(analysis: &Analysis, file: FileId, name: &str, offset: usize) -> Option<Target> {
+    let program = &analysis.checked.program;
+    let typed = &analysis.checked.typed;
+    let symbol = resolve_symbol(analysis, file, name, offset)?;
     match program.symbol(symbol).kind {
         SymbolKind::Struct
         | SymbolKind::Enum
@@ -402,4 +432,115 @@ fn names_in_scope(
             .entry(keyword.to_string())
             .or_insert((Kind::Keyword, String::new()));
     }
+}
+
+/// Подпись вызова, внутри скобок которого курсор: `before` — текст до курсора.
+pub(crate) fn signature_help(
+    analysis: &Analysis,
+    file: FileId,
+    before: &str,
+    offset: usize,
+) -> Option<Json> {
+    // Открытая скобка вызова и номер аргумента (запятые на её уровне).
+    let mut depth = 0usize;
+    let mut commas = 0usize;
+    let mut open = None;
+    for (index, character) in before.char_indices().rev() {
+        match character {
+            ')' | ']' | '}' => depth += 1,
+            '(' if depth == 0 => {
+                open = Some(index);
+                break;
+            }
+            '[' | '{' if depth == 0 => return None,
+            '(' | '[' | '{' => depth -= 1,
+            ',' if depth == 0 => commas += 1,
+            '\n' if depth == 0 && !before[..index].trim_end().ends_with([',', '(']) => {
+                // Перевод строки вне скобок — конец команды.
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let chain = name_chain(&before[..open?]);
+    let callee = callee_of(analysis, file, &chain, offset)?;
+    let program = &analysis.checked.program;
+    let typed = &analysis.checked.typed;
+    let signature = typed.functions.get(&callee)?;
+    let name = &program.symbol(callee).name;
+    let returns = typed.describe_type(program, &signature.return_type);
+    let mut label = format!("function {returns} {name}(");
+    let mut parameters = Vec::new();
+    let mut first = true;
+    if signature.receiver.is_some() && chain.len() == 1 {
+        label.push_str("this");
+        first = false;
+    }
+    for parameter in &signature.parameters {
+        if !first {
+            label.push_str(", ");
+        }
+        first = false;
+        let start = label.encode_utf16().count();
+        label.push_str(&typed.describe_type(program, &parameter.field_type));
+        if let Some(parameter_name) = &parameter.name {
+            label.push(' ');
+            label.push_str(parameter_name);
+        }
+        let end = label.encode_utf16().count();
+        parameters.push(Json::object(vec![(
+            "label",
+            Json::Array(vec![Json::number(start), Json::number(end)]),
+        )]));
+    }
+    label.push(')');
+    Some(Json::object(vec![
+        (
+            "signatures",
+            Json::Array(vec![Json::object(vec![
+                ("label", Json::text(label)),
+                ("parameters", Json::Array(parameters)),
+            ])]),
+        ),
+        ("activeSignature", Json::number(0)),
+        ("activeParameter", Json::number(commas)),
+    ]))
+}
+
+/// Функция или метод, который называет цепочка имён перед скобкой.
+fn callee_of(
+    analysis: &Analysis,
+    file: FileId,
+    chain: &[String],
+    offset: usize,
+) -> Option<SymbolId> {
+    let (last, receiver) = chain.split_last()?;
+    if receiver.is_empty() {
+        let symbol = resolve_symbol(analysis, file, last, offset)?;
+        return matches!(
+            analysis.checked.program.symbol(symbol).kind,
+            SymbolKind::Function | SymbolKind::Task | SymbolKind::Method { .. }
+        )
+        .then_some(symbol);
+    }
+    let mut target = resolve_first(analysis, file, &receiver[0], offset)?;
+    for name in &receiver[1..] {
+        let Target::Value(value_type) = &target else {
+            return None;
+        };
+        target = Target::Value(field_type(analysis, value_type, name)?);
+    }
+    let owner = match target {
+        Target::Type(symbol) => symbol,
+        Target::Value(Type::Named { symbol, .. }) => symbol,
+        Target::Value(Type::Primitive(primitive)) => builtin_symbol(analysis, primitive.name())?,
+        Target::Value(_) => return None,
+    };
+    analysis
+        .checked
+        .program
+        .methods
+        .get(&owner)?
+        .get(last.as_str())
+        .copied()
 }
