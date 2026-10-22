@@ -234,3 +234,71 @@ fn completion_offers_members_and_names() {
         );
     }
 }
+
+#[test]
+fn references_and_rename_cover_the_whole_program() {
+    let folder = std::env::temp_dir().join(format!("flick-rename-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let main = folder.join("main.flick");
+    let other = folder.join("other.flick");
+    let main_text = "module game\n\nfunction float32 Use(Particle particle)\n{\n    let weight = particle.Weight()\n    return weight + particle.Weight()\n}\n";
+    let other_text = "module game\n\nstruct Particle\n{\n    public float32 mass\n}\n\nextend Particle\n{\n    public function float32 Weight(this)\n    {\n        return this.mass * 9.8\n    }\n}\n";
+    std::fs::write(&main, main_text).unwrap();
+    std::fs::write(&other, other_text).unwrap();
+    let main_uri = uri_of_path(&main);
+    let other_uri = uri_of_path(&other);
+    let at = |id: usize, method: &str, line: usize, character: usize, extra: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/{method}","params":{{"textDocument":{{"uri":{}}},"position":{{"line":{line},"character":{character}}}{extra}}}}}"#,
+            quoted(&main_uri)
+        )
+    };
+    let replies = talk(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"flick","version":1,"text":{}}}}}}}"#,
+            quoted(&main_uri),
+            quoted(main_text)
+        ),
+        // `Weight` в `particle.Weight()` (строка 4).
+        at(2, "references", 4, 28, ""),
+        at(3, "definition", 4, 28, ""),
+        at(4, "rename", 4, 28, r#","newName":"Heaviness""#),
+        // `weight` — переменная (строка 4, знак 9).
+        at(5, "rename", 4, 9, r#","newName":"total""#),
+        at(6, "rename", 4, 28, r#","newName":"if""#),
+        // `float32` — встроенный тип.
+        at(7, "rename", 2, 10, r#","newName":"Real""#),
+        r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
+    ]);
+    std::fs::remove_dir_all(&folder).ok();
+    let reply = |id: usize| {
+        replies
+            .iter()
+            .find(|reply| reply.get("id").and_then(Json::as_index) == Some(id))
+            .unwrap_or_else(|| panic!("no reply {id}"))
+    };
+    let Some(Json::Array(places)) = reply(2).get("result") else {
+        panic!("no references");
+    };
+    // Объявление метода и два вызова.
+    assert_eq!(places.len(), 3, "{places:?}");
+    assert_eq!(
+        reply(3).at(&["result", "uri"]).and_then(Json::as_text),
+        Some(other_uri.as_str())
+    );
+    let Some(Json::Object(files)) = reply(4).at(&["result", "changes"]) else {
+        panic!("no changes");
+    };
+    let edits = |uri: &str| match files.iter().find(|(known, _)| known == uri) {
+        Some((_, Json::Array(edits))) => edits.len(),
+        _ => 0,
+    };
+    assert_eq!((edits(&main_uri), edits(&other_uri)), (2, 1));
+    let Some(Json::Object(files)) = reply(5).at(&["result", "changes"]) else {
+        panic!("no changes");
+    };
+    assert_eq!(files.len(), 1);
+    assert!(reply(6).get("error").is_some());
+    assert!(reply(7).get("error").is_some());
+}

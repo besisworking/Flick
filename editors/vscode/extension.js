@@ -239,6 +239,35 @@ function activate(context) {
       },
       "."
     ),
+    vscode.languages.registerReferenceProvider("flick", {
+      async provideReferences(document, position) {
+        sendChange(document);
+        const places = await server.request("textDocument/references", {
+          textDocument: { uri: document.uri.toString() },
+          position: { line: position.line, character: position.character },
+        });
+        return (places || []).map(
+          (place) => new vscode.Location(vscode.Uri.parse(place.uri), toRange(place.range))
+        );
+      },
+    }),
+    vscode.languages.registerRenameProvider("flick", {
+      async provideRenameEdits(document, position, newName) {
+        sendChange(document);
+        const result = await server.request("textDocument/rename", {
+          textDocument: { uri: document.uri.toString() },
+          position: { line: position.line, character: position.character },
+          newName,
+        });
+        const edit = new vscode.WorkspaceEdit();
+        for (const [uri, edits] of Object.entries(result.changes || {})) {
+          for (const item of edits) {
+            edit.replace(vscode.Uri.parse(uri), toRange(item.range), item.newText);
+          }
+        }
+        return edit;
+      },
+    }),
     vscode.languages.registerDocumentFormattingEditProvider("flick", {
       async provideDocumentFormattingEdits(document) {
         sendChange(document);

@@ -64,6 +64,31 @@ const KEYWORDS: [&str; 30] = [
     "false",
 ];
 
+/// Слово языка (`if`, `let`, `function`...): так нельзя назвать переменную.
+pub(crate) fn is_keyword(word: &str) -> bool {
+    KEYWORDS.contains(&word)
+        || matches!(
+            word,
+            "module"
+                | "import"
+                | "type"
+                | "distinct"
+                | "registers"
+                | "void"
+                | "this"
+                | "ok"
+                | "error"
+                | "hardware"
+                | "fulfills"
+                | "dynamic"
+                | "maximum_iterations"
+                | "may_block"
+                | "touches_hardware"
+                | "compile_time"
+                | "interrupt_handler"
+        )
+}
+
 /// Подсказки: `before` — текст до курсора, `offset` — место курсора в разобранном тексте.
 pub(crate) fn items(analysis: &Analysis, file: FileId, before: &str, offset: usize) -> Vec<Json> {
     let prefix_length = before

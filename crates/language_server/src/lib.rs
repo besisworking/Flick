@@ -11,6 +11,7 @@ mod completion;
 mod json;
 mod positions;
 mod protocol;
+mod references;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
@@ -18,7 +19,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use diagnostics::Severity;
-use name_resolution::Resolution;
 use program_checking::CheckedProgram;
 use source_files::{FileId, SourceFile};
 
@@ -92,6 +92,8 @@ impl Server {
                             )]),
                         ),
                         ("definitionProvider", Json::Boolean(true)),
+                        ("referencesProvider", Json::Boolean(true)),
+                        ("renameProvider", Json::Boolean(true)),
                         ("documentFormattingProvider", Json::Boolean(true)),
                     ]),
                 ),
@@ -160,6 +162,10 @@ impl Server {
             "textDocument/completion" => Some(Ok(self.completion(&params))),
             "textDocument/definition" => Some(Ok(self.definition(&params).unwrap_or(Json::Null))),
             "textDocument/formatting" => Some(self.formatting(&params)),
+            "textDocument/references" => Some(Ok(self
+                .references(&params)
+                .unwrap_or(Json::Array(Vec::new())))),
+            "textDocument/rename" => Some(self.rename(&params)),
             _ if id.is_some() => Some(Err((-32601, format!("`{method}` is not supported")))),
             _ => None,
         };
@@ -378,34 +384,76 @@ impl Server {
     /// Где объявлено имя под курсором.
     fn definition(&self, params: &Json) -> Option<Json> {
         let (analysis, file, offset) = self.locate(params)?;
-        let program = &analysis.checked.program;
-        let (_, resolution) = program
-            .resolutions
-            .iter()
-            .filter(|(location, _)| {
-                location.file == file
-                    && location.span.start <= offset
-                    && offset <= location.span.end
-            })
-            .min_by_key(|(location, _)| location.span.len())?;
-        let symbol = match resolution {
-            Resolution::Reference(symbol) | Resolution::Declaration(symbol) => *symbol,
-            _ => return None,
-        };
-        let target = program.symbol(symbol).location?;
-        let target_file = analysis.source_files.get(target.file.0)?;
-        let target_path = PathBuf::from(target_file.name());
-        // Файлы стандартной библиотеки встроены в компилятор: их на диске может не быть.
-        if !target_path.is_absolute() {
-            return None;
+        let symbol = references::symbol_at(analysis, file, offset)?;
+        let target = analysis.checked.program.symbol(symbol).location?;
+        location_json(analysis, target)
+    }
+
+    /// Все места имени под курсором в файлах программы.
+    fn references(&self, params: &Json) -> Option<Json> {
+        let (analysis, file, offset) = self.locate(params)?;
+        let symbol = references::symbol_at(analysis, file, offset)?;
+        Some(Json::Array(
+            references::occurrences(analysis, symbol)
+                .into_iter()
+                .filter_map(|place| location_json(analysis, place))
+                .collect(),
+        ))
+    }
+
+    /// Новое имя во всех местах. Встроенные имена и имена библиотеки не меняются.
+    fn rename(&self, params: &Json) -> Result<Json, (i32, String)> {
+        let invalid = |message: &str| (-32602, message.to_string());
+        let new_name = params
+            .get("newName")
+            .and_then(Json::as_text)
+            .ok_or_else(|| invalid("no new name"))?;
+        let is_name = new_name
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_alphabetic() || first == '_')
+            && new_name
+                .chars()
+                .all(|character| character.is_alphanumeric() || character == '_');
+        if !is_name || completion::is_keyword(new_name) {
+            return Err(invalid(&format!("`{new_name}` is not a name")));
         }
-        Some(Json::object(vec![
-            ("uri", Json::text(uri_of_path(&target_path))),
-            (
-                "range",
-                range_of(target_file.text(), target.span.start, target.span.end),
-            ),
-        ]))
+        let (analysis, file, offset) = self
+            .locate(params)
+            .ok_or_else(|| invalid("nothing to rename here"))?;
+        let symbol = references::symbol_at(analysis, file, offset)
+            .ok_or_else(|| invalid("nothing to rename here"))?;
+        let declared = analysis.checked.program.symbol(symbol);
+        let declared_in_program = declared.location.is_some_and(|location| {
+            PathBuf::from(analysis.source_files[location.file.0].name()).is_absolute()
+        });
+        if !declared_in_program {
+            return Err(invalid(&format!(
+                "`{}` is built in or comes from the standard library",
+                declared.name
+            )));
+        }
+        let mut changes: Vec<(String, Json)> = Vec::new();
+        for place in references::occurrences(analysis, symbol) {
+            let source_file = &analysis.source_files[place.file.0];
+            let path = PathBuf::from(source_file.name());
+            if !path.is_absolute() {
+                continue;
+            }
+            let uri = uri_of_path(&path);
+            let edit = Json::object(vec![
+                (
+                    "range",
+                    range_of(source_file.text(), place.span.start, place.span.end),
+                ),
+                ("newText", Json::text(new_name)),
+            ]);
+            match changes.iter_mut().find(|(known, _)| *known == uri) {
+                Some((_, Json::Array(edits))) => edits.push(edit),
+                _ => changes.push((uri, Json::Array(vec![edit]))),
+            }
+        }
+        Ok(Json::object(vec![("changes", Json::Object(changes))]))
     }
 
     /// Весь файл в одном виде — одна правка на весь текст.
@@ -461,6 +509,22 @@ fn map_offset(old: &str, new: &str, offset: usize) -> usize {
         mapped -= 1;
     }
     mapped
+}
+
+/// Место в файле программы для редактора (у встроенных файлов библиотеки места на диске нет).
+fn location_json(analysis: &Analysis, place: name_resolution::Location) -> Option<Json> {
+    let source_file = analysis.source_files.get(place.file.0)?;
+    let path = PathBuf::from(source_file.name());
+    if !path.is_absolute() {
+        return None;
+    }
+    Some(Json::object(vec![
+        ("uri", Json::text(uri_of_path(&path))),
+        (
+            "range",
+            range_of(source_file.text(), place.span.start, place.span.end),
+        ),
+    ]))
 }
 
 fn publish(path: &Path, diagnostics: Vec<Json>) -> Json {
