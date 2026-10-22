@@ -218,6 +218,27 @@ function activate(context) {
         return new vscode.Location(vscode.Uri.parse(result.uri), toRange(result.range));
       },
     }),
+    vscode.languages.registerCompletionItemProvider(
+      "flick",
+      {
+        async provideCompletionItems(document, position) {
+          sendChange(document);
+          const items = await server.request("textDocument/completion", {
+            textDocument: { uri: document.uri.toString() },
+            position: { line: position.line, character: position.character },
+          });
+          // Номера видов у VS Code на единицу меньше, чем в протоколе.
+          return (items || []).map((item) => {
+            const completion = new vscode.CompletionItem(item.label, item.kind - 1);
+            if (item.detail) {
+              completion.detail = item.detail;
+            }
+            return completion;
+          });
+        },
+      },
+      "."
+    ),
     vscode.languages.registerDocumentFormattingEditProvider("flick", {
       async provideDocumentFormattingEdits(document) {
         sendChange(document);

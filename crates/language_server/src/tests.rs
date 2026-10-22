@@ -155,3 +155,82 @@ fn paths_and_uris_convert_both_ways() {
         Some(PathBuf::from("C:/game/main.flick"))
     );
 }
+
+#[test]
+fn completion_offers_members_and_names() {
+    let folder = std::env::temp_dir().join(format!("flick-completion-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("main.flick");
+    let text = "module game\n\nstruct Particle\n{\n    public vector3_float32 position\n    public float32 mass\n}\n\nextend Particle\n{\n    public function float32 Weight(this)\n    {\n        return this.mass * 9.8\n    }\n\n    public function Particle Still()\n    {\n        return Particle{position: vector3_float32{x: 0.0, y: 0.0, z: 0.0}, mass: 1.0}\n    }\n}\n\nfunction float32 Use(Particle particle)\n{\n    let heavy = particle.mass\n    return heavy\n}\n";
+    std::fs::write(&path, text).unwrap();
+    let uri = uri_of_path(&path);
+    // Правка: недописанная строка — текст не разбирается, подсказки — по прошлой проверке.
+    let edited = text.replace(
+        "    return heavy\n",
+        "    let extra = particle.\n    let far = particle.position.\n    let made = Particle.\n    return he\n",
+    );
+    let lines: Vec<&str> = edited.lines().collect();
+    let line_of = |needle: &str| lines.iter().position(|line| line.contains(needle)).unwrap();
+    let request = |id: usize, line: usize, character: usize| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/completion","params":{{"textDocument":{{"uri":{}}},"position":{{"line":{line},"character":{character}}}}}}}"#,
+            quoted(&uri)
+        )
+    };
+    let replies = talk(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"flick","version":1,"text":{}}}}}}}"#,
+            quoted(&uri),
+            quoted(text)
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":{},"version":2}},"contentChanges":[{{"text":{}}}]}}}}"#,
+            quoted(&uri),
+            quoted(&edited)
+        ),
+        request(2, line_of("let extra"), "    let extra = particle.".len()),
+        request(
+            3,
+            line_of("let far"),
+            "    let far = particle.position.".len(),
+        ),
+        request(4, line_of("let made"), "    let made = Particle.".len()),
+        request(5, line_of("return he"), "    return he".len()),
+        r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
+    ]);
+    std::fs::remove_dir_all(&folder).ok();
+    let labels = |id: usize| -> Vec<String> {
+        let reply = replies
+            .iter()
+            .find(|reply| reply.get("id").and_then(Json::as_index) == Some(id))
+            .unwrap();
+        let Some(Json::Array(items)) = reply.get("result") else {
+            panic!("no items for {id}");
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                item.get("label")
+                    .and_then(Json::as_text)
+                    .map(str::to_string)
+            })
+            .collect()
+    };
+    assert_eq!(labels(2), ["Weight", "mass", "position"]);
+    let far = labels(3);
+    assert!(
+        ["x", "y", "z", "Length"]
+            .iter()
+            .all(|name| far.iter().any(|label| label == name)),
+        "{far:?}"
+    );
+    assert_eq!(labels(4), ["Still"]);
+    let names = labels(5);
+    for expected in ["heavy", "particle", "Particle", "Use", "return", "float32"] {
+        assert!(
+            names.iter().any(|label| label == expected),
+            "{expected} in {names:?}"
+        );
+    }
+}

@@ -7,6 +7,7 @@
 //! - переход к объявлению имени;
 //! - приведение файла к одному виду (`flick format`).
 
+mod completion;
 mod json;
 mod positions;
 mod protocol;
@@ -14,6 +15,7 @@ mod protocol;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use diagnostics::Severity;
 use name_resolution::Resolution;
@@ -25,7 +27,7 @@ use positions::{offset_of, position_of};
 use protocol::{read_message, write_message};
 
 /// Проверенная программа одной папки: её файлы и итог проверки.
-struct Analysis {
+pub(crate) struct Analysis {
     source_files: Vec<SourceFile>,
     checked: CheckedProgram,
 }
@@ -34,7 +36,10 @@ struct Server {
     /// Открытые в редакторе файлы: путь → текст (может ещё не быть сохранён).
     documents: HashMap<PathBuf, String>,
     /// Последняя проверка каждой папки-программы.
-    analyses: HashMap<PathBuf, Analysis>,
+    analyses: HashMap<PathBuf, Rc<Analysis>>,
+    /// Последняя проверка каждого файла, когда он разбирался без ошибок: по ней —
+    /// подсказки при наборе (недописанный текст разобрать нельзя).
+    parsed_analyses: HashMap<PathBuf, Rc<Analysis>>,
     /// Файлы, о которых редактору уже сообщали (чтобы стереть исправленное).
     published: HashSet<PathBuf>,
     is_shutting_down: bool,
@@ -45,6 +50,7 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()
     let mut server = Server {
         documents: HashMap::new(),
         analyses: HashMap::new(),
+        parsed_analyses: HashMap::new(),
         published: HashSet::new(),
         is_shutting_down: false,
     };
@@ -78,6 +84,13 @@ impl Server {
                         // Редактор присылает весь текст файла при каждой правке.
                         ("textDocumentSync", Json::number(1)),
                         ("hoverProvider", Json::Boolean(true)),
+                        (
+                            "completionProvider",
+                            Json::object(vec![(
+                                "triggerCharacters",
+                                Json::Array(vec![Json::text(".")]),
+                            )]),
+                        ),
                         ("definitionProvider", Json::Boolean(true)),
                         ("documentFormattingProvider", Json::Boolean(true)),
                     ]),
@@ -144,6 +157,7 @@ impl Server {
                 None
             }
             "textDocument/hover" => Some(Ok(self.hover(&params).unwrap_or(Json::Null))),
+            "textDocument/completion" => Some(Ok(self.completion(&params))),
             "textDocument/definition" => Some(Ok(self.definition(&params).unwrap_or(Json::Null))),
             "textDocument/formatting" => Some(self.formatting(&params)),
             _ if id.is_some() => Some(Err((-32601, format!("`{method}` is not supported")))),
@@ -235,14 +249,66 @@ impl Server {
         self.published
             .retain(|old| old.parent() != Some(root.as_path()));
         self.published.extend(reported);
-        self.analyses.insert(
-            root,
-            Analysis {
-                source_files,
-                checked,
-            },
-        );
+        let analysis = Rc::new(Analysis {
+            source_files,
+            checked,
+        });
+        // Файл, который сейчас правят, разобрался без ошибок: запомнить для подсказок.
+        let name = path.display().to_string();
+        if let Some(index) = analysis
+            .source_files
+            .iter()
+            .position(|file| file.name() == name)
+            && !diagnostics::has_errors(&analysis.checked.parsed[index].diagnostics)
+        {
+            self.parsed_analyses
+                .insert(path.to_path_buf(), Rc::clone(&analysis));
+        }
+        self.analyses.insert(root, analysis);
         notifications
+    }
+
+    /// Подсказки при наборе: имена в области видимости или, после `.`, поля и методы.
+    fn completion(&self, params: &Json) -> Json {
+        let empty = Json::Array(Vec::new());
+        let Some(path) = params
+            .at(&["textDocument", "uri"])
+            .and_then(Json::as_text)
+            .and_then(path_of_uri)
+        else {
+            return empty;
+        };
+        let (Some(line), Some(character)) = (
+            params.at(&["position", "line"]).and_then(Json::as_index),
+            params
+                .at(&["position", "character"])
+                .and_then(Json::as_index),
+        ) else {
+            return empty;
+        };
+        let Some(analysis) = self.parsed_analyses.get(&path) else {
+            return empty;
+        };
+        let text = match self.documents.get(&path) {
+            Some(text) => text.clone(),
+            None => std::fs::read_to_string(&path).unwrap_or_default(),
+        };
+        let name = path.display().to_string();
+        let Some(index) = analysis
+            .source_files
+            .iter()
+            .position(|file| file.name() == name)
+        else {
+            return empty;
+        };
+        let offset = offset_of(&text, line, character);
+        let parsed_offset = map_offset(analysis.source_files[index].text(), &text, offset);
+        Json::Array(completion::items(
+            analysis,
+            FileId(index),
+            &text[..offset],
+            parsed_offset,
+        ))
     }
 
     /// Проверка, где лежит файл, номер файла и смещение курсора.
@@ -255,7 +321,7 @@ impl Server {
         let character = params
             .at(&["position", "character"])
             .and_then(Json::as_index)?;
-        let analysis = self.analyses.get(path.parent()?)?;
+        let analysis: &Analysis = self.analyses.get(path.parent()?)?;
         let name = path.display().to_string();
         let index = analysis
             .source_files
@@ -365,6 +431,36 @@ impl Server {
             ("newText", Json::text(formatted)),
         ])]))
     }
+}
+
+/// Место `offset` нового текста в старом: до правки — то же, после неё — на столько же от
+/// конца, внутри правки — её начало (там, где сейчас пишут).
+fn map_offset(old: &str, new: &str, offset: usize) -> usize {
+    let prefix = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let suffix = old
+        .bytes()
+        .rev()
+        .zip(new.bytes().rev())
+        .take_while(|(left, right)| left == right)
+        .count()
+        .min(old.len() - prefix)
+        .min(new.len() - prefix);
+    let mapped = if offset <= prefix {
+        offset
+    } else if offset >= new.len() - suffix {
+        old.len() - (new.len() - offset)
+    } else {
+        prefix
+    };
+    let mut mapped = mapped.min(old.len());
+    while !old.is_char_boundary(mapped) {
+        mapped -= 1;
+    }
+    mapped
 }
 
 fn publish(path: &Path, diagnostics: Vec<Json>) -> Json {

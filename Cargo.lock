@@ -352,6 +352,7 @@ dependencies = [
  "name_resolution",
  "program_checking",
  "source_files",
+ "syntax_tree",
  "type_checking",
 ]
 
