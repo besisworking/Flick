@@ -1,8 +1,9 @@
 //! Все места имени в программе: для «найти все упоминания» и переименования.
 //!
 //! Имена, которые знает анализ имён (переменные, функции, типы, константы, варианты),
-//! берутся из него. Методы, вызванные через значение (`particle.Weight()`), зависят от
-//! типов: их места — имена методов в вызовах, цель которых — этот метод.
+//! берутся из него. Методы, вызванные через значение (`particle.Weight()`), и поля
+//! (`particle.mass`, `Particle{mass: 1.0}`) зависят от типов: их цели записывает проверка
+//! типов.
 
 use name_resolution::{Location, Resolution, SymbolId};
 use source_files::{FileId, Span};
@@ -12,8 +13,16 @@ use syntax_tree::{
 
 use crate::Analysis;
 
+/// Что называет имя: объявление из анализа имён или поле структуры (у полей своих
+/// символов нет: поле — это структура и имя).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Target {
+    Symbol(SymbolId),
+    Field(SymbolId, String),
+}
+
 /// Имя под курсором: самое короткое имя, которое его накрывает.
-pub(crate) fn symbol_at(analysis: &Analysis, file: FileId, offset: usize) -> Option<SymbolId> {
+pub(crate) fn target_at(analysis: &Analysis, file: FileId, offset: usize) -> Option<Target> {
     let covers = |span: Span| span.start <= offset && offset <= span.end;
     let named = analysis
         .checked
@@ -23,44 +32,129 @@ pub(crate) fn symbol_at(analysis: &Analysis, file: FileId, offset: usize) -> Opt
         .filter(|(location, _)| location.file == file && covers(location.span))
         .filter_map(|(location, resolution)| match resolution {
             Resolution::Declaration(symbol) | Resolution::Reference(symbol) => {
-                Some((location.span.len(), *symbol))
+                Some((location.span.len(), Target::Symbol(*symbol)))
             }
             _ => None,
         });
     let methods = method_calls(analysis, file)
         .into_iter()
         .filter(|(span, _)| covers(*span))
-        .map(|(span, symbol)| (span.len(), symbol));
+        .map(|(span, symbol)| (span.len(), Target::Symbol(symbol)));
+    let fields = field_places(analysis)
+        .into_iter()
+        .filter(|(place, _, _)| place.file == file && covers(place.span))
+        .map(|(place, owner, name)| (place.span.len(), Target::Field(owner, name)));
     named
         .chain(methods)
+        .chain(fields)
         .min_by_key(|(length, _)| *length)
-        .map(|(_, symbol)| symbol)
+        .map(|(_, target)| target)
+}
+
+/// Где объявлено имя.
+pub(crate) fn declaration(analysis: &Analysis, target: &Target) -> Option<Location> {
+    match target {
+        Target::Symbol(symbol) => analysis.checked.program.symbol(*symbol).location,
+        Target::Field(owner, name) => field_declaration(analysis, *owner, name),
+    }
+}
+
+/// Как имя называется (для сообщений).
+pub(crate) fn name_of(analysis: &Analysis, target: &Target) -> String {
+    match target {
+        Target::Symbol(symbol) => analysis.checked.program.symbol(*symbol).name.clone(),
+        Target::Field(_, name) => name.clone(),
+    }
 }
 
 /// Все места имени (объявление и упоминания) во всех файлах программы.
-pub(crate) fn occurrences(analysis: &Analysis, symbol: SymbolId) -> Vec<Location> {
-    let mut places: Vec<Location> = analysis
-        .checked
-        .program
-        .resolutions
-        .iter()
-        .filter(|(_, resolution)| {
-            matches!(resolution, Resolution::Declaration(found) | Resolution::Reference(found)
-                if *found == symbol)
-        })
-        .map(|(location, _)| *location)
-        .collect();
-    for index in 0..analysis.source_files.len() {
-        let file = FileId(index);
-        for (span, target) in method_calls(analysis, file) {
-            if target == symbol {
-                places.push(Location { file, span });
+pub(crate) fn occurrences(analysis: &Analysis, target: &Target) -> Vec<Location> {
+    let mut places: Vec<Location> = match target {
+        Target::Symbol(symbol) => {
+            let mut places: Vec<Location> = analysis
+                .checked
+                .program
+                .resolutions
+                .iter()
+                .filter(|(_, resolution)| {
+                    matches!(resolution, Resolution::Declaration(found) | Resolution::Reference(found)
+                        if found == symbol)
+                })
+                .map(|(location, _)| *location)
+                .collect();
+            for index in 0..analysis.source_files.len() {
+                let file = FileId(index);
+                for (span, found) in method_calls(analysis, file) {
+                    if found == *symbol {
+                        places.push(Location { file, span });
+                    }
+                }
             }
+            places
         }
-    }
+        Target::Field(owner, name) => field_places(analysis)
+            .into_iter()
+            .filter(|(_, found_owner, found_name)| found_owner == owner && found_name == name)
+            .map(|(place, _, _)| place)
+            .collect(),
+    };
     places.sort_by_key(|location| (location.file.0, location.span.start));
     places.dedup();
     places
+}
+
+/// Все имена полей: обращения, поля литералов и объявления в структурах.
+fn field_places(analysis: &Analysis) -> Vec<(Location, SymbolId, String)> {
+    let mut places: Vec<(Location, SymbolId, String)> = analysis
+        .checked
+        .typed
+        .field_targets
+        .iter()
+        .map(|(location, (owner, name))| (*location, *owner, name.clone()))
+        .collect();
+    for (index, parsed) in analysis.checked.parsed.iter().enumerate() {
+        let file = FileId(index);
+        for item in &parsed.tree.items {
+            let ItemKind::Struct(structure) = &item.kind else {
+                continue;
+            };
+            let Some(Resolution::Declaration(owner)) =
+                analysis.checked.program.resolutions.get(&Location {
+                    file,
+                    span: structure.name.span,
+                })
+            else {
+                continue;
+            };
+            for field in &structure.fields {
+                places.push((
+                    Location {
+                        file,
+                        span: field.name.span,
+                    },
+                    *owner,
+                    field.name.text.clone(),
+                ));
+            }
+        }
+    }
+    places
+}
+
+fn field_declaration(analysis: &Analysis, owner: SymbolId, name: &str) -> Option<Location> {
+    let owner_location = analysis.checked.program.symbol(owner).location?;
+    let tree = &analysis.checked.parsed[owner_location.file.0].tree;
+    tree.items.iter().find_map(|item| match &item.kind {
+        ItemKind::Struct(structure) if structure.name.span == owner_location.span => structure
+            .fields
+            .iter()
+            .find(|field| field.name.text == name)
+            .map(|field| Location {
+                file: owner_location.file,
+                span: field.name.span,
+            }),
+        _ => None,
+    })
 }
 
 /// Имена методов в вызовах через значение или тип (`value.Method(...)`) и их цели.

@@ -185,6 +185,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) file_modules: Vec<Option<ModuleId>>,
     pub(crate) expression_types: BTreeMap<Location, Type>,
     pub(crate) call_targets: BTreeMap<Location, SymbolId>,
+    pub(crate) field_targets: BTreeMap<Location, (SymbolId, String)>,
     pub(crate) call_type_arguments: BTreeMap<Location, Vec<(TypeParameter, Type)>>,
     diagnostics: Vec<Vec<Diagnostic>>,
     pub(crate) current_file: FileId,
@@ -250,6 +251,7 @@ impl<'a> Checker<'a> {
                 .collect(),
             expression_types: BTreeMap::new(),
             call_targets: BTreeMap::new(),
+            field_targets: BTreeMap::new(),
             call_type_arguments: BTreeMap::new(),
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
             current_file: FileId(0),
@@ -576,6 +578,7 @@ impl<'a> Checker<'a> {
         TypedProgram {
             expression_types: self.expression_types,
             call_targets: self.call_targets,
+            field_targets: self.field_targets,
             call_type_arguments: self.call_type_arguments,
             type_parameter_names: self.type_parameter_names,
             struct_fields: self.struct_fields,

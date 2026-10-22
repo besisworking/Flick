@@ -381,3 +381,68 @@ fn signature_help_shows_the_parameter_being_written() {
     );
     assert_eq!(reply(4), Json::Null);
 }
+
+#[test]
+fn fields_are_found_and_renamed() {
+    let folder = std::env::temp_dir().join(format!("flick-fields-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let main = folder.join("main.flick");
+    let text = "module game\n\nstruct Particle\n{\n    public float32 mass\n    public float32 speed\n}\n\nfunction float32 Use()\n{\n    let particle = Particle{mass: 2.0, speed: 3.0}\n    return particle.mass * particle.speed + particle.mass\n}\n";
+    std::fs::write(&main, text).unwrap();
+    let uri = uri_of_path(&main);
+    let at = |id: usize, method: &str, line: usize, character: usize, extra: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/{method}","params":{{"textDocument":{{"uri":{}}},"position":{{"line":{line},"character":{character}}}{extra}}}}}"#,
+            quoted(&uri)
+        )
+    };
+    let replies = talk(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"flick","version":1,"text":{}}}}}}}"#,
+            quoted(&uri),
+            quoted(text)
+        ),
+        // `mass` в `return particle.mass` (строка 11, знак 22).
+        at(2, "references", 11, 22, ""),
+        at(3, "definition", 11, 22, ""),
+        at(4, "rename", 11, 22, r#","newName":"weight""#),
+        r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
+    ]);
+    std::fs::remove_dir_all(&folder).ok();
+    let reply = |id: usize| {
+        replies
+            .iter()
+            .find(|reply| reply.get("id").and_then(Json::as_index) == Some(id))
+            .unwrap()
+            .get("result")
+            .unwrap()
+            .clone()
+    };
+    let Json::Array(places) = reply(2) else {
+        panic!("no references");
+    };
+    // Объявление, поле литерала и два обращения; `speed` — не то поле.
+    let lines: Vec<usize> = places
+        .iter()
+        .filter_map(|place| {
+            place
+                .at(&["range", "start", "line"])
+                .and_then(Json::as_index)
+        })
+        .collect();
+    assert_eq!(lines, [4, 10, 11, 11]);
+    assert_eq!(
+        reply(3)
+            .at(&["range", "start", "line"])
+            .and_then(Json::as_index),
+        Some(4)
+    );
+    let Some(Json::Object(files)) = reply(4).get("changes").cloned() else {
+        panic!("no changes");
+    };
+    let Json::Array(edits) = &files[0].1 else {
+        panic!("no edits");
+    };
+    assert_eq!(edits.len(), 4);
+}

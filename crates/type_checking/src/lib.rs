@@ -44,6 +44,9 @@ pub struct TypedProgram {
     /// Какую функцию или метод вызывает каждый вызов (место — всё выражение вызова).
     /// Нужно следующим этапам: проверке эффектов и построению IR.
     pub call_targets: BTreeMap<Location, SymbolId>,
+    /// Какое поле какой структуры называет имя поля (место имени): `particle.mass`,
+    /// `Particle{mass: 1.0}`. Нужно редактору (упоминания, переименование).
+    pub field_targets: BTreeMap<Location, (SymbolId, String)>,
     /// Значения параметров типа в каждом вызове обобщённой функции, метода или варианта:
     /// `Max(1.5, 2.5)` → `T = float32`. Нужны для разворачивания обобщений в IR.
     pub call_type_arguments: BTreeMap<Location, Vec<(TypeParameter, Type)>>,

@@ -644,6 +644,8 @@ impl Checker<'_> {
                     {
                         let field_type = field.field_type.substitute(*symbol, arguments);
                         self.check_field_visibility(*symbol, member);
+                        self.field_targets
+                            .insert(self.location(member.span), (*symbol, member.text.clone()));
                         return field_type;
                     }
                     let names: Vec<String> = fields
@@ -1340,7 +1342,11 @@ impl Checker<'_> {
                         );
                         self.check_expression(&field.value, None);
                     }
-                    Some(position) => assigned[position] = Some(field),
+                    Some(position) => {
+                        assigned[position] = Some(field);
+                        self.field_targets
+                            .insert(self.location(name.span), (target_symbol, name.text.clone()));
+                    }
                     None => {
                         let known: Vec<String> = field_list
                             .iter()

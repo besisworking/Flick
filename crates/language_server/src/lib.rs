@@ -419,17 +419,16 @@ impl Server {
     /// Где объявлено имя под курсором.
     fn definition(&self, params: &Json) -> Option<Json> {
         let (analysis, file, offset) = self.locate(params)?;
-        let symbol = references::symbol_at(analysis, file, offset)?;
-        let target = analysis.checked.program.symbol(symbol).location?;
-        location_json(analysis, target)
+        let target = references::target_at(analysis, file, offset)?;
+        location_json(analysis, references::declaration(analysis, &target)?)
     }
 
     /// Все места имени под курсором в файлах программы.
     fn references(&self, params: &Json) -> Option<Json> {
         let (analysis, file, offset) = self.locate(params)?;
-        let symbol = references::symbol_at(analysis, file, offset)?;
+        let target = references::target_at(analysis, file, offset)?;
         Some(Json::Array(
-            references::occurrences(analysis, symbol)
+            references::occurrences(analysis, &target)
                 .into_iter()
                 .filter_map(|place| location_json(analysis, place))
                 .collect(),
@@ -456,20 +455,20 @@ impl Server {
         let (analysis, file, offset) = self
             .locate(params)
             .ok_or_else(|| invalid("nothing to rename here"))?;
-        let symbol = references::symbol_at(analysis, file, offset)
+        let target = references::target_at(analysis, file, offset)
             .ok_or_else(|| invalid("nothing to rename here"))?;
-        let declared = analysis.checked.program.symbol(symbol);
-        let declared_in_program = declared.location.is_some_and(|location| {
-            PathBuf::from(analysis.source_files[location.file.0].name()).is_absolute()
-        });
+        let declared_in_program =
+            references::declaration(analysis, &target).is_some_and(|location| {
+                PathBuf::from(analysis.source_files[location.file.0].name()).is_absolute()
+            });
         if !declared_in_program {
             return Err(invalid(&format!(
                 "`{}` is built in or comes from the standard library",
-                declared.name
+                references::name_of(analysis, &target)
             )));
         }
         let mut changes: Vec<(String, Json)> = Vec::new();
-        for place in references::occurrences(analysis, symbol) {
+        for place in references::occurrences(analysis, &target) {
             let source_file = &analysis.source_files[place.file.0];
             let path = PathBuf::from(source_file.name());
             if !path.is_absolute() {
