@@ -81,7 +81,10 @@ extend Matrix4
         vector4_float32 point
     )
     {
-        return this.column0.Scaled(point.x) + this.column1.Scaled(point.y) + this.column2.Scaled(point.z) + this.column3.Scaled(point.w)
+        return this.column0.Scaled(point.x) +
+            this.column1.Scaled(point.y) +
+            this.column2.Scaled(point.z) +
+            this.column3.Scaled(point.w)
     }
 
     /// Сначала `other`, потом `this`: `rotation * translation` сдвигает, затем
@@ -191,7 +194,12 @@ extend Matrix4
         let high12 = m01 * m12 - m02 * m11
         let high13 = m01 * m13 - m03 * m11
         let high23 = m02 * m13 - m03 * m12
-        let determinant = high01 * low23 - high02 * low13 + high03 * low12 + high12 * low03 - high13 * low02 + high23 * low01
+        let determinant = high01 * low23 -
+            high02 * low13 +
+            high03 * low12 +
+            high12 * low03 -
+            high13 * low02 +
+            high23 * low01
         if (determinant == 0.0)
         {
             return Option.None

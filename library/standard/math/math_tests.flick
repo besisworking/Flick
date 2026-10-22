@@ -164,7 +164,10 @@ test InverseTrigonometryWorksInConstants
 
 function boolean NearMatrix(Matrix4 actual, Matrix4 expected)
 {
-    let difference = (actual.column0 - expected.column0).Absolute() + (actual.column1 - expected.column1).Absolute() + (actual.column2 - expected.column2).Absolute() + (actual.column3 - expected.column3).Absolute()
+    let difference = (actual.column0 - expected.column0).Absolute() +
+        (actual.column1 - expected.column1).Absolute() +
+        (actual.column2 - expected.column2).Absolute() +
+        (actual.column3 - expected.column3).Absolute()
     return difference.Length() < 0.00001
 }
 

@@ -90,9 +90,12 @@ pub const LINE_WIDTH: usize = 100;
 /// Строка, слишком длинная для `LINE_WIDTH`, — несколько строк: самый длинный список в
 /// скобках — по элементу на строке. Ответ: строки с уровнями отступа.
 fn wrap_line(text: &str, tokens: &[Token], depth: usize) -> Vec<(usize, Vec<Token>)> {
-    let width = depth * 4 + render_line(text, tokens).chars().count();
-    if width <= LINE_WIDTH {
+    if fits(text, tokens, depth) {
         return vec![(depth, tokens.to_vec())];
+    }
+    // Формула вне скобок — по её самому слабому знаку; иначе — список в скобках.
+    if let Some(lines) = formula_lines(text, tokens, depth, depth + 1) {
+        return lines;
     }
     let Some((open, close)) = widest_list(tokens) else {
         return vec![(depth, tokens.to_vec())];
@@ -117,6 +120,116 @@ fn wrap_line(text: &str, tokens: &[Token], depth: usize) -> Vec<(usize, Vec<Toke
     }
     lines.extend(wrap_line(text, &tokens[close..], depth));
     lines
+}
+
+fn fits(text: &str, tokens: &[Token], depth: usize) -> bool {
+    depth * 4 + render_line(text, tokens).chars().count() <= LINE_WIDTH
+}
+
+/// Формула, разбитая после знаков: первая часть на `depth`, остальные — на
+/// `continuation` (все продолжения на одном уровне, как их видит второй проход).
+/// `None`, если так строки не уложить в ширину — тогда формулу лучше не трогать.
+fn formula_lines(
+    text: &str,
+    tokens: &[Token],
+    depth: usize,
+    continuation: usize,
+) -> Option<Vec<(usize, Vec<Token>)>> {
+    let breaks = formula_breaks(tokens)?;
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let ends = breaks
+        .iter()
+        .map(|position| position + 1)
+        .chain(std::iter::once(tokens.len()));
+    for (number, end) in ends.enumerate() {
+        let part = &tokens[start..end];
+        let part_depth = if number == 0 { depth } else { continuation };
+        if fits(text, part, part_depth) {
+            lines.push((part_depth, part.to_vec()));
+        } else if number == 0 && depth != continuation {
+            // Начало команды переносится по обычным правилам (например, список в скобках).
+            lines.extend(wrap_line(text, part, depth));
+        } else {
+            lines.extend(formula_lines(text, part, part_depth, continuation)?);
+        }
+        start = end;
+    }
+    Some(lines)
+}
+
+/// Знак, которым может кончаться строка, если команда продолжается на следующей.
+/// `<` и `>` сюда не входят: ими кончаются и типы (`type Numbers = Array<int32>`).
+fn continues_command(kind: TokenKind) -> bool {
+    use TokenKind as K;
+    matches!(
+        kind,
+        K::Plus
+            | K::Minus
+            | K::Asterisk
+            | K::Slash
+            | K::Percent
+            | K::EqualTo
+            | K::NotEqualTo
+            | K::LessThanOrEqualTo
+            | K::GreaterThanOrEqualTo
+            | K::LogicalAnd
+            | K::LogicalOr
+            | K::BitwiseAnd
+            | K::BitwiseOr
+            | K::BitwiseXor
+            | K::ShiftLeft
+            | K::Dot
+            | K::FatArrow
+    )
+}
+
+/// Места переноса формулы: знаки самого слабого уровня вне скобок (`||`, затем `&&`,
+/// затем `+` и `-`, затем `*`, `/`, `%`), после которых строка продолжается. `None` — если
+/// таких знаков нет или формула внутри скобок.
+fn formula_breaks(tokens: &[Token]) -> Option<Vec<usize>> {
+    use TokenKind as K;
+    let levels: [&[K]; 4] = [
+        &[K::LogicalOr],
+        &[K::LogicalAnd],
+        &[K::Plus, K::Minus],
+        &[K::Asterisk, K::Slash, K::Percent],
+    ];
+    for level in levels {
+        let mut nesting = 0usize;
+        let mut breaks = Vec::new();
+        for position in 0..tokens.len() {
+            let kind = tokens[position].kind;
+            if opens_group(tokens, position) {
+                nesting += 1;
+            } else if closes_group(tokens, position, nesting) {
+                nesting = nesting.saturating_sub(1);
+            } else if nesting == 0
+                && level.contains(&kind)
+                && position + 1 < tokens.len()
+                && !is_comment(tokens[position + 1].kind)
+                // Знак между значениями (не `-x`): слева значение.
+                && position > 0
+                && matches!(
+                    tokens[position - 1].kind,
+                    K::Identifier
+                        | K::IntegerLiteral
+                        | K::FloatLiteral
+                        | K::StringLiteral
+                        | K::RightParenthesis
+                        | K::RightBracket
+                        | K::RightBrace
+                        | K::Keyword(Keyword::True | Keyword::False | Keyword::This)
+                )
+            {
+                breaks.push(position);
+            }
+        }
+        if !breaks.is_empty() {
+            return Some(breaks);
+        }
+    }
+    None
 }
 
 /// Скобки строки со списком через запятую, закрытые в этой же строке (самый длинный
@@ -190,6 +303,7 @@ fn format_tokens(text: &str, tokens: &[Token]) -> String {
     let mut output = String::new();
     let mut pending_blank_lines = 0;
     let mut previous_opens_block = true; // начало файла: пустые строки не нужны
+    let mut previous_continues = false;
     for line in &lines {
         if line.tokens.is_empty() {
             continue;
@@ -201,7 +315,12 @@ fn format_tokens(text: &str, tokens: &[Token]) -> String {
             close_bracket(&mut levels);
             position += 1;
         }
-        let depth = levels.len();
+        // Продолжение команды (прошлая строка кончилась знаком операции) — на шаг глубже.
+        // Блок `{ … }` после `=>` стоит на уровне своей ветки.
+        let starts_block = line.tokens.first().is_some_and(|token| {
+            matches!(token.kind, TokenKind::LeftBrace | TokenKind::RightBrace)
+        });
+        let depth = levels.len() + usize::from(previous_continues && !starts_block);
         let mut opened_here = false;
         for token in &line.tokens[position..] {
             if is_opening(token.kind) {
@@ -232,6 +351,12 @@ fn format_tokens(text: &str, tokens: &[Token]) -> String {
             output.push('\n');
         }
         pending_blank_lines = line.blank_lines_after;
+        previous_continues = line
+            .tokens
+            .iter()
+            .rev()
+            .find(|token| !is_comment(token.kind))
+            .is_some_and(|token| continues_command(token.kind));
         previous_opens_block = line
             .tokens
             .iter()
@@ -449,6 +574,51 @@ mod tests {
             }
         }
         assert!(checked > 20, "{checked}");
+    }
+
+    #[test]
+    fn long_formulas_are_wrapped_after_the_weakest_operator() {
+        let source = [
+            "module game",
+            "function bool IsVisible(int32 positionX, int32 positionY, int32 screenWidth, int32 screenHeight)",
+            "{",
+            "    let total = positionX * screenWidth + positionY * screenHeight + positionX * positionY - screenWidth",
+            "    return positionX >= 0 && positionY >= 0 && positionX < screenWidth && positionY < screenHeight && total != 0",
+            "}",
+        ];
+        let once = format(&source);
+        assert_eq!(
+            once,
+            [
+                "module game",
+                "function bool IsVisible(int32 positionX, int32 positionY, int32 screenWidth, int32 screenHeight)",
+                "{",
+                "    let total = positionX * screenWidth +",
+                "        positionY * screenHeight +",
+                "        positionX * positionY -",
+                "        screenWidth",
+                "    return positionX >= 0 &&",
+                "        positionY >= 0 &&",
+                "        positionX < screenWidth &&",
+                "        positionY < screenHeight &&",
+                "        total != 0",
+                "}",
+                "",
+            ]
+            .join("\n")
+        );
+        let lines: Vec<&str> = once.lines().collect();
+        assert_eq!(format(&lines), once, "второй проход ничего не меняет");
+
+        // Если части всё равно не помещаются, формулу не трогаем: лесенка хуже длинной строки.
+        let nested = [
+            "module game",
+            "function float32 Series(float32 square)",
+            "{",
+            "    return 1.0 - square * (1.0 / 3.0 - square * (1.0 / 5.0 - square * (1.0 / 7.0 - square * (1.0 / 9.0 - square * (1.0 / 11.0 - square)))))",
+            "}",
+        ];
+        assert_eq!(format(&nested), nested.join("\n") + "\n");
     }
 
     #[test]
