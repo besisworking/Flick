@@ -3583,6 +3583,28 @@ const DRAWING: &[&str] = &[
     "    if (lane == 2) { value = color.z }",
     "    return value",
     "}",
+    "",
+    "/// Пол перед камерой, уходящий за неё (проекция: ближняя плоскость 0.5, дальняя 10):",
+    "/// третья вершина за камерой (`w < 0`). Ответ — закрашена ли точка `(x, y)`.",
+    "may_block function Result<boolean, GpuError> FloorPoint(uint32 x, uint32 y)",
+    "{",
+    "    let red = vector4_float32{x: 1.0, y: 0.0, z: 0.0, w: 1.0}",
+    "    var corners = try Gpu.NewArray(3, Corner{place: vector4_float32{x: -1.0, y: 1.0, z: 1.5789474, w: 2.0}, tint: red, layer: 0})",
+    "    corners.Write(1, Corner{place: vector4_float32{x: 1.0, y: 1.0, z: 1.5789474, w: 2.0}, tint: red, layer: 0})",
+    "    corners.Write(2, Corner{place: vector4_float32{x: 0.0, y: 1.0, z: -2.631579, w: -2.0}, tint: red, layer: 0})",
+    "    var frame = try Gpu.NewTexture(8, 8, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0})",
+    "    try Gpu.Draw(Pass, Fill, corners, frame)",
+    "    return ok(frame.Read(x, y).x > 0.5)",
+    "}",
+    "",
+    "may_block function boolean FloorDrawn(uint32 x, uint32 y)",
+    "{",
+    "    return match (FloorPoint(x, y))",
+    "    {",
+    "        Ok(drawn) => drawn",
+    "        Error(_) => false",
+    "    }",
+    "}",
 ];
 
 /// Рисование на процессоре по правилам Vulkan: покрытие без щелей и наложений, смешивание
@@ -3658,4 +3680,29 @@ fn drawing_follows_the_vulkan_rules() {
     near(lane(6, 6, 1.0, 0.25, false, 3), 0.0);
     near(lane(1, 2, 1.0, 1.5, false, 3), 0.0);
     near(lane(1, 2, -1.0, 0.25, false, 3), 0.0);
+    // Отсечение по плоскости камеры: видна трапеция внизу — строки 6 и 7, шире книзу.
+    let floor = |x: u32, y: u32| -> bool {
+        let arguments = vec![Value::Integer(x.into()), Value::Integer(y.into())];
+        assert_eq!(
+            assert_agreement(&module, "game.FloorDrawn", std::slice::from_ref(&arguments)),
+            1
+        );
+        machine()
+            .call_by_name("game.FloorDrawn", arguments)
+            .unwrap()
+            == Value::Boolean(true)
+    };
+    for (x, y, drawn) in [
+        (4, 6, true),
+        (4, 7, true),
+        (1, 7, true),
+        (6, 7, true),
+        (0, 7, false),
+        (7, 7, false),
+        (4, 5, false),
+        (2, 6, true),
+        (1, 6, false),
+    ] {
+        assert_eq!(floor(x, y), drawn, "({x}, {y})");
+    }
 }

@@ -1,10 +1,14 @@
 //! Рисование `Gpu.Draw` (`gpu-v1.md`, «Рисование») на процессоре: эталонный растеризатор
 //! по правилам Vulkan.
 //!
-//! На каждую пару шейдеров — функция IR `draw.<вершинный>.<пиксельный>(вершины, цель,
-//! значения…)`: по треугольнику (три вершины подряд) вершинный шейдер, переход к экрану,
-//! затем обход точек рамки треугольника: центр внутри — значения смешиваются с поправкой на
-//! перспективу, пиксельный шейдер даёт цвет, цвет пишется в текстуру.
+//! На каждую пару шейдеров — две функции IR:
+//! - `draw.<вершинный>.<пиксельный>(вершины, цель, значения…)`: по треугольнику (три
+//!   вершины подряд) вершинный шейдер, затем отсечение по плоскости камеры (`z ≥ 0` в
+//!   пространстве отсечения): от треугольника остаётся ничего, треугольник или
+//!   четырёхугольник (два треугольника); значения новых вершин смешиваются вдоль рёбер;
+//! - `…triangle(цель, значения пиксельного…, первая вершина, три вершины)`: переход к экрану
+//!   и обход точек рамки: центр внутри — значения смешиваются с поправкой на перспективу,
+//!   пиксельный шейдер даёт цвет, цвет пишется в текстуру.
 
 use intermediate_representation::{
     ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, FunctionBuilder,
@@ -26,18 +30,29 @@ const UINT32: IrType = IrType::Integer(IntegerType {
 const INDEX: IrType = IrType::Integer(IntegerType::INDEX);
 const FLOAT: IrType = IrType::Float32;
 
-/// Что нужно для одного треугольника: функции шейдеров, значения рисунка, размеры цели.
-struct DrawContext {
+/// Вершины рисунка: массив, вершинный шейдер и его значения.
+struct VertexContext {
     vertex_function: FunctionId,
-    fragment_function: FunctionId,
     items: ValueId,
-    texture: ValueId,
     vertex_values: Vec<ValueId>,
+    input_type: IrType,
+    varying: intermediate_representation::StructId,
+    /// Функция одного треугольника и что ей передаётся кроме вершин.
+    triangle_function: FunctionId,
+    texture: ValueId,
+    fragment_values: Vec<ValueId>,
+}
+
+/// Что нужно для точек одного треугольника: пиксельный шейдер, его значения, цель.
+struct DrawContext {
+    fragment_function: FunctionId,
+    texture: ValueId,
     fragment_values: Vec<ValueId>,
     width: ValueId,
     height: ValueId,
-    input_type: IrType,
     varying: intermediate_representation::StructId,
+    /// Выход первой вершины треугольника: целые поля берутся у неё.
+    provoking: ValueId,
 }
 
 /// Вершина треугольника на экране: точка, глубина, `1 / w` и выход вершинного шейдера.
@@ -183,24 +198,28 @@ impl Lowerer<'_> {
             });
         self.draw_functions.insert((vertex, fragment), id);
 
+        let fragment_types = parameter_types[2 + vertex_count..].to_vec();
+        let triangle_function = self.triangle_function(
+            &name,
+            file,
+            fragment_function,
+            &fragment_types,
+            varying,
+            span,
+        )?;
         let builder = FunctionBuilder::new(name, parameter_types, IrType::Unit);
         let parameters = builder.parameters().to_vec();
         let mut state = FunctionState::new(builder, file, Type::Primitive(Primitive::Void));
         let items = self.gpu_items(&mut state, parameters[0]);
-        let texture = parameters[1];
-        let width = self.texture_size(&mut state, texture, texture_functions::WIDTH);
-        let height = self.texture_size(&mut state, texture, texture_functions::HEIGHT);
-        let context = DrawContext {
+        let context = VertexContext {
             vertex_function,
-            fragment_function,
             items,
-            texture,
             vertex_values: parameters[2..2 + vertex_count].to_vec(),
-            fragment_values: parameters[2 + vertex_count..].to_vec(),
-            width,
-            height,
             input_type,
             varying,
+            triangle_function,
+            texture: parameters[1],
+            fragment_values: parameters[2 + vertex_count..].to_vec(),
         };
         // Треугольников — по три вершины (лишние в конце не рисуются).
         let count = self.append(&mut state, Operation::ArrayCount { array: items }, INDEX);
@@ -222,7 +241,7 @@ impl Lowerer<'_> {
             &mut state,
             triangles,
             span,
-            &mut |lowerer, state, triangle| lowerer.draw_triangle(state, &context, triangle, span),
+            &mut |lowerer, state, triangle| lowerer.draw_triangle(state, &context, triangle),
         )?;
         state.builder.terminate(Terminator::Return(None));
         self.module.functions[id.0] = state.builder.finish();
@@ -246,13 +265,12 @@ impl Lowerer<'_> {
         )
     }
 
-    /// Треугольник номер `triangle`: вершинный шейдер для трёх вершин, экран, точки.
+    /// Треугольник номер `triangle`: вершинный шейдер для трёх вершин, отсечение.
     fn draw_triangle(
         &mut self,
         state: &mut FunctionState,
-        context: &DrawContext,
+        context: &VertexContext,
         triangle: ValueId,
-        span: source_files::Span,
     ) -> LoweringResult<()> {
         let wide = self.append(
             state,
@@ -308,28 +326,260 @@ impl Lowerer<'_> {
             outputs.push(output);
             positions.push(position);
         }
-        // Все три вершины перед камерой (`w > 0`; NaN — нет).
+        // Отсечение по плоскости камеры: внутри — `z ≥ 0` (NaN — снаружи). Номер случая:
+        // по биту на вершину.
+        let zero = self.float(state, 0.0);
+        let mut case = self.constant(state, Constant::Integer(0), UINT32);
+        let mut distances = Vec::new();
+        for (corner, position) in positions.iter().enumerate() {
+            let distance = self.lane(state, *position, 2);
+            distances.push(distance);
+            let inside = self.compare(state, Comparison::GreaterOrEqual, distance, zero);
+            let bit = self.constant(state, Constant::Integer(1 << corner), UINT32);
+            let none = self.constant(state, Constant::Integer(0), UINT32);
+            let part = self.select(state, inside, bit, none, UINT32);
+            case = self.arithmetic(state, BinaryOperator::BitwiseOr, case, part, UINT32);
+        }
+        let provoking = outputs[0];
+        for number in 1..8u32 {
+            let value = self.constant(state, Constant::Integer(i128::from(number)), UINT32);
+            let matches = self.compare(state, Comparison::Equal, case, value);
+            self.only_if(state, matches, &mut |lowerer, state| {
+                let inside: Vec<usize> = (0..3)
+                    .filter(|corner| number & (1 << corner) != 0)
+                    .collect();
+                match inside.len() {
+                    3 => lowerer.call_triangle(
+                        state,
+                        context,
+                        provoking,
+                        [outputs[0], outputs[1], outputs[2]],
+                    ),
+                    // Одна вершина снаружи: четырёхугольник — два треугольника (обход тот же).
+                    2 => {
+                        let outside = (0..3).find(|corner| !inside.contains(corner)).unwrap_or(0);
+                        let (a, b, c) = ((outside + 1) % 3, (outside + 2) % 3, outside);
+                        let on_bc = lowerer.clip_point(
+                            state,
+                            context,
+                            (outputs[b], distances[b]),
+                            (outputs[c], distances[c]),
+                        );
+                        let on_ca = lowerer.clip_point(
+                            state,
+                            context,
+                            (outputs[a], distances[a]),
+                            (outputs[c], distances[c]),
+                        );
+                        lowerer.call_triangle(
+                            state,
+                            context,
+                            provoking,
+                            [outputs[a], outputs[b], on_bc],
+                        );
+                        lowerer.call_triangle(
+                            state,
+                            context,
+                            provoking,
+                            [outputs[a], on_bc, on_ca],
+                        );
+                    }
+                    // Одна вершина внутри: треугольник поменьше.
+                    _ => {
+                        let a = inside[0];
+                        let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+                        let on_ab = lowerer.clip_point(
+                            state,
+                            context,
+                            (outputs[a], distances[a]),
+                            (outputs[b], distances[b]),
+                        );
+                        let on_ac = lowerer.clip_point(
+                            state,
+                            context,
+                            (outputs[a], distances[a]),
+                            (outputs[c], distances[c]),
+                        );
+                        lowerer.call_triangle(
+                            state,
+                            context,
+                            provoking,
+                            [outputs[a], on_ab, on_ac],
+                        );
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Точка ребра от вершины внутри к вершине снаружи, где `z = 0`: все значения вершины
+    /// смешиваются в той же доле (целые — от вершины внутри).
+    fn clip_point(
+        &mut self,
+        state: &mut FunctionState,
+        context: &VertexContext,
+        (inside, inside_distance): (ValueId, ValueId),
+        (outside, outside_distance): (ValueId, ValueId),
+    ) -> ValueId {
+        let gap = self.arithmetic(
+            state,
+            BinaryOperator::Subtract,
+            inside_distance,
+            outside_distance,
+            FLOAT,
+        );
+        let share = self.arithmetic(state, BinaryOperator::Divide, inside_distance, gap, FLOAT);
+        let fields = self.module.structs[context.varying.0].fields.clone();
+        let mut values = Vec::new();
+        for (index, (_, field_type)) in fields.iter().enumerate() {
+            let from = self.append(
+                state,
+                Operation::ExtractField {
+                    value: inside,
+                    field: index,
+                },
+                field_type.clone(),
+            );
+            let value = match field_type {
+                IrType::Float32 | IrType::Vector(_) => {
+                    let to = self.append(
+                        state,
+                        Operation::ExtractField {
+                            value: outside,
+                            field: index,
+                        },
+                        field_type.clone(),
+                    );
+                    let difference = self.arithmetic(
+                        state,
+                        BinaryOperator::Subtract,
+                        to,
+                        from,
+                        field_type.clone(),
+                    );
+                    let share = self.splat(state, share, field_type);
+                    let step = self.arithmetic(
+                        state,
+                        BinaryOperator::Multiply,
+                        difference,
+                        share,
+                        field_type.clone(),
+                    );
+                    self.arithmetic(state, BinaryOperator::Add, from, step, field_type.clone())
+                }
+                _ => from,
+            };
+            values.push(value);
+        }
+        self.append(
+            state,
+            Operation::MakeStruct {
+                layout: context.varying,
+                fields: values,
+            },
+            IrType::Struct(context.varying),
+        )
+    }
+
+    fn call_triangle(
+        &mut self,
+        state: &mut FunctionState,
+        context: &VertexContext,
+        provoking: ValueId,
+        corners: [ValueId; 3],
+    ) {
+        let mut arguments = vec![context.texture];
+        arguments.extend(&context.fragment_values);
+        arguments.push(provoking);
+        arguments.extend(corners);
+        self.append(
+            state,
+            Operation::Call {
+                function: context.triangle_function,
+                arguments,
+            },
+            IrType::Unit,
+        );
+    }
+
+    /// Функция одного треугольника (после отсечения): экран и точки.
+    fn triangle_function(
+        &mut self,
+        draw_name: &str,
+        file: source_files::FileId,
+        fragment_function: FunctionId,
+        fragment_types: &[IrType],
+        varying: intermediate_representation::StructId,
+        span: source_files::Span,
+    ) -> LoweringResult<FunctionId> {
+        let name = format!("{draw_name}.triangle");
+        let texture_type = IrType::Struct(self.gpu_texture_layout());
+        let mut parameter_types = vec![texture_type];
+        parameter_types.extend(fragment_types.iter().cloned());
+        for _ in 0..4 {
+            parameter_types.push(IrType::Struct(varying));
+        }
+        let builder = FunctionBuilder::new(name, parameter_types, IrType::Unit);
+        let parameters = builder.parameters().to_vec();
+        let mut state = FunctionState::new(builder, file, Type::Primitive(Primitive::Void));
+        let texture = parameters[0];
+        let fragment_count = fragment_types.len();
+        let width = self.texture_size(&mut state, texture, texture_functions::WIDTH);
+        let height = self.texture_size(&mut state, texture, texture_functions::HEIGHT);
+        let context = DrawContext {
+            fragment_function,
+            texture,
+            fragment_values: parameters[1..1 + fragment_count].to_vec(),
+            width,
+            height,
+            varying,
+            provoking: parameters[1 + fragment_count],
+        };
+        let outputs = &parameters[2 + fragment_count..];
+        let position_field = self.module.structs[varying.0]
+            .fields
+            .iter()
+            .position(|(name, _)| name == "position")
+            .unwrap_or(0);
+        let mut positions = Vec::new();
+        for output in outputs {
+            positions.push(self.append(
+                &mut state,
+                Operation::ExtractField {
+                    value: *output,
+                    field: position_field,
+                },
+                IrType::Vector(4),
+            ));
+        }
+        // После отсечения `w > 0` у обычной проекции всегда; иначе треугольник не рисуется.
         let ws: Vec<ValueId> = positions
             .iter()
-            .map(|position| self.lane(state, *position, 3))
+            .map(|position| self.lane(&mut state, *position, 3))
             .collect();
-        let smaller = self.math(state, MathFunction::Minimum, vec![ws[0], ws[1]]);
-        let smallest = self.math(state, MathFunction::Minimum, vec![smaller, ws[2]]);
-        let zero = self.float(state, 0.0);
-        let in_front = self.compare(state, Comparison::Greater, smallest, zero);
-        self.only_if(state, in_front, &mut |lowerer, state| {
+        let smaller = self.math(&mut state, MathFunction::Minimum, vec![ws[0], ws[1]]);
+        let smallest = self.math(&mut state, MathFunction::Minimum, vec![smaller, ws[2]]);
+        let zero = self.float(&mut state, 0.0);
+        let in_front = self.compare(&mut state, Comparison::Greater, smallest, zero);
+        self.only_if(&mut state, in_front, &mut |lowerer, state| {
             let mut corners = Vec::new();
             for corner in 0..3 {
                 corners.push(lowerer.screen_vertex(
                     state,
-                    context,
+                    &context,
                     positions[corner],
                     ws[corner],
                     outputs[corner],
                 ));
             }
-            lowerer.rasterize(state, context, [corners[0], corners[1], corners[2]], span)
-        })
+            lowerer.rasterize(state, &context, [corners[0], corners[1], corners[2]], span)
+        })?;
+        state.builder.terminate(Terminator::Return(None));
+        let id = FunctionId(self.module.functions.len());
+        self.module.functions.push(state.builder.finish());
+        Ok(id)
     }
 
     /// Пространство отсечения → экран: `x`, `y` в точках картинки (`−1` по `y` — верх),
@@ -578,7 +828,14 @@ impl Lowerer<'_> {
                             )
                         }
                         // Целые не смешиваются: значение первой вершины.
-                        _ => parts[0],
+                        _ => lowerer.append(
+                            state,
+                            Operation::ExtractField {
+                                value: context.provoking,
+                                field: index,
+                            },
+                            field_type.clone(),
+                        ),
                     };
                     values.push(value);
                 }
