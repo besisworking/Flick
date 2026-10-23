@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use crate::spirv::{built_in, decoration, glsl, op, storage};
+use crate::spirv::{built_in, decoration, glsl, image, op, storage};
 
 /// Ошибка модуля или исполнения.
 pub type SimulationResult<T> = Result<T, String>;
@@ -36,6 +36,11 @@ enum Type {
         pointee: u32,
     },
     Function,
+    /// Двумерная картинка: для хранения (`Rgba8`) или для чтения сэмплером.
+    Image {
+        storage: bool,
+    },
+    SampledImage,
 }
 
 /// Значение во время исполнения. Целые хранятся битами (`u32`).
@@ -46,6 +51,12 @@ enum Value {
     Float(f32),
     Composite(Vec<Value>),
     Pointer(Pointer),
+    /// Картинка в привязке набора 0; `with_sampler` — картинка со сэмплером (до `OpImage`).
+    Image {
+        binding: u32,
+        storage: bool,
+        with_sampler: bool,
+    },
     Undefined,
 }
 
@@ -117,6 +128,9 @@ pub struct ShaderCall<'a> {
     pub shader: &'a str,
     pub inputs: &'a [Vec<u32>],
     pub push_constants: &'a [u8],
+    /// Текстуры шейдера: байты по привязкам и размеры (как у `Dispatch`).
+    pub buffers: &'a [Vec<u8>],
+    pub images: &'a [ImageSize],
 }
 
 /// Ответ шейдера: выходы по порядку (биты) и ловушка, если она была.
@@ -126,12 +140,23 @@ pub struct ShaderResult {
     pub trap: Option<GpuTrap>,
 }
 
-/// Запуск ядра: буферы (байты по привязкам набора 0), константы запуска, число потоков.
+/// Запуск ядра: буферы (байты по привязкам набора 0), размеры картинок (их точки — в
+/// буфере той же привязки), константы запуска, число потоков.
 pub struct Dispatch<'a> {
     pub kernel: &'a str,
     pub threads: [u32; 3],
     pub buffers: &'a mut [Vec<u8>],
+    pub images: &'a [ImageSize],
     pub push_constants: &'a [u8],
+}
+
+/// Картинка в привязке набора 0: ширина и высота. Её точки — в буфере той же привязки,
+/// по 4 байта RGBA (красный — первый), строками сверху вниз, как в `R8G8B8A8_UNORM`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSize {
+    pub binding: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Ловушка, записанная потоком: код (`trap_codes`) и номер потока.
@@ -144,6 +169,7 @@ pub struct GpuTrap {
 struct Machine<'s, 'b> {
     simulator: &'s Simulator,
     buffers: &'b mut [Vec<u8>],
+    images: &'b [ImageSize],
     push_constants: &'b [u8],
     trap_buffer: Vec<u8>,
     /// Переменные потока (Private, Input) и кадры вызовов.
@@ -357,6 +383,25 @@ impl Simulator {
                 }
                 op::TYPE_FUNCTION => {
                     simulator.types.insert(operands[0], Type::Function);
+                }
+                op::TYPE_IMAGE => {
+                    // Только то, что строит генератор: 2D `float`, без глубины, массива и
+                    // мультисэмпла; со сэмплером (формат любой) или хранения `Rgba8`.
+                    let storage = match (operands[6], operands[7]) {
+                        (1, 0) => false,
+                        (2, image::FORMAT_RGBA8) => true,
+                        _ => return Err("an image that is neither sampled nor Rgba8".to_string()),
+                    };
+                    if operands[2] != image::DIMENSION_2D || operands[3..6] != [0, 0, 0] {
+                        return Err("an image that is not a plain 2D image".to_string());
+                    }
+                    simulator.types.insert(operands[0], Type::Image { storage });
+                }
+                op::TYPE_SAMPLED_IMAGE => {
+                    if simulator.types.get(&operands[1]) != Some(&Type::Image { storage: false }) {
+                        return Err("a sampled image of a storage image".to_string());
+                    }
+                    simulator.types.insert(operands[0], Type::SampledImage);
                 }
                 op::CONSTANT => {
                     let value = match simulator.types.get(&operands[0]) {
@@ -586,6 +631,7 @@ impl Simulator {
         let mut machine = Machine {
             simulator: self,
             buffers: dispatch.buffers,
+            images: dispatch.images,
             push_constants: dispatch.push_constants,
             trap_buffer: vec![0; 8],
             private: HashMap::new(),
@@ -722,9 +768,11 @@ impl Simulator {
         if *model == 5 {
             return Err(format!("`{}` is a kernel, not a shader", call.shader));
         }
+        let mut buffers = call.buffers.to_vec();
         let mut machine = Machine {
             simulator: self,
-            buffers: &mut [],
+            buffers: &mut buffers,
+            images: call.images,
             push_constants: call.push_constants,
             trap_buffer: vec![0; 8],
             private: HashMap::new(),
@@ -1081,6 +1129,139 @@ impl Machine<'_, '_> {
                     }),
                 );
                 self.frames[frame].insert(variable_key(operands[1]), zero);
+            }
+            op::LOAD
+                if self
+                    .simulator
+                    .globals
+                    .get(&operands[2])
+                    .map(|global| global.1)
+                    == Some(storage::UNIFORM_CONSTANT) =>
+            {
+                let (type_id, _) = self.simulator.globals[&operands[2]];
+                let pointee = match self.simulator.type_of(type_id)? {
+                    Type::Pointer { pointee, .. } => *pointee,
+                    _ => return Err("an image variable that is not a pointer".to_string()),
+                };
+                let (storage, with_sampler) = match self.simulator.type_of(pointee)? {
+                    Type::Image { storage } => (*storage, false),
+                    Type::SampledImage => (false, true),
+                    other => return Err(format!("a uniform constant of {other:?}")),
+                };
+                let (set, binding) = self
+                    .simulator
+                    .bindings
+                    .get(&operands[2])
+                    .copied()
+                    .ok_or("an image without a binding")?;
+                if set != 0 {
+                    return Err(format!("an image in set {set}"));
+                }
+                self.set(
+                    operands[1],
+                    Value::Image {
+                        binding,
+                        storage,
+                        with_sampler,
+                    },
+                );
+            }
+            op::IMAGE => {
+                let Value::Image {
+                    binding,
+                    with_sampler: true,
+                    ..
+                } = self.get(operands[2])?
+                else {
+                    return Err("`OpImage` of something that is not a sampled image".to_string());
+                };
+                self.set(
+                    operands[1],
+                    Value::Image {
+                        binding,
+                        storage: false,
+                        with_sampler: false,
+                    },
+                );
+            }
+            op::IMAGE_QUERY_SIZE | op::IMAGE_QUERY_SIZE_LOD => {
+                let Value::Image {
+                    binding,
+                    storage,
+                    with_sampler: false,
+                } = self.get(operands[2])?
+                else {
+                    return Err("a size query of something that is not an image".to_string());
+                };
+                // Без уровня — только у картинки хранения; с уровнем — у картинки для
+                // сэмплера (уровень 0: других нет).
+                if storage != (opcode == op::IMAGE_QUERY_SIZE) {
+                    return Err("a size query that does not fit the image".to_string());
+                }
+                if opcode == op::IMAGE_QUERY_SIZE_LOD && self.word(operands[3])? != 0 {
+                    return Err("a size query of a level other than 0".to_string());
+                }
+                let [width, height] = self.image_size(binding)?;
+                self.set(
+                    operands[1],
+                    Value::Composite(vec![Value::Word(width), Value::Word(height)]),
+                );
+            }
+            op::IMAGE_FETCH | op::IMAGE_READ => {
+                let Value::Image {
+                    binding,
+                    storage,
+                    with_sampler: false,
+                } = self.get(operands[2])?
+                else {
+                    return Err("reading a point of something that is not an image".to_string());
+                };
+                if storage != (opcode == op::IMAGE_READ) {
+                    return Err("a point read that does not fit the image".to_string());
+                }
+                if opcode == op::IMAGE_FETCH
+                    && (operands.get(4) != Some(&image::LOD_OPERAND)
+                        || self.word(operands[5])? != 0)
+                {
+                    return Err("`OpImageFetch` without level 0".to_string());
+                }
+                let point = self.image_point(operands[3])?;
+                let color = self.read_texel(binding, point)?;
+                self.set(operands[1], color);
+            }
+            op::IMAGE_WRITE => {
+                let Value::Image {
+                    binding,
+                    storage: true,
+                    ..
+                } = self.get(operands[0])?
+                else {
+                    return Err("writing into an image that is not a storage image".to_string());
+                };
+                let point = self.image_point(operands[1])?;
+                let color = self.get(operands[2])?;
+                self.write_texel(binding, point, &color)?;
+            }
+            op::IMAGE_SAMPLE_EXPLICIT_LOD => {
+                let Value::Image {
+                    binding,
+                    with_sampler: true,
+                    ..
+                } = self.get(operands[2])?
+                else {
+                    return Err("sampling something that is not a sampled image".to_string());
+                };
+                if operands.get(4) != Some(&image::LOD_OPERAND) || self.float(operands[5])? != 0.0 {
+                    return Err("sampling a level other than 0".to_string());
+                }
+                let point = match self.get(operands[3])? {
+                    Value::Composite(parts) if parts.len() == 2 => {
+                        [float(&parts[0])?, float(&parts[1])?]
+                    }
+                    other => return Err(format!("a sample point {other:?}")),
+                };
+                let color = self.sample(binding, point)?;
+                self.set(operands[1], color);
             }
             op::LOAD => {
                 let Value::Pointer(pointer) = self.get(operands[2])? else {
@@ -1449,6 +1630,145 @@ impl Machine<'_, '_> {
         Ok(())
     }
 
+    fn image_size(&self, binding: u32) -> SimulationResult<[u32; 2]> {
+        let size = self
+            .images
+            .iter()
+            .find(|image| image.binding == binding)
+            .ok_or_else(|| format!("no image at binding {binding}"))?;
+        let bytes = self.buffers.get(binding as usize).map_or(0, Vec::len);
+        if bytes != size.width as usize * size.height as usize * 4 {
+            return Err(format!(
+                "the image at binding {binding} has {bytes} bytes, not {}×{}×4",
+                size.width, size.height
+            ));
+        }
+        Ok([size.width, size.height])
+    }
+
+    /// Точка картинки: вектор из двух `int32`.
+    fn image_point(&self, id: u32) -> SimulationResult<[u32; 2]> {
+        match self.get(id)? {
+            Value::Composite(parts) if parts.len() == 2 => match (&parts[0], &parts[1]) {
+                (Value::Word(x), Value::Word(y)) => Ok([*x, *y]),
+                other => Err(format!("an image point {other:?}")),
+            },
+            other => Err(format!("an image point {other:?}")),
+        }
+    }
+
+    /// Смещение точки в буфере картинки; за краем — ошибка модуля (генератор проверяет
+    /// точку до чтения).
+    fn texel_offset(&self, binding: u32, [x, y]: [u32; 2]) -> SimulationResult<usize> {
+        let [width, height] = self.image_size(binding)?;
+        if x >= width || y >= height {
+            return Err(format!(
+                "point ({x}, {y}) is outside the {width}×{height} image at binding {binding}"
+            ));
+        }
+        Ok((y as usize * width as usize + x as usize) * 4)
+    }
+
+    fn note_texel(&mut self, binding: u32, offset: usize, is_write: bool) -> SimulationResult<()> {
+        let invocation = self.invocation;
+        let access = self.buffer_accesses.entry((binding, offset)).or_default();
+        check_access(
+            access,
+            invocation,
+            is_write,
+            &format!("image binding {binding}, byte {offset}"),
+        )
+    }
+
+    /// Цвет точки: ступень `n` канала — `n / 255`.
+    fn read_texel(&mut self, binding: u32, point: [u32; 2]) -> SimulationResult<Value> {
+        let offset = self.texel_offset(binding, point)?;
+        self.note_texel(binding, offset, false)?;
+        let bytes = &self.buffers[binding as usize][offset..offset + 4];
+        Ok(Value::Composite(
+            bytes
+                .iter()
+                .map(|byte| Value::Float(f32::from(*byte) / 255.0))
+                .collect(),
+        ))
+    }
+
+    /// Запись цвета: канал обрезается до 0…1 (NaN — 0) и округляется до ближайшей ступени.
+    fn write_texel(
+        &mut self,
+        binding: u32,
+        point: [u32; 2],
+        color: &Value,
+    ) -> SimulationResult<()> {
+        let offset = self.texel_offset(binding, point)?;
+        self.note_texel(binding, offset, true)?;
+        let Value::Composite(parts) = color else {
+            return Err(format!("writing {color:?} into an image"));
+        };
+        let mut bytes = [0u8; 4];
+        for (lane, part) in parts.iter().take(4).enumerate() {
+            let Value::Float(value) = part else {
+                return Err(format!("writing {part:?} into an image"));
+            };
+            let scaled = value * 255.0;
+            let clamped = if scaled > 0.0 { scaled.min(255.0) } else { 0.0 };
+            bytes[lane] = clamped.round_ties_even() as u8;
+        }
+        self.buffers[binding as usize][offset..offset + 4].copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    /// Билинейное чтение с повтором за краем (сэмплер генератора), уровень 0. Шаги и их
+    /// порядок — как у эталона на процессоре (`GpuTexture.Sample` в IR).
+    fn sample(&mut self, binding: u32, point: [f32; 2]) -> SimulationResult<Value> {
+        let size = self.image_size(binding)?;
+        let mut axes = [(0u32, 0u32, 0.0f32); 2];
+        for axis in 0..2 {
+            let size_float = size[axis] as f32;
+            let shifted = point[axis] * size_float - 0.5;
+            let position = if shifted.is_finite() { shifted } else { 0.0 };
+            let floor = position.floor();
+            let weight = position - floor;
+            let wrapped = floor - size_float * (floor / size_float).floor();
+            let first = if (0.0..size_float).contains(&wrapped) {
+                wrapped as u32
+            } else {
+                0
+            };
+            let second = if first + 1 == size[axis] {
+                0
+            } else {
+                first + 1
+            };
+            axes[axis] = (first, second, weight);
+        }
+        let [(x0, x1, alpha), (y0, y1, beta)] = axes;
+        let corners = [
+            (x0, y0, (1.0 - alpha) * (1.0 - beta)),
+            (x1, y0, alpha * (1.0 - beta)),
+            (x0, y1, (1.0 - alpha) * beta),
+            (x1, y1, alpha * beta),
+        ];
+        let mut total = [0.0f32; 4];
+        for (number, (x, y, weight)) in corners.into_iter().enumerate() {
+            let Value::Composite(color) = self.read_texel(binding, [x, y])? else {
+                return Err("a texel that is not a color".to_string());
+            };
+            for lane in 0..4 {
+                let Value::Float(channel) = color[lane] else {
+                    return Err("a texel channel that is not a float".to_string());
+                };
+                let part = channel * weight;
+                total[lane] = if number == 0 {
+                    part
+                } else {
+                    total[lane] + part
+                };
+            }
+        }
+        Ok(Value::Composite(total.map(Value::Float).to_vec()))
+    }
+
     fn memory(&self, area: MemoryArea) -> SimulationResult<&[u8]> {
         match area {
             MemoryArea::PushConstants => Ok(self.push_constants),
@@ -1603,29 +1923,7 @@ impl Machine<'_, '_> {
     fn note_access(&mut self, pointer: &Pointer, is_write: bool) -> SimulationResult<()> {
         let invocation = self.invocation;
         let check = |access: &mut Access, place: &str| -> SimulationResult<()> {
-            let other_writer = access.writer.filter(|writer| *writer != invocation);
-            let other_reader =
-                access.many_readers || access.reader.is_some_and(|reader| reader != invocation);
-            if let Some(writer) = other_writer {
-                return Err(format!(
-                    "a data race: invocations {writer} and {invocation} use {place}, and {writer} writes it"
-                ));
-            }
-            if is_write {
-                if other_reader {
-                    return Err(format!(
-                        "a data race: invocation {invocation} writes {place}, which another invocation reads"
-                    ));
-                }
-                access.writer = Some(invocation);
-            } else {
-                match access.reader {
-                    None => access.reader = Some(invocation),
-                    Some(reader) if reader != invocation => access.many_readers = true,
-                    Some(_) => {}
-                }
-            }
-            Ok(())
+            check_access(access, invocation, is_write, place)
         };
         match pointer {
             Pointer::Memory {
@@ -1795,6 +2093,38 @@ impl Machine<'_, '_> {
     }
 }
 
+/// Гонка: обычные запись одного потока и чтение или запись другого в одном месте.
+fn check_access(
+    access: &mut Access,
+    invocation: u32,
+    is_write: bool,
+    place: &str,
+) -> SimulationResult<()> {
+    let other_writer = access.writer.filter(|writer| *writer != invocation);
+    let other_reader =
+        access.many_readers || access.reader.is_some_and(|reader| reader != invocation);
+    if let Some(writer) = other_writer {
+        return Err(format!(
+            "a data race: invocations {writer} and {invocation} use {place}, and {writer} writes it"
+        ));
+    }
+    if is_write {
+        if other_reader {
+            return Err(format!(
+                "a data race: invocation {invocation} writes {place}, which another invocation reads"
+            ));
+        }
+        access.writer = Some(invocation);
+    } else {
+        match access.reader {
+            None => access.reader = Some(invocation),
+            Some(reader) if reader != invocation => access.many_readers = true,
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Значение переменной функции хранится в кадре под этим ключом (ид указателя занят самим
 /// указателем).
 fn variable_key(id: u32) -> u32 {
@@ -1808,7 +2138,7 @@ fn words_of(value: &Value) -> Vec<u32> {
         Value::Float(number) => vec![number.to_bits()],
         Value::Bool(flag) => vec![u32::from(*flag)],
         Value::Composite(parts) => parts.iter().flat_map(words_of).collect(),
-        Value::Pointer(_) | Value::Undefined => vec![0],
+        Value::Pointer(_) | Value::Image { .. } | Value::Undefined => vec![0],
     }
 }
 
@@ -1843,6 +2173,8 @@ fn result_id(opcode: u16, operands: &[u32]) -> Option<u32> {
         | op::TYPE_STRUCT
         | op::TYPE_POINTER
         | op::TYPE_FUNCTION
+        | op::TYPE_IMAGE
+        | op::TYPE_SAMPLED_IMAGE
         | op::LABEL => operands.first().copied(),
         op::NAME
         | op::MEMORY_MODEL
@@ -1852,6 +2184,7 @@ fn result_id(opcode: u16, operands: &[u32]) -> Option<u32> {
         | op::DECORATE
         | op::MEMBER_DECORATE
         | op::STORE
+        | op::IMAGE_WRITE
         | op::ATOMIC_STORE
         | op::CONTROL_BARRIER
         | op::FUNCTION_END

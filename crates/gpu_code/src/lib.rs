@@ -59,6 +59,8 @@ pub struct ShaderInterface {
     /// Входы — поля первого параметра; выходы — поля результата (у пиксельного — цвет).
     pub inputs: Vec<ShaderSlot>,
     pub outputs: Vec<ShaderSlot>,
+    /// Текстуры (набор 0) — параметры-текстуры по порядку.
+    pub textures: Vec<TextureBinding>,
     /// Константы рисунка (остальные параметры): размер блока и смещения значений.
     pub push_constant_size: u32,
     pub value_offsets: Vec<u32>,
@@ -79,8 +81,10 @@ pub struct KernelInterface {
     /// Имя точки входа — полное имя ядра (`game.Scale`).
     pub name: String,
     pub group_size: [u32; 3],
-    /// Массивы по привязкам (набор 0): тип элемента и пишет ли в него ядро.
+    /// Массивы (набор 0): привязка, тип элемента и пишет ли в него ядро.
     pub arrays: Vec<ArrayBinding>,
+    /// Текстуры (набор 0, те же номера привязок по порядку параметров).
+    pub textures: Vec<TextureBinding>,
     /// Константы запуска: размер блока и смещения значений (после трёх чисел потоков).
     pub push_constant_size: u32,
     pub value_offsets: Vec<u32>,
@@ -90,12 +94,23 @@ pub struct KernelInterface {
 
 #[derive(Debug, Clone)]
 pub struct ArrayBinding {
+    /// Привязка в наборе 0 (массивы и текстуры нумеруются вместе, по порядку параметров).
+    pub binding: u32,
     pub element: IrType,
     /// Размер элемента в байтах (шаг массива).
     pub stride: u32,
     pub is_written: bool,
     /// `GpuAtomicArray`: потоки меняют элементы неделимыми операциями.
     pub is_atomic: bool,
+}
+
+/// Текстура `GpuTexture` в привязке набора 0: `shared` — картинка со сэмплером
+/// (`COMBINED_IMAGE_SAMPLER`: билинейный, `repeat`), `exclusive` — картинка хранения
+/// формата `R8G8B8A8_UNORM` (`STORAGE_IMAGE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureBinding {
+    pub binding: u32,
+    pub is_written: bool,
 }
 
 /// Переводит ядра (функция и размер группы) и шейдеры в модуль SPIR-V. Ошибка — словами:

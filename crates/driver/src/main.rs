@@ -1094,19 +1094,32 @@ fn write_gpu_module(
     for kernel in &program.kernels {
         let [x, y, z] = kernel.group_size;
         text.push_str(&format!("\nkernel {} (group {x}×{y}×{z})\n", kernel.name));
-        for (binding, array) in kernel.arrays.iter().enumerate() {
-            text.push_str(&format!(
-                "  set 0, binding {binding}: array of {} (stride {} bytes){}\n",
-                intermediate_representation::render_type(module, &array.element),
-                array.stride,
-                if array.is_atomic {
-                    ", atomic counters"
-                } else if array.is_written {
-                    ", written"
-                } else {
-                    ", read only"
-                }
+        // Массивы и текстуры — по номерам привязок.
+        let mut resources: Vec<(u32, String)> = Vec::new();
+        for texture in &kernel.textures {
+            resources.push((texture.binding, texture_line(texture)));
+        }
+        for array in &kernel.arrays {
+            resources.push((
+                array.binding,
+                format!(
+                    "  set 0, binding {}: array of {} (stride {} bytes){}\n",
+                    array.binding,
+                    intermediate_representation::render_type(module, &array.element),
+                    array.stride,
+                    if array.is_atomic {
+                        ", atomic counters"
+                    } else if array.is_written {
+                        ", written"
+                    } else {
+                        ", read only"
+                    }
+                ),
             ));
+        }
+        resources.sort_by_key(|(binding, _)| *binding);
+        for (_, line) in resources {
+            text.push_str(&line);
         }
         text.push_str(&format!(
             "  push constants: {} bytes (thread counts at 0, 4, 8; values at {:?})\n",
@@ -1139,6 +1152,9 @@ fn write_gpu_module(
                 ));
             }
         }
+        for texture in &shader.textures {
+            text.push_str(&texture_line(texture));
+        }
         text.push_str(&format!(
             "  push constants: {} bytes (values at {:?})\n",
             shader.push_constant_size, shader.value_offsets
@@ -1146,4 +1162,17 @@ fn write_gpu_module(
         text.push_str("  set 1, binding 0: trap record {code, thread}\n");
     }
     print_to_standard_output(&text).unwrap_or(ExitCode::SUCCESS)
+}
+
+/// Строка `flick gpu` о текстуре: что привязать в Vulkan.
+fn texture_line(texture: &gpu_code::TextureBinding) -> String {
+    format!(
+        "  set 0, binding {}: texture RGBA8 ({})\n",
+        texture.binding,
+        if texture.is_written {
+            "storage image R8G8B8A8_UNORM, written"
+        } else {
+            "combined image sampler: linear, repeat"
+        }
+    )
 }

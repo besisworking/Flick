@@ -6,10 +6,14 @@ use intermediate_representation::{
     ArithmeticMode, BinaryOperator, BlockId, Comparison, Constant, Construct, ConversionMode,
     DataLayout, EnumId, Function, FunctionId, GroupKernel, IntegerType, IrType, MathFunction,
     Module, Operation, ShaderStage, StructId, Terminator, TrapCode, UnaryOperator, ValueId,
+    texture_functions,
 };
 
-use crate::spirv::{built_in, decoration, glsl, instruction, op, storage, string_words};
-use crate::{ArrayBinding, GpuProgram, KernelInterface, ShaderInterface, ShaderSlot, trap_codes};
+use crate::spirv::{built_in, decoration, glsl, image, instruction, op, storage, string_words};
+use crate::{
+    ArrayBinding, GpuProgram, KernelInterface, ShaderInterface, ShaderSlot, TextureBinding,
+    trap_codes,
+};
 
 /// Тип SPIR-V (ключ, чтобы не объявлять один тип дважды).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -44,6 +48,14 @@ enum TypeKey {
     TrapBlock,
     /// Константы запуска ядра (по номеру ядра).
     PushBlock(usize),
+    /// Двумерная картинка `float`: для чтения через сэмплер или для хранения (`Rgba8`).
+    Image {
+        storage: bool,
+    },
+    /// Картинка со сэмплером.
+    SampledImage,
+    /// Вектор из двух `int32` (координаты точки картинки).
+    IntVector2,
     Pointer {
         class: u32,
         pointee: u32,
@@ -72,6 +84,27 @@ enum Value {
     Items(usize),
     /// Общая память группы (номер в `Generator::tiles`).
     GroupTile(usize),
+    /// Текстура (номер в `Generator::textures`) или указатель на неё (`exclusive`).
+    Texture(usize),
+    TexturePointer(usize),
+}
+
+/// Как точка входа получает параметр после `GpuThread`.
+#[derive(Debug, Clone, Copy)]
+enum ParameterKind {
+    /// Массив: номер буфера, передан ли указателем.
+    Buffer(usize, bool),
+    /// Текстура: номер в `Generator::textures`, передана ли указателем (`exclusive`).
+    Texture(usize, bool),
+    /// Значение из констант запуска.
+    Value,
+}
+
+/// Переменная текстуры (`UniformConstant`): картинка хранения или со сэмплером.
+#[derive(Debug, Clone, Copy)]
+struct TextureVariable {
+    variable: u32,
+    storage: bool,
 }
 
 /// Ядро с обменом в своей функции: первая общая память ядра среди `Generator::tiles` и номер
@@ -160,6 +193,8 @@ pub(crate) struct Generator<'m> {
     /// буферы ядра.
     segment_bindings: HashMap<FunctionId, (Vec<Option<Value>>, Vec<Buffer>)>,
     null_constants: HashMap<u32, u32>,
+    /// Текстуры всех точек входа.
+    textures: Vec<TextureVariable>,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -197,6 +232,7 @@ impl<'m> Generator<'m> {
             active: 0,
             segment_bindings: HashMap::new(),
             null_constants: HashMap::new(),
+            textures: Vec::new(),
         };
         // Shader; модель памяти Logical GLSL450; набор математики GLSL.std.450.
         instruction(&mut generator.capabilities, op::CAPABILITY, &[1]);
@@ -237,6 +273,13 @@ impl<'m> Generator<'m> {
             if self.emitted.insert(function) {
                 self.emit_function(function)?;
             }
+        }
+        if !self.textures.is_empty() {
+            instruction(
+                &mut self.capabilities,
+                op::CAPABILITY,
+                &[image::IMAGE_QUERY_CAPABILITY],
+            );
         }
         let mut words = vec![0x0723_0203, 0x0001_0300, 0, self.next_id, 0];
         for section in [
@@ -328,6 +371,29 @@ impl<'m> Generator<'m> {
             }
             TypeKey::Pointer { class, pointee } => {
                 instruction(&mut self.globals, op::TYPE_POINTER, &[id, *class, *pointee]);
+            }
+            TypeKey::Image { storage } => {
+                let float = self.type_id(TypeKey::Float);
+                // Глубины нет, не массив, не мультисэмпл; читается сэмплером (1) или
+                // хранится (2) в формате `Rgba8`.
+                let (sampled, format) = if *storage {
+                    (2, image::FORMAT_RGBA8)
+                } else {
+                    (1, 0)
+                };
+                instruction(
+                    &mut self.globals,
+                    op::TYPE_IMAGE,
+                    &[id, float, image::DIMENSION_2D, 0, 0, 0, sampled, format],
+                );
+            }
+            TypeKey::SampledImage => {
+                let image_type = self.type_id(TypeKey::Image { storage: false });
+                instruction(&mut self.globals, op::TYPE_SAMPLED_IMAGE, &[id, image_type]);
+            }
+            TypeKey::IntVector2 => {
+                let int = self.type_id(TypeKey::Int { signed: true });
+                instruction(&mut self.globals, op::TYPE_VECTOR, &[id, int, 2]);
             }
             TypeKey::Function { result, parameters } => {
                 let mut operands = vec![id, *result];
@@ -635,14 +701,27 @@ impl<'m> Generator<'m> {
         // Параметры после `GpuThread`: массивы (структура `GpuArray` или указатель на неё)
         // и значения.
         let mut arrays = Vec::new();
+        let mut textures = Vec::new();
         let mut buffers = Vec::new();
         let mut values: Vec<(usize, IrType)> = Vec::new();
-        let mut kinds: Vec<Option<(usize, bool)>> = Vec::new();
+        let mut kinds: Vec<ParameterKind> = Vec::new();
+        // Привязки набора 0 — массивы и текстуры по порядку параметров.
+        let mut next_binding = 0u32;
         for (position, parameter_type) in parameter_types.iter().enumerate().skip(1) {
             let (pointee, is_pointer) = match parameter_type {
                 IrType::Pointer(pointee) => (&**pointee, true),
                 other => (other, false),
             };
+            if self.is_texture(pointee) {
+                let texture = self.texture_variable(is_pointer, next_binding, &name);
+                kinds.push(ParameterKind::Texture(texture, is_pointer));
+                textures.push(TextureBinding {
+                    binding: next_binding,
+                    is_written: is_pointer,
+                });
+                next_binding += 1;
+                continue;
+            }
             if let Some(element) = self.gpu_array_element(pointee) {
                 let is_atomic = matches!(pointee, IrType::Struct(id)
                     if module.structs[id.0].name == "GpuAtomicArray");
@@ -662,19 +741,21 @@ impl<'m> Generator<'m> {
                     op::VARIABLE,
                     &[pointer, variable, storage::STORAGE_BUFFER],
                 );
-                let binding = arrays.len() as u32;
+                let binding = next_binding;
+                next_binding += 1;
                 self.decorate(variable, &[decoration::DESCRIPTOR_SET, 0]);
                 self.decorate(variable, &[decoration::BINDING, binding]);
                 if !is_written {
                     self.decorate(variable, &[decoration::NON_WRITABLE]);
                 }
                 self.name(variable, &format!("{name}.array{binding}"));
-                kinds.push(Some((buffers.len(), is_pointer)));
+                kinds.push(ParameterKind::Buffer(buffers.len(), is_pointer));
                 buffers.push(Buffer {
                     variable,
                     element: element.clone(),
                 });
                 arrays.push(ArrayBinding {
+                    binding,
                     element,
                     stride,
                     is_written,
@@ -682,9 +763,11 @@ impl<'m> Generator<'m> {
                 });
             } else {
                 if matches!(parameter_type, IrType::Pointer(_)) {
-                    return Err(format!("kernel `{name}`: only arrays can be `exclusive`"));
+                    return Err(format!(
+                        "kernel `{name}`: only arrays and textures can be `exclusive`"
+                    ));
                 }
-                kinds.push(None);
+                kinds.push(ParameterKind::Value);
                 values.push((position, parameter_type.clone()));
             }
         }
@@ -932,14 +1015,14 @@ impl<'m> Generator<'m> {
             .insert(function.parameters[0], Value::Id(thread));
         for (position, kind) in kinds.iter().enumerate() {
             let parameter = function.parameters[position + 1];
-            if let Some((buffer, is_pointer)) = kind {
-                let value = if *is_pointer {
-                    Value::BufferPointer(*buffer)
-                } else {
-                    Value::Buffer(*buffer)
-                };
-                state.values.insert(parameter, value);
-            }
+            let value = match *kind {
+                ParameterKind::Buffer(buffer, true) => Value::BufferPointer(buffer),
+                ParameterKind::Buffer(buffer, false) => Value::Buffer(buffer),
+                ParameterKind::Texture(texture, true) => Value::TexturePointer(texture),
+                ParameterKind::Texture(texture, false) => Value::Texture(texture),
+                ParameterKind::Value => continue,
+            };
+            state.values.insert(parameter, value);
         }
         for (member, (position, value_type)) in values.iter().enumerate() {
             let parameter = function.parameters[*position];
@@ -983,6 +1066,7 @@ impl<'m> Generator<'m> {
             name,
             group_size,
             arrays,
+            textures,
             push_constant_size: (end.div_ceil(4) * 4) as u32,
             value_offsets,
             group_memory: group_memory as u32,
@@ -1124,7 +1208,33 @@ impl<'m> Generator<'m> {
                 "shader `{name}`: the first parameter is not a struct"
             ));
         };
-        let values: Vec<IrType> = parameter_types[1..].to_vec();
+        // Текстуры — переменные картинок (функция шейдера видит их сразу, их не передают);
+        // остальное — константы рисунка.
+        let mut values: Vec<IrType> = Vec::new();
+        let mut textures = Vec::new();
+        let mut bindings: Vec<Option<Value>> = vec![None];
+        for parameter_type in &parameter_types[1..] {
+            if matches!(parameter_type, IrType::Pointer(_)) {
+                return Err(format!(
+                    "shader `{name}`: a shader only reads its parameters"
+                ));
+            }
+            if self.is_texture(parameter_type) {
+                let binding = textures.len() as u32;
+                let texture = self.texture_variable(false, binding, &name);
+                textures.push(TextureBinding {
+                    binding,
+                    is_written: false,
+                });
+                bindings.push(Some(Value::Texture(texture)));
+            } else {
+                values.push(parameter_type.clone());
+                bindings.push(None);
+            }
+        }
+        if !textures.is_empty() {
+            self.segment_bindings.insert(shader, (bindings, Vec::new()));
+        }
         let (push_variable, value_offsets, end) =
             self.push_block(block_index, &[], &values, &name)?;
 
@@ -1280,6 +1390,7 @@ impl<'m> Generator<'m> {
             stage,
             inputs,
             outputs,
+            textures,
             push_constant_size: (end.div_ceil(4) * 4) as u32,
             value_offsets,
         })
@@ -1303,6 +1414,140 @@ impl<'m> Generator<'m> {
         (variable, value_type): (u32, u32),
     ) -> u32 {
         self.emit(state, op::LOAD, value_type, &[variable])
+    }
+
+    /// Структура IR `GpuTexture` (`{ region, width, height, texels }`).
+    fn is_texture(&self, value_type: &IrType) -> bool {
+        matches!(value_type, IrType::Struct(id) if self.module.structs[id.0].name == "GpuTexture")
+    }
+
+    /// Переменная текстуры в привязке `binding` набора 0: картинка хранения (`exclusive`)
+    /// или картинка со сэмплером. Ответ — номер в `textures`.
+    fn texture_variable(&mut self, storage: bool, binding: u32, entry: &str) -> usize {
+        let image_type = self.type_id(TypeKey::Image { storage });
+        let pointee = if storage {
+            image_type
+        } else {
+            self.type_id(TypeKey::SampledImage)
+        };
+        let pointer = self.pointer_type(storage::UNIFORM_CONSTANT, pointee);
+        let variable = self.new_id();
+        instruction(
+            &mut self.globals,
+            op::VARIABLE,
+            &[pointer, variable, storage::UNIFORM_CONSTANT],
+        );
+        self.decorate(variable, &[decoration::DESCRIPTOR_SET, 0]);
+        self.decorate(variable, &[decoration::BINDING, binding]);
+        self.name(variable, &format!("{entry}.texture{binding}"));
+        self.textures.push(TextureVariable { variable, storage });
+        self.textures.len() - 1
+    }
+
+    /// Вызов служебной функции текстуры (`texture_functions`) — команды картинок.
+    fn emit_texture_call(
+        &mut self,
+        state: &mut FunctionState,
+        function_name: &str,
+        arguments: &[ValueId],
+    ) -> Result<Value> {
+        let name = state.function.name.clone();
+        let Some(&first) = arguments.first() else {
+            return Err(format!("`{name}`: a texture call without a texture"));
+        };
+        let Value::Texture(texture) = self.value(state, first)? else {
+            return Err(format!(
+                "`{name}`: a texture that is not a parameter of the kernel or shader"
+            ));
+        };
+        let texture = self.textures[texture];
+        let handle_type = if texture.storage {
+            self.type_id(TypeKey::Image { storage: true })
+        } else {
+            self.type_id(TypeKey::SampledImage)
+        };
+        let handle = self.emit(state, op::LOAD, handle_type, &[texture.variable]);
+        let color_type = self.ir_type(&IrType::Vector(4))?;
+        if function_name == texture_functions::SAMPLE {
+            if texture.storage {
+                return Err(format!("`{name}`: sampling a texture the kernel writes"));
+            }
+            let point = self.id(state, arguments[1])?;
+            let float = self.type_id(TypeKey::Float);
+            let zero = self.constant_bits(float, 0);
+            return Ok(Value::Id(self.emit(
+                state,
+                op::IMAGE_SAMPLE_EXPLICIT_LOD,
+                color_type,
+                &[handle, point, image::LOD_OPERAND, zero],
+            )));
+        }
+        // Картинка без сэмплера: размеры и точное чтение.
+        let image_id = if texture.storage {
+            handle
+        } else {
+            let image_type = self.type_id(TypeKey::Image { storage: false });
+            self.emit(state, op::IMAGE, image_type, &[handle])
+        };
+        let int2 = self.type_id(TypeKey::IntVector2);
+        let int = self.type_id(TypeKey::Int { signed: true });
+        let uint = self.uint_type();
+        let int_zero = self.constant_bits(int, 0);
+        let size = if texture.storage {
+            self.emit(state, op::IMAGE_QUERY_SIZE, int2, &[image_id])
+        } else {
+            self.emit(state, op::IMAGE_QUERY_SIZE_LOD, int2, &[image_id, int_zero])
+        };
+        let mut dimensions = Vec::new();
+        for axis in 0..2 {
+            let signed = self.emit(state, op::COMPOSITE_EXTRACT, int, &[size, axis]);
+            dimensions.push(self.emit(state, op::BITCAST, uint, &[signed]));
+        }
+        match function_name {
+            texture_functions::WIDTH => return Ok(Value::Id(dimensions[0])),
+            texture_functions::HEIGHT => return Ok(Value::Id(dimensions[1])),
+            texture_functions::READ | texture_functions::WRITE => {}
+            other => return Err(format!("`{name}`: unknown texture operation `{other}`")),
+        }
+        // Точка за краем — ловушка.
+        let x = self.id(state, arguments[1])?;
+        let y = self.id(state, arguments[2])?;
+        let bool_type = self.bool_type();
+        let x_outside = self.emit(
+            state,
+            op::U_GREATER_THAN_EQUAL,
+            bool_type,
+            &[x, dimensions[0]],
+        );
+        let y_outside = self.emit(
+            state,
+            op::U_GREATER_THAN_EQUAL,
+            bool_type,
+            &[y, dimensions[1]],
+        );
+        let outside = self.emit(state, op::LOGICAL_OR, bool_type, &[x_outside, y_outside]);
+        self.trap_if(state, outside, trap_codes::POINT_OUTSIDE_TEXTURE);
+        let signed_x = self.emit(state, op::BITCAST, int, &[x]);
+        let signed_y = self.emit(state, op::BITCAST, int, &[y]);
+        let point = self.emit(state, op::COMPOSITE_CONSTRUCT, int2, &[signed_x, signed_y]);
+        if function_name == texture_functions::WRITE {
+            if !texture.storage {
+                return Err(format!("`{name}`: writing a texture it only reads"));
+            }
+            let color = self.id(state, arguments[3])?;
+            instruction(&mut state.words, op::IMAGE_WRITE, &[image_id, point, color]);
+            return Ok(Value::Unit);
+        }
+        Ok(Value::Id(if texture.storage {
+            self.emit(state, op::IMAGE_READ, color_type, &[image_id, point])
+        } else {
+            self.emit(
+                state,
+                op::IMAGE_FETCH,
+                color_type,
+                &[image_id, point, image::LOD_OPERAND, int_zero],
+            )
+        }))
     }
 
     /// Элемент `GpuArray<T>` по раскладке IR `{ region, items: array<T> }`.
@@ -1783,7 +2028,11 @@ impl<'m> Generator<'m> {
         let mut write_back = Vec::new();
         for argument in arguments {
             match self.value(state, *argument)? {
-                value @ (Value::Buffer(_) | Value::BufferPointer(_) | Value::GroupTile(_)) => {
+                value @ (Value::Buffer(_)
+                | Value::BufferPointer(_)
+                | Value::GroupTile(_)
+                | Value::Texture(_)
+                | Value::TexturePointer(_)) => {
                     bindings.push(Some(value));
                 }
                 Value::Pointer { id, .. } => {
@@ -2044,6 +2293,7 @@ impl<'m> Generator<'m> {
             }
             Operation::Load { pointer } => match self.value(state, *pointer)? {
                 Value::BufferPointer(buffer) => Ok(Value::Buffer(buffer)),
+                Value::TexturePointer(texture) => Ok(Value::Texture(texture)),
                 Value::Pointer { id, class } => {
                     let type_id = self.pointee_type(class, &result_type)?;
                     let loaded = self.emit(state, op::LOAD, type_id, &[id]);
@@ -2870,6 +3120,10 @@ impl<'m> Generator<'m> {
         arguments: &[ValueId],
         result_type: &IrType,
     ) -> Result<Value> {
+        let callee_name = self.module.functions[function.0].name.as_str();
+        if callee_name.starts_with("GpuTexture.") {
+            return self.emit_texture_call(state, callee_name, arguments);
+        }
         let callee = self.function_id(function);
         let result = self.ir_type(result_type)?;
         // `exclusive`-аргумент — копия во временной переменной (так требует логическая

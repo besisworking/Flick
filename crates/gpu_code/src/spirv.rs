@@ -16,6 +16,8 @@ pub(crate) mod op {
     pub const TYPE_INT: u16 = 21;
     pub const TYPE_FLOAT: u16 = 22;
     pub const TYPE_VECTOR: u16 = 23;
+    pub const TYPE_IMAGE: u16 = 25;
+    pub const TYPE_SAMPLED_IMAGE: u16 = 27;
     pub const TYPE_ARRAY: u16 = 28;
     pub const TYPE_RUNTIME_ARRAY: u16 = 29;
     pub const TYPE_STRUCT: u16 = 30;
@@ -39,6 +41,13 @@ pub(crate) mod op {
     pub const COMPOSITE_CONSTRUCT: u16 = 80;
     pub const COMPOSITE_EXTRACT: u16 = 81;
     pub const COMPOSITE_INSERT: u16 = 82;
+    pub const IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+    pub const IMAGE_FETCH: u16 = 95;
+    pub const IMAGE_READ: u16 = 98;
+    pub const IMAGE_WRITE: u16 = 99;
+    pub const IMAGE: u16 = 100;
+    pub const IMAGE_QUERY_SIZE_LOD: u16 = 103;
+    pub const IMAGE_QUERY_SIZE: u16 = 104;
     pub const CONVERT_F_TO_U: u16 = 109;
     pub const CONVERT_F_TO_S: u16 = 110;
     pub const CONVERT_S_TO_F: u16 = 111;
@@ -139,6 +148,7 @@ pub(crate) mod built_in {
 }
 
 pub(crate) mod storage {
+    pub const UNIFORM_CONSTANT: u32 = 0;
     pub const INPUT: u32 = 1;
     pub const OUTPUT: u32 = 3;
     pub const WORKGROUP: u32 = 4;
@@ -146,6 +156,15 @@ pub(crate) mod storage {
     pub const FUNCTION: u32 = 7;
     pub const PUSH_CONSTANT: u32 = 9;
     pub const STORAGE_BUFFER: u32 = 12;
+}
+
+/// Картинки: двумерные (`Dim2D`), формат хранения `Rgba8`, операнд «уровень детализации».
+pub(crate) mod image {
+    pub const DIMENSION_2D: u32 = 1;
+    pub const FORMAT_RGBA8: u32 = 4;
+    pub const LOD_OPERAND: u32 = 2;
+    /// Возможность `ImageQuery`: размеры картинки.
+    pub const IMAGE_QUERY_CAPABILITY: u32 = 50;
 }
 
 /// Команды набора GLSL.std.450.
