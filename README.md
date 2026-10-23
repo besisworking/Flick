@@ -58,6 +58,7 @@ vendor/           библиотеки Rust (Cranelift и зависимости
 docs/             утверждённые проектные документы
 examples/         примеры кода на Flick из документов (проверяются тестами лексера и парсера)
 examples/program/ программа из нескольких модулей, полностью проходящая `flick check`
+examples/gpu/     текстуры видеокарты: два ядра и пиксельный шейдер, проверка `flick test`
 ```
 
 ## Требования
@@ -80,6 +81,8 @@ cargo run --bin flick -- types examples/program
 cargo run --bin flick -- ir examples/program
 cargo run --bin flick -- run examples/program engine.math.SumOfSquares 10
 cargo run --release --bin flick -- run --time examples/program engine.math.SumOfSquares 100000
+cargo run --bin flick -- test examples/gpu
+cargo run --bin flick -- gpu examples/gpu gallery.spv
 ```
 
 Команда `flick tokens <файл>` печатает токены файла (отладка лексера). Если в файле есть ошибки,

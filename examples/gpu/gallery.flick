@@ -1,0 +1,84 @@
+module gallery
+
+// Текстуры видеокарты: ядро рисует шахматную доску, второе ядро её смягчает, пиксельный
+// шейдер показывает картинку. Проверка на процессоре: `flick test examples/gpu`; модуль
+// для видеокарты: `flick gpu examples/gpu gallery.spv`.
+
+/// Точка поверхности: место на экране и координаты картинки (0…1).
+public struct SurfacePoint
+{
+    vector4_float32 position
+    vector2_float32 surface
+}
+
+/// Шахматная доска из клеток по 8 точек: светлые и тёмные.
+kernel(8, 8) function void PaintBoard(GpuThread thread, exclusive GpuTexture board)
+{
+    mutable float32 level = 0.9
+    if ((thread.x / 8 + thread.y / 8) % 2 == 1)
+    {
+        level = 0.2
+    }
+    board.Write(thread.x, thread.y, vector4_float32{x: level, y: level, z: level, w: 1.0})
+}
+
+/// Каждая точка — сглаженное чтение со сдвигом на полточки: смесь четырёх соседей.
+kernel(8, 8) function void Soften(
+    GpuThread thread,
+    shared GpuTexture source,
+    exclusive GpuTexture target
+)
+{
+    let width = float32.NearestFrom(source.Width())
+    let height = float32.NearestFrom(source.Height())
+    let point = vector2_float32{
+        x: (float32.NearestFrom(thread.x) + 1.0) / width,
+        y: (float32.NearestFrom(thread.y) + 1.0) / height
+    }
+    target.Write(thread.x, thread.y, source.Sample(point))
+}
+
+/// Цвет пикселя: картинка, умноженная на яркость (прозрачность не меняется).
+fragment function vector4_float32 Shade(
+    SurfacePoint point,
+    shared GpuTexture picture,
+    float32 brightness
+)
+{
+    let color = picture.Sample(point.surface)
+    return vector4_float32{
+        x: color.x * brightness,
+        y: color.y * brightness,
+        z: color.z * brightness,
+        w: color.w
+    }
+}
+
+/// Доска 64×64, смягчённая; ответ — точка `(x, y)` результата.
+may_block function Result<vector4_float32, GpuError> SoftenedPoint(uint32 x, uint32 y)
+{
+    let black = vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0}
+    var board = try Gpu.NewTexture(64, 64, black)
+    var soft = try Gpu.NewTexture(64, 64, black)
+    try Gpu.Run(PaintBoard, 64, 64, board)
+    try Gpu.Run(Soften, 64, 64, board, soft)
+    return ok(soft.Read(x, y))
+}
+
+may_block function float32 SoftenedLevel(uint32 x, uint32 y)
+{
+    return match (SoftenedPoint(x, y))
+    {
+        Ok(color) => color.x
+        Error(_) => -1.0
+    }
+}
+
+/// Внутри клетки — её цвет; на углу четырёх клеток — среднее светлых и тёмных (0.55 с
+/// точностью ступени 1/255).
+test SofteningMixesNeighbours
+{
+    Test.Expect((SoftenedLevel(2, 2) - 0.9).Absolute() < 0.004)
+    Test.Expect((SoftenedLevel(10, 2) - 0.2).Absolute() < 0.004)
+    Test.Expect((SoftenedLevel(7, 7) - 0.55).Absolute() < 0.004)
+}
