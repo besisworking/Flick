@@ -566,7 +566,11 @@ impl<'a> EffectChecker<'a> {
                     self.walk_expression(callee, context);
                 }
                 // `Gpu.Run(Scale, ...)`: ядро называется, но не становится функцией-значением.
-                let skip = usize::from(self.typed.gpu_runs.contains_key(&location));
+                let skip = if self.typed.gpu_draws.contains_key(&location) {
+                    2
+                } else {
+                    usize::from(self.typed.gpu_runs.contains_key(&location))
+                };
                 for argument in arguments.iter().skip(skip) {
                     self.walk_expression(&argument.value, context);
                 }
@@ -679,7 +683,7 @@ impl<'a> EffectChecker<'a> {
             // Запуск ядра ждёт видеокарту; память видеокарты выдаёт система.
             if owner.location.is_none() && owner.name == "Gpu" {
                 return EffectSet {
-                    may_block: symbol.name == "Run",
+                    may_block: matches!(symbol.name.as_str(), "Run" | "Draw"),
                     ..EffectSet::default()
                 };
             }

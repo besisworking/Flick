@@ -16,6 +16,7 @@
 
 mod cleanup;
 mod constants;
+mod drawing;
 mod dynamic;
 mod expressions;
 mod gpu;

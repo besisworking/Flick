@@ -123,6 +123,8 @@ pub(crate) struct Lowerer<'a> {
     /// Раскладка `GpuTexture` и служебные функции текстур (`texture.rs`).
     pub(crate) gpu_texture_layout: Option<StructId>,
     pub(crate) texture_functions: HashMap<&'static str, FunctionId>,
+    /// Функции рисования по парам шейдеров (`drawing.rs`).
+    pub(crate) draw_functions: HashMap<(SymbolId, SymbolId), FunctionId>,
     pub(crate) group_values_symbol: Option<SymbolId>,
     pub(crate) gpu_thread_symbol: Option<SymbolId>,
     pub(crate) memory_error_symbol: Option<SymbolId>,
@@ -189,6 +191,7 @@ impl<'a> Lowerer<'a> {
             gpu_texture_symbol: builtin("GpuTexture"),
             gpu_texture_layout: None,
             texture_functions: HashMap::new(),
+            draw_functions: HashMap::new(),
             group_values_symbol: builtin("GroupValues"),
             gpu_thread_symbol: builtin("GpuThread"),
             memory_error_symbol: builtin("MemoryError"),

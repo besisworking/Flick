@@ -100,7 +100,8 @@ pub(crate) const FILE_METHODS: [&str; 4] = ["Write", "WriteText", "Exists", "Del
 
 /// Видеокарта (`gpu-v1.md`): `Gpu.NewArray(count, initial)` — массив в её памяти,
 /// `Gpu.Run(ядро, потоков, аргументы...)` — запуск ядра.
-pub(crate) const GPU_METHODS: [&str; 4] = ["NewArray", "NewAtomicArray", "NewTexture", "Run"];
+pub(crate) const GPU_METHODS: [&str; 5] =
+    ["NewArray", "NewAtomicArray", "NewTexture", "Run", "Draw"];
 /// Массив видеокарты на процессоре: `Read(i)`, `Write(i, value)`, `Count()`, `Release()`.
 pub(crate) const GPU_ARRAY_METHODS: [&str; 4] = ["Read", "Write", "Count", "Release"];
 /// Текстура видеокарты (цвета RGBA по 8 бит): точки по номерам, сглаженное чтение по

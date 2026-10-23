@@ -60,7 +60,7 @@ impl Lowerer<'_> {
     }
 
     /// Массив элементов значения `GpuArray`.
-    fn gpu_items(&mut self, state: &mut FunctionState, gpu_array: ValueId) -> ValueId {
+    pub(crate) fn gpu_items(&mut self, state: &mut FunctionState, gpu_array: ValueId) -> ValueId {
         let IrType::Struct(layout) = state.builder.value_type(gpu_array).clone() else {
             return gpu_array;
         };
@@ -150,6 +150,7 @@ impl Lowerer<'_> {
                 result_type,
             ),
             ("Gpu", "Run") => self.lower_gpu_run(state, arguments, expression, result_type),
+            ("Gpu", "Draw") => self.lower_gpu_draw(state, arguments, expression, result_type),
             ("Gpu", "NewTexture") => {
                 self.lower_gpu_new_texture(state, arguments, expression, result_type)
             }

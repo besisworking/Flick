@@ -1,0 +1,814 @@
+//! Рисование `Gpu.Draw` (`gpu-v1.md`, «Рисование») на процессоре: эталонный растеризатор
+//! по правилам Vulkan.
+//!
+//! На каждую пару шейдеров — функция IR `draw.<вершинный>.<пиксельный>(вершины, цель,
+//! значения…)`: по треугольнику (три вершины подряд) вершинный шейдер, переход к экрану,
+//! затем обход точек рамки треугольника: центр внутри — значения смешиваются с поправкой на
+//! перспективу, пиксельный шейдер даёт цвет, цвет пишется в текстуру.
+
+use intermediate_representation::{
+    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, FunctionBuilder,
+    FunctionId, IntegerType, IrType, MathFunction, Operation, Terminator, ValueId,
+    texture_functions,
+};
+use name_resolution::{Location, SymbolId};
+use syntax_tree::{Argument, Expression};
+use type_checking::{Primitive, Type};
+
+use crate::lowerer::{
+    FunctionState, Lowerer, LoweringResult, Substitution, passed_type, unsupported,
+};
+
+const UINT32: IrType = IrType::Integer(IntegerType {
+    bits: 32,
+    is_signed: false,
+});
+const INDEX: IrType = IrType::Integer(IntegerType::INDEX);
+const FLOAT: IrType = IrType::Float32;
+
+/// Что нужно для одного треугольника: функции шейдеров, значения рисунка, размеры цели.
+struct DrawContext {
+    vertex_function: FunctionId,
+    fragment_function: FunctionId,
+    items: ValueId,
+    texture: ValueId,
+    vertex_values: Vec<ValueId>,
+    fragment_values: Vec<ValueId>,
+    width: ValueId,
+    height: ValueId,
+    input_type: IrType,
+    varying: intermediate_representation::StructId,
+}
+
+/// Вершина треугольника на экране: точка, глубина, `1 / w` и выход вершинного шейдера.
+#[derive(Clone, Copy)]
+struct ScreenVertex {
+    x: ValueId,
+    y: ValueId,
+    depth: ValueId,
+    inverse_w: ValueId,
+    output: ValueId,
+}
+
+impl Lowerer<'_> {
+    /// `Gpu.Draw(Place, Shade, вершины, цель, значения…)`.
+    pub(crate) fn lower_gpu_draw(
+        &mut self,
+        state: &mut FunctionState,
+        arguments: &[Argument],
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let location = Location {
+            file: state.file,
+            span: expression.span,
+        };
+        let Some(&(vertex, fragment)) = self.typed.gpu_draws.get(&location) else {
+            return unsupported(expression.span, "`Gpu.Draw` with unknown shaders");
+        };
+        let (Some(vertex_signature), Some(fragment_signature)) = (
+            self.typed.functions.get(&vertex).cloned(),
+            self.typed.functions.get(&fragment).cloned(),
+        ) else {
+            return unsupported(expression.span, "`Gpu.Draw` with unknown shaders");
+        };
+        let draw = self.draw_function(vertex, fragment, expression.span)?;
+        let rest = arguments.get(2..).unwrap_or_default();
+        let [vertices, target, values @ ..] = rest else {
+            return unsupported(expression.span, "`Gpu.Draw` without vertices and a target");
+        };
+        let mut call_arguments = vec![self.lower_expression(state, &vertices.value)?];
+        let place = self.lower_place(state, &target.value)?;
+        let layout = self.gpu_texture_layout();
+        call_arguments.push(self.append(
+            state,
+            Operation::Load { pointer: place },
+            IrType::Struct(layout),
+        ));
+        let parameters = vertex_signature
+            .parameters
+            .iter()
+            .skip(1)
+            .chain(fragment_signature.parameters.iter().skip(1));
+        for (argument, parameter) in values.iter().zip(parameters) {
+            call_arguments.push(self.lower_argument(state, &argument.value, parameter.passing)?);
+        }
+        self.append(
+            state,
+            Operation::Call {
+                function: draw,
+                arguments: call_arguments,
+            },
+            IrType::Unit,
+        );
+        let IrType::Enum(result_layout) = result_type else {
+            return unsupported(expression.span, "`Gpu.Draw` without a `Result`");
+        };
+        let ok_variant = self.result_variant(result_layout, "Ok");
+        Ok(self.append(
+            state,
+            Operation::MakeVariant {
+                layout: result_layout,
+                variant: ok_variant,
+                payload: Vec::new(),
+            },
+            IrType::Enum(result_layout),
+        ))
+    }
+
+    /// Функция рисования пары шейдеров (одна на пару).
+    fn draw_function(
+        &mut self,
+        vertex: SymbolId,
+        fragment: SymbolId,
+        span: source_files::Span,
+    ) -> LoweringResult<FunctionId> {
+        if let Some(&id) = self.draw_functions.get(&(vertex, fragment)) {
+            return Ok(id);
+        }
+        let (Some(vertex_signature), Some(fragment_signature)) = (
+            self.typed.functions.get(&vertex).cloned(),
+            self.typed.functions.get(&fragment).cloned(),
+        ) else {
+            return unsupported(span, "`Gpu.Draw` with unknown shaders");
+        };
+        let Some(&(file, _)) = self.functions.get(&vertex) else {
+            return unsupported(span, "`Gpu.Draw` with an unknown vertex shader");
+        };
+        let (Some(gpu_array), Some(input)) =
+            (self.gpu_array_symbol, vertex_signature.parameters.first())
+        else {
+            return unsupported(span, "`Gpu.Draw` without `GpuArray`");
+        };
+        let vertex_function = self.request_function(vertex, &Substitution::new());
+        let fragment_function = self.request_function(fragment, &Substitution::new());
+        let input_type = self.lower_type(&input.field_type, span)?;
+        let IrType::Struct(varying) = self.lower_type(&vertex_signature.return_type, span)? else {
+            return unsupported(span, "a vertex shader that does not return a struct");
+        };
+        let vertices_type = self.lower_type(
+            &Type::Named {
+                symbol: gpu_array,
+                arguments: vec![input.field_type.clone()],
+            },
+            span,
+        )?;
+        let texture_type = IrType::Struct(self.gpu_texture_layout());
+        let mut parameter_types = vec![vertices_type, texture_type];
+        let vertex_count = vertex_signature.parameters.len() - 1;
+        for parameter in vertex_signature
+            .parameters
+            .iter()
+            .skip(1)
+            .chain(fragment_signature.parameters.iter().skip(1))
+        {
+            let lowered = self.lower_type(&parameter.field_type, span)?;
+            parameter_types.push(passed_type(parameter.passing, lowered));
+        }
+        let name = format!(
+            "draw.{}.{}",
+            self.program.symbol(vertex).name,
+            self.program.symbol(fragment).name
+        );
+        let id = FunctionId(self.module.functions.len());
+        self.module
+            .functions
+            .push(intermediate_representation::Function {
+                name: name.clone(),
+                parameters: Vec::new(),
+                return_type: IrType::Unit,
+                blocks: Vec::new(),
+                value_types: Vec::new(),
+                constructs: Vec::new(),
+            });
+        self.draw_functions.insert((vertex, fragment), id);
+
+        let builder = FunctionBuilder::new(name, parameter_types, IrType::Unit);
+        let parameters = builder.parameters().to_vec();
+        let mut state = FunctionState::new(builder, file, Type::Primitive(Primitive::Void));
+        let items = self.gpu_items(&mut state, parameters[0]);
+        let texture = parameters[1];
+        let width = self.texture_size(&mut state, texture, texture_functions::WIDTH);
+        let height = self.texture_size(&mut state, texture, texture_functions::HEIGHT);
+        let context = DrawContext {
+            vertex_function,
+            fragment_function,
+            items,
+            texture,
+            vertex_values: parameters[2..2 + vertex_count].to_vec(),
+            fragment_values: parameters[2 + vertex_count..].to_vec(),
+            width,
+            height,
+            input_type,
+            varying,
+        };
+        // Треугольников — по три вершины (лишние в конце не рисуются).
+        let count = self.append(&mut state, Operation::ArrayCount { array: items }, INDEX);
+        let three = self.constant(&mut state, Constant::Integer(3), INDEX);
+        let whole = self.append(
+            &mut state,
+            checked(BinaryOperator::Divide, count, three),
+            INDEX,
+        );
+        let triangles = self.append(
+            &mut state,
+            Operation::Convert {
+                value: whole,
+                mode: ConversionMode::Wrapping,
+            },
+            UINT32,
+        );
+        self.counted_loop(
+            &mut state,
+            triangles,
+            span,
+            &mut |lowerer, state, triangle| lowerer.draw_triangle(state, &context, triangle, span),
+        )?;
+        state.builder.terminate(Terminator::Return(None));
+        self.module.functions[id.0] = state.builder.finish();
+        Ok(id)
+    }
+
+    fn texture_size(
+        &mut self,
+        state: &mut FunctionState,
+        texture: ValueId,
+        helper: &'static str,
+    ) -> ValueId {
+        let function = self.texture_function(helper);
+        self.append(
+            state,
+            Operation::Call {
+                function,
+                arguments: vec![texture],
+            },
+            UINT32,
+        )
+    }
+
+    /// Треугольник номер `triangle`: вершинный шейдер для трёх вершин, экран, точки.
+    fn draw_triangle(
+        &mut self,
+        state: &mut FunctionState,
+        context: &DrawContext,
+        triangle: ValueId,
+        span: source_files::Span,
+    ) -> LoweringResult<()> {
+        let wide = self.append(
+            state,
+            Operation::Convert {
+                value: triangle,
+                mode: ConversionMode::Exact,
+            },
+            INDEX,
+        );
+        let three = self.constant(state, Constant::Integer(3), INDEX);
+        let first = self.append(state, checked(BinaryOperator::Multiply, wide, three), INDEX);
+        let position_field = self.module.structs[context.varying.0]
+            .fields
+            .iter()
+            .position(|(name, _)| name == "position")
+            .unwrap_or(0);
+        let mut outputs = Vec::new();
+        let mut positions = Vec::new();
+        for corner in 0..3 {
+            let offset = self.constant(state, Constant::Integer(corner), INDEX);
+            let index = self.append(state, checked(BinaryOperator::Add, first, offset), INDEX);
+            let pointer = self.append(
+                state,
+                Operation::ArrayElementAddress {
+                    array: context.items,
+                    index,
+                },
+                IrType::pointer_to(context.input_type.clone()),
+            );
+            let input = self.append(
+                state,
+                Operation::Load { pointer },
+                context.input_type.clone(),
+            );
+            let mut arguments = vec![input];
+            arguments.extend(&context.vertex_values);
+            let output = self.append(
+                state,
+                Operation::Call {
+                    function: context.vertex_function,
+                    arguments,
+                },
+                IrType::Struct(context.varying),
+            );
+            let position = self.append(
+                state,
+                Operation::ExtractField {
+                    value: output,
+                    field: position_field,
+                },
+                IrType::Vector(4),
+            );
+            outputs.push(output);
+            positions.push(position);
+        }
+        // Все три вершины перед камерой (`w > 0`; NaN — нет).
+        let ws: Vec<ValueId> = positions
+            .iter()
+            .map(|position| self.lane(state, *position, 3))
+            .collect();
+        let smaller = self.math(state, MathFunction::Minimum, vec![ws[0], ws[1]]);
+        let smallest = self.math(state, MathFunction::Minimum, vec![smaller, ws[2]]);
+        let zero = self.float(state, 0.0);
+        let in_front = self.compare(state, Comparison::Greater, smallest, zero);
+        self.only_if(state, in_front, &mut |lowerer, state| {
+            let mut corners = Vec::new();
+            for corner in 0..3 {
+                corners.push(lowerer.screen_vertex(
+                    state,
+                    context,
+                    positions[corner],
+                    ws[corner],
+                    outputs[corner],
+                ));
+            }
+            lowerer.rasterize(state, context, [corners[0], corners[1], corners[2]], span)
+        })
+    }
+
+    /// Пространство отсечения → экран: `x`, `y` в точках картинки (`−1` по `y` — верх),
+    /// глубина `z / w`.
+    fn screen_vertex(
+        &mut self,
+        state: &mut FunctionState,
+        context: &DrawContext,
+        position: ValueId,
+        w: ValueId,
+        output: ValueId,
+    ) -> ScreenVertex {
+        let one = self.float(state, 1.0);
+        let half = self.float(state, 0.5);
+        let inverse_w = self.arithmetic(state, BinaryOperator::Divide, one, w, FLOAT);
+        let mut screen = Vec::new();
+        for (lane, size) in [(0, context.width), (1, context.height)] {
+            let value = self.lane(state, position, lane);
+            let normalized =
+                self.arithmetic(state, BinaryOperator::Multiply, value, inverse_w, FLOAT);
+            let shifted = self.arithmetic(state, BinaryOperator::Add, normalized, one, FLOAT);
+            let size = self.as_float(state, size);
+            let scale = self.arithmetic(state, BinaryOperator::Multiply, size, half, FLOAT);
+            screen.push(self.arithmetic(state, BinaryOperator::Multiply, shifted, scale, FLOAT));
+        }
+        let z = self.lane(state, position, 2);
+        let depth = self.arithmetic(state, BinaryOperator::Multiply, z, inverse_w, FLOAT);
+        ScreenVertex {
+            x: screen[0],
+            y: screen[1],
+            depth,
+            inverse_w,
+            output,
+        }
+    }
+
+    /// Точки рамки треугольника, чьи центры внутри него.
+    fn rasterize(
+        &mut self,
+        state: &mut FunctionState,
+        context: &DrawContext,
+        corners: [ScreenVertex; 3],
+        span: source_files::Span,
+    ) -> LoweringResult<()> {
+        let [a, b, c] = corners;
+        let area = self.edge(state, a, b, c.x, c.y);
+        // Площадь конечна и не ноль (вырожденный треугольник не рисуется).
+        let size = self.math(state, MathFunction::Absolute, vec![area]);
+        let zero = self.float(state, 0.0);
+        let largest = self.float(state, f32::MAX);
+        let not_flat = self.compare(state, Comparison::Greater, size, zero);
+        self.only_if(state, not_flat, &mut |lowerer, state| {
+            let finite = lowerer.compare(state, Comparison::LessOrEqual, size, largest);
+            lowerer.only_if(state, finite, &mut |lowerer, state| {
+                // Обход вершин любой: знак площади приводит рёбра к одному направлению.
+                let sign = lowerer.arithmetic(state, BinaryOperator::Divide, area, size, FLOAT);
+                let owners = [
+                    lowerer.owns_boundary(state, b, c, sign),
+                    lowerer.owns_boundary(state, c, a, sign),
+                    lowerer.owns_boundary(state, a, b, sign),
+                ];
+                let (start_x, count_x) = lowerer.span_of(state, [a.x, b.x, c.x], context.width);
+                let (start_y, count_y) = lowerer.span_of(state, [a.y, b.y, c.y], context.height);
+                lowerer.counted_loop(state, count_y, span, &mut |lowerer, state, row| {
+                    let y = lowerer.arithmetic(state, BinaryOperator::Add, start_y, row, UINT32);
+                    lowerer.counted_loop(state, count_x, span, &mut |lowerer, state, column| {
+                        let x =
+                            lowerer.arithmetic(state, BinaryOperator::Add, start_x, column, UINT32);
+                        lowerer.draw_point(state, context, corners, (sign, size), owners, (x, y))
+                    })
+                })
+            })
+        })
+    }
+
+    /// Начало и длина отрезка точек `[⌊min⌋, ⌈max⌉)`, обрезанного картинкой `0…size`.
+    fn span_of(
+        &mut self,
+        state: &mut FunctionState,
+        values: [ValueId; 3],
+        size: ValueId,
+    ) -> (ValueId, ValueId) {
+        let smaller = self.math(state, MathFunction::Minimum, vec![values[0], values[1]]);
+        let smallest = self.math(state, MathFunction::Minimum, vec![smaller, values[2]]);
+        let larger = self.math(state, MathFunction::Maximum, vec![values[0], values[1]]);
+        let largest = self.math(state, MathFunction::Maximum, vec![larger, values[2]]);
+        let zero = self.float(state, 0.0);
+        let limit = self.as_float(state, size);
+        let floor = self.math(state, MathFunction::Floor, vec![smallest]);
+        let start = self.math(state, MathFunction::Maximum, vec![floor, zero]);
+        let start = self.math(state, MathFunction::Minimum, vec![start, limit]);
+        let ceiling = self.math(state, MathFunction::Ceiling, vec![largest]);
+        let end = self.math(state, MathFunction::Minimum, vec![ceiling, limit]);
+        let length = self.arithmetic(state, BinaryOperator::Subtract, end, start, FLOAT);
+        let length = self.math(state, MathFunction::Maximum, vec![length, zero]);
+        let start = self.append(
+            state,
+            Operation::Convert {
+                value: start,
+                mode: ConversionMode::Exact,
+            },
+            UINT32,
+        );
+        let length = self.append(
+            state,
+            Operation::Convert {
+                value: length,
+                mode: ConversionMode::Exact,
+            },
+            UINT32,
+        );
+        (start, length)
+    }
+
+    /// Достаётся ли ребру `from → to` центр, лежащий ровно на нём: из двух треугольников
+    /// по разные стороны общего ребра (направления рёбер у них противоположны) — ровно
+    /// одному. Ответ — 1.0 (достаётся) или 0.0.
+    fn owns_boundary(
+        &mut self,
+        state: &mut FunctionState,
+        from: ScreenVertex,
+        to: ScreenVertex,
+        sign: ValueId,
+    ) -> ValueId {
+        let dx = self.arithmetic(state, BinaryOperator::Subtract, to.x, from.x, FLOAT);
+        let dy = self.arithmetic(state, BinaryOperator::Subtract, to.y, from.y, FLOAT);
+        let dx = self.arithmetic(state, BinaryOperator::Multiply, dx, sign, FLOAT);
+        let dy = self.arithmetic(state, BinaryOperator::Multiply, dy, sign, FLOAT);
+        let zero = self.float(state, 0.0);
+        let one = self.float(state, 1.0);
+        let upward = self.compare(state, Comparison::Less, dy, zero);
+        let level = self.compare(state, Comparison::Equal, dy, zero);
+        let rightward = self.compare(state, Comparison::Greater, dx, zero);
+        let level_right = self.select(state, rightward, one, zero, FLOAT);
+        let level_value = self.select(state, level, level_right, zero, FLOAT);
+        self.select(state, upward, one, level_value, FLOAT)
+    }
+
+    /// Одна точка рамки: внутри ли центр; если да — значения, пиксельный шейдер, запись.
+    fn draw_point(
+        &mut self,
+        state: &mut FunctionState,
+        context: &DrawContext,
+        corners: [ScreenVertex; 3],
+        (sign, size): (ValueId, ValueId),
+        owners: [ValueId; 3],
+        (x, y): (ValueId, ValueId),
+    ) -> LoweringResult<()> {
+        let [a, b, c] = corners;
+        let half = self.float(state, 0.5);
+        let x_float = self.as_float(state, x);
+        let y_float = self.as_float(state, y);
+        let center_x = self.arithmetic(state, BinaryOperator::Add, x_float, half, FLOAT);
+        let center_y = self.arithmetic(state, BinaryOperator::Add, y_float, half, FLOAT);
+        // Вес вершины — доля площади напротив неё.
+        let mut weights = Vec::new();
+        for (from, to) in [(b, c), (c, a), (a, b)] {
+            let edge = self.edge(state, from, to, center_x, center_y);
+            weights.push(self.arithmetic(state, BinaryOperator::Multiply, edge, sign, FLOAT));
+        }
+        // Внутри: все веса больше нуля; ноль — только на своём ребре.
+        let zero = self.float(state, 0.0);
+        let mut inside = self.constant(state, Constant::Boolean(true), IrType::Boolean);
+        for (weight, owner) in weights.iter().zip(owners) {
+            let positive = self.compare(state, Comparison::Greater, *weight, zero);
+            let on_edge = self.compare(state, Comparison::Equal, *weight, zero);
+            let one = self.float(state, 1.0);
+            let owned = self.compare(state, Comparison::Equal, owner, one);
+            let on_own_edge = self.select_boolean(state, on_edge, owned);
+            let counts = self.select_boolean_or(state, positive, on_own_edge);
+            inside = self.select_boolean(state, inside, counts);
+        }
+        self.only_if(state, inside, &mut |lowerer, state| {
+            let bary: Vec<ValueId> = weights
+                .iter()
+                .map(|weight| {
+                    lowerer.arithmetic(state, BinaryOperator::Divide, *weight, size, FLOAT)
+                })
+                .collect();
+            let depth = lowerer.weighted(state, &bary, [a.depth, b.depth, c.depth], FLOAT);
+            let zero = lowerer.float(state, 0.0);
+            let one = lowerer.float(state, 1.0);
+            let near_enough = lowerer.compare(state, Comparison::GreaterOrEqual, depth, zero);
+            let far_enough = lowerer.compare(state, Comparison::LessOrEqual, depth, one);
+            let visible = lowerer.select_boolean(state, near_enough, far_enough);
+            lowerer.only_if(state, visible, &mut |lowerer, state| {
+                // Поправка на перспективу: веса, делённые на `w`, и их сумма.
+                let mut perspective = Vec::new();
+                for (weight, corner) in bary.iter().zip([a, b, c]) {
+                    perspective.push(lowerer.arithmetic(
+                        state,
+                        BinaryOperator::Multiply,
+                        *weight,
+                        corner.inverse_w,
+                        FLOAT,
+                    ));
+                }
+                let partial = lowerer.arithmetic(
+                    state,
+                    BinaryOperator::Add,
+                    perspective[0],
+                    perspective[1],
+                    FLOAT,
+                );
+                let total =
+                    lowerer.arithmetic(state, BinaryOperator::Add, partial, perspective[2], FLOAT);
+                let fields = lowerer.module.structs[context.varying.0].fields.clone();
+                let mut values = Vec::new();
+                for (index, (name, field_type)) in fields.iter().enumerate() {
+                    if name == "position" {
+                        values.push(lowerer.append(
+                            state,
+                            Operation::MakeVector {
+                                lanes: vec![center_x, center_y, depth, total],
+                            },
+                            IrType::Vector(4),
+                        ));
+                        continue;
+                    }
+                    let mut parts = Vec::new();
+                    for corner in [a, b, c] {
+                        parts.push(lowerer.append(
+                            state,
+                            Operation::ExtractField {
+                                value: corner.output,
+                                field: index,
+                            },
+                            field_type.clone(),
+                        ));
+                    }
+                    let value = match field_type {
+                        IrType::Float32 | IrType::Vector(_) => {
+                            let mixed = lowerer.weighted(
+                                state,
+                                &perspective,
+                                [parts[0], parts[1], parts[2]],
+                                field_type.clone(),
+                            );
+                            let divisor = lowerer.splat(state, total, field_type);
+                            lowerer.arithmetic(
+                                state,
+                                BinaryOperator::Divide,
+                                mixed,
+                                divisor,
+                                field_type.clone(),
+                            )
+                        }
+                        // Целые не смешиваются: значение первой вершины.
+                        _ => parts[0],
+                    };
+                    values.push(value);
+                }
+                let input = lowerer.append(
+                    state,
+                    Operation::MakeStruct {
+                        layout: context.varying,
+                        fields: values,
+                    },
+                    IrType::Struct(context.varying),
+                );
+                let mut arguments = vec![input];
+                arguments.extend(&context.fragment_values);
+                let color = lowerer.append(
+                    state,
+                    Operation::Call {
+                        function: context.fragment_function,
+                        arguments,
+                    },
+                    IrType::Vector(4),
+                );
+                let write = lowerer.texture_function(texture_functions::WRITE);
+                lowerer.append(
+                    state,
+                    Operation::Call {
+                        function: write,
+                        arguments: vec![context.texture, x, y, color],
+                    },
+                    IrType::Unit,
+                );
+                Ok(())
+            })
+        })
+    }
+
+    /// `w0·v0 + w1·v1 + w2·v2` (векторы — каждое место).
+    fn weighted(
+        &mut self,
+        state: &mut FunctionState,
+        weights: &[ValueId],
+        values: [ValueId; 3],
+        value_type: IrType,
+    ) -> ValueId {
+        let mut total: Option<ValueId> = None;
+        for (weight, value) in weights.iter().zip(values) {
+            let weight = self.splat(state, *weight, &value_type);
+            let part = self.arithmetic(
+                state,
+                BinaryOperator::Multiply,
+                weight,
+                value,
+                value_type.clone(),
+            );
+            total = Some(match total {
+                None => part,
+                Some(sum) => {
+                    self.arithmetic(state, BinaryOperator::Add, sum, part, value_type.clone())
+                }
+            });
+        }
+        total.unwrap_or(values[0])
+    }
+
+    /// Число `float32`, размноженное на все места вектора (у числа — само число).
+    fn splat(&mut self, state: &mut FunctionState, value: ValueId, value_type: &IrType) -> ValueId {
+        match value_type {
+            IrType::Vector(lanes) => self.append(
+                state,
+                Operation::MakeVector {
+                    lanes: vec![value; usize::from(*lanes)],
+                },
+                value_type.clone(),
+            ),
+            _ => value,
+        }
+    }
+
+    /// `(to − from) × (point − from)`: положительно слева от ребра (при `y` вниз — справа).
+    fn edge(
+        &mut self,
+        state: &mut FunctionState,
+        from: ScreenVertex,
+        to: ScreenVertex,
+        x: ValueId,
+        y: ValueId,
+    ) -> ValueId {
+        let dx = self.arithmetic(state, BinaryOperator::Subtract, to.x, from.x, FLOAT);
+        let dy = self.arithmetic(state, BinaryOperator::Subtract, to.y, from.y, FLOAT);
+        let px = self.arithmetic(state, BinaryOperator::Subtract, x, from.x, FLOAT);
+        let py = self.arithmetic(state, BinaryOperator::Subtract, y, from.y, FLOAT);
+        let first = self.arithmetic(state, BinaryOperator::Multiply, dx, py, FLOAT);
+        let second = self.arithmetic(state, BinaryOperator::Multiply, dy, px, FLOAT);
+        self.arithmetic(state, BinaryOperator::Subtract, first, second, FLOAT)
+    }
+
+    // ----- Короткие команды -----
+
+    fn float(&mut self, state: &mut FunctionState, value: f32) -> ValueId {
+        self.constant(state, Constant::Float(f64::from(value)), FLOAT)
+    }
+
+    fn as_float(&mut self, state: &mut FunctionState, value: ValueId) -> ValueId {
+        self.append(
+            state,
+            Operation::Convert {
+                value,
+                mode: ConversionMode::Nearest,
+            },
+            FLOAT,
+        )
+    }
+
+    fn lane(&mut self, state: &mut FunctionState, vector: ValueId, lane: usize) -> ValueId {
+        self.append(state, Operation::VectorLane { vector, lane }, FLOAT)
+    }
+
+    fn arithmetic(
+        &mut self,
+        state: &mut FunctionState,
+        operator: BinaryOperator,
+        left: ValueId,
+        right: ValueId,
+        value_type: IrType,
+    ) -> ValueId {
+        self.append(state, checked(operator, left, right), value_type)
+    }
+
+    fn compare(
+        &mut self,
+        state: &mut FunctionState,
+        comparison: Comparison,
+        left: ValueId,
+        right: ValueId,
+    ) -> ValueId {
+        self.append(
+            state,
+            Operation::Compare {
+                comparison,
+                left,
+                right,
+            },
+            IrType::Boolean,
+        )
+    }
+
+    fn math(
+        &mut self,
+        state: &mut FunctionState,
+        function: MathFunction,
+        arguments: Vec<ValueId>,
+    ) -> ValueId {
+        self.append(
+            state,
+            Operation::Math {
+                function,
+                arguments,
+            },
+            FLOAT,
+        )
+    }
+
+    /// `condition ? if_true : if_false` (оба значения уже посчитаны).
+    fn select(
+        &mut self,
+        state: &mut FunctionState,
+        condition: ValueId,
+        if_true: ValueId,
+        if_false: ValueId,
+        value_type: IrType,
+    ) -> ValueId {
+        let yes = state.builder.create_block();
+        let no = state.builder.create_block();
+        let merge = state.builder.create_block();
+        let result = state.builder.add_block_parameter(merge, value_type);
+        state.builder.branch(condition, yes, no, merge);
+        state.builder.switch_to(yes);
+        state.builder.jump(merge, vec![if_true]);
+        state.builder.switch_to(no);
+        state.builder.jump(merge, vec![if_false]);
+        state.builder.switch_to(merge);
+        result
+    }
+
+    /// `left && right` (оба уже посчитаны).
+    fn select_boolean(
+        &mut self,
+        state: &mut FunctionState,
+        left: ValueId,
+        right: ValueId,
+    ) -> ValueId {
+        let no = self.constant(state, Constant::Boolean(false), IrType::Boolean);
+        self.select(state, left, right, no, IrType::Boolean)
+    }
+
+    /// `left || right` (оба уже посчитаны).
+    fn select_boolean_or(
+        &mut self,
+        state: &mut FunctionState,
+        left: ValueId,
+        right: ValueId,
+    ) -> ValueId {
+        let yes = self.constant(state, Constant::Boolean(true), IrType::Boolean);
+        self.select(state, left, yes, right, IrType::Boolean)
+    }
+
+    /// `if (condition) { body }`.
+    fn only_if(
+        &mut self,
+        state: &mut FunctionState,
+        condition: ValueId,
+        body: &mut dyn FnMut(&mut Self, &mut FunctionState) -> LoweringResult<()>,
+    ) -> LoweringResult<()> {
+        let inside = state.builder.create_block();
+        let merge = state.builder.create_block();
+        state.builder.branch(condition, inside, merge, merge);
+        state.builder.switch_to(inside);
+        body(self, state)?;
+        if !state.builder.is_current_terminated() {
+            state.builder.jump(merge, Vec::new());
+        }
+        state.builder.switch_to(merge);
+        Ok(())
+    }
+}
+
+fn checked(operator: BinaryOperator, left: ValueId, right: ValueId) -> Operation {
+    Operation::Binary {
+        operator,
+        mode: ArithmeticMode::Checked,
+        left,
+        right,
+    }
+}

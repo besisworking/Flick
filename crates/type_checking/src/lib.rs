@@ -78,6 +78,8 @@ pub struct TypedProgram {
     pub kernels: HashMap<SymbolId, Vec<u32>>,
     /// `Gpu.Run(ядро, ...)`: место вызова → ядро.
     pub gpu_runs: BTreeMap<Location, SymbolId>,
+    /// Рисование `Gpu.Draw(Place, Shade, ...)`: вершинный и пиксельный шейдеры.
+    pub gpu_draws: BTreeMap<Location, (SymbolId, SymbolId)>,
     /// Ядра, которые делят значения с группой (`thread.ShareWithGroup`), и их планы.
     pub group_plans: HashMap<SymbolId, GroupPlan>,
     /// Шейдеры видеокарты (`vertex function`, `fragment function`).

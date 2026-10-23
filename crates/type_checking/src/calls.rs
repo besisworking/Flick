@@ -2,7 +2,9 @@
 
 use name_resolution::{Resolution, SymbolId, SymbolKind};
 use source_files::Span;
-use syntax_tree::{Argument, Expression, ExpressionKind, Name, PassingMode, TypeReference};
+use syntax_tree::{
+    Argument, Expression, ExpressionKind, Name, PassingMode, ShaderStage, TypeReference,
+};
 
 use crate::checker::{Checker, FieldInfo, Signature};
 use crate::expressions::{is_untyped_literal, most_similar, quote_list};
@@ -379,6 +381,9 @@ impl Checker<'_> {
         }
         if Some(owner) == self.library.gpu && method_name == "Run" {
             return self.gpu_run_call(arguments, expected, span);
+        }
+        if Some(owner) == self.library.gpu && method_name == "Draw" {
+            return self.gpu_draw_call(arguments, expected, span);
         }
         let Some(signature) = self.method_signature(method, owner) else {
             self.check_loose_arguments(arguments);
@@ -1411,6 +1416,157 @@ impl Checker<'_> {
                 );
             }
             passed.push((symbol, writes, argument.value.span));
+        }
+        result
+    }
+
+    /// Шейдер, названный аргументом (`Place`), и его вид.
+    fn named_shader(&self, argument: Option<&Argument>) -> Option<(SymbolId, ShaderStage)> {
+        let name_span = match &argument?.value.kind {
+            ExpressionKind::Name(name) => name.span,
+            ExpressionKind::Member { member, .. } => member.span,
+            _ => return None,
+        };
+        match self.resolution(name_span) {
+            Some(name_resolution::Resolution::Reference(symbol)) => {
+                self.shaders.get(symbol).map(|stage| (*symbol, *stage))
+            }
+            _ => None,
+        }
+    }
+
+    /// `Gpu.Draw(Place, Shade, corners, frame, значения вершинного…, значения пиксельного…)`:
+    /// треугольники из вершин массива (по три подряд) рисуются в текстуру. Вершинный шейдер
+    /// берёт элемент массива, пиксельный — то, что вершинный возвращает. Массив и текстуры
+    /// рисование одалживает на время вызова.
+    fn gpu_draw_call(
+        &mut self,
+        arguments: &[Argument],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let vertex = self.named_shader(arguments.first());
+        let fragment = self.named_shader(arguments.get(1));
+        let (Some((vertex, ShaderStage::Vertex)), Some((fragment, ShaderStage::Fragment))) =
+            (vertex, fragment)
+        else {
+            let at = arguments.first().map_or(span, |first| first.value.span);
+            self.error(
+                at,
+                "`Gpu.Draw` draws with two shaders: first a `vertex function`, then a `fragment function`"
+                    .to_string(),
+                Some("`Gpu.Draw(Place, Shade, corners, frame)`".to_string()),
+            );
+            self.check_loose_arguments(arguments.get(2..).unwrap_or_default());
+            return Type::Error;
+        };
+        self.gpu_draws
+            .insert(self.location(span), (vertex, fragment));
+        let (Some(vertex_signature), Some(fragment_signature)) = (
+            self.functions.get(&vertex).cloned(),
+            self.functions.get(&fragment).cloned(),
+        ) else {
+            return Type::Error;
+        };
+        let vertex_name = self.symbol_name(vertex).to_string();
+        let fragment_name = self.symbol_name(fragment).to_string();
+        let (Some(vertex_input), Some(fragment_input)) = (
+            vertex_signature.parameters.first(),
+            fragment_signature.parameters.first(),
+        ) else {
+            return Type::Error;
+        };
+        if vertex_signature.return_type != fragment_input.field_type
+            && !vertex_signature.return_type.is_error()
+            && !fragment_input.field_type.is_error()
+        {
+            let message = format!(
+                "`{fragment_name}` takes `{}`, but `{vertex_name}` returns `{}`",
+                self.describe(&fragment_input.field_type),
+                self.describe(&vertex_signature.return_type)
+            );
+            self.error(
+                arguments[1].value.span,
+                message,
+                Some(
+                    "the pixel shader takes exactly the struct the vertex shader returns"
+                        .to_string(),
+                ),
+            );
+        }
+        let (Some(gpu_array), Some(gpu_texture)) =
+            (self.library.gpu_array, self.library.gpu_texture)
+        else {
+            return Type::Error;
+        };
+        let mut target = FieldInfo::new(
+            Some("target".to_string()),
+            Type::Named {
+                symbol: gpu_texture,
+                arguments: Vec::new(),
+            },
+        );
+        target.passing = Some(PassingMode::Exclusive);
+        let mut parameters = vec![
+            FieldInfo::new(
+                Some("vertices".to_string()),
+                Type::Named {
+                    symbol: gpu_array,
+                    arguments: vec![vertex_input.field_type.clone()],
+                },
+            ),
+            target,
+        ];
+        parameters.extend(vertex_signature.parameters.iter().skip(1).cloned());
+        parameters.extend(fragment_signature.parameters.iter().skip(1).cloned());
+        let Some(return_type) = self.gpu_result(Type::void()) else {
+            return Type::Error;
+        };
+        let signature = Signature {
+            inferred_parameters: Vec::new(),
+            explicit_parameters: Vec::new(),
+            receiver: None,
+            parameters: parameters.clone(),
+            return_type,
+        };
+        let result = self.check_call_arguments(
+            &signature,
+            &format!("Gpu.Draw({vertex_name}, {fragment_name})"),
+            &[],
+            &arguments[2.min(arguments.len())..],
+            expected,
+            span,
+            Inference::new(Vec::new()),
+        );
+        // Текстура, в которую рисуют, не передаётся тому же рисованию ещё раз.
+        let mut passed: Vec<(SymbolId, bool)> = Vec::new();
+        for (argument, parameter) in arguments.iter().skip(2).zip(&parameters) {
+            if !self.is_gpu_texture(&parameter.field_type) {
+                continue;
+            }
+            let ExpressionKind::Name(name) = &argument.value.kind else {
+                continue;
+            };
+            let Some(symbol) = self.symbol_at(name.span) else {
+                continue;
+            };
+            let writes = parameter.passing == Some(PassingMode::Exclusive);
+            if let Some((_, other_writes)) = passed.iter().find(|(other, _)| *other == symbol)
+                && (writes || *other_writes)
+            {
+                self.error(
+                    argument.value.span,
+                    format!(
+                        "`{}` is passed to `Gpu.Draw` twice, and the drawing writes into it",
+                        name.text
+                    ),
+                    Some(
+                        "pixels would read the picture that is being drawn; draw into another texture"
+                            .to_string(),
+                    ),
+                );
+            }
+            passed.push((symbol, writes));
         }
         result
     }

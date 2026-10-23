@@ -206,6 +206,7 @@ pub(crate) struct Checker<'a> {
         HashMap<(SymbolId, syntax_tree::OverloadedOperator, bool), Vec<SymbolId>>,
     /// `Gpu.Run(ядро, ...)`: место вызова → ядро.
     pub(crate) gpu_runs: BTreeMap<Location, SymbolId>,
+    pub(crate) gpu_draws: BTreeMap<Location, (SymbolId, SymbolId)>,
     /// Проверяется тело ядра видеокарты.
     pub(crate) in_kernel: bool,
     /// Шейдеры видеокарты.
@@ -264,6 +265,7 @@ impl<'a> Checker<'a> {
             group_plans: HashMap::new(),
             operator_methods: HashMap::new(),
             gpu_runs: BTreeMap::new(),
+            gpu_draws: BTreeMap::new(),
             in_kernel: false,
             shaders: HashMap::new(),
         };
@@ -610,6 +612,7 @@ impl<'a> Checker<'a> {
             kernels: self.kernels,
             group_plans: self.group_plans,
             gpu_runs: self.gpu_runs,
+            gpu_draws: self.gpu_draws,
             shaders: self.shaders,
             diagnostics: self.diagnostics,
         }

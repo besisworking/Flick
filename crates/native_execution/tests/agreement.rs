@@ -3443,3 +3443,219 @@ fn gpu_textures_run_on_the_processor() {
         "{outside:?}"
     );
 }
+
+const DRAWING: &[&str] = &[
+    "struct Corner",
+    "{",
+    "    vector4_float32 place",
+    "    vector4_float32 tint",
+    "    uint32 layer",
+    "}",
+    "",
+    "struct Painted",
+    "{",
+    "    vector4_float32 position",
+    "    vector4_float32 tint",
+    "    uint32 layer",
+    "}",
+    "",
+    "vertex function Painted Pass(Corner corner)",
+    "{",
+    "    return Painted{position: corner.place, tint: corner.tint, layer: corner.layer}",
+    "}",
+    "",
+    "fragment function vector4_float32 Fill(Painted pixel)",
+    "{",
+    "    return pixel.tint",
+    "}",
+    "",
+    "/// Слой (целое — от первой вершины), глубина и место пикселя.",
+    "fragment function vector4_float32 Describe(Painted pixel, float32 scale)",
+    "{",
+    "    return vector4_float32{x: float32.NearestFrom(pixel.layer) / 10.0, y: pixel.position.z, z: pixel.position.x * scale, w: pixel.position.y * scale}",
+    "}",
+    "",
+    "function Corner At(float32 x, float32 y, float32 z, float32 w, vector4_float32 tint, uint32 layer)",
+    "{",
+    "    return Corner{place: vector4_float32{x: x * w, y: y * w, z: z * w, w: w}, tint: tint, layer: layer}",
+    "}",
+    "",
+    "/// Вершина шестиугольника вокруг экрана (далеко за краями).",
+    "function Corner Ring(uint32 side)",
+    "{",
+    "    let white = vector4_float32{x: 1.0, y: 1.0, z: 1.0, w: 1.0}",
+    "    mutable float32 x = 3.0",
+    "    mutable float32 y = 0.0",
+    "    let number = side % 6",
+    "    if (number == 1) { x = 1.5",
+    "y = 2.6 }",
+    "    if (number == 2) { x = -1.5",
+    "y = 2.6 }",
+    "    if (number == 3) { x = -3.0",
+    "y = 0.0 }",
+    "    if (number == 4) { x = -1.5",
+    "y = -2.6 }",
+    "    if (number == 5) { x = 1.5",
+    "y = -2.6 }",
+    "    return At(x, y, 0.5, 1.0, white, 0)",
+    "}",
+    "",
+    "/// Шесть треугольников веером вокруг точки покрывают весь экран: сколько точек картинки",
+    "/// закрашено не ровно один раз.",
+    "may_block function Result<uint32, GpuError> Coverage(uint32 size, float32 centerX, float32 centerY)",
+    "{",
+    "    let clear = vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0}",
+    "    let white = vector4_float32{x: 1.0, y: 1.0, z: 1.0, w: 1.0}",
+    "    var corners = try Gpu.NewArray(3, Ring(0))",
+    "    uint32 zero = 0",
+    "    var counts = try Gpu.NewArray(size * size, zero)",
+    "    uint32 sides = 6",
+    "    for (let side in 0..sides)",
+    "    {",
+    "        corners.Write(0, At(centerX, centerY, 0.5, 1.0, white, 0))",
+    "        corners.Write(1, Ring(side))",
+    "        corners.Write(2, Ring(side + 1))",
+    "        var frame = try Gpu.NewTexture(size, size, clear)",
+    "        try Gpu.Draw(Pass, Fill, corners, frame)",
+    "        for (let y in 0..size)",
+    "        {",
+    "            for (let x in 0..size)",
+    "            {",
+    "                if (frame.Read(x, y).x > 0.5)",
+    "                {",
+    "                    counts.Write(y * size + x, counts.Read(y * size + x) + 1)",
+    "                }",
+    "            }",
+    "        }",
+    "    }",
+    "    mutable uint32 wrong = 0",
+    "    for (let i in 0..size * size)",
+    "    {",
+    "        if (counts.Read(i) != 1)",
+    "        {",
+    "            wrong = wrong + 1",
+    "        }",
+    "    }",
+    "    return ok(wrong)",
+    "}",
+    "",
+    "may_block function uint32 WrongPoints(uint32 size, float32 centerX, float32 centerY)",
+    "{",
+    "    return match (Coverage(size, centerX, centerY))",
+    "    {",
+    "        Ok(wrong) => wrong",
+    "        Error(_) => 999",
+    "    }",
+    "}",
+    "",
+    "/// Треугольник в углу картинки 8×8 (вершины в точках (0, 0), (8, 0), (0, 8)); у второй",
+    "/// вершины `w` — `farW`. Ответ — цвет точки `(x, y)` после рисования.",
+    "may_block function Result<vector4_float32, GpuError> PaintCorner(uint32 x, uint32 y, float32 farW, float32 depth, boolean describe)",
+    "{",
+    "    let red = vector4_float32{x: 1.0, y: 0.0, z: 0.0, w: 1.0}",
+    "    let green = vector4_float32{x: 0.0, y: 1.0, z: 0.0, w: 1.0}",
+    "    let blue = vector4_float32{x: 0.0, y: 0.0, z: 1.0, w: 1.0}",
+    "    var corners = try Gpu.NewArray(3, At(-1.0, -1.0, depth, 1.0, red, 3))",
+    "    corners.Write(1, At(1.0, -1.0, depth, farW, green, 5))",
+    "    corners.Write(2, At(-1.0, 1.0, depth, 1.0, blue, 7))",
+    "    var frame = try Gpu.NewTexture(8, 8, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0})",
+    "    if (describe)",
+    "    {",
+    "        try Gpu.Draw(Pass, Describe, corners, frame, 0.0625)",
+    "    }",
+    "    else",
+    "    {",
+    "        try Gpu.Draw(Pass, Fill, corners, frame)",
+    "    }",
+    "    return ok(frame.Read(x, y))",
+    "}",
+    "",
+    "may_block function float32 CornerLane(uint32 x, uint32 y, float32 farW, float32 depth, boolean describe, uint32 lane)",
+    "{",
+    "    let color = match (PaintCorner(x, y, farW, depth, describe))",
+    "    {",
+    "        Ok(color) => color",
+    "        Error(_) => vector4_float32{x: -1.0, y: -1.0, z: -1.0, w: -1.0}",
+    "    }",
+    "    mutable float32 value = color.w",
+    "    if (lane == 0) { value = color.x }",
+    "    if (lane == 1) { value = color.y }",
+    "    if (lane == 2) { value = color.z }",
+    "    return value",
+    "}",
+];
+
+/// Рисование на процессоре по правилам Vulkan: покрытие без щелей и наложений, смешивание
+/// значений (с поправкой на перспективу), целые от первой вершины, отсечение по глубине и
+/// по камере; интерпретатор и машинный код совпадают.
+#[test]
+fn drawing_follows_the_vulkan_rules() {
+    let lines: Vec<&str> = DRAWING.to_vec();
+    let module = compile_one(&lines);
+    let machine = || Machine::new(&module);
+    let float = |value: f32| Value::Float(f64::from(value));
+    // Центр веера — в центре точки (4.5, 4.5) и между центрами.
+    for (size, center_x, center_y) in [(8u32, 0.125f32, 0.125f32), (8, 0.0, 0.0), (9, -0.31, 0.47)]
+    {
+        let arguments = vec![
+            Value::Integer(size.into()),
+            float(center_x),
+            float(center_y),
+        ];
+        assert_eq!(
+            machine()
+                .call_by_name("game.WrongPoints", arguments.clone())
+                .unwrap(),
+            Value::Integer(0),
+            "{size}, center ({center_x}, {center_y})"
+        );
+        assert_eq!(
+            assert_agreement(&module, "game.WrongPoints", &[arguments]),
+            1
+        );
+    }
+    let lane = |x: u32, y: u32, far_w: f32, depth: f32, describe: bool, lane: u32| -> f32 {
+        let arguments = vec![
+            Value::Integer(x.into()),
+            Value::Integer(y.into()),
+            float(far_w),
+            float(depth),
+            Value::Boolean(describe),
+            Value::Integer(lane.into()),
+        ];
+        assert_eq!(
+            assert_agreement(&module, "game.CornerLane", std::slice::from_ref(&arguments)),
+            1
+        );
+        match machine()
+            .call_by_name("game.CornerLane", arguments)
+            .unwrap()
+        {
+            Value::Float(value) => value as f32,
+            other => panic!("{other:?}"),
+        }
+    };
+    let near = |actual: f32, expected: f32| {
+        assert!(
+            (actual - expected).abs() <= 0.5 / 255.0 + 1e-6,
+            "{actual} is not {expected}"
+        );
+    };
+    // Точка (1, 2): центр (1.5, 2.5); веса вершин 0.5, 0.1875, 0.3125.
+    near(lane(1, 2, 1.0, 0.25, false, 0), 0.5);
+    near(lane(1, 2, 1.0, 0.25, false, 1), 0.1875);
+    near(lane(1, 2, 1.0, 0.25, false, 2), 0.3125);
+    // У второй вершины w = 2: веса, делённые на w, — 0.5, 0.09375, 0.3125 (сумма 0.90625).
+    near(lane(1, 2, 2.0, 0.25, false, 0), 0.5 / 0.90625);
+    near(lane(1, 2, 2.0, 0.25, false, 1), 0.09375 / 0.90625);
+    near(lane(1, 2, 2.0, 0.25, false, 2), 0.3125 / 0.90625);
+    // Целое — от первой вершины (3), глубина, центр точки.
+    near(lane(1, 2, 1.0, 0.25, true, 0), 0.3);
+    near(lane(1, 2, 1.0, 0.25, true, 1), 0.25);
+    near(lane(1, 2, 1.0, 0.25, true, 2), 1.5 * 0.0625);
+    near(lane(1, 2, 1.0, 0.25, true, 3), 2.5 * 0.0625);
+    // Вне треугольника (центр (6.5, 6.5)), за дальней плоскостью, за камерой — не рисуется.
+    near(lane(6, 6, 1.0, 0.25, false, 3), 0.0);
+    near(lane(1, 2, 1.0, 1.5, false, 3), 0.0);
+    near(lane(1, 2, -1.0, 0.25, false, 3), 0.0);
+}

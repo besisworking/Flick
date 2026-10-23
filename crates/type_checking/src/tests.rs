@@ -3063,3 +3063,62 @@ fn textures_are_created_lent_and_shaded_by_rules() {
         ]
     );
 }
+
+#[test]
+fn drawing_names_two_matching_shaders() {
+    assert_eq!(
+        analyze_one(&[
+            "struct Corner",
+            "{",
+            "    vector4_float32 place",
+            "}",
+            "",
+            "struct Painted",
+            "{",
+            "    vector4_float32 position",
+            "    vector2_float32 surface",
+            "}",
+            "",
+            "struct Other",
+            "{",
+            "    vector4_float32 position",
+            "}",
+            "",
+            "vertex function Painted Place(Corner corner, float32 scale)",
+            "{",
+            "    return Painted{position: corner.place, surface: vector2_float32{x: scale, y: 0.0}}",
+            "}",
+            "",
+            "fragment function vector4_float32 Shade(Painted pixel, shared GpuTexture albedo)",
+            "{",
+            "    return albedo.Sample(pixel.surface)",
+            "}",
+            "",
+            "fragment function vector4_float32 Plain(Other pixel)",
+            "{",
+            "    return pixel.position",
+            "}",
+            "",
+            "may_block function Result<void, GpuError> Frame()",
+            "{",
+            "    let black = vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 1.0}",
+            "    var frame = try Gpu.NewTexture(64, 64, black)",
+            "    let picture = try Gpu.NewTexture(16, 16, black)",
+            "    let corners = try Gpu.NewArray(3, Corner{place: black})",
+            "    try Gpu.Draw(Place, Shade, corners, frame, 2.0, picture)",
+            "    try Gpu.Draw(Shade, Place, corners, frame)",
+            "    try Gpu.Draw(Place, Plain, corners, frame, 2.0)",
+            "    try Gpu.Draw(Place, Shade, corners, frame, 2.0, frame)",
+            "    try Gpu.Draw(Place, Shade, corners, frame, true, picture)",
+            "    return ok()",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `Gpu.Draw` draws with two shaders: first a `vertex function`, then a `fragment function`",
+            "error: `Plain` takes `Other`, but `Place` returns `Painted`",
+            "error: `frame` is passed to `Gpu.Draw` twice, and the drawing writes into it",
+            "error: expected `float32`, found `boolean`",
+        ]
+    );
+}
