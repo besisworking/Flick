@@ -747,6 +747,32 @@ impl Checker<'_> {
         if Some(owner) == self.library.gpu_atomic_array {
             return self.gpu_atomic_array_method_signature(method, owner);
         }
+        if Some(owner) == self.library.gpu_texture {
+            return self.gpu_texture_method_signature(method, owner);
+        }
+        // `Gpu.NewTexture(width, height, color)`: текстура, залитая одним цветом.
+        if Some(owner) == self.library.gpu && self.symbol_name(method) == "NewTexture" {
+            let size = |name: &str| {
+                FieldInfo::new(Some(name.to_string()), Type::Primitive(Primitive::UInt32))
+            };
+            return Some(Signature {
+                inferred_parameters: Vec::new(),
+                explicit_parameters: Vec::new(),
+                receiver: None,
+                parameters: vec![
+                    size("width"),
+                    size("height"),
+                    FieldInfo::new(
+                        Some("color".to_string()),
+                        Type::Primitive(Primitive::Vector4Float32),
+                    ),
+                ],
+                return_type: self.gpu_result(Type::Named {
+                    symbol: self.library.gpu_texture?,
+                    arguments: Vec::new(),
+                })?,
+            });
+        }
         // `thread.ShareWithGroup(value)`: значения всех потоков группы.
         if Some(owner) == self.library.gpu_thread && self.symbol_name(method) == "ShareWithGroup" {
             let element = TypeParameter {
@@ -1357,7 +1383,9 @@ impl Checker<'_> {
             .iter()
             .zip(kernel_signature.parameters.iter().skip(1))
         {
-            if self.gpu_array_element(&parameter.field_type).is_none() {
+            if self.gpu_array_element(&parameter.field_type).is_none()
+                && !self.is_gpu_texture(&parameter.field_type)
+            {
                 continue;
             }
             let ExpressionKind::Name(name) = &argument.value.kind else {
@@ -1433,6 +1461,49 @@ impl Checker<'_> {
                 Type::Named {
                     symbol: owner,
                     arguments: vec![element],
+                },
+            )),
+            parameters,
+            return_type,
+        })
+    }
+
+    /// `GpuTexture`: точки по номерам `x`, `y` (`uint32`), цвет — `vector4_float32`.
+    fn gpu_texture_method_signature(&self, method: SymbolId, owner: SymbolId) -> Option<Signature> {
+        let coordinate =
+            |name: &str| FieldInfo::new(Some(name.to_string()), Type::Primitive(Primitive::UInt32));
+        let color = Type::Primitive(Primitive::Vector4Float32);
+        let (passing, parameters, return_type) = match self.symbol_name(method) {
+            "Read" => (None, vec![coordinate("x"), coordinate("y")], color),
+            "Write" => (
+                Some(PassingMode::Exclusive),
+                vec![
+                    coordinate("x"),
+                    coordinate("y"),
+                    FieldInfo::new(Some("color".to_string()), color),
+                ],
+                Type::void(),
+            ),
+            "Sample" => (
+                None,
+                vec![FieldInfo::new(
+                    Some("point".to_string()),
+                    Type::Primitive(Primitive::Vector2Float32),
+                )],
+                color,
+            ),
+            "Width" | "Height" => (None, Vec::new(), Type::Primitive(Primitive::UInt32)),
+            "Release" => (Some(PassingMode::Owned), Vec::new(), Type::void()),
+            _ => return None,
+        };
+        Some(Signature {
+            inferred_parameters: Vec::new(),
+            explicit_parameters: Vec::new(),
+            receiver: Some((
+                passing,
+                Type::Named {
+                    symbol: owner,
+                    arguments: Vec::new(),
                 },
             )),
             parameters,

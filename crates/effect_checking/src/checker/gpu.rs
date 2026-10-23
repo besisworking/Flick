@@ -27,6 +27,8 @@ struct GpuWalk {
     thread: Option<SymbolId>,
     /// Массивы-параметры ядра: символ и пишет ли в него ядро (`exclusive`).
     arrays: Vec<(SymbolId, bool)>,
+    /// Текстуры-параметры ядра или шейдера: символ и пишет ли в неё ядро (`exclusive`).
+    textures: Vec<(SymbolId, bool)>,
     /// Массивы счётчиков (`GpuAtomicArray`): только через их неделимые операции.
     atomic_arrays: Vec<SymbolId>,
     /// Больше нуля — внутри `if (thread.localIndex == 0)`: здесь один поток на группу.
@@ -96,6 +98,7 @@ impl EffectChecker<'_> {
             root_word,
             thread: None,
             arrays: Vec::new(),
+            textures: Vec::new(),
             atomic_arrays: Vec::new(),
             leader_depth: 0,
             write_modes: Vec::new(),
@@ -121,6 +124,20 @@ impl EffectChecker<'_> {
                     "read the values in the kernel and pass them on".to_string(),
                     Vec::new(),
                 ));
+                continue;
+            }
+            if self.is_named_builtin(parameter_type, "GpuTexture") {
+                if is_root {
+                    walk.textures
+                        .push((symbol, parameter.passing == Some(PassingMode::Exclusive)));
+                } else {
+                    errors.push((
+                        Some(parameter.span),
+                        format!("`{name}` runs on the GPU ({root_word} `{kernel_name}` calls it), so it cannot take a `GpuTexture`"),
+                        "only the kernel or shader itself reads its textures; pass the colors instead".to_string(),
+                        Vec::new(),
+                    ));
+                }
                 continue;
             }
             if self.is_gpu_array(parameter_type) {
@@ -327,6 +344,16 @@ impl EffectChecker<'_> {
                             "a `GpuAtomicArray` cannot be copied or passed on inside the GPU code"
                                 .to_string(),
                         ));
+                    } else if walk.textures.iter().any(|(texture, _)| *texture == symbol) {
+                        found.push((
+                            expression.span,
+                            format!(
+                                "{} `{name}` uses `{}` only through its methods: `{}.Read(x, y)`, `{}.Sample(point)`",
+                                walk.root_word, path_name.text, path_name.text, path_name.text
+                            ),
+                            "a `GpuTexture` cannot be copied or passed on inside the GPU code"
+                                .to_string(),
+                        ));
                     } else if walk.arrays.iter().any(|(array, _)| *array == symbol) {
                         found.push((
                             expression.span,
@@ -404,7 +431,24 @@ impl EffectChecker<'_> {
                 if let Some(&target) = self.typed.call_targets.get(&location) {
                     self.gpu_call_target(target, expression.span, walk, name, found);
                     // Получатель метода (`numbers.Count()`, `vector.Length()`).
-                    if let ExpressionKind::Member { object, .. } = &callee.kind {
+                    if let ExpressionKind::Member { object, member } = &callee.kind
+                        && let ExpressionKind::Name(texture_name) = &object.kind
+                        && let Some(&(_, writes)) =
+                            self.referenced(file, texture_name.span).and_then(|symbol| {
+                                walk.textures.iter().find(|(texture, _)| *texture == symbol)
+                            })
+                    {
+                        self.gpu_texture_call(
+                            file,
+                            (&texture_name.text, writes),
+                            &member.text,
+                            arguments,
+                            expression.span,
+                            walk,
+                            name,
+                            found,
+                        );
+                    } else if let ExpressionKind::Member { object, .. } = &callee.kind {
                         let is_array_count = matches!(&object.kind, ExpressionKind::Name(array_name)
                         if self.referenced(file, array_name.span).is_some_and(|symbol| {
                             walk.arrays.iter().any(|(array, _)| *array == symbol)
@@ -504,6 +548,9 @@ impl EffectChecker<'_> {
                             && symbol.name != "Release"
                             && walk.is_kernel)
                         || (owner.name == "GroupValues" && walk.is_kernel)
+                        // Текстура бывает только у ядра или шейдера (иначе уже сказано о
+                        // параметре).
+                        || (owner.name == "GpuTexture" && symbol.name != "Release")
                         || owner.name == "GpuThread")
             }
             // Варианты перечислений (`Option.Some(x)`) — просто значения.
@@ -517,6 +564,53 @@ impl EffectChecker<'_> {
                 self.gpu_message(name, walk, &format!("`{callee_name}`")),
                 gpu_help(),
             ));
+        }
+    }
+
+    /// Метод текстуры в ядре или шейдере. В текстуру, в которую ядро пишет, каждый поток
+    /// пишет и читает только свою точку: `(thread.x, thread.y)`; сглаженное чтение (оно
+    /// берёт соседние точки) — только у текстур для чтения.
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_texture_call(
+        &self,
+        file: FileId,
+        (texture, writes): (&str, bool),
+        method: &str,
+        arguments: &[syntax_tree::Argument],
+        span: Span,
+        walk: &GpuWalk,
+        name: &str,
+        found: &mut Vec<(Span, String, String)>,
+    ) {
+        if !writes {
+            return;
+        }
+        match method {
+            "Read" | "Write" => {
+                let own = arguments.len() >= 2
+                    && self.is_thread_field(file, &arguments[0].value, walk.thread, "x")
+                    && self.is_thread_field(file, &arguments[1].value, walk.thread, "y");
+                if !own {
+                    found.push((
+                        span,
+                        format!(
+                            "kernel `{name}` writes into `{texture}`, so each thread uses only its own point: `{texture}.{method}(thread.x, thread.y{})`",
+                            if method == "Write" { ", color" } else { "" }
+                        ),
+                        "other threads change the other points at the same time; read them from a `shared` texture"
+                            .to_string(),
+                    ));
+                }
+            }
+            "Sample" => found.push((
+                span,
+                format!(
+                    "kernel `{name}` writes into `{texture}`, so it cannot `Sample` it: smoothing reads the neighbouring points"
+                ),
+                "sample a `shared` texture; each thread reads its own point with `Read(thread.x, thread.y)`"
+                    .to_string(),
+            )),
+            _ => {}
         }
     }
 
@@ -576,10 +670,11 @@ impl EffectChecker<'_> {
         }
     }
 
-    /// `GpuArray` или `GpuAtomicArray`: память, общая с процессором.
+    /// `GpuArray`, `GpuAtomicArray` или `GpuTexture`: память, общая с процессором.
     fn is_gpu_array(&self, value_type: &Type) -> bool {
         self.is_named_builtin(value_type, "GpuArray")
             || self.is_named_builtin(value_type, "GpuAtomicArray")
+            || self.is_named_builtin(value_type, "GpuTexture")
     }
 
     /// Имя — значения группы (`let values = thread.ShareWithGroup(value)`).

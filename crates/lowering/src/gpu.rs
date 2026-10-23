@@ -150,6 +150,17 @@ impl Lowerer<'_> {
                 result_type,
             ),
             ("Gpu", "Run") => self.lower_gpu_run(state, arguments, expression, result_type),
+            ("Gpu", "NewTexture") => {
+                self.lower_gpu_new_texture(state, arguments, expression, result_type)
+            }
+            ("GpuTexture", _) => self.lower_gpu_texture_method(
+                state,
+                name,
+                callee,
+                arguments,
+                expression,
+                result_type,
+            ),
             ("GpuArray", _) => {
                 let ExpressionKind::Member { object, .. } = &callee.kind else {
                     return unsupported(callee.span, "a `GpuArray` method without a value");

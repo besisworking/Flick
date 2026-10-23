@@ -188,13 +188,15 @@ impl<'a> Checker<'a> {
                 parameter.passing,
                 None | Some(syntax_tree::PassingMode::Shared)
             );
+            // Текстуру шейдер только читает.
             let is_resource = matches!(self.underlying(&info.field_type),
-                Type::Named { symbol, .. } if self.resource_types.contains(&symbol));
+                Type::Named { symbol, .. } if self.resource_types.contains(&symbol))
+                && !self.is_gpu_texture(&info.field_type);
             if !passing_fits || is_resource {
                 self.error(
                     parameter.span,
                     format!(
-                        "shader parameter `{}` is a value for the whole drawing: a plain or `shared` value, not a resource",
+                        "shader parameter `{}` is a value for the whole drawing: a plain or `shared` value (or a `shared GpuTexture`), not a resource",
                         parameter.name.text
                     ),
                     Some("the same value reaches every vertex and pixel of the drawing".to_string()),
@@ -333,7 +335,8 @@ impl<'a> Checker<'a> {
             .zip(&signature.parameters)
             .skip(1)
         {
-            let is_array = self.gpu_array_element(&info.field_type).is_some();
+            let is_array = self.gpu_array_element(&info.field_type).is_some()
+                || self.is_gpu_texture(&info.field_type);
             if let Some(element) = self.gpu_atomic_array_element(&info.field_type) {
                 if !matches!(
                     parameter.passing,

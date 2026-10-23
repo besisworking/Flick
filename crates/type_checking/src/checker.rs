@@ -136,6 +136,7 @@ pub(crate) struct LibraryTypes {
     pub(crate) gpu: Option<SymbolId>,
     pub(crate) gpu_array: Option<SymbolId>,
     pub(crate) gpu_atomic_array: Option<SymbolId>,
+    pub(crate) gpu_texture: Option<SymbolId>,
     pub(crate) group_values: Option<SymbolId>,
     pub(crate) gpu_thread: Option<SymbolId>,
     pub(crate) gpu_error: Option<SymbolId>,
@@ -383,6 +384,20 @@ impl<'a> Checker<'a> {
                         self.cleanups.methods.insert(symbol_id, release);
                     }
                     1
+                }
+                // Текстура видеокарты — тоже ресурс.
+                "GpuTexture" => {
+                    self.library.gpu_texture = Some(symbol_id);
+                    self.resource_types.insert(symbol_id);
+                    if let Some(&release) = self
+                        .program
+                        .methods
+                        .get(&symbol_id)
+                        .and_then(|methods| methods.get("Release"))
+                    {
+                        self.cleanups.methods.insert(symbol_id, release);
+                    }
+                    0
                 }
                 // Значения всех потоков группы (`thread.ShareWithGroup(value)`).
                 "GroupValues" => {
@@ -886,6 +901,12 @@ impl<'a> Checker<'a> {
             }
             _ => None,
         }
+    }
+
+    /// `GpuTexture`.
+    pub(crate) fn is_gpu_texture(&self, value_type: &Type) -> bool {
+        matches!(self.underlying(value_type), Type::Named { symbol, .. }
+            if Some(symbol) == self.library.gpu_texture)
     }
 
     /// Тип элементов `GpuAtomicArray<T>`.

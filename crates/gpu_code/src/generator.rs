@@ -3004,6 +3004,7 @@ impl<'m> Generator<'m> {
             Terminator::Trap(code) => {
                 let code = match code {
                     TrapCode::IterationLimitExceeded => trap_codes::ITERATION_LIMIT_EXCEEDED,
+                    TrapCode::PointOutsideTexture => trap_codes::POINT_OUTSIDE_TEXTURE,
                     _ => trap_codes::OTHER,
                 };
                 self.emit_trap(state, code);

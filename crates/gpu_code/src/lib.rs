@@ -38,6 +38,7 @@ pub mod trap_codes {
     pub const ITERATION_LIMIT_EXCEEDED: u32 = 5;
     pub const UNREACHABLE: u32 = 6;
     pub const OTHER: u32 = 7;
+    pub const POINT_OUTSIDE_TEXTURE: u32 = 8;
 }
 
 /// Готовый модуль SPIR-V и описание его ядер.

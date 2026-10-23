@@ -684,7 +684,10 @@ impl<'a> EffectChecker<'a> {
                 };
             }
             if owner.location.is_none()
-                && matches!(owner.name.as_str(), "GpuArray" | "GpuAtomicArray")
+                && matches!(
+                    owner.name.as_str(),
+                    "GpuArray" | "GpuAtomicArray" | "GpuTexture"
+                )
                 && symbol.name == "Release"
             {
                 return EffectSet::default();

@@ -781,3 +781,47 @@ fn group_results_are_written_by_one_thread() {
         ]
     );
 }
+
+#[test]
+fn textures_follow_the_own_point_rule() {
+    assert_eq!(
+        short(messages_of(&[
+            "struct Painted",
+            "{",
+            "    vector4_float32 position",
+            "    vector2_float32 surface",
+            "}",
+            "",
+            "realtime function vector4_float32 Helper(GpuTexture image)",
+            "{",
+            "    return image.Read(0, 0)",
+            "}",
+            "",
+            "kernel(8, 8) function void Good(GpuThread thread, shared GpuTexture source, exclusive GpuTexture target)",
+            "{",
+            "    let size = vector2_float32{x: float32.NearestFrom(source.Width()), y: 1.0}",
+            "    let mixed = source.Sample(size) + source.Read(0, thread.y) + target.Read(thread.x, thread.y)",
+            "    target.Write(thread.x, thread.y, mixed)",
+            "}",
+            "",
+            "kernel(8, 8) function void Bad(GpuThread thread, exclusive GpuTexture target)",
+            "{",
+            "    target.Write(thread.y, thread.x, target.Read(0, 0))",
+            "    let smooth = target.Sample(vector2_float32{x: 0.5, y: 0.5})",
+            "    let other = Helper(target)",
+            "}",
+            "",
+            "fragment function vector4_float32 Shade(Painted pixel, shared GpuTexture albedo)",
+            "{",
+            "    return albedo.Sample(pixel.surface) * albedo.Read(0, 0)",
+            "}",
+        ])),
+        vec![
+            "error: `Helper` runs on the GPU (kernel `Bad` calls it), so it cannot take a `GpuTexture`",
+            "error: kernel `Bad` writes into `target`, so each thread uses only its own point: `target.Write(thread.x, thread.y, color)`",
+            "error: kernel `Bad` writes into `target`, so each thread uses only its own point: `target.Read(thread.x, thread.y)`",
+            "error: kernel `Bad` writes into `target`, so it cannot `Sample` it: smoothing reads the neighbouring points",
+            "error: kernel `Bad` uses `target` only through its methods: `target.Read(x, y)`, `target.Sample(point)`",
+        ]
+    );
+}

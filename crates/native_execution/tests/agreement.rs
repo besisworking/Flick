@@ -3222,3 +3222,224 @@ fn group_leaders_write_on_the_processor() {
     );
     assert_eq!(assert_agreement(&module, "game.Go", &[Vec::new()]), 1);
 }
+
+/// Цвет → четыре байта по правилам `GpuTexture` (эталон проверки).
+fn pack_color(color: [f32; 4]) -> u32 {
+    let mut packed = 0;
+    for (lane, value) in color.iter().enumerate() {
+        let scaled = value * 255.0;
+        let clamped = if scaled > 0.0 { scaled.min(255.0) } else { 0.0 };
+        packed |= (clamped.round_ties_even() as u32) << (8 * lane);
+    }
+    packed
+}
+
+fn unpack_color(texel: u32) -> [f32; 4] {
+    std::array::from_fn(|lane| ((texel >> (8 * lane)) & 255) as f32 / 255.0)
+}
+
+/// Билинейное чтение с повтором — те же шаги и тот же порядок, что у `GpuTexture.Sample`.
+fn sample_texture(texels: &[u32], width: u32, height: u32, point: [f32; 2]) -> [f32; 4] {
+    let axis = |coordinate: f32, size: u32| -> (u32, u32, f32) {
+        let size_float = size as f32;
+        let shifted = coordinate * size_float - 0.5;
+        // `t − t == 0` у IR — то же, что «число конечно».
+        let position = if shifted.is_finite() { shifted } else { 0.0 };
+        let floor = position.floor();
+        let weight = position - floor;
+        let wrapped = floor - size_float * (floor / size_float).floor();
+        let first = if wrapped >= 0.0 && wrapped < size_float {
+            wrapped
+        } else {
+            0.0
+        } as u32;
+        let second = if first + 1 == size { 0 } else { first + 1 };
+        (first, second, weight)
+    };
+    let (x0, x1, alpha) = axis(point[0], width);
+    let (y0, y1, beta) = axis(point[1], height);
+    let read = |x: u32, y: u32| unpack_color(texels[(y * width + x) as usize]);
+    let corners = [
+        (x0, y0, (1.0 - alpha) * (1.0 - beta)),
+        (x1, y0, alpha * (1.0 - beta)),
+        (x0, y1, (1.0 - alpha) * beta),
+        (x1, y1, alpha * beta),
+    ];
+    let mut total = [0.0f32; 4];
+    for (number, (x, y, weight)) in corners.into_iter().enumerate() {
+        let color = read(x, y);
+        for lane in 0..4 {
+            let part = color[lane] * weight;
+            total[lane] = if number == 0 {
+                part
+            } else {
+                total[lane] + part
+            };
+        }
+    }
+    total
+}
+
+/// Текстуры на процессоре: ядро рисует градиент в свою точку, второе ядро сглаженно читает
+/// его со сдвигом (повтор за краем) и пишет в другую текстуру; процессор читает итог.
+#[test]
+fn gpu_textures_run_on_the_processor() {
+    let module = compile_one(&[
+        "kernel(8, 8) function void Paint(GpuThread thread, exclusive GpuTexture image)",
+        "{",
+        "    let red = float32.NearestFrom(thread.x) / float32.NearestFrom(image.Width())",
+        "    let green = float32.NearestFrom(thread.y) / float32.NearestFrom(image.Height())",
+        "    image.Write(thread.x, thread.y, vector4_float32{x: red, y: green, z: 0.25, w: 1.0})",
+        "}",
+        "",
+        "kernel(8, 8) function void Smooth(GpuThread thread, shared GpuTexture source, exclusive GpuTexture target, float32 shift)",
+        "{",
+        "    let width = float32.NearestFrom(source.Width())",
+        "    let height = float32.NearestFrom(source.Height())",
+        "    let point = vector2_float32{x: (float32.NearestFrom(thread.x) + shift) / width, y: (float32.NearestFrom(thread.y) + 0.5) / height}",
+        "    let own = target.Read(thread.x, thread.y)",
+        "    target.Write(thread.x, thread.y, source.Sample(point) + own)",
+        "}",
+        "",
+        "function uint64 Whole(float32 value)",
+        "{",
+        "    return match (uint32.TryFrom(value.Round()))",
+        "    {",
+        "        Some(number) => uint64.From(number)",
+        "        None => 999",
+        "    }",
+        "}",
+        "",
+        "function uint64 Mix(uint64 start, vector4_float32 color)",
+        "{",
+        "    let bytes = color * vector4_float32{x: 255.0, y: 255.0, z: 255.0, w: 255.0}",
+        "    mutable uint64 total = start",
+        "    total = total.WrappingMultiply(31).WrappingAdd(Whole(bytes.x))",
+        "    total = total.WrappingMultiply(31).WrappingAdd(Whole(bytes.y * 1000.0))",
+        "    total = total.WrappingMultiply(31).WrappingAdd(Whole(bytes.z))",
+        "    total = total.WrappingMultiply(31).WrappingAdd(Whole(bytes.w))",
+        "    return total",
+        "}",
+        "",
+        "may_block function Result<uint64, GpuError> Run(uint32 width, uint32 height, float32 shift)",
+        "{",
+        "    let clear = vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0}",
+        "    var image = try Gpu.NewTexture(width, height, clear)",
+        "    var target = try Gpu.NewTexture(width, height, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.5})",
+        "    try Gpu.Run(Paint, width, height, image)",
+        "    try Gpu.Run(Smooth, width, height, image, target, shift)",
+        "    // Запись с процессора: NaN и отрицательное — 0, больше 1 — 1, 0.5 — ступень 128.",
+        "    image.Write(0, 0, vector4_float32{x: 0.0 / 0.0, y: -1.0, z: 2.0, w: 0.5})",
+        "    mutable uint64 total = 0",
+        "    for (let y in 0..height)",
+        "    {",
+        "        for (let x in 0..width)",
+        "        {",
+        "            total = Mix(total, target.Read(x, y))",
+        "            total = Mix(total, image.Read(x, y))",
+        "            total = Mix(total, image.Sample(vector2_float32{x: -0.3, y: 7.9}))",
+        "        }",
+        "    }",
+        "    return ok(total)",
+        "}",
+        "",
+        "may_block function uint64 Go(uint32 width, uint32 height, float32 shift)",
+        "{",
+        "    return match (Run(width, height, shift))",
+        "    {",
+        "        Ok(total) => total",
+        "        Error(_) => 0",
+        "    }",
+        "}",
+        "",
+        "may_block function uint32 Outside()",
+        "{",
+        "    let clear = vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0}",
+        "    return match (Gpu.NewTexture(4, 3, clear))",
+        "    {",
+        "        Ok(image) => uint32.WrappingFrom(Whole(image.Read(1, 3).x))",
+        "        Error(_) => 0",
+        "    }",
+        "}",
+    ]);
+    let expected = |width: u32, height: u32, shift: f32| -> u64 {
+        let count = (width * height) as usize;
+        let mut image = vec![pack_color([0.0; 4]); count];
+        for y in 0..height {
+            for x in 0..width {
+                let color = [x as f32 / width as f32, y as f32 / height as f32, 0.25, 1.0];
+                image[(y * width + x) as usize] = pack_color(color);
+            }
+        }
+        let mut target = vec![pack_color([0.0, 0.0, 0.0, 0.5]); count];
+        for y in 0..height {
+            for x in 0..width {
+                let point = [
+                    (x as f32 + shift) / width as f32,
+                    (y as f32 + 0.5) / height as f32,
+                ];
+                let sampled = sample_texture(&image, width, height, point);
+                let own = unpack_color(target[(y * width + x) as usize]);
+                let sum: [f32; 4] = std::array::from_fn(|lane| sampled[lane] + own[lane]);
+                target[(y * width + x) as usize] = pack_color(sum);
+            }
+        }
+        image[0] = pack_color([f32::NAN, -1.0, 2.0, 0.5]);
+        let far = sample_texture(&image, width, height, [-0.3, 7.9]);
+        let mut total = 0u64;
+        for y in 0..height {
+            for x in 0..width {
+                let index = (y * width + x) as usize;
+                for color in [unpack_color(target[index]), unpack_color(image[index]), far] {
+                    let bytes = color.map(|value| value * 255.0);
+                    let parts = [
+                        bytes[0].round(),
+                        (bytes[1] * 1000.0).round(),
+                        bytes[2].round(),
+                        bytes[3].round(),
+                    ];
+                    for part in parts {
+                        total = total.wrapping_mul(31).wrapping_add(part as u64);
+                    }
+                }
+            }
+        }
+        total
+    };
+    let inputs: Vec<(u32, u32, f32)> = vec![(1, 1, 0.0), (5, 3, 0.25), (8, 8, 0.7), (13, 9, -2.6)];
+    for &(width, height, shift) in &inputs {
+        assert_eq!(
+            Machine::new(&module)
+                .call_by_name(
+                    "game.Go",
+                    vec![
+                        Value::Integer(width.into()),
+                        Value::Integer(height.into()),
+                        Value::Float(f64::from(shift)),
+                    ],
+                )
+                .unwrap(),
+            Value::Integer(expected(width, height, shift).into()),
+            "{width}×{height}, shift {shift}"
+        );
+    }
+    let arguments: Vec<Vec<Value>> = inputs
+        .iter()
+        .map(|&(width, height, shift)| {
+            vec![
+                Value::Integer(width.into()),
+                Value::Integer(height.into()),
+                Value::Float(f64::from(shift)),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        assert_agreement(&module, "game.Go", &arguments),
+        inputs.len()
+    );
+    let outside = Machine::new(&module).call_by_name("game.Outside", Vec::new());
+    assert!(
+        matches!(outside, Err(interpreter::Trap::PointOutsideTexture)),
+        "{outside:?}"
+    );
+}

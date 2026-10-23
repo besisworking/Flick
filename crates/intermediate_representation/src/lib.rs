@@ -25,6 +25,19 @@ mod verifier;
 use std::collections::HashMap;
 
 pub use builder::FunctionBuilder;
+
+/// Служебные функции текстур видеокарты (`GpuTexture`): их тела — эталон на процессоре,
+/// генератор SPIR-V заменяет вызовы командами картинок. Имена без модуля, поэтому с
+/// функциями программы не совпадают.
+pub mod texture_functions {
+    pub const READ: &str = "GpuTexture.Read";
+    pub const WRITE: &str = "GpuTexture.Write";
+    pub const SAMPLE: &str = "GpuTexture.Sample";
+    pub const WIDTH: &str = "GpuTexture.Width";
+    pub const HEIGHT: &str = "GpuTexture.Height";
+    /// Цвет → четыре байта (только на процессоре: запись и заливка).
+    pub const PACK: &str = "GpuTexture.Pack";
+}
 pub use cleanup::{simplify_control_flow, simplify_module};
 pub use layout::{DataLayout, EnumPlacement, POINTER_SIZE, StructPlacement, TypeLayout};
 pub use printer::{render_module, render_type};
@@ -1026,4 +1039,6 @@ pub enum TrapCode {
     ExpectationFailed,
     /// Чтение или запись за пределами памяти устройства (`DmaRegion`).
     DeviceAccessOutOfBounds,
+    /// Точка за краем текстуры видеокарты.
+    PointOutsideTexture,
 }

@@ -125,6 +125,7 @@ pub enum RuntimeTrap {
     ExpectationFailed = 10,
     TextSplitsCharacter = 11,
     DeviceAccessOutOfBounds = 12,
+    PointOutsideTexture = 13,
 }
 
 impl RuntimeTrap {
@@ -142,6 +143,7 @@ impl RuntimeTrap {
             10 => RuntimeTrap::ExpectationFailed,
             11 => RuntimeTrap::TextSplitsCharacter,
             12 => RuntimeTrap::DeviceAccessOutOfBounds,
+            13 => RuntimeTrap::PointOutsideTexture,
             _ => return None,
         })
     }
@@ -164,6 +166,7 @@ impl RuntimeTrap {
             RuntimeTrap::ExpectationFailed => "an expectation of a test failed",
             RuntimeTrap::TextSplitsCharacter => "a text part starts or ends inside a character",
             RuntimeTrap::DeviceAccessOutOfBounds => "an access outside the device memory",
+            RuntimeTrap::PointOutsideTexture => "a point outside a texture",
         }
     }
 }

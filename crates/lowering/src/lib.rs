@@ -28,6 +28,7 @@ mod statements;
 mod structured;
 #[cfg(test)]
 mod tests;
+mod texture;
 
 use diagnostics::Diagnostic;
 use intermediate_representation::Module;

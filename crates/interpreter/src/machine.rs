@@ -48,6 +48,8 @@ pub enum Trap {
     IterationLimitExceeded,
     /// Чтение или запись за пределами памяти устройства.
     DeviceAccessOutOfBounds,
+    /// Точка за краем текстуры видеокарты.
+    PointOutsideTexture,
     /// Число не помещается в битовое поле регистра устройства.
     BitFieldOverflow,
     /// Не сбылось ожидание проверки (`Test.Expect`).
@@ -90,6 +92,7 @@ impl fmt::Display for Trap {
             Trap::DeviceAccessOutOfBounds => {
                 write!(formatter, "an access outside the device memory")
             }
+            Trap::PointOutsideTexture => write!(formatter, "a point outside a texture"),
             Trap::IterationLimitExceeded => {
                 write!(
                     formatter,
@@ -496,6 +499,9 @@ impl<'module> Machine<'module> {
                 }
                 Terminator::Trap(TrapCode::ExpectationFailed) => {
                     return Err(Trap::ExpectationFailed);
+                }
+                Terminator::Trap(TrapCode::PointOutsideTexture) => {
+                    return Err(Trap::PointOutsideTexture);
                 }
                 Terminator::Trap(TrapCode::DeviceAccessOutOfBounds) => {
                     return Err(Trap::DeviceAccessOutOfBounds);

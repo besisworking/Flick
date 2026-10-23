@@ -889,6 +889,9 @@ impl Translator<'_, '_> {
             Terminator::Trap(IrTrapCode::ExpectationFailed) => {
                 self.emit_trap(RuntimeTrap::ExpectationFailed);
             }
+            Terminator::Trap(IrTrapCode::PointOutsideTexture) => {
+                self.emit_trap(RuntimeTrap::PointOutsideTexture);
+            }
             Terminator::Trap(IrTrapCode::DeviceAccessOutOfBounds) => {
                 self.emit_trap(RuntimeTrap::DeviceAccessOutOfBounds);
             }

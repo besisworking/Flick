@@ -1,0 +1,607 @@
+//! Текстуры видеокарты (`gpu-v1.md`, «Текстуры») на процессоре.
+//!
+//! `GpuTexture` — структура `{ регион, ширина, высота, точки }`: точки — массив `uint32` по
+//! строкам сверху вниз, в каждом числе цвет RGBA по байту (красный — младший байт, как в
+//! формате Vulkan `R8G8B8A8_UNORM`), поэтому байты передаются видеокарте как есть.
+//!
+//! Методы — вызовы служебных функций IR (`texture_functions`): их тела — эталон на
+//! процессоре (интерпретатор и машинный код), а генератор SPIR-V вместо вызова пишет
+//! команды картинок видеокарты.
+
+use intermediate_representation::{
+    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, FunctionBuilder,
+    FunctionId, IntegerType, IrType, MathFunction, Operation, StructId, StructLayout, Terminator,
+    TrapCode, ValueId, texture_functions,
+};
+use syntax_tree::{Argument, Expression, ExpressionKind};
+use type_checking::Type;
+
+use crate::lowerer::{FunctionState, Lowerer, LoweringResult, unsupported};
+
+const UINT32: IrType = IrType::Integer(IntegerType {
+    bits: 32,
+    is_signed: false,
+});
+const INDEX: IrType = IrType::Integer(IntegerType::INDEX);
+const COLOR: IrType = IrType::Vector(4);
+
+impl Lowerer<'_> {
+    /// Раскладка `GpuTexture`. Имя структуры говорит генератору SPIR-V, что это текстура.
+    pub(crate) fn gpu_texture_layout(&mut self) -> StructId {
+        if let Some(id) = self.gpu_texture_layout {
+            return id;
+        }
+        let id = StructId(self.module.structs.len());
+        self.module.structs.push(StructLayout {
+            name: "GpuTexture".to_string(),
+            fields: vec![
+                ("region".to_string(), IrType::Region),
+                ("width".to_string(), UINT32),
+                ("height".to_string(), UINT32),
+                ("texels".to_string(), IrType::Array(Box::new(UINT32))),
+            ],
+        });
+        self.gpu_texture_layout = Some(id);
+        id
+    }
+
+    /// `Gpu.NewTexture(width, height, color)` и методы `GpuTexture`.
+    pub(crate) fn lower_gpu_texture_method(
+        &mut self,
+        state: &mut FunctionState,
+        name: &str,
+        callee: &Expression,
+        arguments: &[Argument],
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let ExpressionKind::Member { object, .. } = &callee.kind else {
+            return unsupported(callee.span, "a `GpuTexture` method without a value");
+        };
+        let texture = if name == "Write" {
+            // Запись — в ту же текстуру: её ручка (точки лежат в памяти, сама структура не
+            // меняется).
+            let place = self.lower_place(state, object)?;
+            let layout = self.gpu_texture_layout();
+            self.append(
+                state,
+                Operation::Load { pointer: place },
+                IrType::Struct(layout),
+            )
+        } else {
+            self.lower_expression(state, object)?
+        };
+        if name == "Release" {
+            self.release_gpu_array(state, texture);
+            return Ok(self.constant(state, Constant::Unit, IrType::Unit));
+        }
+        let mut call_arguments = vec![texture];
+        for argument in arguments {
+            call_arguments.push(self.lower_expression(state, &argument.value)?);
+        }
+        let helper = match name {
+            "Read" => texture_functions::READ,
+            "Write" => texture_functions::WRITE,
+            "Sample" => texture_functions::SAMPLE,
+            "Width" => texture_functions::WIDTH,
+            "Height" => texture_functions::HEIGHT,
+            _ => return unsupported(expression.span, format!("`GpuTexture.{name}`")),
+        };
+        let function = self.texture_function(helper);
+        Ok(self.append(
+            state,
+            Operation::Call {
+                function,
+                arguments: call_arguments,
+            },
+            result_type,
+        ))
+    }
+
+    /// `Gpu.NewTexture(width, height, color)`: регион ровно на все точки, залитые цветом.
+    pub(crate) fn lower_gpu_new_texture(
+        &mut self,
+        state: &mut FunctionState,
+        arguments: &[Argument],
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let [width, height, color] = arguments else {
+            return unsupported(
+                expression.span,
+                "`Gpu.NewTexture` without its sizes and color",
+            );
+        };
+        let IrType::Enum(result_layout) = result_type else {
+            return unsupported(expression.span, "`Gpu.NewTexture` without a `Result`");
+        };
+        let width = self.lower_expression(state, &width.value)?;
+        let height = self.lower_expression(state, &height.value)?;
+        let color = self.lower_expression(state, &color.value)?;
+        let wide = |lowerer: &mut Self, state: &mut FunctionState, value| {
+            lowerer.append(
+                state,
+                Operation::Convert {
+                    value,
+                    mode: ConversionMode::Exact,
+                },
+                INDEX,
+            )
+        };
+        let wide_width = wide(self, state, width);
+        let wide_height = wide(self, state, height);
+        let count = self.append(
+            state,
+            checked(BinaryOperator::Multiply, wide_width, wide_height),
+            INDEX,
+        );
+        let four = self.constant(state, Constant::Integer(4), INDEX);
+        let capacity = self.append(state, checked(BinaryOperator::Multiply, count, four), INDEX);
+        let region = self.append(state, Operation::RegionCreate { capacity }, IrType::Region);
+        let pack = self.texture_function(texture_functions::PACK);
+        let initial = self.append(
+            state,
+            Operation::Call {
+                function: pack,
+                arguments: vec![color],
+            },
+            UINT32,
+        );
+        let (Some(result_symbol), Some(memory_error), Some(array_symbol)) = (
+            self.result_symbol,
+            self.memory_error_symbol,
+            self.array_symbol,
+        ) else {
+            return unsupported(
+                expression.span,
+                "`Gpu.NewTexture` without `Result` or `Array`",
+            );
+        };
+        let allocation_type = Type::Named {
+            symbol: result_symbol,
+            arguments: vec![
+                Type::Named {
+                    symbol: array_symbol,
+                    arguments: vec![Type::Primitive(type_checking::Primitive::UInt32)],
+                },
+                Type::Named {
+                    symbol: memory_error,
+                    arguments: Vec::new(),
+                },
+            ],
+        };
+        let allocation_layout = self.enum_layout(&allocation_type, expression.span)?;
+        let allocated = self.append(
+            state,
+            Operation::RegionAllocateArray {
+                region,
+                count,
+                initial,
+                result: allocation_layout,
+            },
+            IrType::Enum(allocation_layout),
+        );
+        // Регион ровно нужной ёмкости: выделение в нём всегда удаётся.
+        let ok_index = self.result_variant(allocation_layout, "Ok");
+        let texels = self.append(
+            state,
+            Operation::ExtractVariantField {
+                value: allocated,
+                variant: ok_index,
+                field: 0,
+            },
+            IrType::Array(Box::new(UINT32)),
+        );
+        let layout = self.gpu_texture_layout();
+        let texture = self.append(
+            state,
+            Operation::MakeStruct {
+                layout,
+                fields: vec![region, width, height, texels],
+            },
+            IrType::Struct(layout),
+        );
+        let ok_variant = self.result_variant(result_layout, "Ok");
+        Ok(self.append(
+            state,
+            Operation::MakeVariant {
+                layout: result_layout,
+                variant: ok_variant,
+                payload: vec![texture],
+            },
+            IrType::Enum(result_layout),
+        ))
+    }
+
+    /// Служебная функция текстур (строится один раз на программу).
+    pub(crate) fn texture_function(&mut self, name: &'static str) -> FunctionId {
+        if let Some(&id) = self.texture_functions.get(name) {
+            return id;
+        }
+        let layout = self.gpu_texture_layout();
+        let texture = IrType::Struct(layout);
+        let function = match name {
+            texture_functions::PACK => build_pack(),
+            texture_functions::READ => build_read(texture),
+            texture_functions::WRITE => {
+                let pack = self.texture_function(texture_functions::PACK);
+                build_write(texture, pack)
+            }
+            texture_functions::SAMPLE => {
+                let read = self.texture_function(texture_functions::READ);
+                build_sample(texture, read)
+            }
+            texture_functions::WIDTH => build_size(texture, 1, name),
+            _ => build_size(texture, 2, name),
+        };
+        let id = FunctionId(self.module.functions.len());
+        self.module.functions.push(function);
+        self.texture_functions.insert(name, id);
+        id
+    }
+}
+
+fn checked(operator: BinaryOperator, left: ValueId, right: ValueId) -> Operation {
+    Operation::Binary {
+        operator,
+        mode: ArithmeticMode::Checked,
+        left,
+        right,
+    }
+}
+
+/// Построение служебной функции: короткие имена для частых команд.
+struct Emit {
+    builder: FunctionBuilder,
+}
+
+impl Emit {
+    fn new(name: &str, parameters: Vec<IrType>, return_type: IrType) -> Self {
+        Emit {
+            builder: FunctionBuilder::new(name.to_string(), parameters, return_type),
+        }
+    }
+
+    fn parameter(&self, index: usize) -> ValueId {
+        self.builder.parameters()[index]
+    }
+
+    fn op(&mut self, operation: Operation, value_type: IrType) -> ValueId {
+        self.builder.append(operation, value_type)
+    }
+
+    fn integer(&mut self, value: u32) -> ValueId {
+        self.op(
+            Operation::Constant(Constant::Integer(i128::from(value))),
+            UINT32,
+        )
+    }
+
+    fn float(&mut self, value: f32) -> ValueId {
+        self.op(
+            Operation::Constant(Constant::Float(f64::from(value))),
+            IrType::Float32,
+        )
+    }
+
+    fn binary(
+        &mut self,
+        operator: BinaryOperator,
+        left: ValueId,
+        right: ValueId,
+        value_type: IrType,
+    ) -> ValueId {
+        self.op(checked(operator, left, right), value_type)
+    }
+
+    fn compare(&mut self, comparison: Comparison, left: ValueId, right: ValueId) -> ValueId {
+        self.op(
+            Operation::Compare {
+                comparison,
+                left,
+                right,
+            },
+            IrType::Boolean,
+        )
+    }
+
+    fn math(&mut self, function: MathFunction, arguments: Vec<ValueId>) -> ValueId {
+        self.op(
+            Operation::Math {
+                function,
+                arguments,
+            },
+            IrType::Float32,
+        )
+    }
+
+    fn convert(&mut self, value: ValueId, mode: ConversionMode, value_type: IrType) -> ValueId {
+        self.op(Operation::Convert { value, mode }, value_type)
+    }
+
+    /// `condition ? if_true : if_false` (оба значения уже посчитаны).
+    fn select(
+        &mut self,
+        condition: ValueId,
+        if_true: ValueId,
+        if_false: ValueId,
+        value_type: IrType,
+    ) -> ValueId {
+        let yes = self.builder.create_block();
+        let no = self.builder.create_block();
+        let merge = self.builder.create_block();
+        let result = self.builder.add_block_parameter(merge, value_type);
+        self.builder.branch(condition, yes, no, merge);
+        self.builder.switch_to(yes);
+        self.builder.jump(merge, vec![if_true]);
+        self.builder.switch_to(no);
+        self.builder.jump(merge, vec![if_false]);
+        self.builder.switch_to(merge);
+        result
+    }
+
+    /// Остановка программы, если `condition` ложно.
+    fn trap_unless(&mut self, condition: ValueId, code: TrapCode) {
+        let trap = self.builder.create_block();
+        let inside = self.builder.create_block();
+        self.builder.branch(condition, inside, trap, inside);
+        self.builder.switch_to(trap);
+        self.builder.terminate(Terminator::Trap(code));
+        self.builder.switch_to(inside);
+    }
+
+    /// Адрес точки `(x, y)` текстуры (точка за краем — остановка).
+    fn texel_address(&mut self, texture: ValueId, x: ValueId, y: ValueId) -> ValueId {
+        let width = self.op(
+            Operation::ExtractField {
+                value: texture,
+                field: 1,
+            },
+            UINT32,
+        );
+        let height = self.op(
+            Operation::ExtractField {
+                value: texture,
+                field: 2,
+            },
+            UINT32,
+        );
+        let x_inside = self.compare(Comparison::Less, x, width);
+        self.trap_unless(x_inside, TrapCode::PointOutsideTexture);
+        let y_inside = self.compare(Comparison::Less, y, height);
+        self.trap_unless(y_inside, TrapCode::PointOutsideTexture);
+        let wide_x = self.convert(x, ConversionMode::Exact, INDEX);
+        let wide_y = self.convert(y, ConversionMode::Exact, INDEX);
+        let wide_width = self.convert(width, ConversionMode::Exact, INDEX);
+        let row = self.binary(BinaryOperator::Multiply, wide_y, wide_width, INDEX);
+        let index = self.binary(BinaryOperator::Add, row, wide_x, INDEX);
+        let texels = self.op(
+            Operation::ExtractField {
+                value: texture,
+                field: 3,
+            },
+            IrType::Array(Box::new(UINT32)),
+        );
+        self.op(
+            Operation::ArrayElementAddress {
+                array: texels,
+                index,
+            },
+            IrType::pointer_to(UINT32),
+        )
+    }
+
+    fn finish(self) -> intermediate_representation::Function {
+        self.builder.finish()
+    }
+}
+
+/// `GpuTexture.Pack(color) → uint32`: каждый канал обрезается до 0…1 (NaN — 0), умножается
+/// на 255 и округляется до ближайшего (посередине — к чётному); красный — младший байт.
+fn build_pack() -> intermediate_representation::Function {
+    let mut emit = Emit::new(texture_functions::PACK, vec![COLOR], UINT32);
+    let color = emit.parameter(0);
+    let mut packed = emit.integer(0);
+    for lane in 0..4u32 {
+        let value = emit.op(
+            Operation::VectorLane {
+                vector: color,
+                lane: lane as usize,
+            },
+            IrType::Float32,
+        );
+        let scale = emit.float(255.0);
+        let scaled = emit.binary(BinaryOperator::Multiply, value, scale, IrType::Float32);
+        let zero = emit.float(0.0);
+        // Сравнение с NaN ложно: NaN и отрицательные — 0.
+        let positive = emit.compare(Comparison::Greater, scaled, zero);
+        let limited = emit.math(MathFunction::Minimum, vec![scaled, scale]);
+        let clamped = emit.select(positive, limited, zero, IrType::Float32);
+        let rounded = emit.math(MathFunction::Round, vec![clamped]);
+        let byte = emit.convert(rounded, ConversionMode::Exact, UINT32);
+        let shift = emit.integer(8 * lane);
+        let shifted = emit.binary(BinaryOperator::ShiftLeft, byte, shift, UINT32);
+        packed = emit.binary(BinaryOperator::BitwiseOr, packed, shifted, UINT32);
+    }
+    emit.builder.terminate(Terminator::Return(Some(packed)));
+    emit.finish()
+}
+
+/// `GpuTexture.Read(texture, x, y) → цвет`: ступень `n` канала — `n / 255`.
+fn build_read(texture_type: IrType) -> intermediate_representation::Function {
+    let mut emit = Emit::new(
+        texture_functions::READ,
+        vec![texture_type, UINT32, UINT32],
+        COLOR,
+    );
+    let (texture, x, y) = (emit.parameter(0), emit.parameter(1), emit.parameter(2));
+    let address = emit.texel_address(texture, x, y);
+    let texel = emit.op(Operation::Load { pointer: address }, UINT32);
+    let mut lanes = Vec::new();
+    for lane in 0..4u32 {
+        let shift = emit.integer(8 * lane);
+        let shifted = emit.binary(BinaryOperator::ShiftRight, texel, shift, UINT32);
+        let mask = emit.integer(255);
+        let byte = emit.binary(BinaryOperator::BitwiseAnd, shifted, mask, UINT32);
+        let value = emit.convert(byte, ConversionMode::Nearest, IrType::Float32);
+        let scale = emit.float(255.0);
+        lanes.push(emit.binary(BinaryOperator::Divide, value, scale, IrType::Float32));
+    }
+    let color = emit.op(Operation::MakeVector { lanes }, COLOR);
+    emit.builder.terminate(Terminator::Return(Some(color)));
+    emit.finish()
+}
+
+/// `GpuTexture.Write(texture, x, y, color)`.
+fn build_write(texture_type: IrType, pack: FunctionId) -> intermediate_representation::Function {
+    let mut emit = Emit::new(
+        texture_functions::WRITE,
+        vec![texture_type, UINT32, UINT32, COLOR],
+        IrType::Unit,
+    );
+    let (texture, x, y, color) = (
+        emit.parameter(0),
+        emit.parameter(1),
+        emit.parameter(2),
+        emit.parameter(3),
+    );
+    let address = emit.texel_address(texture, x, y);
+    let packed = emit.op(
+        Operation::Call {
+            function: pack,
+            arguments: vec![color],
+        },
+        UINT32,
+    );
+    emit.op(
+        Operation::Store {
+            pointer: address,
+            value: packed,
+        },
+        IrType::Unit,
+    );
+    emit.builder.terminate(Terminator::Return(None));
+    emit.finish()
+}
+
+/// `GpuTexture.Width(texture)` / `Height(texture)`.
+fn build_size(
+    texture_type: IrType,
+    field: usize,
+    name: &str,
+) -> intermediate_representation::Function {
+    let mut emit = Emit::new(name, vec![texture_type], UINT32);
+    let texture = emit.parameter(0);
+    let size = emit.op(
+        Operation::ExtractField {
+            value: texture,
+            field,
+        },
+        UINT32,
+    );
+    emit.builder.terminate(Terminator::Return(Some(size)));
+    emit.finish()
+}
+
+/// `GpuTexture.Sample(texture, point) → цвет`: билинейное сглаживание по правилам Vulkan
+/// (центр точки `x` — `(x + 0.5) / ширина`), за краем картинка повторяется. Бесконечные и
+/// NaN-координаты читаются как 0. Порядок вычислений тот же, что у исполнителя SPIR-V.
+fn build_sample(texture_type: IrType, read: FunctionId) -> intermediate_representation::Function {
+    let mut emit = Emit::new(
+        texture_functions::SAMPLE,
+        vec![texture_type, IrType::Vector(2)],
+        COLOR,
+    );
+    let (texture, point) = (emit.parameter(0), emit.parameter(1));
+    // По каждой оси: две соседние точки и вес второй.
+    let mut axes = Vec::new();
+    for (lane, field) in [(0usize, 1usize), (1, 2)] {
+        let coordinate = emit.op(
+            Operation::VectorLane {
+                vector: point,
+                lane,
+            },
+            IrType::Float32,
+        );
+        let size = emit.op(
+            Operation::ExtractField {
+                value: texture,
+                field,
+            },
+            UINT32,
+        );
+        let size_float = emit.convert(size, ConversionMode::Nearest, IrType::Float32);
+        let scaled = emit.binary(
+            BinaryOperator::Multiply,
+            coordinate,
+            size_float,
+            IrType::Float32,
+        );
+        let half = emit.float(0.5);
+        let shifted = emit.binary(BinaryOperator::Subtract, scaled, half, IrType::Float32);
+        // Конечно ли число: `t − t` — 0 у конечных, NaN у NaN и бесконечностей.
+        let difference = emit.binary(BinaryOperator::Subtract, shifted, shifted, IrType::Float32);
+        let zero = emit.float(0.0);
+        let finite = emit.compare(Comparison::Equal, difference, zero);
+        let position = emit.select(finite, shifted, zero, IrType::Float32);
+        let floor = emit.math(MathFunction::Floor, vec![position]);
+        let weight = emit.binary(BinaryOperator::Subtract, position, floor, IrType::Float32);
+        // Повтор: floor − размер·⌊floor / размер⌋; за пределами 0…размер (неточность
+        // огромных чисел) — 0.
+        let ratio = emit.binary(BinaryOperator::Divide, floor, size_float, IrType::Float32);
+        let turns = emit.math(MathFunction::Floor, vec![ratio]);
+        let whole = emit.binary(BinaryOperator::Multiply, size_float, turns, IrType::Float32);
+        let wrapped = emit.binary(BinaryOperator::Subtract, floor, whole, IrType::Float32);
+        let not_negative = emit.compare(Comparison::GreaterOrEqual, wrapped, zero);
+        let below = emit.compare(Comparison::Less, wrapped, size_float);
+        let limited = emit.select(below, wrapped, zero, IrType::Float32);
+        let first_float = emit.select(not_negative, limited, zero, IrType::Float32);
+        let first = emit.convert(first_float, ConversionMode::Exact, UINT32);
+        let one = emit.integer(1);
+        let next = emit.binary(BinaryOperator::Add, first, one, UINT32);
+        let at_edge = emit.compare(Comparison::Equal, next, size);
+        let zero_index = emit.integer(0);
+        let second = emit.select(at_edge, zero_index, next, UINT32);
+        axes.push((first, second, weight));
+    }
+    let [(x0, x1, alpha), (y0, y1, beta)] = [axes[0], axes[1]];
+    let one = emit.float(1.0);
+    let one_minus_alpha = emit.binary(BinaryOperator::Subtract, one, alpha, IrType::Float32);
+    let one_minus_beta = emit.binary(BinaryOperator::Subtract, one, beta, IrType::Float32);
+    let corners = [
+        (x0, y0, one_minus_alpha, one_minus_beta),
+        (x1, y0, alpha, one_minus_beta),
+        (x0, y1, one_minus_alpha, beta),
+        (x1, y1, alpha, beta),
+    ];
+    let mut total: Option<ValueId> = None;
+    for (x, y, horizontal, vertical) in corners {
+        let color = emit.op(
+            Operation::Call {
+                function: read,
+                arguments: vec![texture, x, y],
+            },
+            COLOR,
+        );
+        let weight = emit.binary(
+            BinaryOperator::Multiply,
+            horizontal,
+            vertical,
+            IrType::Float32,
+        );
+        let weights = emit.op(
+            Operation::MakeVector {
+                lanes: vec![weight; 4],
+            },
+            COLOR,
+        );
+        let part = emit.binary(BinaryOperator::Multiply, color, weights, COLOR);
+        total = Some(match total {
+            None => part,
+            Some(sum) => emit.binary(BinaryOperator::Add, sum, part, COLOR),
+        });
+    }
+    let total = total.unwrap_or(one);
+    emit.builder.terminate(Terminator::Return(Some(total)));
+    emit.finish()
+}

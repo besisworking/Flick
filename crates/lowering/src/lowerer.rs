@@ -119,6 +119,10 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) dma_layout_id: Option<intermediate_representation::StructId>,
     pub(crate) gpu_array_symbol: Option<SymbolId>,
     pub(crate) gpu_atomic_array_symbol: Option<SymbolId>,
+    pub(crate) gpu_texture_symbol: Option<SymbolId>,
+    /// Раскладка `GpuTexture` и служебные функции текстур (`texture.rs`).
+    pub(crate) gpu_texture_layout: Option<StructId>,
+    pub(crate) texture_functions: HashMap<&'static str, FunctionId>,
     pub(crate) group_values_symbol: Option<SymbolId>,
     pub(crate) gpu_thread_symbol: Option<SymbolId>,
     pub(crate) memory_error_symbol: Option<SymbolId>,
@@ -182,6 +186,9 @@ impl<'a> Lowerer<'a> {
             dma_layout_id: None,
             gpu_array_symbol: builtin("GpuArray"),
             gpu_atomic_array_symbol: builtin("GpuAtomicArray"),
+            gpu_texture_symbol: builtin("GpuTexture"),
+            gpu_texture_layout: None,
+            texture_functions: HashMap::new(),
             group_values_symbol: builtin("GroupValues"),
             gpu_thread_symbol: builtin("GpuThread"),
             memory_error_symbol: builtin("MemoryError"),
@@ -713,6 +720,9 @@ impl<'a> Lowerer<'a> {
             let element = self.lower_type(&arguments[0], span)?;
             let atomic = Some(symbol) == self.gpu_atomic_array_symbol;
             return Ok(IrType::Struct(self.gpu_array_layout(element, atomic)));
+        }
+        if Some(symbol) == self.gpu_texture_symbol {
+            return Ok(IrType::Struct(self.gpu_texture_layout()));
         }
         // Значения группы — массив (общая память группы на видеокарте).
         if Some(symbol) == self.group_values_symbol {

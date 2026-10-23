@@ -2842,7 +2842,7 @@ fn shaders_are_declared_by_rules() {
         vec![
             "error: the first parameter of vertex shader `NoPosition` is a struct of 32-bit numbers and vectors: its inputs",
             "error: vertex shader `NoPosition` returns a struct with `vector4_float32 position` (the place on the screen) and the data for pixels",
-            "error: shader parameter `numbers` is a value for the whole drawing: a plain or `shared` value, not a resource",
+            "error: shader parameter `numbers` is a value for the whole drawing: a plain or `shared` value (or a `shared GpuTexture`), not a resource",
             "error: fragment shader `NotColor` returns the color: `vector4_float32`",
         ]
     );
@@ -3011,6 +3011,55 @@ fn operators_belong_to_math_types() {
             "error: only a method of a math type can be an operator",
             "error: `+` cannot be applied to `Complex`",
             "error: `Complex` has no `operator(*)` that takes `int32`",
+        ]
+    );
+}
+
+#[test]
+fn textures_are_created_lent_and_shaded_by_rules() {
+    assert_eq!(
+        analyze_one(&[
+            "struct Painted",
+            "{",
+            "    vector4_float32 position",
+            "    vector2_float32 surface",
+            "}",
+            "",
+            "kernel(8, 8) function void Copy(GpuThread thread, exclusive GpuTexture target, shared GpuTexture source)",
+            "{",
+            "    target.Write(thread.x, thread.y, source.Read(thread.x, thread.y))",
+            "}",
+            "",
+            "kernel(8) function void Keep(GpuThread thread, owned GpuTexture image)",
+            "{",
+            "}",
+            "",
+            "fragment function vector4_float32 Shade(Painted pixel, shared GpuTexture albedo)",
+            "{",
+            "    return albedo.Sample(pixel.surface)",
+            "}",
+            "",
+            "fragment function vector4_float32 Paint(Painted pixel, exclusive GpuTexture canvas)",
+            "{",
+            "    return pixel.position",
+            "}",
+            "",
+            "may_block function Result<uint32, GpuError> Start()",
+            "{",
+            "    var image = try Gpu.NewTexture(16, 8, vector4_float32{x: 1.0, y: 0.0, z: 0.0, w: 1.0})",
+            "    try Gpu.Run(Copy, 16, 8, image, image)",
+            "    image.Write(1, 2, image.Sample(vector2_float32{x: 0.5, y: 0.5}))",
+            "    let red = image.Read(1, 2).x",
+            "    let wrong = image.Read(1.0, 2)",
+            "    return ok(image.Width() * image.Height())",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: kernel parameter `image` can only be `shared` or `exclusive`",
+            "error: shader parameter `canvas` is a value for the whole drawing: a plain or `shared` value (or a `shared GpuTexture`), not a resource",
+            "error: `image` is passed to `Copy` twice, and the kernel writes into it",
+            "error: expected `uint32`, found `float32`",
         ]
     );
 }
