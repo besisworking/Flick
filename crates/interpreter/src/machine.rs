@@ -92,7 +92,9 @@ impl fmt::Display for Trap {
             Trap::DeviceAccessOutOfBounds => {
                 write!(formatter, "an access outside the device memory")
             }
-            Trap::PointOutsideTexture => write!(formatter, "a point outside a texture"),
+            Trap::PointOutsideTexture => {
+                write!(formatter, "a point outside a texture or a depth buffer")
+            }
             Trap::IterationLimitExceeded => {
                 write!(
                     formatter,

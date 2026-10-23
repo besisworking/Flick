@@ -137,6 +137,7 @@ pub(crate) struct LibraryTypes {
     pub(crate) gpu_array: Option<SymbolId>,
     pub(crate) gpu_atomic_array: Option<SymbolId>,
     pub(crate) gpu_texture: Option<SymbolId>,
+    pub(crate) gpu_depth_buffer: Option<SymbolId>,
     pub(crate) group_values: Option<SymbolId>,
     pub(crate) gpu_thread: Option<SymbolId>,
     pub(crate) gpu_error: Option<SymbolId>,
@@ -390,6 +391,20 @@ impl<'a> Checker<'a> {
                 // Текстура видеокарты — тоже ресурс.
                 "GpuTexture" => {
                     self.library.gpu_texture = Some(symbol_id);
+                    self.resource_types.insert(symbol_id);
+                    if let Some(&release) = self
+                        .program
+                        .methods
+                        .get(&symbol_id)
+                        .and_then(|methods| methods.get("Release"))
+                    {
+                        self.cleanups.methods.insert(symbol_id, release);
+                    }
+                    0
+                }
+                // Буфер глубины рисования — тоже ресурс.
+                "GpuDepthBuffer" => {
+                    self.library.gpu_depth_buffer = Some(symbol_id);
                     self.resource_types.insert(symbol_id);
                     if let Some(&release) = self
                         .program

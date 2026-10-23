@@ -150,7 +150,18 @@ impl Lowerer<'_> {
                 result_type,
             ),
             ("Gpu", "Run") => self.lower_gpu_run(state, arguments, expression, result_type),
-            ("Gpu", "Draw") => self.lower_gpu_draw(state, arguments, expression, result_type),
+            ("Gpu", "Draw") => {
+                self.lower_gpu_draw(state, arguments, expression, result_type, false)
+            }
+            ("Gpu", "DrawWithDepth") => {
+                self.lower_gpu_draw(state, arguments, expression, result_type, true)
+            }
+            ("Gpu", "NewDepthBuffer") => {
+                self.lower_gpu_new_depth_buffer(state, arguments, expression, result_type)
+            }
+            ("GpuDepthBuffer", _) => {
+                self.lower_gpu_depth_method(state, name, callee, arguments, expression, result_type)
+            }
             ("Gpu", "NewTexture") => {
                 self.lower_gpu_new_texture(state, arguments, expression, result_type)
             }

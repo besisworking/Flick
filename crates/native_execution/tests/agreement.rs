@@ -3605,6 +3605,59 @@ const DRAWING: &[&str] = &[
     "        Error(_) => false",
     "    }",
     "}",
+    "",
+    "/// Два треугольника на весь экран: сначала красный на глубине 0.25, потом зелёный на",
+    "/// глубине `second`. Ответ: красный и зелёный точки (3, 3), записанная глубина, ширина буфера.",
+    "may_block function Result<vector4_float32, GpuError> Layers(boolean withDepth, float32 second, boolean clear)",
+    "{",
+    "    let red = vector4_float32{x: 1.0, y: 0.0, z: 0.0, w: 1.0}",
+    "    let green = vector4_float32{x: 0.0, y: 1.0, z: 0.0, w: 1.0}",
+    "    var corners = try Gpu.NewArray(3, At(-1.0, -1.0, 0.25, 1.0, red, 0))",
+    "    corners.Write(1, At(3.0, -1.0, 0.25, 1.0, red, 0))",
+    "    corners.Write(2, At(-1.0, 3.0, 0.25, 1.0, red, 0))",
+    "    var frame = try Gpu.NewTexture(6, 5, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0})",
+    "    var depth = try Gpu.NewDepthBuffer(6, 5)",
+    "    let initial = depth.Read(3, 3)",
+    "    if (withDepth)",
+    "    {",
+    "        try Gpu.DrawWithDepth(Pass, Fill, corners, frame, depth)",
+    "    }",
+    "    else",
+    "    {",
+    "        try Gpu.Draw(Pass, Fill, corners, frame)",
+    "    }",
+    "    if (clear)",
+    "    {",
+    "        depth.Clear()",
+    "    }",
+    "    corners.Write(0, At(-1.0, -1.0, second, 1.0, green, 0))",
+    "    corners.Write(1, At(3.0, -1.0, second, 1.0, green, 0))",
+    "    corners.Write(2, At(-1.0, 3.0, second, 1.0, green, 0))",
+    "    if (withDepth)",
+    "    {",
+    "        try Gpu.DrawWithDepth(Pass, Fill, corners, frame, depth)",
+    "    }",
+    "    else",
+    "    {",
+    "        try Gpu.Draw(Pass, Fill, corners, frame)",
+    "    }",
+    "    let color = frame.Read(3, 3)",
+    "    return ok(vector4_float32{x: color.x, y: color.y, z: depth.Read(3, 3), w: initial + float32.NearestFrom(depth.Width())})",
+    "}",
+    "",
+    "may_block function float32 LayersLane(boolean withDepth, float32 second, boolean clear, uint32 lane)",
+    "{",
+    "    let result = match (Layers(withDepth, second, clear))",
+    "    {",
+    "        Ok(result) => result",
+    "        Error(_) => vector4_float32{x: -1.0, y: -1.0, z: -1.0, w: -1.0}",
+    "    }",
+    "    mutable float32 value = result.w",
+    "    if (lane == 0) { value = result.x }",
+    "    if (lane == 1) { value = result.y }",
+    "    if (lane == 2) { value = result.z }",
+    "    return value",
+    "}",
 ];
 
 /// Рисование на процессоре по правилам Vulkan: покрытие без щелей и наложений, смешивание
@@ -3705,4 +3758,33 @@ fn drawing_follows_the_vulkan_rules() {
     ] {
         assert_eq!(floor(x, y), drawn, "({x}, {y})");
     }
+    // Буфер глубины: ближнее закрывает дальнее, нарисованное позже; равная глубина не
+    // проходит («меньше»); после `Clear` рисуется снова; без буфера — поздний поверх.
+    let layers = |with_depth: bool, second: f32, clear: bool| -> [f32; 4] {
+        std::array::from_fn(|index| {
+            let arguments = vec![
+                Value::Boolean(with_depth),
+                float(second),
+                Value::Boolean(clear),
+                Value::Integer(index as i128),
+            ];
+            assert_eq!(
+                assert_agreement(&module, "game.LayersLane", std::slice::from_ref(&arguments)),
+                1
+            );
+            match machine()
+                .call_by_name("game.LayersLane", arguments)
+                .unwrap()
+            {
+                Value::Float(value) => value as f32,
+                other => panic!("{other:?}"),
+            }
+        })
+    };
+    // Красный, зелёный, записанная глубина, начальная глубина + ширина буфера.
+    assert_eq!(layers(true, 0.75, false), [1.0, 0.0, 0.25, 7.0]);
+    assert_eq!(layers(true, 0.25, false), [1.0, 0.0, 0.25, 7.0]);
+    assert_eq!(layers(true, 0.125, false), [0.0, 1.0, 0.125, 7.0]);
+    assert_eq!(layers(true, 0.75, true), [0.0, 1.0, 0.75, 7.0]);
+    assert_eq!(layers(false, 0.75, false), [0.0, 1.0, 1.0, 7.0]);
 }

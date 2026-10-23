@@ -383,7 +383,10 @@ impl Checker<'_> {
             return self.gpu_run_call(arguments, expected, span);
         }
         if Some(owner) == self.library.gpu && method_name == "Draw" {
-            return self.gpu_draw_call(arguments, expected, span);
+            return self.gpu_draw_call(arguments, expected, span, false);
+        }
+        if Some(owner) == self.library.gpu && method_name == "DrawWithDepth" {
+            return self.gpu_draw_call(arguments, expected, span, true);
         }
         let Some(signature) = self.method_signature(method, owner) else {
             self.check_loose_arguments(arguments);
@@ -754,6 +757,51 @@ impl Checker<'_> {
         }
         if Some(owner) == self.library.gpu_texture {
             return self.gpu_texture_method_signature(method, owner);
+        }
+        if Some(owner) == self.library.gpu_depth_buffer {
+            let coordinate = |name: &str| {
+                FieldInfo::new(Some(name.to_string()), Type::Primitive(Primitive::UInt32))
+            };
+            let (passing, parameters, return_type) = match self.symbol_name(method) {
+                "Read" => (
+                    None,
+                    vec![coordinate("x"), coordinate("y")],
+                    Type::Primitive(Primitive::Float32),
+                ),
+                "Clear" => (Some(PassingMode::Exclusive), Vec::new(), Type::void()),
+                "Width" | "Height" => (None, Vec::new(), Type::Primitive(Primitive::UInt32)),
+                "Release" => (Some(PassingMode::Owned), Vec::new(), Type::void()),
+                _ => return None,
+            };
+            return Some(Signature {
+                inferred_parameters: Vec::new(),
+                explicit_parameters: Vec::new(),
+                receiver: Some((
+                    passing,
+                    Type::Named {
+                        symbol: owner,
+                        arguments: Vec::new(),
+                    },
+                )),
+                parameters,
+                return_type,
+            });
+        }
+        // `Gpu.NewDepthBuffer(width, height)`: глубина 1 (дальняя плоскость) во всех точках.
+        if Some(owner) == self.library.gpu && self.symbol_name(method) == "NewDepthBuffer" {
+            let size = |name: &str| {
+                FieldInfo::new(Some(name.to_string()), Type::Primitive(Primitive::UInt32))
+            };
+            return Some(Signature {
+                inferred_parameters: Vec::new(),
+                explicit_parameters: Vec::new(),
+                receiver: None,
+                parameters: vec![size("width"), size("height")],
+                return_type: self.gpu_result(Type::Named {
+                    symbol: self.library.gpu_depth_buffer?,
+                    arguments: Vec::new(),
+                })?,
+            });
         }
         // `Gpu.NewTexture(width, height, color)`: текстура, залитая одним цветом.
         if Some(owner) == self.library.gpu && self.symbol_name(method) == "NewTexture" {
@@ -1444,7 +1492,13 @@ impl Checker<'_> {
         arguments: &[Argument],
         expected: Option<&Type>,
         span: Span,
+        with_depth: bool,
     ) -> Type {
+        let call_name = if with_depth {
+            "Gpu.DrawWithDepth"
+        } else {
+            "Gpu.Draw"
+        };
         let vertex = self.named_shader(arguments.first());
         let fragment = self.named_shader(arguments.get(1));
         let (Some((vertex, ShaderStage::Vertex)), Some((fragment, ShaderStage::Fragment))) =
@@ -1453,9 +1507,13 @@ impl Checker<'_> {
             let at = arguments.first().map_or(span, |first| first.value.span);
             self.error(
                 at,
-                "`Gpu.Draw` draws with two shaders: first a `vertex function`, then a `fragment function`"
-                    .to_string(),
-                Some("`Gpu.Draw(Place, Shade, corners, frame)`".to_string()),
+                format!(
+                    "`{call_name}` draws with two shaders: first a `vertex function`, then a `fragment function`"
+                ),
+                Some(format!(
+                    "`{call_name}(Place, Shade, corners, frame{})`",
+                    if with_depth { ", depth" } else { "" }
+                )),
             );
             self.check_loose_arguments(arguments.get(2..).unwrap_or_default());
             return Type::Error;
@@ -1517,6 +1575,20 @@ impl Checker<'_> {
             ),
             target,
         ];
+        if with_depth {
+            let Some(depth_buffer) = self.library.gpu_depth_buffer else {
+                return Type::Error;
+            };
+            let mut depth = FieldInfo::new(
+                Some("depth".to_string()),
+                Type::Named {
+                    symbol: depth_buffer,
+                    arguments: Vec::new(),
+                },
+            );
+            depth.passing = Some(PassingMode::Exclusive);
+            parameters.push(depth);
+        }
         parameters.extend(vertex_signature.parameters.iter().skip(1).cloned());
         parameters.extend(fragment_signature.parameters.iter().skip(1).cloned());
         let Some(return_type) = self.gpu_result(Type::void()) else {
@@ -1531,7 +1603,7 @@ impl Checker<'_> {
         };
         let result = self.check_call_arguments(
             &signature,
-            &format!("Gpu.Draw({vertex_name}, {fragment_name})"),
+            &format!("{call_name}({vertex_name}, {fragment_name})"),
             &[],
             &arguments[2.min(arguments.len())..],
             expected,
@@ -1557,7 +1629,7 @@ impl Checker<'_> {
                 self.error(
                     argument.value.span,
                     format!(
-                        "`{}` is passed to `Gpu.Draw` twice, and the drawing writes into it",
+                        "`{}` is passed to `{call_name}` twice, and the drawing writes into it",
                         name.text
                     ),
                     Some(

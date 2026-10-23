@@ -250,6 +250,341 @@ fn checked(operator: BinaryOperator, left: ValueId, right: ValueId) -> Operation
     }
 }
 
+/// Служебные функции буфера глубины (только на процессоре: в коде видеокарты буфера нет —
+/// с ним работает само рисование).
+pub(crate) mod depth_functions {
+    pub const READ: &str = "GpuDepthBuffer.Read";
+    pub const CLEAR: &str = "GpuDepthBuffer.Clear";
+    /// `Test(buffer, x, y, depth) → boolean`: ближе ли точка записанной; если да — её
+    /// глубина записывается.
+    pub const TEST: &str = "GpuDepthBuffer.Test";
+}
+
+impl Lowerer<'_> {
+    /// Раскладка `GpuDepthBuffer`: `{ регион, ширина, высота, глубины float32 }`.
+    pub(crate) fn gpu_depth_layout(&mut self) -> StructId {
+        if let Some(id) = self.gpu_depth_layout {
+            return id;
+        }
+        let id = StructId(self.module.structs.len());
+        self.module.structs.push(StructLayout {
+            name: "GpuDepthBuffer".to_string(),
+            fields: vec![
+                ("region".to_string(), IrType::Region),
+                ("width".to_string(), UINT32),
+                ("height".to_string(), UINT32),
+                (
+                    "depths".to_string(),
+                    IrType::Array(Box::new(IrType::Float32)),
+                ),
+            ],
+        });
+        self.gpu_depth_layout = Some(id);
+        id
+    }
+
+    pub(crate) fn depth_function(&mut self, name: &'static str) -> FunctionId {
+        if let Some(&id) = self.texture_functions.get(name) {
+            return id;
+        }
+        let buffer = IrType::Struct(self.gpu_depth_layout());
+        let function = match name {
+            depth_functions::READ => build_depth_read(buffer),
+            depth_functions::CLEAR => build_depth_clear(buffer),
+            _ => build_depth_test(buffer),
+        };
+        let id = FunctionId(self.module.functions.len());
+        self.module.functions.push(function);
+        self.texture_functions.insert(name, id);
+        id
+    }
+
+    /// `Gpu.NewDepthBuffer(width, height)` и методы `GpuDepthBuffer`.
+    pub(crate) fn lower_gpu_depth_method(
+        &mut self,
+        state: &mut FunctionState,
+        name: &str,
+        callee: &Expression,
+        arguments: &[Argument],
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let ExpressionKind::Member { object, .. } = &callee.kind else {
+            return unsupported(callee.span, "a `GpuDepthBuffer` method without a value");
+        };
+        let layout = self.gpu_depth_layout();
+        let buffer = if name == "Clear" {
+            let place = self.lower_place(state, object)?;
+            self.append(
+                state,
+                Operation::Load { pointer: place },
+                IrType::Struct(layout),
+            )
+        } else {
+            self.lower_expression(state, object)?
+        };
+        match name {
+            "Release" => {
+                self.release_gpu_array(state, buffer);
+                Ok(self.constant(state, Constant::Unit, IrType::Unit))
+            }
+            "Width" | "Height" => Ok(self.append(
+                state,
+                Operation::ExtractField {
+                    value: buffer,
+                    field: if name == "Width" { 1 } else { 2 },
+                },
+                UINT32,
+            )),
+            "Read" | "Clear" => {
+                let mut call_arguments = vec![buffer];
+                for argument in arguments {
+                    call_arguments.push(self.lower_expression(state, &argument.value)?);
+                }
+                let function = self.depth_function(if name == "Read" {
+                    depth_functions::READ
+                } else {
+                    depth_functions::CLEAR
+                });
+                Ok(self.append(
+                    state,
+                    Operation::Call {
+                        function,
+                        arguments: call_arguments,
+                    },
+                    result_type,
+                ))
+            }
+            _ => unsupported(expression.span, format!("`GpuDepthBuffer.{name}`")),
+        }
+    }
+
+    /// `Gpu.NewDepthBuffer(width, height)`: регион на все точки, глубина 1.
+    pub(crate) fn lower_gpu_new_depth_buffer(
+        &mut self,
+        state: &mut FunctionState,
+        arguments: &[Argument],
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let [width, height] = arguments else {
+            return unsupported(expression.span, "`Gpu.NewDepthBuffer` without its sizes");
+        };
+        let IrType::Enum(result_layout) = result_type else {
+            return unsupported(expression.span, "`Gpu.NewDepthBuffer` without a `Result`");
+        };
+        let width = self.lower_expression(state, &width.value)?;
+        let height = self.lower_expression(state, &height.value)?;
+        let far = self.constant(state, Constant::Float(1.0), IrType::Float32);
+        let (region, depths) = self.texel_array(
+            state,
+            width,
+            height,
+            far,
+            Type::Primitive(type_checking::Primitive::Float32),
+            expression,
+        )?;
+        let layout = self.gpu_depth_layout();
+        let buffer = self.append(
+            state,
+            Operation::MakeStruct {
+                layout,
+                fields: vec![region, width, height, depths],
+            },
+            IrType::Struct(layout),
+        );
+        let ok_variant = self.result_variant(result_layout, "Ok");
+        Ok(self.append(
+            state,
+            Operation::MakeVariant {
+                layout: result_layout,
+                variant: ok_variant,
+                payload: vec![buffer],
+            },
+            IrType::Enum(result_layout),
+        ))
+    }
+
+    /// Регион ровно на `width × height` значений и массив в нём, залитый `initial`.
+    fn texel_array(
+        &mut self,
+        state: &mut FunctionState,
+        width: ValueId,
+        height: ValueId,
+        initial: ValueId,
+        element: Type,
+        expression: &Expression,
+    ) -> LoweringResult<(ValueId, ValueId)> {
+        let wide_width = self.append(
+            state,
+            Operation::Convert {
+                value: width,
+                mode: ConversionMode::Exact,
+            },
+            INDEX,
+        );
+        let wide_height = self.append(
+            state,
+            Operation::Convert {
+                value: height,
+                mode: ConversionMode::Exact,
+            },
+            INDEX,
+        );
+        let count = self.append(
+            state,
+            checked(BinaryOperator::Multiply, wide_width, wide_height),
+            INDEX,
+        );
+        let four = self.constant(state, Constant::Integer(4), INDEX);
+        let capacity = self.append(state, checked(BinaryOperator::Multiply, count, four), INDEX);
+        let region = self.append(state, Operation::RegionCreate { capacity }, IrType::Region);
+        let (Some(result_symbol), Some(memory_error), Some(array_symbol)) = (
+            self.result_symbol,
+            self.memory_error_symbol,
+            self.array_symbol,
+        ) else {
+            return unsupported(expression.span, "GPU memory without `Result` or `Array`");
+        };
+        let element_type = self.lower_type(&element, expression.span)?;
+        let allocation_type = Type::Named {
+            symbol: result_symbol,
+            arguments: vec![
+                Type::Named {
+                    symbol: array_symbol,
+                    arguments: vec![element],
+                },
+                Type::Named {
+                    symbol: memory_error,
+                    arguments: Vec::new(),
+                },
+            ],
+        };
+        let allocation_layout = self.enum_layout(&allocation_type, expression.span)?;
+        let allocated = self.append(
+            state,
+            Operation::RegionAllocateArray {
+                region,
+                count,
+                initial,
+                result: allocation_layout,
+            },
+            IrType::Enum(allocation_layout),
+        );
+        let ok_index = self.result_variant(allocation_layout, "Ok");
+        let values = self.append(
+            state,
+            Operation::ExtractVariantField {
+                value: allocated,
+                variant: ok_index,
+                field: 0,
+            },
+            IrType::Array(Box::new(element_type)),
+        );
+        Ok((region, values))
+    }
+}
+
+/// `GpuDepthBuffer.Read(buffer, x, y) → float32`.
+fn build_depth_read(buffer_type: IrType) -> intermediate_representation::Function {
+    let mut emit = Emit::new(
+        depth_functions::READ,
+        vec![buffer_type, UINT32, UINT32],
+        IrType::Float32,
+    );
+    let (buffer, x, y) = (emit.parameter(0), emit.parameter(1), emit.parameter(2));
+    let address = emit.texel_address(buffer, x, y, IrType::Float32);
+    let depth = emit.op(Operation::Load { pointer: address }, IrType::Float32);
+    emit.builder.terminate(Terminator::Return(Some(depth)));
+    emit.finish()
+}
+
+/// `GpuDepthBuffer.Test(buffer, x, y, depth) → boolean`: проверка глубины Vulkan «меньше»:
+/// точка рисуется, если она строго ближе записанной; тогда записывается её глубина.
+fn build_depth_test(buffer_type: IrType) -> intermediate_representation::Function {
+    let mut emit = Emit::new(
+        depth_functions::TEST,
+        vec![buffer_type, UINT32, UINT32, IrType::Float32],
+        IrType::Boolean,
+    );
+    let (buffer, x, y, depth) = (
+        emit.parameter(0),
+        emit.parameter(1),
+        emit.parameter(2),
+        emit.parameter(3),
+    );
+    let address = emit.texel_address(buffer, x, y, IrType::Float32);
+    let stored = emit.op(Operation::Load { pointer: address }, IrType::Float32);
+    let nearer = emit.compare(Comparison::Less, depth, stored);
+    let write = emit.builder.create_block();
+    let done = emit.builder.create_block();
+    emit.builder.branch(nearer, write, done, done);
+    emit.builder.switch_to(write);
+    emit.op(
+        Operation::Store {
+            pointer: address,
+            value: depth,
+        },
+        IrType::Unit,
+    );
+    emit.builder.jump(done, Vec::new());
+    emit.builder.switch_to(done);
+    emit.builder.terminate(Terminator::Return(Some(nearer)));
+    emit.finish()
+}
+
+/// `GpuDepthBuffer.Clear(buffer)`: глубина 1 во всех точках.
+fn build_depth_clear(buffer_type: IrType) -> intermediate_representation::Function {
+    let mut emit = Emit::new(depth_functions::CLEAR, vec![buffer_type], IrType::Unit);
+    let buffer = emit.parameter(0);
+    let depths = emit.op(
+        Operation::ExtractField {
+            value: buffer,
+            field: 3,
+        },
+        IrType::Array(Box::new(IrType::Float32)),
+    );
+    let count = emit.op(Operation::ArrayCount { array: depths }, INDEX);
+    let far = emit.float(1.0);
+    let zero = emit.op(Operation::Constant(Constant::Integer(0)), INDEX);
+    let one = emit.op(Operation::Constant(Constant::Integer(1)), INDEX);
+    let header = emit.builder.create_block();
+    let index = emit.builder.add_block_parameter(header, INDEX);
+    let check = emit.builder.create_block();
+    let inside = emit.builder.create_block();
+    let step = emit.builder.create_block();
+    let next = emit.builder.add_block_parameter(step, INDEX);
+    let exit = emit.builder.create_block();
+    emit.builder.jump(header, vec![zero]);
+    emit.builder.switch_to(header);
+    emit.builder.enter_loop(check, exit, step);
+    emit.builder.switch_to(check);
+    let more = emit.compare(Comparison::Less, index, count);
+    emit.builder.branch(more, inside, exit, inside);
+    emit.builder.switch_to(inside);
+    let address = emit.op(
+        Operation::ArrayElementAddress {
+            array: depths,
+            index,
+        },
+        IrType::pointer_to(IrType::Float32),
+    );
+    emit.op(
+        Operation::Store {
+            pointer: address,
+            value: far,
+        },
+        IrType::Unit,
+    );
+    let following = emit.binary(BinaryOperator::Add, index, one, INDEX);
+    emit.builder.jump(step, vec![following]);
+    emit.builder.switch_to(step);
+    emit.builder.jump(header, vec![next]);
+    emit.builder.switch_to(exit);
+    emit.builder.terminate(Terminator::Return(None));
+    emit.finish()
+}
+
 /// Построение служебной функции: короткие имена для частых команд.
 struct Emit {
     builder: FunctionBuilder,
@@ -351,7 +686,13 @@ impl Emit {
     }
 
     /// Адрес точки `(x, y)` текстуры (точка за краем — остановка).
-    fn texel_address(&mut self, texture: ValueId, x: ValueId, y: ValueId) -> ValueId {
+    fn texel_address(
+        &mut self,
+        texture: ValueId,
+        x: ValueId,
+        y: ValueId,
+        element: IrType,
+    ) -> ValueId {
         let width = self.op(
             Operation::ExtractField {
                 value: texture,
@@ -380,14 +721,14 @@ impl Emit {
                 value: texture,
                 field: 3,
             },
-            IrType::Array(Box::new(UINT32)),
+            IrType::Array(Box::new(element.clone())),
         );
         self.op(
             Operation::ArrayElementAddress {
                 array: texels,
                 index,
             },
-            IrType::pointer_to(UINT32),
+            IrType::pointer_to(element),
         )
     }
 
@@ -435,7 +776,7 @@ fn build_read(texture_type: IrType) -> intermediate_representation::Function {
         COLOR,
     );
     let (texture, x, y) = (emit.parameter(0), emit.parameter(1), emit.parameter(2));
-    let address = emit.texel_address(texture, x, y);
+    let address = emit.texel_address(texture, x, y, UINT32);
     let texel = emit.op(Operation::Load { pointer: address }, UINT32);
     let mut lanes = Vec::new();
     for lane in 0..4u32 {
@@ -465,7 +806,7 @@ fn build_write(texture_type: IrType, pack: FunctionId) -> intermediate_represent
         emit.parameter(2),
         emit.parameter(3),
     );
-    let address = emit.texel_address(texture, x, y);
+    let address = emit.texel_address(texture, x, y, UINT32);
     let packed = emit.op(
         Operation::Call {
             function: pack,

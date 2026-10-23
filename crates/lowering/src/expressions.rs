@@ -1633,7 +1633,12 @@ impl Lowerer<'_> {
             && self.program.symbol(owner).location.is_none()
             && matches!(
                 self.program.symbol(owner).name.as_str(),
-                "Gpu" | "GpuArray" | "GpuAtomicArray" | "GroupValues" | "GpuTexture"
+                "Gpu"
+                    | "GpuArray"
+                    | "GpuAtomicArray"
+                    | "GroupValues"
+                    | "GpuTexture"
+                    | "GpuDepthBuffer"
             )
         {
             let owner_name = self.program.symbol(owner).name.clone();

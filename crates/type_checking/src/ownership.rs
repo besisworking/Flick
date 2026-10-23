@@ -701,7 +701,7 @@ impl Checker<'_> {
         // Ресурс, уже отданный этому вызову (для проверки `try` в следующих аргументах).
         let mut given: Option<Span> = None;
         let is_gpu_run = target.is_some_and(|target| {
-            matches!(self.symbol_name(target), "Run" | "Draw")
+            matches!(self.symbol_name(target), "Run" | "Draw" | "DrawWithDepth")
                 && matches!(self.symbol_kind(target), SymbolKind::Method { owner }
                     if Some(owner) == self.library.gpu)
         });

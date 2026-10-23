@@ -27,11 +27,12 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 23] = [
+pub(crate) const LIBRARY_TYPES: [&str; 24] = [
     "Console",
     "Gpu",
     "GpuArray",
     "GpuTexture",
+    "GpuDepthBuffer",
     "GpuAtomicArray",
     "GroupValues",
     "GpuThread",
@@ -100,14 +101,24 @@ pub(crate) const FILE_METHODS: [&str; 4] = ["Write", "WriteText", "Exists", "Del
 
 /// Видеокарта (`gpu-v1.md`): `Gpu.NewArray(count, initial)` — массив в её памяти,
 /// `Gpu.Run(ядро, потоков, аргументы...)` — запуск ядра.
-pub(crate) const GPU_METHODS: [&str; 5] =
-    ["NewArray", "NewAtomicArray", "NewTexture", "Run", "Draw"];
+pub(crate) const GPU_METHODS: [&str; 7] = [
+    "NewArray",
+    "NewAtomicArray",
+    "NewTexture",
+    "NewDepthBuffer",
+    "Run",
+    "Draw",
+    "DrawWithDepth",
+];
 /// Массив видеокарты на процессоре: `Read(i)`, `Write(i, value)`, `Count()`, `Release()`.
 pub(crate) const GPU_ARRAY_METHODS: [&str; 4] = ["Read", "Write", "Count", "Release"];
 /// Текстура видеокарты (цвета RGBA по 8 бит): точки по номерам, сглаженное чтение по
 /// координатам 0…1, размеры.
 pub(crate) const GPU_TEXTURE_METHODS: [&str; 6] =
     ["Read", "Write", "Sample", "Width", "Height", "Release"];
+/// Буфер глубины рисования: по числу `float32` на точку (1 — дальняя плоскость).
+pub(crate) const GPU_DEPTH_BUFFER_METHODS: [&str; 5] =
+    ["Read", "Clear", "Width", "Height", "Release"];
 /// Массив счётчиков видеокарты: каждая операция с элементом неделима — и в ядре, и на
 /// процессоре. Прежнее значение возвращают все, кроме `Load` и `Store`.
 pub(crate) const GPU_ATOMIC_ARRAY_METHODS: [&str; 10] = [

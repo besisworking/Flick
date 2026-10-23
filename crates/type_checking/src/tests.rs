@@ -3110,6 +3110,11 @@ fn drawing_names_two_matching_shaders() {
             "    try Gpu.Draw(Place, Plain, corners, frame, 2.0)",
             "    try Gpu.Draw(Place, Shade, corners, frame, 2.0, frame)",
             "    try Gpu.Draw(Place, Shade, corners, frame, true, picture)",
+            "    var depth = try Gpu.NewDepthBuffer(64, 64)",
+            "    depth.Clear()",
+            "    try Gpu.DrawWithDepth(Place, Shade, corners, frame, depth, 2.0, picture)",
+            "    try Gpu.DrawWithDepth(Place, Shade, corners, frame, picture, 2.0, picture)",
+            "    let near = depth.Read(1, 2) < 1.0",
             "    return ok()",
             "}",
         ])
@@ -3119,6 +3124,8 @@ fn drawing_names_two_matching_shaders() {
             "error: `Plain` takes `Other`, but `Place` returns `Painted`",
             "error: `frame` is passed to `Gpu.Draw` twice, and the drawing writes into it",
             "error: expected `float32`, found `boolean`",
+            "error: expected `GpuDepthBuffer`, found `GpuTexture`",
+            "error: `Gpu.DrawWithDepth(Place, Shade)` may change `depth` (it is `exclusive`), but `picture` is declared with `let`",
         ]
     );
 }

@@ -683,14 +683,14 @@ impl<'a> EffectChecker<'a> {
             // Запуск ядра ждёт видеокарту; память видеокарты выдаёт система.
             if owner.location.is_none() && owner.name == "Gpu" {
                 return EffectSet {
-                    may_block: matches!(symbol.name.as_str(), "Run" | "Draw"),
+                    may_block: matches!(symbol.name.as_str(), "Run" | "Draw" | "DrawWithDepth"),
                     ..EffectSet::default()
                 };
             }
             if owner.location.is_none()
                 && matches!(
                     owner.name.as_str(),
-                    "GpuArray" | "GpuAtomicArray" | "GpuTexture"
+                    "GpuArray" | "GpuAtomicArray" | "GpuTexture" | "GpuDepthBuffer"
                 )
                 && symbol.name == "Release"
             {

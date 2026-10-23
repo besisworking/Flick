@@ -166,7 +166,7 @@ impl RuntimeTrap {
             RuntimeTrap::ExpectationFailed => "an expectation of a test failed",
             RuntimeTrap::TextSplitsCharacter => "a text part starts or ends inside a character",
             RuntimeTrap::DeviceAccessOutOfBounds => "an access outside the device memory",
-            RuntimeTrap::PointOutsideTexture => "a point outside a texture",
+            RuntimeTrap::PointOutsideTexture => "a point outside a texture or a depth buffer",
         }
     }
 }

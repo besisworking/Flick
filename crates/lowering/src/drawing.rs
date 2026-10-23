@@ -40,6 +40,8 @@ struct VertexContext {
     /// Функция одного треугольника и что ей передаётся кроме вершин.
     triangle_function: FunctionId,
     texture: ValueId,
+    /// Буфер глубины (`Gpu.DrawWithDepth`).
+    depth: Option<ValueId>,
     fragment_values: Vec<ValueId>,
 }
 
@@ -47,6 +49,7 @@ struct VertexContext {
 struct DrawContext {
     fragment_function: FunctionId,
     texture: ValueId,
+    depth: Option<ValueId>,
     fragment_values: Vec<ValueId>,
     width: ValueId,
     height: ValueId,
@@ -73,6 +76,7 @@ impl Lowerer<'_> {
         arguments: &[Argument],
         expression: &Expression,
         result_type: IrType,
+        with_depth: bool,
     ) -> LoweringResult<ValueId> {
         let location = Location {
             file: state.file,
@@ -87,10 +91,14 @@ impl Lowerer<'_> {
         ) else {
             return unsupported(expression.span, "`Gpu.Draw` with unknown shaders");
         };
-        let draw = self.draw_function(vertex, fragment, expression.span)?;
+        let draw = self.draw_function(vertex, fragment, with_depth, expression.span)?;
         let rest = arguments.get(2..).unwrap_or_default();
         let [vertices, target, values @ ..] = rest else {
             return unsupported(expression.span, "`Gpu.Draw` without vertices and a target");
+        };
+        let (depth, values) = match values {
+            [depth, values @ ..] if with_depth => (Some(depth), values),
+            _ => (None, values),
         };
         let mut call_arguments = vec![self.lower_expression(state, &vertices.value)?];
         let place = self.lower_place(state, &target.value)?;
@@ -100,6 +108,15 @@ impl Lowerer<'_> {
             Operation::Load { pointer: place },
             IrType::Struct(layout),
         ));
+        if let Some(depth) = depth {
+            let place = self.lower_place(state, &depth.value)?;
+            let layout = self.gpu_depth_layout();
+            call_arguments.push(self.append(
+                state,
+                Operation::Load { pointer: place },
+                IrType::Struct(layout),
+            ));
+        }
         let parameters = vertex_signature
             .parameters
             .iter()
@@ -136,9 +153,10 @@ impl Lowerer<'_> {
         &mut self,
         vertex: SymbolId,
         fragment: SymbolId,
+        with_depth: bool,
         span: source_files::Span,
     ) -> LoweringResult<FunctionId> {
-        if let Some(&id) = self.draw_functions.get(&(vertex, fragment)) {
+        if let Some(&id) = self.draw_functions.get(&(vertex, fragment, with_depth)) {
             return Ok(id);
         }
         let (Some(vertex_signature), Some(fragment_signature)) = (
@@ -170,6 +188,11 @@ impl Lowerer<'_> {
         )?;
         let texture_type = IrType::Struct(self.gpu_texture_layout());
         let mut parameter_types = vec![vertices_type, texture_type];
+        if with_depth {
+            parameter_types.push(IrType::Struct(self.gpu_depth_layout()));
+        }
+        // Значения шейдеров — после цели (и буфера глубины).
+        let first_value = parameter_types.len();
         let vertex_count = vertex_signature.parameters.len() - 1;
         for parameter in vertex_signature
             .parameters
@@ -181,7 +204,8 @@ impl Lowerer<'_> {
             parameter_types.push(passed_type(parameter.passing, lowered));
         }
         let name = format!(
-            "draw.{}.{}",
+            "draw{}.{}.{}",
+            if with_depth { ".depth" } else { "" },
             self.program.symbol(vertex).name,
             self.program.symbol(fragment).name
         );
@@ -196,15 +220,16 @@ impl Lowerer<'_> {
                 value_types: Vec::new(),
                 constructs: Vec::new(),
             });
-        self.draw_functions.insert((vertex, fragment), id);
+        self.draw_functions
+            .insert((vertex, fragment, with_depth), id);
 
-        let fragment_types = parameter_types[2 + vertex_count..].to_vec();
+        let fragment_types = parameter_types[first_value + vertex_count..].to_vec();
         let triangle_function = self.triangle_function(
             &name,
             file,
             fragment_function,
             &fragment_types,
-            varying,
+            (varying, with_depth),
             span,
         )?;
         let builder = FunctionBuilder::new(name, parameter_types, IrType::Unit);
@@ -214,12 +239,13 @@ impl Lowerer<'_> {
         let context = VertexContext {
             vertex_function,
             items,
-            vertex_values: parameters[2..2 + vertex_count].to_vec(),
+            vertex_values: parameters[first_value..first_value + vertex_count].to_vec(),
             input_type,
             varying,
             triangle_function,
             texture: parameters[1],
-            fragment_values: parameters[2 + vertex_count..].to_vec(),
+            depth: with_depth.then(|| parameters[2]),
+            fragment_values: parameters[first_value + vertex_count..].to_vec(),
         };
         // Треугольников — по три вершины (лишние в конце не рисуются).
         let count = self.append(&mut state, Operation::ArrayCount { array: items }, INDEX);
@@ -491,6 +517,7 @@ impl Lowerer<'_> {
         corners: [ValueId; 3],
     ) {
         let mut arguments = vec![context.texture];
+        arguments.extend(context.depth);
         arguments.extend(&context.fragment_values);
         arguments.push(provoking);
         arguments.extend(corners);
@@ -511,12 +538,16 @@ impl Lowerer<'_> {
         file: source_files::FileId,
         fragment_function: FunctionId,
         fragment_types: &[IrType],
-        varying: intermediate_representation::StructId,
+        (varying, with_depth): (intermediate_representation::StructId, bool),
         span: source_files::Span,
     ) -> LoweringResult<FunctionId> {
         let name = format!("{draw_name}.triangle");
         let texture_type = IrType::Struct(self.gpu_texture_layout());
         let mut parameter_types = vec![texture_type];
+        if with_depth {
+            parameter_types.push(IrType::Struct(self.gpu_depth_layout()));
+        }
+        let first_value = parameter_types.len();
         parameter_types.extend(fragment_types.iter().cloned());
         for _ in 0..4 {
             parameter_types.push(IrType::Struct(varying));
@@ -531,13 +562,14 @@ impl Lowerer<'_> {
         let context = DrawContext {
             fragment_function,
             texture,
-            fragment_values: parameters[1..1 + fragment_count].to_vec(),
+            depth: with_depth.then(|| parameters[1]),
+            fragment_values: parameters[first_value..first_value + fragment_count].to_vec(),
             width,
             height,
             varying,
-            provoking: parameters[1 + fragment_count],
+            provoking: parameters[first_value + fragment_count],
         };
-        let outputs = &parameters[2 + fragment_count..];
+        let outputs = &parameters[first_value + fragment_count + 1..];
         let position_field = self.module.structs[varying.0]
             .fields
             .iter()
@@ -764,7 +796,34 @@ impl Lowerer<'_> {
             let one = lowerer.float(state, 1.0);
             let near_enough = lowerer.compare(state, Comparison::GreaterOrEqual, depth, zero);
             let far_enough = lowerer.compare(state, Comparison::LessOrEqual, depth, one);
-            let visible = lowerer.select_boolean(state, near_enough, far_enough);
+            let in_range = lowerer.select_boolean(state, near_enough, far_enough);
+            // Проверка глубины «меньше» — до пиксельного шейдера (он глубину не меняет).
+            let visible = match context.depth {
+                Some(buffer) => {
+                    let test = lowerer.depth_function(crate::texture::depth_functions::TEST);
+                    let no = lowerer.constant(state, Constant::Boolean(false), IrType::Boolean);
+                    let yes = state.builder.create_block();
+                    let skip = state.builder.create_block();
+                    let merge = state.builder.create_block();
+                    let result = state.builder.add_block_parameter(merge, IrType::Boolean);
+                    state.builder.branch(in_range, yes, skip, merge);
+                    state.builder.switch_to(yes);
+                    let passed = lowerer.append(
+                        state,
+                        Operation::Call {
+                            function: test,
+                            arguments: vec![buffer, x, y, depth],
+                        },
+                        IrType::Boolean,
+                    );
+                    state.builder.jump(merge, vec![passed]);
+                    state.builder.switch_to(skip);
+                    state.builder.jump(merge, vec![no]);
+                    state.builder.switch_to(merge);
+                    result
+                }
+                None => in_range,
+            };
             lowerer.only_if(state, visible, &mut |lowerer, state| {
                 // Поправка на перспективу: веса, делённые на `w`, и их сумма.
                 let mut perspective = Vec::new();
