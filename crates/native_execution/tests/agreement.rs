@@ -857,6 +857,41 @@ fn integer_minimum_maximum_and_absolute_match_the_interpreter() {
 }
 
 #[test]
+fn option_and_result_methods_match_the_interpreter() {
+    let module = compile(&[(
+        "main.flick",
+        "module game\n\n\
+         function Option<int32> Half(int32 value)\n{\n    if (value % 2 == 0)\n    {\n        return Option.Some(value / 2)\n    }\n    return Option.None\n}\n\n\
+         function Result<int64, uint8> Checked(int32 value)\n{\n    if (value < 0)\n    {\n        return error(1)\n    }\n    return ok(int64.From(value) * 3)\n}\n\n\
+         function int32 HalfOr(int32 value)\n{\n    return Half(value).Or(-100)\n}\n\n\
+         function boolean HasHalf(int32 value)\n{\n    return Half(value).IsSome() && !Half(value).IsNone()\n}\n\n\
+         function int64 TripleOr(int32 value)\n{\n    return Checked(value).Or(7)\n}\n\n\
+         function boolean Failed(int32 value)\n{\n    return Checked(value).IsError() && !Checked(value).IsOk()\n}\n",
+    )]);
+    let values = integers(&[-7, -2, 0, 1, 4, 9, 1000]);
+    for function in [
+        "game.HalfOr",
+        "game.HasHalf",
+        "game.TripleOr",
+        "game.Failed",
+    ] {
+        assert_eq!(
+            assert_agreement(&module, function, &values),
+            7,
+            "{function}"
+        );
+    }
+    let half_or = module.function_by_name("game.HalfOr").expect("HalfOr");
+    let answer = |value| {
+        Machine::new(&module)
+            .call(half_or, vec![Value::Integer(value)])
+            .expect("HalfOr")
+    };
+    assert_eq!(answer(8), Value::Integer(4));
+    assert_eq!(answer(9), Value::Integer(-100));
+}
+
+#[test]
 fn bit_counting_matches_the_interpreter_at_every_width() {
     let module = compile_one(&[
         "function int8 Ones8(int8 value) { return value.CountOnes() }",

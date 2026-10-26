@@ -1,0 +1,235 @@
+module standard.collections
+
+test PriorityQueueGivesTheSmallestFirst
+{
+    region frame capacity 8192
+    {
+        match (PriorityQueue.Create(frame, 100, 0, 0))
+        {
+            Ok(created) =>
+            {
+                var queue = created
+                // Перемешанные числа: линейный конгруэнтный генератор.
+                mutable uint32 seed = 7
+                for (let _ in 0..100)
+                {
+                    seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
+                    let priority = int32.WrappingFrom(seed >> 20)
+                    Test.Expect(queue.Add(priority, priority * 2))
+                }
+                Test.ExpectEqual(queue.Count(), 100)
+                Test.Expect(!queue.Add(1, 1))
+                mutable int32 previous = -1
+                mutable index taken = 0
+                while (!queue.IsEmpty()) maximum_iterations 100
+                {
+                    match (queue.RemoveFirst())
+                    {
+                        Some(entry) =>
+                        {
+                            Test.Expect(entry.priority >= previous)
+                            Test.ExpectEqual(entry.value, entry.priority * 2)
+                            previous = entry.priority
+                            taken = taken + 1
+                        }
+                        None => Test.Expect(false)
+                    }
+                }
+                Test.ExpectEqual(taken, 100)
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test PriorityQueueFirstDoesNotRemove
+{
+    region frame capacity 1024
+    {
+        match (PriorityQueue.Create(frame, 4, 0.0, "-"))
+        {
+            Ok(created) =>
+            {
+                var timers = created
+                Test.Expect(timers.First().IsNone())
+                Test.Expect(timers.RemoveFirst().IsNone())
+                let _ = timers.Add(2.5, "взрыв")
+                let _ = timers.Add(0.5, "шаг")
+                let _ = timers.Add(1.0, "звук")
+                match (timers.First())
+                {
+                    Some(entry) => Test.ExpectEqual(entry.value, "шаг")
+                    None => Test.Expect(false)
+                }
+                Test.ExpectEqual(timers.Count(), 3)
+                timers.Clear()
+                Test.Expect(timers.IsEmpty())
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test BitSetIncludesExcludesAndCounts
+{
+    region frame capacity 1024
+    {
+        match (BitSet.Create(frame, 100))
+        {
+            Ok(created) =>
+            {
+                var set = created
+                Test.ExpectEqual(set.Capacity(), 128)
+                Test.Expect(set.IsEmpty())
+                set.Include(0)
+                set.Include(63)
+                set.Include(64)
+                set.Include(127)
+                set.Include(64)
+                Test.ExpectEqual(set.Count(), 4)
+                Test.Expect(set.Contains(63) && set.Contains(64) && !set.Contains(65))
+                set.Exclude(63)
+                Test.Expect(!set.Contains(63))
+                mutable index sum = 0
+                for (let position in set.Items())
+                {
+                    sum = sum * 1000 + position
+                }
+                Test.ExpectEqual(sum, 64127)
+                match (set.NextFrom(1))
+                {
+                    Some(position) => Test.ExpectEqual(position, 64)
+                    None => Test.Expect(false)
+                }
+                match (set.NextFrom(65))
+                {
+                    Some(position) => Test.ExpectEqual(position, 127)
+                    None => Test.Expect(false)
+                }
+                Test.Expect(set.NextFrom(128).IsNone())
+                set.IncludeAll()
+                Test.ExpectEqual(set.Count(), 128)
+                set.ExcludeAll()
+                Test.Expect(set.IsEmpty())
+                Test.Expect(set.Items().Next().IsNone())
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+/// Три маски компонентов: сущности, требуемая системой и рабочая.
+struct Masks
+{
+    BitSet entity
+    BitSet required
+    BitSet scratch
+}
+
+function Result<Masks, MemoryError> NewMasks(shared Region frame)
+{
+    var entity = try BitSet.Create(frame, 128)
+    var required = try BitSet.Create(frame, 128)
+    let scratch = try BitSet.Create(frame, 128)
+    // Компоненты: 1 — положение, 2 — скорость, 70 — модель.
+    entity.Include(1)
+    entity.Include(2)
+    entity.Include(70)
+    required.Include(2)
+    required.Include(70)
+    return ok(Masks{entity: entity, required: required, scratch: scratch})
+}
+
+test BitSetsCombineLikeComponentMasks
+{
+    region frame capacity 1024
+    {
+        match (NewMasks(frame))
+        {
+            Ok(created) =>
+            {
+                var masks = created
+                Test.Expect(masks.entity.ContainsAllOf(masks.required))
+                Test.Expect(masks.entity.Overlaps(masks.required))
+                masks.required.Include(5)
+                Test.Expect(!masks.entity.ContainsAllOf(masks.required))
+                masks.scratch.IncludeAllOf(masks.entity)
+                masks.scratch.KeepOnlyIn(masks.required)
+                Test.ExpectEqual(masks.scratch.Count(), 2)
+                masks.scratch.IncludeAllOf(masks.required)
+                Test.ExpectEqual(masks.scratch.Count(), 3)
+                masks.scratch.ExcludeAllOf(masks.entity)
+                Test.ExpectEqual(masks.scratch.Count(), 1)
+                Test.Expect(masks.scratch.Contains(5))
+                masks.required.ExcludeAll()
+                Test.Expect(!masks.required.Overlaps(masks.entity))
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+/// Сетка 6×6 для поиска пути: `#` — стена.
+/// Строки подряд: `......`, `.####.`, `....#.`, `.##.#.`, `.#..#.`, `.#....`.
+constant Text Grid = ".......####.....#..##.#..#..#..#...."
+
+/// Кратчайший путь Дейкстры от угла (0, 0) до угла (5, 5): очередь по длине пути и
+/// множество пройденных клеток.
+function Result<int32, MemoryError> ShortestPath(shared Region frame)
+{
+    let queue = try PriorityQueue.Create(frame, 64, 0, index.From(0))
+    let visited = try BitSet.Create(frame, 36)
+    return ok(Search(Grid.Bytes(), queue, visited))
+}
+
+function int32 Search(Array<uint8> cells, PriorityQueue<int32, index> start, BitSet seen)
+{
+    var queue = start
+    var visited = seen
+    let _ = queue.Add(0, 0)
+    while (!queue.IsEmpty()) maximum_iterations 200
+    {
+        let entry = match (queue.RemoveFirst())
+        {
+            Some(found) => found
+            None => return -1
+        }
+        let cell = entry.value
+        if (visited.Contains(cell))
+        {
+            continue
+        }
+        visited.Include(cell)
+        if (cell == 35)
+        {
+            return entry.priority
+        }
+        let row = cell / 6
+        let column = cell % 6
+        if (column > 0 && cells[cell - 1] == 46)
+        {
+            let _ = queue.Add(entry.priority + 1, cell - 1)
+        }
+        if (column < 5 && cells[cell + 1] == 46)
+        {
+            let _ = queue.Add(entry.priority + 1, cell + 1)
+        }
+        if (row > 0 && cells[cell - 6] == 46)
+        {
+            let _ = queue.Add(entry.priority + 1, cell - 6)
+        }
+        if (row < 5 && cells[cell + 6] == 46)
+        {
+            let _ = queue.Add(entry.priority + 1, cell + 6)
+        }
+    }
+    return -1
+}
+
+test PathSearchUsesTheQueueAndTheSet
+{
+    region frame capacity 4096
+    {
+        Test.ExpectEqual(ShortestPath(frame).Or(-1), 10)
+    }
+}

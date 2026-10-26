@@ -749,6 +749,9 @@ impl Checker<'_> {
         if Some(owner) == self.library.file || Some(owner) == self.library.clock {
             return self.system_method_signature(method, owner);
         }
+        if Some(owner) == self.library.option || Some(owner) == self.library.result {
+            return self.option_method_signature(method, owner);
+        }
         if Some(owner) == self.library.gpu_array {
             return self.gpu_array_method_signature(method, owner);
         }
@@ -1663,6 +1666,39 @@ impl Checker<'_> {
     }
 
     /// `GpuArray<T>` на процессоре: номера элементов — `uint32`, как на видеокарте.
+    /// `Option<T>` и `Result<T, E>`: есть ли значение и значение или запасное.
+    fn option_method_signature(&self, method: SymbolId, owner: SymbolId) -> Option<Signature> {
+        let is_option = Some(owner) == self.library.option;
+        let parameter_count = if is_option { 1 } else { 2 };
+        let type_parameters: Vec<TypeParameter> = (0..parameter_count)
+            .map(|index| TypeParameter { owner, index })
+            .collect();
+        let value = Type::Parameter(type_parameters[0]);
+        let (parameters, return_type) = match (self.symbol_name(method), is_option) {
+            ("IsSome" | "IsNone", true) | ("IsOk" | "IsError", false) => {
+                (Vec::new(), Type::boolean())
+            }
+            ("Or", _) => (
+                vec![FieldInfo::new(Some("fallback".to_string()), value.clone())],
+                value,
+            ),
+            _ => return None,
+        };
+        Some(Signature {
+            inferred_parameters: type_parameters.clone(),
+            explicit_parameters: Vec::new(),
+            receiver: Some((
+                None,
+                Type::Named {
+                    symbol: owner,
+                    arguments: type_parameters.into_iter().map(Type::Parameter).collect(),
+                },
+            )),
+            parameters,
+            return_type,
+        })
+    }
+
     fn gpu_array_method_signature(&self, method: SymbolId, owner: SymbolId) -> Option<Signature> {
         let element_parameter = TypeParameter { owner, index: 0 };
         let element = Type::Parameter(element_parameter);

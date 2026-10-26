@@ -67,6 +67,34 @@ import standard.math.Clamp
 Проход по всем парам — курсор `Entries()`: `for (let entry in scores.Entries())`, у пары
 поля `key` и `value`; порядок — по местам таблицы, не по порядку вставки.
 
+### `PriorityQueue<Comparable P, V>` — очередь с приоритетом
+
+| Метод | Что делает |
+|---|---|
+| `PriorityQueue.Create(frame, capacity, priorityFiller, valueFiller)` | `Result<PriorityQueue<P, V>, MemoryError>` |
+| `queue.Add(priority, value)` | `boolean`: `false` — очередь полна |
+| `queue.First()`, `queue.RemoveFirst()` | `Option<PriorityEntry<P, V>>` (поля `priority`, `value`): наименьший приоритет — первым |
+| `queue.Count()`, `queue.Capacity()`, `queue.IsEmpty()`, `queue.Clear()` | |
+
+Двоичная пирамида: добавление и извлечение за O(log n), без памяти после создания. Для
+поиска пути (A*, Дейкстра: приоритет — длина пути), таймеров и событий (приоритет —
+время). Порядок равных приоритетов не задан.
+
+### `BitSet` — множество номеров по биту
+
+| Метод | Что делает |
+|---|---|
+| `BitSet.Create(frame, capacity)` | `Result<BitSet, MemoryError>`: ёмкость округляется вверх до кратной 64 |
+| `set.Include(n)`, `set.Exclude(n)`, `set.Contains(n)` | один номер; номер за ёмкостью останавливает программу |
+| `set.Count()`, `set.IsEmpty()`, `set.IncludeAll()`, `set.ExcludeAll()` | `Count` — командой `popcnt` по словам |
+| `set.IncludeAllOf(other)`, `set.KeepOnlyIn(other)`, `set.ExcludeAllOf(other)` | объединение, пересечение, разность (множества одной ёмкости) |
+| `set.ContainsAllOf(other)`, `set.Overlaps(other)` | «есть все компоненты», «есть общий» |
+| `set.NextFrom(n)` | `Option<index>`: наименьший номер не меньше `n` |
+| `for (let n in set.Items())` | номера по возрастанию; пустые слова пропускаются, номер в слове находит `tzcnt` |
+
+Маски компонентов сущностей (`entity.ContainsAllOf(required)`), видимые объекты кадра,
+занятые клетки. Копия `BitSet` делит слова с оригиналом (как любой массив региона).
+
 ### `SlotPool<T>` и `Handle` — объекты с дескрипторами
 
 | Метод | Что делает |

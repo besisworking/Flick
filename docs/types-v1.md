@@ -187,6 +187,11 @@ public struct RingQueue<T>
   другого типа — предупреждение.
 - `return` без значения — только в `void`-функции; `void`-функция не возвращает значение.
   Переменной нельзя присвоить результат `void`-вызова.
+- Короткие проверки без `match`: `found.IsSome()`, `found.IsNone()` у `Option<T>`,
+  `loaded.IsOk()`, `loaded.IsError()` у `Result<T, E>`. `found.Or(fallback)` — значение
+  `Some`/`Ok` или запасное `fallback` того же типа (`settings.Get("volume").Or(80)`);
+  запасное вычисляется всегда, как любой аргумент, поэтому дорогое запасное лучше
+  разобрать `match`.
 
 ## 8. match
 

@@ -1667,6 +1667,15 @@ impl Lowerer<'_> {
             return self.lower_hash(state, value, &value_type, expression.span);
         }
         if let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).location.is_none()
+            && matches!(
+                self.program.symbol(owner).name.as_str(),
+                "Option" | "Result"
+            )
+        {
+            return self.lower_option_method(state, &name, callee, arguments, result_type);
+        }
+        if let SymbolKind::Method { owner } = self.program.symbol(method).kind
             && Some(owner) == self.text_symbol
         {
             let ExpressionKind::Member { object, .. } = &callee.kind else {
@@ -2118,6 +2127,97 @@ impl Lowerer<'_> {
 }
 
 impl Lowerer<'_> {
+    /// `found.IsSome()`, `IsNone()`, `IsOk()`, `IsError()` — сравнение номера варианта;
+    /// `found.Or(fallback)` — развилка: значение варианта `Some`/`Ok` или запасное.
+    fn lower_option_method(
+        &mut self,
+        state: &mut FunctionState,
+        name: &str,
+        callee: &Expression,
+        arguments: &[Argument],
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let ExpressionKind::Member { object, .. } = &callee.kind else {
+            return unsupported(callee.span, format!("`{name}` without a value"));
+        };
+        let value = self.lower_expression(state, object)?;
+        let IrType::Enum(layout) = state.builder.value_type(value).clone() else {
+            return unsupported(
+                object.span,
+                format!("`{name}` of a value that is not an enum"),
+            );
+        };
+        let filled_variant = match self.module.enums[layout.0]
+            .variants
+            .iter()
+            .position(|variant| variant.name == "Some" || variant.name == "Ok")
+        {
+            Some(variant) => variant,
+            None => return unsupported(callee.span, format!("`{name}` of this value")),
+        };
+        let tag = self.append(
+            state,
+            Operation::VariantTag { value },
+            IrType::Integer(IntegerType::TAG),
+        );
+        let filled_tag = self.constant(
+            state,
+            Constant::Integer(filled_variant as i128),
+            IrType::Integer(IntegerType::TAG),
+        );
+        if name != "Or" {
+            let comparison = if matches!(name, "IsSome" | "IsOk") {
+                Comparison::Equal
+            } else {
+                Comparison::NotEqual
+            };
+            return Ok(self.append(
+                state,
+                Operation::Compare {
+                    comparison,
+                    left: tag,
+                    right: filled_tag,
+                },
+                IrType::Boolean,
+            ));
+        }
+        let [fallback] = arguments else {
+            return unsupported(callee.span, "`Or` without a fallback");
+        };
+        let fallback = self.lower_expression(state, &fallback.value)?;
+        let is_filled = self.append(
+            state,
+            Operation::Compare {
+                comparison: Comparison::Equal,
+                left: tag,
+                right: filled_tag,
+            },
+            IrType::Boolean,
+        );
+        let filled_block = state.builder.create_block();
+        let empty_block = state.builder.create_block();
+        let join = state.builder.create_block();
+        let result = state.builder.add_block_parameter(join, result_type.clone());
+        state
+            .builder
+            .branch(is_filled, filled_block, empty_block, join);
+        state.builder.switch_to(filled_block);
+        let inner = self.append(
+            state,
+            Operation::ExtractVariantField {
+                value,
+                variant: filled_variant,
+                field: 0,
+            },
+            result_type,
+        );
+        state.builder.jump(join, vec![inner]);
+        state.builder.switch_to(empty_block);
+        state.builder.jump(join, vec![fallback]);
+        state.builder.switch_to(join);
+        Ok(result)
+    }
+
     /// `frame.NewArray(count, initial)`: массив в регионе.
     fn lower_new_array(
         &mut self,

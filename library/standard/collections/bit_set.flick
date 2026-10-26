@@ -1,0 +1,214 @@
+module standard.collections
+
+/// Множество номеров `0..Capacity()` по биту на номер: 64 номера в одном слове `uint64`.
+/// Для масок компонентов сущностей (`mask.ContainsAllOf(required)`), видимости объектов,
+/// занятых мест. Проверка, добавление и удаление — одна-две команды; операции над целыми
+/// множествами идут по словам, а подсчёт и поиск — командами `popcnt` и `tzcnt`.
+/// Номер за пределами множества останавливает программу.
+public struct BitSet
+{
+    Array<uint64> words
+}
+
+constant uint64 AllBits = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Курсор множества: номера по возрастанию.
+public struct BitSetCursor
+{
+    Array<uint64> words
+    /// Слово, в котором идёт поиск, и его ещё не выданные биты.
+    index word
+    uint64 remaining
+}
+
+extend BitSet
+{
+    /// Пустое множество не меньше чем на `capacity` номеров (ёмкость округляется вверх до
+    /// кратной 64) в регионе `frame`.
+    public function Result<BitSet, MemoryError> Create(shared Region frame, index capacity)
+    {
+        uint64 empty = 0
+        let words = try frame.NewArray((capacity + 63) / 64, empty)
+        return ok(BitSet{words: words})
+    }
+
+    /// Сколько номеров помещается: кратно 64.
+    public realtime function index Capacity(this)
+    {
+        return this.words.count * 64
+    }
+
+    public realtime function boolean Contains(this, index position)
+    {
+        return this.words[position / 64] >> (position % 64) & 1 != 0
+    }
+
+    public realtime function void Include(exclusive this, index position)
+    {
+        uint64 one = 1
+        let word = position / 64
+        this.words[word] = this.words[word] | one << (position % 64)
+    }
+
+    public realtime function void Exclude(exclusive this, index position)
+    {
+        uint64 one = 1
+        let word = position / 64
+        this.words[word] = this.words[word] & ~(one << (position % 64))
+    }
+
+    /// Сколько номеров в множестве.
+    public realtime function index Count(this)
+    {
+        mutable index total = 0
+        for (let word in this.words)
+        {
+            total = total + index.From(word.CountOnes())
+        }
+        return total
+    }
+
+    public realtime function boolean IsEmpty(this)
+    {
+        for (let word in this.words)
+        {
+            if (word != 0)
+            {
+                return false
+            }
+        }
+        return true
+    }
+
+    public realtime function void ExcludeAll(exclusive this)
+    {
+        for (let word in 0..this.words.count)
+        {
+            this.words[word] = 0
+        }
+    }
+
+    public realtime function void IncludeAll(exclusive this)
+    {
+        for (let word in 0..this.words.count)
+        {
+            this.words[word] = AllBits
+        }
+    }
+
+    /// Добавляет все номера `other` (объединение). Множества одной ёмкости.
+    public realtime function void IncludeAllOf(exclusive this, BitSet other)
+    {
+        for (let word in 0..this.words.count)
+        {
+            this.words[word] = this.words[word] | other.words[word]
+        }
+    }
+
+    /// Оставляет только номера, которые есть и в `other` (пересечение).
+    public realtime function void KeepOnlyIn(exclusive this, BitSet other)
+    {
+        for (let word in 0..this.words.count)
+        {
+            this.words[word] = this.words[word] & other.words[word]
+        }
+    }
+
+    /// Убирает все номера `other` (разность).
+    public realtime function void ExcludeAllOf(exclusive this, BitSet other)
+    {
+        for (let word in 0..this.words.count)
+        {
+            this.words[word] = this.words[word] & ~other.words[word]
+        }
+    }
+
+    /// Есть ли в множестве все номера `other`: «у сущности есть все нужные компоненты».
+    public realtime function boolean ContainsAllOf(this, BitSet other)
+    {
+        for (let word in 0..this.words.count)
+        {
+            if (other.words[word] & ~this.words[word] != 0)
+            {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Есть ли общий номер с `other`.
+    public realtime function boolean Overlaps(this, BitSet other)
+    {
+        for (let word in 0..this.words.count)
+        {
+            if (this.words[word] & other.words[word] != 0)
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Наименьший номер множества, не меньший `start`; `None`, если таких нет.
+    public realtime function Option<index> NextFrom(this, index start)
+    {
+        mutable index word = start / 64
+        if (word >= this.words.count)
+        {
+            return Option.None
+        }
+        // В первом слове — только биты с номера `start`.
+        mutable uint64 candidates = this.words[word] >> (start % 64) <<
+            (start % 64)
+        while (true) maximum_iterations this.words.count
+        {
+            if (candidates != 0)
+            {
+                return Option.Some(word * 64 + index.From(candidates.TrailingZeros()))
+            }
+            word = word + 1
+            if (word == this.words.count)
+            {
+                return Option.None
+            }
+            candidates = this.words[word]
+        }
+        return Option.None
+    }
+
+    /// Все номера по возрастанию: `for (let entity in visible.Items())`. Пустые слова
+    /// пропускаются целиком, в слове номера находит `tzcnt`.
+    public realtime function BitSetCursor Items(this)
+    {
+        mutable uint64 first = 0
+        if (this.words.count > 0)
+        {
+            first = this.words[0]
+        }
+        return BitSetCursor{words: this.words, word: 0, remaining: first}
+    }
+}
+
+extend BitSetCursor
+{
+    public realtime function Option<index> Next(exclusive this)
+    {
+        while (this.remaining == 0) maximum_iterations this.words.count
+        {
+            this.word = this.word + 1
+            if (this.word >= this.words.count)
+            {
+                return Option.None
+            }
+            this.remaining = this.words[this.word]
+        }
+        if (this.remaining == 0)
+        {
+            return Option.None
+        }
+        let lowest = this.remaining.TrailingZeros()
+        // Младшая единица снята: x & (x − 1).
+        this.remaining = this.remaining & this.remaining - 1
+        return Option.Some(this.word * 64 + index.From(lowest))
+    }
+}

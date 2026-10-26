@@ -54,6 +54,13 @@ pub(crate) const LIBRARY_TYPES: [&str; 24] = [
     "DeviceRegisters",
 ];
 
+/// Методы `Option<T>`: `found.IsSome()`, `found.IsNone()`, `found.Or(fallback)` — значение или
+/// запасное (оно вычисляется всегда, как любой аргумент).
+pub(crate) const OPTION_METHODS: [&str; 3] = ["IsSome", "IsNone", "Or"];
+
+/// Методы `Result<T, E>`: `IsOk()`, `IsError()`, `Or(fallback)`.
+pub(crate) const RESULT_METHODS: [&str; 3] = ["IsOk", "IsError", "Or"];
+
 /// Встроенное перечисление `Option<T>` и его варианты.
 pub(crate) const OPTION_TYPE: &str = "Option";
 pub(crate) const OPTION_VARIANTS: [&str; 2] = ["Some", "None"];

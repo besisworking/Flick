@@ -1,0 +1,132 @@
+module standard.collections
+
+/// Очередь с приоритетом постоянной ёмкости: первым выходит значение с наименьшим
+/// приоритетом. Для поиска пути (A*: приоритет — оценка длины пути), таймеров и событий
+/// (приоритет — время срабатывания). Внутри — двоичная пирамида: добавление и извлечение
+/// за O(log n), без выделения памяти после создания. Порядок значений с равным приоритетом
+/// не задан.
+public struct PriorityQueue<Comparable P, V>
+{
+    Array<P> priorities
+    Array<V> values
+    index count
+}
+
+/// Значение очереди вместе с его приоритетом.
+public struct PriorityEntry<P, V>
+{
+    public P priority
+    public V value
+}
+
+extend PriorityQueue<P, V>
+{
+    /// Пустая очередь на `capacity` значений в регионе `frame`. `priorityFiller` и
+    /// `valueFiller` заполняют свободные места (их никто не прочитает).
+    public function Result<PriorityQueue<P, V>, MemoryError> Create(
+        shared Region frame,
+        index capacity,
+        P priorityFiller,
+        V valueFiller
+    )
+    {
+        let priorities = try frame.NewArray(capacity, priorityFiller)
+        let values = try frame.NewArray(capacity, valueFiller)
+        return ok(PriorityQueue<P, V>{priorities: priorities, values: values, count: 0})
+    }
+
+    public realtime function index Capacity(this)
+    {
+        return this.priorities.count
+    }
+
+    public realtime function index Count(this)
+    {
+        return this.count
+    }
+
+    public realtime function boolean IsEmpty(this)
+    {
+        return this.count == 0
+    }
+
+    public realtime function void Clear(exclusive this)
+    {
+        this.count = 0
+    }
+
+    /// Добавляет значение. `false` — очередь полна, значение не добавлено.
+    public realtime function boolean Add(exclusive this, P priority, V value)
+    {
+        if (this.count == this.priorities.count)
+        {
+            return false
+        }
+        // Новое место — в конце; поднимаем, пока родитель больше.
+        mutable index place = this.count
+        this.count = this.count + 1
+        while (place > 0) maximum_iterations 64
+        {
+            let parent = (place - 1) / 2
+            if (!(priority < this.priorities[parent]))
+            {
+                break
+            }
+            this.priorities[place] = this.priorities[parent]
+            this.values[place] = this.values[parent]
+            place = parent
+        }
+        this.priorities[place] = priority
+        this.values[place] = value
+        return true
+    }
+
+    /// Значение с наименьшим приоритетом, не забирая его; `None`, если очередь пуста.
+    public realtime function Option<PriorityEntry<P, V>> First(this)
+    {
+        if (this.count == 0)
+        {
+            return Option.None
+        }
+        return Option.Some(PriorityEntry<P, V>{
+            priority: this.priorities[0],
+            value: this.values[0]
+        })
+    }
+
+    /// Забирает значение с наименьшим приоритетом; `None`, если очередь пуста.
+    public realtime function Option<PriorityEntry<P, V>> RemoveFirst(exclusive this)
+    {
+        if (this.count == 0)
+        {
+            return Option.None
+        }
+        let first = PriorityEntry<P, V>{priority: this.priorities[0], value: this.values[0]}
+        this.count = this.count - 1
+        if (this.count > 0)
+        {
+            // Последнее — в корень и вниз, пока меньший потомок меньше его.
+            let priority = this.priorities[this.count]
+            let value = this.values[this.count]
+            mutable index place = 0
+            while (place * 2 + 1 < this.count) maximum_iterations 64
+            {
+                mutable index child = place * 2 + 1
+                if (child + 1 < this.count && this.priorities[child + 1] < this.priorities[child])
+                {
+                    child = child + 1
+                }
+                if (!(this.priorities[child] < priority))
+                {
+                    break
+                }
+                this.priorities[place] = this.priorities[child]
+                this.values[place] = this.values[child]
+                place = child
+            }
+            this.priorities[place] = priority
+            this.values[place] = value
+        }
+        return Option.Some(first)
+    }
+}
