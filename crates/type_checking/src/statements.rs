@@ -659,7 +659,10 @@ impl Checker<'_> {
                     }
                     return;
                 };
-                if payload.len() != arguments.len() {
+                // `Ok()` у `Result<void, E>`: значения нет — как у `ok()`.
+                let empty_void =
+                    arguments.is_empty() && payload.len() == 1 && payload[0].field_type.is_void();
+                if payload.len() != arguments.len() && !empty_void {
                     let name = path.segments.last().map_or("", |last| last.text.as_str());
                     self.error(
                         pattern.span,

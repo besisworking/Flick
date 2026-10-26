@@ -219,14 +219,20 @@ impl Lowerer<'_> {
                         continue;
                     }
                     let ir_type = self.lower_type(field_type, argument.span)?;
-                    let field_value = state.builder.append(
-                        Operation::ExtractVariantField {
-                            value,
-                            variant,
-                            field,
-                        },
-                        ir_type,
-                    );
+                    // `Ok(_)` у `Result<void, E>`: у `void` нет значения в раскладке
+                    // варианта — части соответствует пустое значение.
+                    let field_value = if ir_type == IrType::Unit {
+                        self.constant(state, Constant::Unit, IrType::Unit)
+                    } else {
+                        state.builder.append(
+                            Operation::ExtractVariantField {
+                                value,
+                                variant,
+                                field,
+                            },
+                            ir_type,
+                        )
+                    };
                     self.bind_pattern(state, argument, field_value, field_type)?;
                 }
                 Ok(())

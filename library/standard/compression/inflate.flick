@@ -1,0 +1,572 @@
+module standard.compression
+
+/// Почему не удалось распаковать.
+public enum InflateError
+{
+    /// Данные испорчены, оборваны или это не zlib (не та контрольная сумма, неверный код).
+    Damaged
+    /// Распакованное длиннее `capacity`.
+    TooLarge
+    /// Таблицы или результат не поместились в регион.
+    RegionFull
+}
+
+/// Размеры алфавитов: байты, конец и длины повторов; расстояния; длины кодов. Длина кода
+/// — от 1 до 15 (0 — у символа нет кода).
+constant index LiteralSymbols = 288
+constant index DistanceSymbols = 30
+constant index CodeLengthSymbols = 19
+constant index LengthSlots = 16
+
+/// Длина повтора по номеру символа 257…285 и сколько битов к ней добавить.
+constant Array<uint16> LengthBase = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258
+]
+constant Array<uint8> LengthExtra = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+]
+
+/// Расстояние повтора по коду 0…29 и сколько битов к нему добавить.
+constant Array<uint16> DistanceBase = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+]
+constant Array<uint8> DistanceExtra = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+]
+
+/// В каком порядке записаны длины кодов для длин кодов.
+constant Array<uint8> CodeLengthOrder = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+]
+
+/// Биты потока: младший бит байта — первый. Чтение за концом ставит отметку `failed` и
+/// даёт нули, поэтому каждое чтение не проверяется — только места, где решается, идти ли
+/// дальше.
+struct BitReader
+{
+    Array<uint8> input
+    index position
+    uint64 pending
+    uint32 bitCount
+    boolean failed
+}
+
+/// Куда пишется распакованное.
+struct Output
+{
+    Array<uint8> bytes
+    index written
+    boolean overflowed
+}
+
+extend BitReader
+{
+    /// Следующие `count` битов (до 16) числом.
+    function uint32 Take(exclusive this, uint32 count)
+    {
+        while (this.bitCount < count)
+        {
+            if (this.position >= this.input.count)
+            {
+                this.failed = true
+                return 0
+            }
+            this.pending = this.pending | uint64.From(this.input[this.position]) << this.bitCount
+            this.position = this.position + 1
+            this.bitCount = this.bitCount + 8
+        }
+        uint64 one = 1
+        let value = this.pending & ((one << count) - 1)
+        this.pending = this.pending >> count
+        this.bitCount = this.bitCount - count
+        return uint32.WrappingFrom(value)
+    }
+
+    /// Остаток битов текущего байта выбрасывается (перед несжатым куском).
+    function void SkipToByte(exclusive this)
+    {
+        this.pending = 0
+        this.bitCount = 0
+    }
+}
+
+extend Output
+{
+    function void Put(exclusive this, uint8 byte)
+    {
+        if (this.written >= this.bytes.count)
+        {
+            this.overflowed = true
+            return
+        }
+        this.bytes[this.written] = byte
+        this.written = this.written + 1
+    }
+}
+
+/// Распаковывает данные zlib (RFC 1950: заголовок, поток DEFLATE по RFC 1951, сумма
+/// Adler-32). Результат — в регионе `frame`, не длиннее `capacity` байт: размер
+/// распакованного у PNG и других форматов известен заранее, а память берётся один раз.
+public function Result<Array<uint8>, InflateError> InflateZlib(
+    shared Region frame,
+    shared Array<uint8> data,
+    index capacity
+)
+{
+    if (data.count < 6)
+    {
+        return error(InflateError.Damaged)
+    }
+    let method = data[0]
+    let flags = data[1]
+    // Метод 8 (DEFLATE), окно не больше 32 КБ, проверка заголовка, без словаря.
+    if (method & 15 != 8 || method >> 4 > 7 ||
+            (uint32.From(method) * 256 + uint32.From(flags)) % 31 != 0 ||
+            flags & 32 != 0)
+    {
+        return error(InflateError.Damaged)
+    }
+    uint8 blank = 0
+    var output = match (frame.NewArray(capacity, blank))
+    {
+        Ok(bytes) => Output{bytes: bytes, written: 0, overflowed: false}
+        Error(_) => return error(InflateError.RegionFull)
+    }
+    var reader = BitReader{input: data, position: 2, pending: 0, bitCount: 0, failed: false}
+    match (InflateBlocks(frame, reader, output))
+    {
+        Ok(_) => {}
+        Error(problem) => return error(problem)
+    }
+    // Adler-32 — четыре байта после потока, старший первым.
+    if (reader.position + 4 > data.count)
+    {
+        return error(InflateError.Damaged)
+    }
+    let expected = uint32.From(data[reader.position]) << 24 |
+        uint32.From(data[reader.position + 1]) << 16 |
+        uint32.From(data[reader.position + 2]) << 8 |
+        uint32.From(data[reader.position + 3])
+    let result = output.bytes[0..output.written]
+    if (Adler32(result) != expected)
+    {
+        return error(InflateError.Damaged)
+    }
+    return ok(result)
+}
+
+/// Распаковывает поток DEFLATE без обёртки zlib (RFC 1951).
+public function Result<Array<uint8>, InflateError> InflateRaw(
+    shared Region frame,
+    shared Array<uint8> data,
+    index capacity
+)
+{
+    uint8 blank = 0
+    var output = match (frame.NewArray(capacity, blank))
+    {
+        Ok(bytes) => Output{bytes: bytes, written: 0, overflowed: false}
+        Error(_) => return error(InflateError.RegionFull)
+    }
+    var reader = BitReader{input: data, position: 0, pending: 0, bitCount: 0, failed: false}
+    match (InflateBlocks(frame, reader, output))
+    {
+        Ok(_) => {}
+        Error(problem) => return error(problem)
+    }
+    return ok(output.bytes[0..output.written])
+}
+
+/// Контрольная сумма Adler-32 (RFC 1950).
+public realtime function uint32 Adler32(Array<uint8> bytes)
+{
+    mutable uint32 low = 1
+    mutable uint32 high = 0
+    for (let byte in bytes)
+    {
+        low = (low + uint32.From(byte)) % 65521
+        high = (high + low) % 65521
+    }
+    return high << 16 | low
+}
+
+/// Блоки потока до последнего: несжатые, с постоянными кодами и со своими кодами.
+function Result<void, InflateError> InflateBlocks(
+    shared Region frame,
+    exclusive BitReader reader,
+    exclusive Output output
+)
+{
+    uint16 none = 0
+    uint8 zero = 0
+    var lengthCounts = match (frame.NewArray(LengthSlots, none))
+    {
+        Ok(array) => array
+        Error(_) => return error(InflateError.RegionFull)
+    }
+    var lengthSymbols = match (frame.NewArray(LiteralSymbols, none))
+    {
+        Ok(array) => array
+        Error(_) => return error(InflateError.RegionFull)
+    }
+    var distanceCounts = match (frame.NewArray(LengthSlots, none))
+    {
+        Ok(array) => array
+        Error(_) => return error(InflateError.RegionFull)
+    }
+    var distanceSymbols = match (frame.NewArray(DistanceSymbols, none))
+    {
+        Ok(array) => array
+        Error(_) => return error(InflateError.RegionFull)
+    }
+    var offsets = match (frame.NewArray(LengthSlots, none))
+    {
+        Ok(array) => array
+        Error(_) => return error(InflateError.RegionFull)
+    }
+    var lengths = match (frame.NewArray(LiteralSymbols + DistanceSymbols, zero))
+    {
+        Ok(array) => array
+        Error(_) => return error(InflateError.RegionFull)
+    }
+    mutable boolean last = false
+    while (!last)
+    {
+        last = reader.Take(1) == 1
+        let kind = reader.Take(2)
+        if (reader.failed)
+        {
+            return error(InflateError.Damaged)
+        }
+        if (kind == 0)
+        {
+            if (!CopyStored(reader, output))
+            {
+                return error(InflateError.Damaged)
+            }
+        }
+        else
+        {
+            if (kind == 1)
+            {
+                // Постоянные коды: длины 8, 9, 7, 8 по частям алфавита, у расстояний — 5.
+                for (let symbol in 0..LiteralSymbols)
+                {
+                    mutable uint8 length = 8
+                    if (symbol >= 144 && symbol < 256)
+                    {
+                        length = 9
+                    }
+                    else if (symbol >= 256 && symbol < 280)
+                    {
+                        length = 7
+                    }
+                    lengths[symbol] = length
+                }
+                for (let symbol in 0..DistanceSymbols)
+                {
+                    lengths[LiteralSymbols + symbol] = 5
+                }
+                let literals = Build(
+                    lengthCounts,
+                    lengthSymbols,
+                    lengths[0..LiteralSymbols],
+                    offsets
+                )
+                let distances = Build(
+                    distanceCounts,
+                    distanceSymbols,
+                    lengths[LiteralSymbols..LiteralSymbols + DistanceSymbols],
+                    offsets
+                )
+                if (literals < 0 || distances < 0)
+                {
+                    return error(InflateError.Damaged)
+                }
+            }
+            else if (kind == 2)
+            {
+                if (!ReadDynamicCodes(
+                    reader,
+                    lengths,
+                    offsets,
+                    lengthCounts,
+                    lengthSymbols,
+                    distanceCounts,
+                    distanceSymbols
+                ))
+                {
+                    return error(InflateError.Damaged)
+                }
+            }
+            else
+            {
+                return error(InflateError.Damaged)
+            }
+            if (!DecodeBlock(
+                reader,
+                output,
+                lengthCounts,
+                lengthSymbols,
+                distanceCounts,
+                distanceSymbols
+            ))
+            {
+                return error(InflateError.Damaged)
+            }
+        }
+        if (output.overflowed)
+        {
+            return error(InflateError.TooLarge)
+        }
+    }
+    return ok()
+}
+
+/// Несжатый кусок: длина, её дополнение, байты как есть.
+function boolean CopyStored(exclusive BitReader reader, exclusive Output output)
+{
+    reader.SkipToByte()
+    if (reader.position + 4 > reader.input.count)
+    {
+        return false
+    }
+    let start = reader.position
+    let length = index.From(reader.input[start]) | index.From(reader.input[start + 1]) << 8
+    let complement = index.From(reader.input[start + 2]) | index.From(reader.input[start + 3]) << 8
+    if (length ^ complement != 0xFFFF || start + 4 + length > reader.input.count)
+    {
+        return false
+    }
+    for (let offset in 0..length)
+    {
+        output.Put(reader.input[start + 4 + offset])
+    }
+    reader.position = start + 4 + length
+    return true
+}
+
+/// Канонический код Хаффмана из длин кодов символов: сколько кодов каждой длины и символы
+/// в порядке кодов. Ответ: 0 — код полный, больше 0 — неполный, меньше 0 — длин больше,
+/// чем кодов (испорчен).
+function int32 Build(
+    exclusive Array<uint16> counts,
+    exclusive Array<uint16> symbols,
+    Array<uint8> lengths,
+    exclusive Array<uint16> offsets
+)
+{
+    for (let length in 0..LengthSlots)
+    {
+        counts[length] = 0
+    }
+    for (let length in lengths)
+    {
+        counts[index.From(length)] = counts[index.From(length)] + 1
+    }
+    if (index.From(counts[0]) == lengths.count)
+    {
+        return 0
+    }
+    mutable int32 left = 1
+    for (let length in 1..LengthSlots)
+    {
+        left = left * 2 - int32.From(counts[length])
+        if (left < 0)
+        {
+            return left
+        }
+    }
+    offsets[1] = 0
+    for (let length in 1..LengthSlots - 1)
+    {
+        offsets[length + 1] = offsets[length] + counts[length]
+    }
+    for (let symbol in 0..lengths.count)
+    {
+        let length = index.From(lengths[symbol])
+        if (length != 0)
+        {
+            symbols[index.From(offsets[length])] = uint16.WrappingFrom(symbol)
+            offsets[length] = offsets[length] + 1
+        }
+    }
+    return left
+}
+
+/// Следующий символ кода: биты по одному, пока код не найдётся среди кодов этой длины.
+/// Не нашёлся (испорченный поток) — отметка `failed`.
+function uint32 Decode(exclusive BitReader reader, Array<uint16> counts, Array<uint16> symbols)
+{
+    mutable int32 code = 0
+    mutable int32 first = 0
+    mutable int32 position = 0
+    for (let length in 1..LengthSlots)
+    {
+        code = code | int32.WrappingFrom(reader.Take(1))
+        let count = int32.From(counts[length])
+        if (code - count < first)
+        {
+            return uint32.From(symbols[index.WrappingFrom(position + code - first)])
+        }
+        position = position + count
+        first = (first + count) * 2
+        code = code * 2
+    }
+    reader.failed = true
+    return 0
+}
+
+/// Свои коды блока: длины кодов для длин, затем длины кодов символов и расстояний (с
+/// повторами 16, 17, 18).
+function boolean ReadDynamicCodes(
+    exclusive BitReader reader,
+    exclusive Array<uint8> lengths,
+    exclusive Array<uint16> offsets,
+    exclusive Array<uint16> lengthCounts,
+    exclusive Array<uint16> lengthSymbols,
+    exclusive Array<uint16> distanceCounts,
+    exclusive Array<uint16> distanceSymbols
+)
+{
+    let literalCount = index.From(reader.Take(5)) + 257
+    let distanceCount = index.From(reader.Take(5)) + 1
+    let codeCount = index.From(reader.Take(4)) + 4
+    if (reader.failed || literalCount > 286 || distanceCount > 30)
+    {
+        return false
+    }
+    for (let position in 0..CodeLengthSymbols)
+    {
+        lengths[position] = 0
+    }
+    for (let position in 0..codeCount)
+    {
+        lengths[index.From(CodeLengthOrder[position])] = uint8.WrappingFrom(reader.Take(3))
+    }
+    // Код для длин — в таблицах символов (они ещё не заняты).
+    if (Build(lengthCounts, lengthSymbols, lengths[0..CodeLengthSymbols], offsets) != 0)
+    {
+        return false
+    }
+    let total = literalCount + distanceCount
+    mutable index filled = 0
+    while (filled < total)
+    {
+        let symbol = Decode(reader, lengthCounts, lengthSymbols)
+        if (reader.failed)
+        {
+            return false
+        }
+        if (symbol < 16)
+        {
+            lengths[filled] = uint8.WrappingFrom(symbol)
+            filled = filled + 1
+        }
+        else
+        {
+            mutable uint8 repeated = 0
+            mutable index times = 0
+            if (symbol == 16)
+            {
+                if (filled == 0)
+                {
+                    return false
+                }
+                repeated = lengths[filled - 1]
+                times = 3 + index.From(reader.Take(2))
+            }
+            else if (symbol == 17)
+            {
+                times = 3 + index.From(reader.Take(3))
+            }
+            else
+            {
+                times = 11 + index.From(reader.Take(7))
+            }
+            if (filled + times > total)
+            {
+                return false
+            }
+            for (let _ in 0..times)
+            {
+                lengths[filled] = repeated
+                filled = filled + 1
+            }
+        }
+    }
+    // Без кода конца блока поток не кончится.
+    if (lengths[256] == 0)
+    {
+        return false
+    }
+    // Неполный код допустим, только если в нём один код длины 1.
+    let literals = Build(lengthCounts, lengthSymbols, lengths[0..literalCount], offsets)
+    if (literals < 0 || (literals > 0 && literalCount != index.From(lengthCounts[0]) + index.From(lengthCounts[1])))
+    {
+        return false
+    }
+    let distances = Build(distanceCounts, distanceSymbols, lengths[literalCount..total], offsets)
+    if (distances < 0 || (distances > 0 && distanceCount != index.From(distanceCounts[0]) + index.From(distanceCounts[1])))
+    {
+        return false
+    }
+    return !reader.failed
+}
+
+/// Символы блока до кода конца: байты и повторы «длина, расстояние назад».
+function boolean DecodeBlock(
+    exclusive BitReader reader,
+    exclusive Output output,
+    Array<uint16> lengthCounts,
+    Array<uint16> lengthSymbols,
+    Array<uint16> distanceCounts,
+    Array<uint16> distanceSymbols
+)
+{
+    while (true)
+    {
+        let symbol = Decode(reader, lengthCounts, lengthSymbols)
+        if (reader.failed || output.overflowed)
+        {
+            return !reader.failed
+        }
+        if (symbol < 256)
+        {
+            output.Put(uint8.WrappingFrom(symbol))
+        }
+        else if (symbol == 256)
+        {
+            return true
+        }
+        else
+        {
+            let number = index.From(symbol - 257)
+            if (number >= 29)
+            {
+                return false
+            }
+            let length = index.From(LengthBase[number]) +
+                index.From(reader.Take(uint32.From(LengthExtra[number])))
+            let code = index.From(Decode(reader, distanceCounts, distanceSymbols))
+            if (reader.failed || code >= 30)
+            {
+                return false
+            }
+            let distance = index.From(DistanceBase[code]) +
+                index.From(reader.Take(uint32.From(DistanceExtra[code])))
+            if (distance > output.written)
+            {
+                return false
+            }
+            for (let _ in 0..length)
+            {
+                let byte = output.bytes[output.written - distance]
+                output.Put(byte)
+            }
+        }
+    }
+    return false
+}

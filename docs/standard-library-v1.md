@@ -146,6 +146,16 @@ for (let model in models.Items())
 Проверки видимости осторожные: у угла пирамиды фигура, которая чуть снаружи, может
 получить «да» (её просто нарисуют), но видимая никогда не получит «нет».
 
+## `standard.compression`
+
+Распаковка DEFLATE (RFC 1951) — то, чем сжаты PNG, zip и gzip:
+`InflateZlib(frame, data, capacity)` (с заголовком и суммой Adler-32, RFC 1950) и
+`InflateRaw(frame, data, capacity)` → `Result<Array<uint8>, InflateError>`; `InflateError`:
+`Damaged`, `TooLarge` (распакованное длиннее `capacity`), `RegionFull`. Результат — в регионе,
+размер места задаёт вызывающий (у форматов он известен заранее): память берётся один раз.
+`Adler32(bytes)` — сама сумма. Проверено на данных настоящего zlib: несжатые блоки,
+постоянные и свои коды, длинные повторы, поток из нескольких блоков.
+
 ## `standard.image`
 
 `DecodeQoi(frame, bytes)` → `Result<Image, ImageError>` — картинка формата QOI

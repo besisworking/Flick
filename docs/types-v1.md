@@ -178,6 +178,7 @@ public struct RingQueue<T>
 
 ## 7. Ошибки и результаты
 
+- `Result<void, E>` в `match`: `Ok()` или `Ok(_)` (значения нет).
 - `ok(value)`, `ok()` и `error(value)` берут тип из ожидаемого `Result`: после `return`,
   в объявлении с типом, в аргументе.
 - `try выражение` требует `Result` и функцию, которая тоже возвращает `Result`

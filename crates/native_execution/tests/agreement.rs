@@ -3893,3 +3893,50 @@ fn drawing_follows_the_vulkan_rules() {
     near_all(over(2), [1.0, 0.0, 0.0, 1.0]);
     near_all(over(3), [0.0, 0.0, 1.0, 1.0]);
 }
+
+/// `Ok(_)` и `Ok()` у `Result<void, E>`: у `void` нет значения в раскладке варианта.
+#[test]
+fn void_results_match_with_and_without_a_wildcard() {
+    let module = compile_one(&[
+        "enum Problem",
+        "{",
+        "    Bad",
+        "}",
+        "",
+        "function Result<void, Problem> Check(int32 value)",
+        "{",
+        "    if (value < 0)",
+        "    {",
+        "        return error(Problem.Bad)",
+        "    }",
+        "    return ok()",
+        "}",
+        "",
+        "function int32 Classify(int32 value)",
+        "{",
+        "    let first = match (Check(value))",
+        "    {",
+        "        Ok(_) => 10",
+        "        Error(_) => 20",
+        "    }",
+        "    let second = match (Check(value))",
+        "    {",
+        "        Ok() => 1",
+        "        Error(Bad) => 2",
+        "    }",
+        "    return first + second",
+        "}",
+    ]);
+    for (value, expected) in [(5, 11), (-5, 22)] {
+        assert_eq!(
+            Machine::new(&module)
+                .call_by_name("game.Classify", vec![Value::Integer(value)])
+                .unwrap(),
+            Value::Integer(expected)
+        );
+    }
+    assert_eq!(
+        assert_agreement(&module, "game.Classify", &integers(&[5, -5])),
+        2
+    );
+}
