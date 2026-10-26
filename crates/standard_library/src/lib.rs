@@ -65,6 +65,14 @@ pub const FILES: &[LibraryFile] = &[
         name: "<standard>/math/quaternion.flick",
         text: include_str!("../../../library/standard/math/quaternion.flick"),
     },
+    LibraryFile {
+        name: "<standard>/geometry/shapes.flick",
+        text: include_str!("../../../library/standard/geometry/shapes.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/geometry/frustum.flick",
+        text: include_str!("../../../library/standard/geometry/frustum.flick"),
+    },
 ];
 
 /// Имя модуля файла: слова после `module` в первой непустой строке.

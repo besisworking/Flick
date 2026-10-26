@@ -1,0 +1,85 @@
+module standard.geometry
+
+import standard.math.Matrix4
+
+/// Видимая камерой область — усечённая пирамида из шести плоскостей, нормали внутрь. Строится
+/// из матрицы «проекция · вид» (`Perspective(...) * LookAt(...)`) по правилам Vulkan
+/// (глубина 0…1). Проверки осторожные: «может быть видно» иногда отвечает «да» для фигуры
+/// рядом с углом пирамиды, но никогда «нет» для видимой — так отбрасывают невидимое до
+/// отправки видеокарте.
+public struct Frustum
+{
+    public Plane left
+    public Plane right
+    public Plane top
+    public Plane bottom
+    public Plane near
+    public Plane far
+}
+
+extend Frustum
+{
+    /// Плоскости из строк матрицы: точка внутри, если `−w ≤ x ≤ w`, `−w ≤ y ≤ w`, `0 ≤ z ≤ w`.
+    public realtime compile_time function Frustum FromMatrix(Matrix4 matrix)
+    {
+        let a = matrix.column0
+        let b = matrix.column1
+        let c = matrix.column2
+        let d = matrix.column3
+        let row0 = vector4_float32{x: a.x, y: b.x, z: c.x, w: d.x}
+        let row1 = vector4_float32{x: a.y, y: b.y, z: c.y, w: d.y}
+        let row2 = vector4_float32{x: a.z, y: b.z, z: c.z, w: d.z}
+        let row3 = vector4_float32{x: a.w, y: b.w, z: c.w, w: d.w}
+        return Frustum{
+            left: Plane.FromParts(row3 + row0),
+            right: Plane.FromParts(row3 - row0),
+            top: Plane.FromParts(row3 + row1),
+            bottom: Plane.FromParts(row3 - row1),
+            near: Plane.FromParts(row2),
+            far: Plane.FromParts(row3 - row2)
+        }
+    }
+
+    /// Может ли шар быть виден: он не целиком снаружи ни одной плоскости.
+    public realtime compile_time function boolean MayContainSphere(this, Sphere sphere)
+    {
+        let reach = -sphere.radius
+        return this.left.DistanceTo(sphere.center) >= reach &&
+            this.right.DistanceTo(sphere.center) >= reach &&
+            this.top.DistanceTo(sphere.center) >= reach &&
+            this.bottom.DistanceTo(sphere.center) >= reach &&
+            this.near.DistanceTo(sphere.center) >= reach &&
+            this.far.DistanceTo(sphere.center) >= reach
+    }
+
+    /// Может ли коробка быть видна: для каждой плоскости её самый «внутренний» угол не
+    /// снаружи.
+    public realtime compile_time function boolean MayContainBox(this, Box box)
+    {
+        return Inside(this.left, box) &&
+            Inside(this.right, box) &&
+            Inside(this.top, box) &&
+            Inside(this.bottom, box) &&
+            Inside(this.near, box) &&
+            Inside(this.far, box)
+    }
+}
+
+/// Угол коробки дальше всех в сторону нормали — не снаружи плоскости.
+realtime compile_time function boolean Inside(Plane plane, Box box)
+{
+    mutable vector3_float32 corner = box.lowest
+    if (plane.normal.x >= 0.0)
+    {
+        corner.x = box.highest.x
+    }
+    if (plane.normal.y >= 0.0)
+    {
+        corner.y = box.highest.y
+    }
+    if (plane.normal.z >= 0.0)
+    {
+        corner.z = box.highest.z
+    }
+    return plane.DistanceTo(corner) >= 0.0
+}

@@ -43,7 +43,7 @@ pub use layout::{DataLayout, EnumPlacement, POINTER_SIZE, StructPlacement, TypeL
 pub use printer::{render_module, render_type};
 pub use structure::{Dominators, check_structure, successors};
 pub use types::{FunctionPointerType, IntegerType, IrType};
-pub use verifier::{VerificationError, verify_module};
+pub use verifier::{VerificationError, verify_function, verify_module};
 
 /// Номер функции в `Module::functions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

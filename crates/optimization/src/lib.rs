@@ -69,12 +69,14 @@ pub fn optimize_module(module: &mut Module) {
     }
 }
 
-/// В отладочной сборке (и в тестах) IR проверяется после каждой оптимизированной функции:
+/// В отладочной сборке (и в тестах) IR проверяется после каждой оптимизированной функции —
+/// только она сама (проверка всего модуля после каждой функции росла бы как квадрат размера
+/// программы):
 /// ошибка оптимизации, которую следующие шаги случайно «починили» бы в неверную, но
 /// правильно устроенную программу, видна сразу и с именем функции.
 fn check_in_debug_builds(module: &Module, index: usize) {
     if cfg!(debug_assertions) {
-        let errors = intermediate_representation::verify_module(module);
+        let errors = intermediate_representation::verify_function(module, index);
         let name = &module.functions[index].name;
         assert!(
             errors.is_empty(),

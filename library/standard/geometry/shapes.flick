@@ -1,0 +1,231 @@
+module standard.geometry
+
+import standard.math.Matrix4
+
+/// Коробка вдоль осей: всё, у чего каждая координата между `lowest` и `highest`
+/// (включительно). Ею грубо описывают модели: проверки с ней — несколько сравнений.
+public struct Box
+{
+    public vector3_float32 lowest
+    public vector3_float32 highest
+}
+
+/// Шар: точки не дальше `radius` от `center`.
+public struct Sphere
+{
+    public vector3_float32 center
+    public float32 radius
+}
+
+/// Плоскость: точки, где `normal · точка + offset = 0`. `normal` — длины 1 и смотрит в
+/// сторону, где расстояние положительно.
+public struct Plane
+{
+    public vector3_float32 normal
+    public float32 offset
+}
+
+/// Луч из `origin` в сторону `direction` (любой ненулевой длины): точка на расстоянии `t` —
+/// `origin + direction · t`, `t ≥ 0`.
+public struct Ray
+{
+    public vector3_float32 origin
+    public vector3_float32 direction
+}
+
+/// Первые три числа вектора.
+realtime compile_time function vector3_float32 Front(vector4_float32 value)
+{
+    return vector3_float32{x: value.x, y: value.y, z: value.z}
+}
+
+extend Box
+{
+    /// Коробка с центром `center` и половинами сторон `halfSize`.
+    public realtime compile_time function Box Around(
+        vector3_float32 center,
+        vector3_float32 halfSize
+    )
+    {
+        return Box{lowest: center - halfSize, highest: center + halfSize}
+    }
+
+    public realtime compile_time function vector3_float32 Center(this)
+    {
+        return (this.lowest + this.highest).Scaled(0.5)
+    }
+
+    /// Половины сторон.
+    public realtime compile_time function vector3_float32 HalfSize(this)
+    {
+        return (this.highest - this.lowest).Scaled(0.5)
+    }
+
+    public realtime compile_time function boolean Contains(this, vector3_float32 point)
+    {
+        return point.x >= this.lowest.x &&
+            point.y >= this.lowest.y &&
+            point.z >= this.lowest.z &&
+            point.x <= this.highest.x &&
+            point.y <= this.highest.y &&
+            point.z <= this.highest.z
+    }
+
+    /// Есть ли общие точки (касание тоже считается).
+    public realtime compile_time function boolean Overlaps(this, Box other)
+    {
+        return this.lowest.x <= other.highest.x &&
+            this.lowest.y <= other.highest.y &&
+            this.lowest.z <= other.highest.z &&
+            other.lowest.x <= this.highest.x &&
+            other.lowest.y <= this.highest.y &&
+            other.lowest.z <= this.highest.z
+    }
+
+    /// Коробка вокруг обеих.
+    public realtime compile_time function Box Merged(this, Box other)
+    {
+        return Box{
+            lowest: this.lowest.Minimum(other.lowest),
+            highest: this.highest.Maximum(other.highest)
+        }
+    }
+
+    /// Коробка вдоль осей вокруг этой коробки, переведённой матрицей (поворот, масштаб,
+    /// перенос). Повёрнутая коробка — уже не вдоль осей, поэтому ответ может быть больше
+    /// точной фигуры, но никогда не меньше.
+    public realtime compile_time function Box Transformed(this, Matrix4 matrix)
+    {
+        let center = this.Center()
+        let half = this.HalfSize()
+        let moved = matrix * vector4_float32{x: center.x, y: center.y, z: center.z, w: 1.0}
+        // Половина стороны по оси i: Σ |m[i][j]| · half[j].
+        let extent = Front(matrix.column0.Absolute()).Scaled(half.x) +
+            Front(matrix.column1.Absolute()).Scaled(half.y) +
+            Front(matrix.column2.Absolute()).Scaled(half.z)
+        return Box.Around(Front(moved), extent)
+    }
+}
+
+extend Sphere
+{
+    public realtime compile_time function boolean Contains(this, vector3_float32 point)
+    {
+        let offset = point - this.center
+        return offset.Dot(offset) <= this.radius * this.radius
+    }
+
+    public realtime compile_time function boolean Overlaps(this, Sphere other)
+    {
+        let offset = other.center - this.center
+        let reach = this.radius + other.radius
+        return offset.Dot(offset) <= reach * reach
+    }
+
+    public realtime compile_time function boolean OverlapsBox(this, Box box)
+    {
+        // Ближайшая к центру точка коробки.
+        let closest = this.center.Maximum(box.lowest).Minimum(box.highest)
+        let offset = closest - this.center
+        return offset.Dot(offset) <= this.radius * this.radius
+    }
+}
+
+extend Plane
+{
+    /// Плоскость через точку с нормалью `normal` (любой ненулевой длины).
+    public realtime compile_time function Plane Through(
+        vector3_float32 point,
+        vector3_float32 normal
+    )
+    {
+        let unit = normal.Scaled(1.0 / normal.Length())
+        return Plane{normal: unit, offset: -unit.Dot(point)}
+    }
+
+    /// Плоскость `a·x + b·y + c·z + d = 0` из чисел `(a, b, c, d)` (нормаль любой длины).
+    public realtime compile_time function Plane FromParts(vector4_float32 parts)
+    {
+        let normal = Front(parts)
+        let scale = 1.0 / normal.Length()
+        return Plane{normal: normal.Scaled(scale), offset: parts.w * scale}
+    }
+
+    /// Расстояние со знаком: положительное — с той стороны, куда смотрит нормаль.
+    public realtime compile_time function float32 DistanceTo(this, vector3_float32 point)
+    {
+        return this.normal.Dot(point) + this.offset
+    }
+}
+
+extend Ray
+{
+    public realtime compile_time function vector3_float32 PointAt(this, float32 distance)
+    {
+        return this.origin + this.direction.Scaled(distance)
+    }
+
+    /// Где луч пересекает плоскость (`t` в долях `direction`); `None` — параллелен ей или
+    /// уходит от неё.
+    public realtime compile_time function Option<float32> HitPlane(this, Plane plane)
+    {
+        let facing = plane.normal.Dot(this.direction)
+        if (facing == 0.0)
+        {
+            return Option.None
+        }
+        let distance = -plane.DistanceTo(this.origin) / facing
+        if (distance >= 0.0)
+        {
+            return Option.Some(distance)
+        }
+        return Option.None
+    }
+
+    /// Первая точка шара на луче; луч изнутри шара — точка выхода.
+    public realtime compile_time function Option<float32> HitSphere(this, Sphere sphere)
+    {
+        let offset = this.origin - sphere.center
+        let a = this.direction.Dot(this.direction)
+        let b = offset.Dot(this.direction)
+        let c = offset.Dot(offset) - sphere.radius * sphere.radius
+        let discriminant = b * b - a * c
+        if (discriminant < 0.0 || a == 0.0)
+        {
+            return Option.None
+        }
+        let root = discriminant.SquareRoot()
+        let near = (-b - root) / a
+        if (near >= 0.0)
+        {
+            return Option.Some(near)
+        }
+        let far = (-b + root) / a
+        if (far >= 0.0)
+        {
+            return Option.Some(far)
+        }
+        return Option.None
+    }
+
+    /// Где луч входит в коробку (луч изнутри — 0): метод плит по трём осям.
+    public realtime compile_time function Option<float32> HitBox(this, Box box)
+    {
+        let inverse = vector3_float32{
+            x: 1.0 / this.direction.x,
+            y: 1.0 / this.direction.y,
+            z: 1.0 / this.direction.z
+        }
+        let toLowest = (box.lowest - this.origin) * inverse
+        let toHighest = (box.highest - this.origin) * inverse
+        let entries = toLowest.Minimum(toHighest)
+        let exits = toLowest.Maximum(toHighest)
+        let entry = entries.x.Maximum(entries.y).Maximum(entries.z).Maximum(0.0)
+        let exit = exits.x.Minimum(exits.y).Minimum(exits.z)
+        if (entry <= exit)
+        {
+            return Option.Some(entry)
+        }
+        return Option.None
+    }
+}

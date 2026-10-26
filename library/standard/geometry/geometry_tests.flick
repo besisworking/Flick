@@ -1,0 +1,125 @@
+module standard.geometry
+
+import standard.math.HalfPi
+import standard.math.Matrix4
+
+function boolean Near(float32 actual, float32 expected)
+{
+    return (actual - expected).Absolute() < 0.00001
+}
+
+function boolean NearVector(vector3_float32 actual, vector3_float32 expected)
+{
+    return Near(actual.x, expected.x) && Near(actual.y, expected.y) && Near(actual.z, expected.z)
+}
+
+function vector3_float32 Point(float32 x, float32 y, float32 z)
+{
+    return vector3_float32{x: x, y: y, z: z}
+}
+
+function float32 Distance(Option<float32> hit)
+{
+    return match (hit)
+    {
+        Some(distance) => distance
+        None => -1.0
+    }
+}
+
+test BoxesContainOverlapAndMerge
+{
+    let box = Box{lowest: Point(0.0, 0.0, 0.0), highest: Point(2.0, 1.0, 1.0)}
+    Test.Expect(box.Contains(Point(2.0, 0.5, 0.0)))
+    Test.Expect(!box.Contains(Point(2.1, 0.5, 0.5)))
+    Test.Expect(box.Overlaps(Box{lowest: Point(2.0, 1.0, 1.0), highest: Point(3.0, 3.0, 3.0)}))
+    Test.Expect(!box.Overlaps(Box{lowest: Point(2.5, 0.0, 0.0), highest: Point(3.0, 1.0, 1.0)}))
+    let merged = box.Merged(Box.Around(Point(5.0, 0.0, 0.0), Point(1.0, 1.0, 1.0)))
+    Test.Expect(NearVector(merged.lowest, Point(0.0, -1.0, -1.0)))
+    Test.Expect(NearVector(merged.highest, Point(6.0, 1.0, 1.0)))
+    Test.Expect(NearVector(box.Center(), Point(1.0, 0.5, 0.5)))
+}
+
+test TransformedBoxesStayAroundTheShape
+{
+    let box = Box{lowest: Point(0.0, 0.0, 0.0), highest: Point(2.0, 1.0, 1.0)}
+    // Поворот на 90° вокруг Z: x → y, y → −x; потом сдвиг на (10, 0, 0).
+    let matrix = Matrix4.Translation(10.0, 0.0, 0.0) * Matrix4.RotationAroundZ(HalfPi)
+    let moved = box.Transformed(matrix)
+    Test.Expect(NearVector(moved.lowest, Point(9.0, 0.0, 0.0)))
+    Test.Expect(NearVector(moved.highest, Point(10.0, 2.0, 1.0)))
+}
+
+test SpheresTouchBoxesAndEachOther
+{
+    let sphere = Sphere{center: Point(0.0, 0.0, 0.0), radius: 1.0}
+    Test.Expect(sphere.Contains(Point(0.6, 0.6, 0.0)))
+    Test.Expect(!sphere.Contains(Point(0.8, 0.8, 0.0)))
+    Test.Expect(sphere.Overlaps(Sphere{center: Point(1.5, 0.0, 0.0), radius: 0.5}))
+    Test.Expect(!sphere.Overlaps(Sphere{center: Point(1.6, 0.0, 0.0), radius: 0.5}))
+    Test.Expect(sphere.OverlapsBox(Box{
+        lowest: Point(0.5, 0.5, -1.0),
+        highest: Point(2.0, 2.0, 1.0)
+    }))
+    Test.Expect(!sphere.OverlapsBox(Box{
+        lowest: Point(0.8, 0.8, -1.0),
+        highest: Point(2.0, 2.0, 1.0)
+    }))
+}
+
+test PlanesMeasureSignedDistances
+{
+    let floor = Plane.Through(Point(0.0, 2.0, 0.0), Point(0.0, 5.0, 0.0))
+    Test.Expect(Near(floor.DistanceTo(Point(3.0, 7.0, -1.0)), 5.0))
+    Test.Expect(Near(floor.DistanceTo(Point(0.0, 0.0, 0.0)), -2.0))
+}
+
+test RaysHitShapes
+{
+    let ray = Ray{origin: Point(-5.0, 0.5, 0.5), direction: Point(2.0, 0.0, 0.0)}
+    let box = Box{lowest: Point(0.0, 0.0, 0.0), highest: Point(1.0, 1.0, 1.0)}
+    // В долях `direction`: до коробки 5 единиц — 2.5 шага по 2.
+    Test.Expect(Near(Distance(ray.HitBox(box)), 2.5))
+    Test.Expect(Near(
+        Distance(Ray{origin: Point(0.5, 0.5, 0.5), direction: Point(0.0, 1.0, 0.0)}.HitBox(box)),
+        0.0
+    ))
+    Test.Expect(Distance(Ray{
+        origin: Point(-5.0, 2.0, 0.5),
+        direction: Point(1.0, 0.0, 0.0)
+    }.HitBox(box)) < 0.0)
+    let sphere = Sphere{center: Point(0.0, 0.5, 0.5), radius: 1.0}
+    Test.Expect(Near(Distance(ray.HitSphere(sphere)), 2.0))
+    let inside = Ray{origin: sphere.center, direction: Point(0.0, 0.0, 1.0)}
+    Test.Expect(Near(Distance(inside.HitSphere(sphere)), 1.0))
+    Test.Expect(Distance(Ray{
+        origin: Point(-5.0, 3.0, 0.0),
+        direction: Point(1.0, 0.0, 0.0)
+    }.HitSphere(sphere)) < 0.0)
+    let wall = Plane.Through(Point(3.0, 0.0, 0.0), Point(-1.0, 0.0, 0.0))
+    Test.Expect(Near(Distance(ray.HitPlane(wall)), 4.0))
+    Test.Expect(Distance(Ray{
+        origin: Point(0.0, 0.0, 0.0),
+        direction: Point(0.0, 1.0, 0.0)
+    }.HitPlane(wall)) < 0.0)
+    Test.Expect(NearVector(ray.PointAt(2.5), Point(0.0, 0.5, 0.5)))
+}
+
+test TheFrustumKeepsWhatTheCameraSees
+{
+    // Камера в начале координат смотрит вдоль −Z, угол обзора 90°, ближе 0.5, дальше 100.
+    let view = Matrix4.LookAt(Point(0.0, 0.0, 0.0), Point(0.0, 0.0, -1.0), Point(0.0, 1.0, 0.0))
+    let camera = Frustum.FromMatrix(Matrix4.Perspective(HalfPi, 1.0, 0.5, 100.0) * view)
+    Test.Expect(camera.MayContainSphere(Sphere{center: Point(0.0, 0.0, -10.0), radius: 1.0}))
+    // За камерой, сбоку за краем (при 90° на глубине 10 край — x = 10), за дальней плоскостью.
+    Test.Expect(!camera.MayContainSphere(Sphere{center: Point(0.0, 0.0, 10.0), radius: 1.0}))
+    Test.Expect(!camera.MayContainSphere(Sphere{center: Point(12.0, 0.0, -10.0), radius: 1.0}))
+    Test.Expect(camera.MayContainSphere(Sphere{center: Point(10.5, 0.0, -10.0), radius: 1.0}))
+    Test.Expect(!camera.MayContainSphere(Sphere{center: Point(0.0, -13.0, -10.0), radius: 1.0}))
+    Test.Expect(!camera.MayContainSphere(Sphere{center: Point(0.0, 0.0, -102.0), radius: 1.0}))
+    Test.Expect(!camera.MayContainSphere(Sphere{center: Point(0.0, 0.0, -0.2), radius: 0.1}))
+    Test.Expect(camera.MayContainBox(Box.Around(Point(0.0, 0.0, -50.0), Point(1.0, 1.0, 1.0))))
+    Test.Expect(camera.MayContainBox(Box.Around(Point(11.0, 0.0, -10.0), Point(1.5, 1.0, 1.0))))
+    Test.Expect(!camera.MayContainBox(Box.Around(Point(13.0, 0.0, -10.0), Point(1.0, 1.0, 1.0))))
+    Test.Expect(!camera.MayContainBox(Box.Around(Point(0.0, 0.0, 5.0), Point(1.0, 1.0, 1.0))))
+}

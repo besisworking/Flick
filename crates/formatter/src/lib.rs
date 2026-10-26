@@ -310,17 +310,23 @@ fn format_tokens(text: &str, tokens: &[Token]) -> String {
         }
         let starts_with_closing = is_closing(line.tokens[0].kind);
         // Ведущие закрывающие скобки закрывают уровни до того, как строка получит отступ.
+        let levels_before = levels.len();
         let mut position = 0;
         while position < line.tokens.len() && is_closing(line.tokens[position].kind) {
             close_bracket(&mut levels);
             position += 1;
         }
+        // Строка открыла несколько скобок сразу (`Expect(Distance(Ray{`) — один уровень; строка,
+        // которая начинает их закрывать (`}.HitBox(box)) < 0.0)`), стоит на его начале, хотя
+        // остальные скобки уровня закроются дальше в ней же.
+        let partly_closed = starts_with_closing && levels.len() == levels_before && position > 0;
         // Продолжение команды (прошлая строка кончилась знаком операции) — на шаг глубже.
         // Блок `{ … }` после `=>` стоит на уровне своей ветки.
         let starts_block = line.tokens.first().is_some_and(|token| {
             matches!(token.kind, TokenKind::LeftBrace | TokenKind::RightBrace)
         });
-        let depth = levels.len() + usize::from(previous_continues && !starts_block);
+        let depth = levels.len() - usize::from(partly_closed && !levels.is_empty())
+            + usize::from(previous_continues && !starts_block);
         let mut opened_here = false;
         for token in &line.tokens[position..] {
             if is_opening(token.kind) {
@@ -623,6 +629,21 @@ mod tests {
             "}",
         ];
         assert_eq!(format(&nested), nested.join("\n") + "\n");
+    }
+
+    #[test]
+    fn a_line_closing_part_of_its_brackets_stays_at_their_start() {
+        let source = [
+            "module game",
+            "function boolean Far(Box box)",
+            "{",
+            "    return Distance(Ray{origin: Point(-5.0, 2.0, 0.5), direction: Point(1.0, 0.0, 0.0)}.HitBox(box)) < 0.0",
+            "}",
+        ];
+        let once = format(&source);
+        assert!(once.contains("\n    }.HitBox(box)) < 0.0\n"), "{once}");
+        let lines: Vec<&str> = once.lines().collect();
+        assert_eq!(format(&lines), once, "второй проход ничего не меняет");
     }
 
     #[test]

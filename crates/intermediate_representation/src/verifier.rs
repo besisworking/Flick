@@ -29,25 +29,29 @@ impl std::fmt::Display for VerificationError {
 
 /// Проверяет весь модуль. Пустой список — IR корректен.
 pub fn verify_module(module: &Module) -> Vec<VerificationError> {
-    let mut errors = Vec::new();
-    for function in &module.functions {
-        let mut verifier = FunctionVerifier {
-            module,
-            function,
-            errors: Vec::new(),
-        };
-        verifier.verify();
-        errors.extend(
-            verifier
-                .errors
-                .into_iter()
-                .map(|message| VerificationError {
-                    function: function.name.clone(),
-                    message,
-                }),
-        );
-    }
-    errors
+    (0..module.functions.len())
+        .flat_map(|index| verify_function(module, index))
+        .collect()
+}
+
+/// Проверяет одну функцию модуля (номер `index`): после её изменения не нужно проверять
+/// весь модуль заново.
+pub fn verify_function(module: &Module, index: usize) -> Vec<VerificationError> {
+    let function = &module.functions[index];
+    let mut verifier = FunctionVerifier {
+        module,
+        function,
+        errors: Vec::new(),
+    };
+    verifier.verify();
+    verifier
+        .errors
+        .into_iter()
+        .map(|message| VerificationError {
+            function: function.name.clone(),
+            message,
+        })
+        .collect()
 }
 
 /// Где определено значение: блок и позиция (`None` — параметр блока).

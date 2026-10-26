@@ -118,6 +118,34 @@ import standard.math.Clamp
 `Cross(left, right)` — векторное произведение `vector3_float32`. Всё `realtime` и
 `compile_time`.
 
+## `standard.geometry`
+
+Фигуры для проверок «что где»: отбрасывание невидимого до отправки видеокарте (главный
+способ держать FPS в большой сцене), столкновения, выбор мышью и выстрелы. Всё `realtime` и
+`compile_time`.
+
+| Тип | Что умеет |
+|---|---|
+| `Box` (`lowest`, `highest`) — коробка вдоль осей | `Box.Around(center, halfSize)`, `Center()`, `HalfSize()`, `Contains(point)`, `Overlaps(box)`, `Merged(box)`, `Transformed(matrix)` — коробка вокруг повёрнутой и сдвинутой (не меньше точной фигуры) |
+| `Sphere` (`center`, `radius`) | `Contains(point)`, `Overlaps(sphere)`, `OverlapsBox(box)` |
+| `Plane` (`normal` длины 1, `offset`) | `Plane.Through(point, normal)`, `Plane.FromParts(a, b, c, d)`, `DistanceTo(point)` — со знаком |
+| `Ray` (`origin`, `direction`) | `PointAt(t)`, `HitPlane(plane)`, `HitSphere(sphere)`, `HitBox(box)` → `Option<float32>`: первое `t ≥ 0` (в долях `direction`; луч изнутри — точка выхода у шара, 0 у коробки) |
+| `Frustum` — видимая камерой область | `Frustum.FromMatrix(projection * view)` (по правилам Vulkan, глубина 0…1), `MayContainSphere(sphere)`, `MayContainBox(box)` |
+
+```flick
+let camera = Frustum.FromMatrix(Matrix4.Perspective(fov, aspect, 0.1, 500.0) * view)
+for (let model in models.Items())
+{
+    if (camera.MayContainBox(model.bounds.Transformed(model.place)))
+    {
+        visible.Add(model)
+    }
+}
+```
+
+Проверки видимости осторожные: у угла пирамиды фигура, которая чуть снаружи, может
+получить «да» (её просто нарисуют), но видимая никогда не получит «нет».
+
 ## `standard.random`
 
 `RandomNumbers` — xorshift64*, 8 байт состояния: `RandomNumbers.Seeded(seed)`,
