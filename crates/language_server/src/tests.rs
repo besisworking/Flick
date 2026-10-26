@@ -487,3 +487,90 @@ fn edited_places_map_back_to_the_last_checked_text() {
     // Конец файла — конец старого.
     assert_eq!(map_offset(old, new, new.len()), old.len());
 }
+
+#[test]
+fn definitions_lead_into_the_standard_library() {
+    let folder = std::env::temp_dir().join(format!("flick-library-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let main = folder.join("main.flick");
+    let text = "module game\n\nimport standard.collections.FixedList\n\nfunction void Use(shared Region frame)\n{\n    let made = FixedList.Create(frame, 4, 0)\n}\n";
+    std::fs::write(&main, text).unwrap();
+    let main_uri = uri_of_path(&main);
+    let library_name = "<standard>/collections/fixed_list.flick";
+    let library_text = standard_library::FILES
+        .iter()
+        .find(|file| file.name == library_name)
+        .unwrap()
+        .text;
+    let library_path = default_library_folder().join("collections/fixed_list.flick");
+    let library_uri = uri_of_path(&library_path);
+    // В тексте библиотеки: `FixedList` в `return ok(FixedList<T>{...})`.
+    let (line, line_text) = library_text
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("return ok(FixedList<T>"))
+        .unwrap();
+    let character = line_text.find("FixedList").unwrap() + 2;
+    let request = |id: usize,
+                   method: &str,
+                   uri: &str,
+                   line: usize,
+                   character: usize,
+                   extra: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/{method}","params":{{"textDocument":{{"uri":{}}},"position":{{"line":{line},"character":{character}}}{extra}}}}}"#,
+            quoted(uri)
+        )
+    };
+    let replies = talk(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"flick","version":1,"text":{}}}}}}}"#,
+            quoted(&main_uri),
+            quoted(text)
+        ),
+        // `FixedList` в `FixedList.Create` (строка 6, знак 18).
+        request(2, "definition", &main_uri, 6, 18, ""),
+        request(3, "rename", &main_uri, 6, 18, r#","newName":"List""#),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"flick","version":1,"text":{}}}}}}}"#,
+            quoted(&library_uri),
+            quoted(library_text)
+        ),
+        request(4, "definition", &library_uri, line, character, ""),
+        r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
+    ]);
+    std::fs::remove_dir_all(&folder).ok();
+    let reply = |id: usize| {
+        replies
+            .iter()
+            .find(|reply| reply.get("id").and_then(Json::as_index) == Some(id))
+            .unwrap_or_else(|| panic!("no reply {id}"))
+    };
+    // Объявление — в копии файла библиотеки, и копия совпадает со встроенным текстом.
+    let definition = reply(2).get("result").unwrap();
+    assert_eq!(
+        definition.get("uri").and_then(Json::as_text),
+        Some(library_uri.as_str())
+    );
+    assert_eq!(
+        std::fs::read_to_string(&library_path).unwrap(),
+        library_text
+    );
+    // Имя библиотеки не переименовывается.
+    assert!(reply(3).get("error").is_some());
+    // Внутри открытой копии переходы тоже работают: `FixedList` объявлен в ней же, без
+    // сообщений об ошибках в библиотеке.
+    let inner = reply(4).get("result").unwrap();
+    assert_eq!(
+        inner.get("uri").and_then(Json::as_text),
+        Some(library_uri.as_str())
+    );
+    assert!(!replies.iter().any(|reply| {
+        reply.get("method").and_then(Json::as_text) == Some("textDocument/publishDiagnostics")
+            && reply
+                .at(&["params", "uri"])
+                .and_then(Json::as_text)
+                .is_some_and(|uri| uri == library_uri)
+    }));
+}

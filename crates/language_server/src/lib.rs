@@ -4,7 +4,8 @@
 //! и вывод. Сервер умеет:
 //! - сообщения компилятора прямо в тексте — после каждой правки (программа — папка файла);
 //! - тип выражения под курсором;
-//! - переход к объявлению имени;
+//! - переход к объявлению имени — и в файлы стандартной библиотеки: её тексты встроены в
+//!   компилятор, поэтому сервер кладёт их копию во временную папку и открывает оттуда;
 //! - приведение файла к одному виду (`flick format`).
 
 mod completion;
@@ -42,7 +43,22 @@ struct Server {
     parsed_analyses: HashMap<PathBuf, Rc<Analysis>>,
     /// Файлы, о которых редактору уже сообщали (чтобы стереть исправленное).
     published: HashSet<PathBuf>,
+    /// Куда кладутся копии файлов стандартной библиотеки для перехода к объявлениям.
+    library_folder: PathBuf,
     is_shutting_down: bool,
+}
+
+/// Папка копий библиотеки: своя для каждой версии текстов (по их отпечатку), поэтому
+/// разные версии `flick` не мешают друг другу, а копия одной версии не меняется.
+fn default_library_folder() -> PathBuf {
+    // FNV-1a по именам и текстам.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for file in standard_library::FILES {
+        for byte in file.name.bytes().chain(file.text.bytes()) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    std::env::temp_dir().join(format!("flick-standard-{hash:016x}"))
 }
 
 /// Обслуживает редактор, пока тот не закончит (`exit`) или не закроет поток.
@@ -52,6 +68,7 @@ pub fn serve(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<()
         analyses: HashMap::new(),
         parsed_analyses: HashMap::new(),
         published: HashSet::new(),
+        library_folder: default_library_folder(),
         is_shutting_down: false,
     };
     while let Some(text) = read_message(input)? {
@@ -199,6 +216,10 @@ impl Server {
 
     /// Проверяет программу файла (его папку) и сообщает редактору итог по каждому файлу.
     fn analyze(&mut self, path: &Path) -> Vec<Json> {
+        if path.starts_with(&self.library_folder) {
+            self.analyze_library();
+            return Vec::new();
+        }
         let Some(root) = path.parent().map(Path::to_path_buf) else {
             return Vec::new();
         };
@@ -282,6 +303,71 @@ impl Server {
         }
         self.analyses.insert(root, analysis);
         notifications
+    }
+
+    /// Открыт файл из копии библиотеки: проверяется сама библиотека (под настоящими путями
+    /// копий), чтобы и в ней работали подсказки и переходы. Сообщений нет — библиотека
+    /// проверена при сборке компилятора, а править копию незачем.
+    fn analyze_library(&mut self) {
+        let source_files: Vec<SourceFile> = standard_library::FILES
+            .iter()
+            .map(|file| {
+                let path = self.library_path(file.name).unwrap_or_default();
+                SourceFile::new(path.display().to_string(), file.text)
+            })
+            .collect();
+        let checked = program_checking::check_program(&source_files);
+        let analysis = Rc::new(Analysis {
+            source_files,
+            checked,
+        });
+        for source_file in &analysis.source_files {
+            let path = PathBuf::from(source_file.name());
+            if let Some(folder) = path.parent() {
+                self.analyses
+                    .insert(folder.to_path_buf(), Rc::clone(&analysis));
+            }
+            self.parsed_analyses.insert(path, Rc::clone(&analysis));
+        }
+    }
+
+    /// Путь копии файла библиотеки (`<standard>/collections/hash_map.flick`); копия
+    /// создаётся при первом обращении. `None` — это не файл библиотеки.
+    fn library_path(&self, name: &str) -> Option<PathBuf> {
+        let relative = name.strip_prefix("<standard>/")?;
+        let path = self.library_folder.join(relative);
+        if !path.exists() {
+            let text = standard_library::FILES
+                .iter()
+                .find(|file| file.name == name)?
+                .text;
+            std::fs::create_dir_all(path.parent()?).ok()?;
+            // Сначала во временный файл рядом, затем переименование: два сервера сразу не
+            // оставят половину текста.
+            let partial = path.with_extension(format!("partial-{}", std::process::id()));
+            std::fs::write(&partial, text).ok()?;
+            std::fs::rename(&partial, &path).ok()?;
+        }
+        Some(path)
+    }
+
+    /// Место в файле для редактора: файлы программы — как есть, файлы библиотеки — копии.
+    fn location_json(&self, analysis: &Analysis, place: name_resolution::Location) -> Option<Json> {
+        let source_file = analysis.source_files.get(place.file.0)?;
+        let path = match self.library_path(source_file.name()) {
+            Some(path) => path,
+            None => PathBuf::from(source_file.name()),
+        };
+        if !path.is_absolute() {
+            return None;
+        }
+        Some(Json::object(vec![
+            ("uri", Json::text(uri_of_path(&path))),
+            (
+                "range",
+                range_of(source_file.text(), place.span.start, place.span.end),
+            ),
+        ]))
     }
 
     /// Подпись функции, аргументы которой сейчас пишут, и номер текущего аргумента.
@@ -420,7 +506,7 @@ impl Server {
     fn definition(&self, params: &Json) -> Option<Json> {
         let (analysis, file, offset) = self.locate(params)?;
         let target = references::target_at(analysis, file, offset)?;
-        location_json(analysis, references::declaration(analysis, &target)?)
+        self.location_json(analysis, references::declaration(analysis, &target)?)
     }
 
     /// Все места имени под курсором в файлах программы.
@@ -430,7 +516,7 @@ impl Server {
         Some(Json::Array(
             references::occurrences(analysis, &target)
                 .into_iter()
-                .filter_map(|place| location_json(analysis, place))
+                .filter_map(|place| self.location_json(analysis, place))
                 .collect(),
         ))
     }
@@ -459,7 +545,8 @@ impl Server {
             .ok_or_else(|| invalid("nothing to rename here"))?;
         let declared_in_program =
             references::declaration(analysis, &target).is_some_and(|location| {
-                PathBuf::from(analysis.source_files[location.file.0].name()).is_absolute()
+                let path = PathBuf::from(analysis.source_files[location.file.0].name());
+                path.is_absolute() && !path.starts_with(&self.library_folder)
             });
         if !declared_in_program {
             return Err(invalid(&format!(
@@ -471,7 +558,7 @@ impl Server {
         for place in references::occurrences(analysis, &target) {
             let source_file = &analysis.source_files[place.file.0];
             let path = PathBuf::from(source_file.name());
-            if !path.is_absolute() {
+            if !path.is_absolute() || path.starts_with(&self.library_folder) {
                 continue;
             }
             let uri = uri_of_path(&path);
@@ -640,21 +727,6 @@ fn common_lines(old: &[&str], new: &[&str]) -> Option<Vec<Option<usize>>> {
 }
 
 /// Место в файле программы для редактора (у встроенных файлов библиотеки места на диске нет).
-fn location_json(analysis: &Analysis, place: name_resolution::Location) -> Option<Json> {
-    let source_file = analysis.source_files.get(place.file.0)?;
-    let path = PathBuf::from(source_file.name());
-    if !path.is_absolute() {
-        return None;
-    }
-    Some(Json::object(vec![
-        ("uri", Json::text(uri_of_path(&path))),
-        (
-            "range",
-            range_of(source_file.text(), place.span.start, place.span.end),
-        ),
-    ]))
-}
-
 fn publish(path: &Path, diagnostics: Vec<Json>) -> Json {
     Json::object(vec![
         ("jsonrpc", Json::text("2.0")),

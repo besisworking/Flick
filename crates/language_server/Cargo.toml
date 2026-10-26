@@ -11,6 +11,7 @@ type_checking = { path = "../type_checking" }
 formatter = { path = "../formatter" }
 syntax_tree = { path = "../syntax_tree" }
 program_checking = { path = "../program_checking" }
+standard_library = { path = "../standard_library" }
 
 [lints]
 workspace = true
