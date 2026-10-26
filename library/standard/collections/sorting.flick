@@ -69,3 +69,37 @@ public realtime function boolean IsSorted<Comparable T>(Array<T> values)
     }
     return true
 }
+
+/// Двоичный поиск в отсортированном по возрастанию массиве: номер первого элемента, не
+/// меньшего `value` (или `values.count`, если таких нет). Туда `value` можно вставить, не
+/// нарушив порядок. O(log n), не больше 64 шагов.
+public realtime function index FirstNotLess<Comparable T>(Array<T> values, T value)
+{
+    mutable index low = 0
+    mutable index high = values.count
+    while (low < high) maximum_iterations 64
+    {
+        let middle = low + (high - low) / 2
+        if (values[middle] < value)
+        {
+            low = middle + 1
+        }
+        else
+        {
+            high = middle
+        }
+    }
+    return low
+}
+
+/// Номер элемента, равного `value`, в отсортированном массиве; `None`, если его нет. Если
+/// равных несколько — первый из них.
+public realtime function Option<index> FindSorted<Comparable T>(Array<T> values, T value)
+{
+    let place = FirstNotLess(values, value)
+    if (place < values.count && values[place] == value)
+    {
+        return Option.Some(place)
+    }
+    return Option.None
+}

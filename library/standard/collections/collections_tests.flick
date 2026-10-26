@@ -352,3 +352,18 @@ test CursorsGoOverQueuesAndTables
         }
     }
 }
+
+constant Array<int32> SortedScores = [3, 7, 7, 7, 12, 40, 41, 100]
+
+test BinarySearchFindsPlacesInSortedArrays
+{
+    Test.ExpectEqual(FirstNotLess(SortedScores, 7), 1)
+    Test.ExpectEqual(FirstNotLess(SortedScores, 8), 4)
+    Test.ExpectEqual(FirstNotLess(SortedScores, -5), 0)
+    Test.ExpectEqual(FirstNotLess(SortedScores, 101), 8)
+    Test.ExpectEqual(FindSorted(SortedScores, 41).Or(99), 6)
+    Test.ExpectEqual(FindSorted(SortedScores, 7).Or(99), 1)
+    Test.Expect(FindSorted(SortedScores, 13).IsNone())
+    Test.Expect(FindSorted(SortedScores[0..0], 3).IsNone())
+    Test.ExpectEqual(FindSorted(SortedScores[4..8], 100).Or(99), 3)
+}

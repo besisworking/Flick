@@ -115,6 +115,8 @@ import standard.math.Clamp
 |---|---|
 | `Sort(values)` | по возрастанию на месте, для любого `Comparable` (и срезов: `Sort(values[10..20])`) |
 | `IsSorted(values)` | проверка порядка |
+| `FirstNotLess(values, value)` | двоичный поиск в отсортированном: номер первого элемента, не меньшего `value` (место вставки) |
+| `FindSorted(values, value)` | `Option<index>`: номер равного элемента (первого из равных) |
 
 Пирамидальная сортировка: O(n log n) в худшем случае, без рекурсии и без памяти — `realtime`.
 
