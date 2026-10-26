@@ -369,6 +369,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
             &lowered.kernels,
             &lowered.shaders,
             &lowered.group_kernels,
+            &lowered.fragment_settings,
             output,
         );
     }
@@ -1061,6 +1062,11 @@ fn write_gpu_module(
         intermediate_representation::ShaderStage,
     )],
     groups: &[intermediate_representation::GroupKernel],
+    fragment_settings: &[(
+        intermediate_representation::FunctionId,
+        syntax_tree::Blending,
+        syntax_tree::Faces,
+    )],
     output: &str,
 ) -> ExitCode {
     if kernels.is_empty() && shaders.is_empty() {
@@ -1154,6 +1160,26 @@ fn write_gpu_module(
         }
         for texture in &shader.textures {
             text.push_str(&texture_line(texture));
+        }
+        // Настройки конвейера: смешивание цвета и стороны треугольников.
+        if let Some((_, blending, faces)) = fragment_settings
+            .iter()
+            .find(|(function, _, _)| module.functions[function.0].name == shader.name)
+        {
+            let blending = match blending {
+                syntax_tree::Blending::Replace => "replace (blending off)",
+                syntax_tree::Blending::Alpha => {
+                    "alpha (color: SRC_ALPHA, ONE_MINUS_SRC_ALPHA; alpha: ONE, ONE_MINUS_SRC_ALPHA; ADD)"
+                }
+                syntax_tree::Blending::Add => "add (ONE, ONE; ADD)",
+            };
+            let faces = match faces {
+                syntax_tree::Faces::Both => "both (cull mode NONE)",
+                syntax_tree::Faces::Front => {
+                    "front only (cull mode BACK, front face COUNTER_CLOCKWISE)"
+                }
+            };
+            text.push_str(&format!("  blend: {blending}\n  faces: {faces}\n"));
         }
         text.push_str(&format!(
             "  push constants: {} bytes (values at {:?})\n",

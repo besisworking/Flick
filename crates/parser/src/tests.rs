@@ -1214,3 +1214,47 @@ fn parser_survives_junk_inserted_into_any_line() {
         }
     }
 }
+
+#[test]
+fn fragment_shaders_take_drawing_settings() {
+    let text = lines(&[
+        "module game",
+        "fragment(blend: alpha, faces: front) function vector4_float32 Glass(Pixel pixel)",
+        "{",
+        "    return pixel.tint",
+        "}",
+        "fragment(blend: replace) function vector4_float32 Plain(Pixel pixel)",
+        "{",
+        "    return pixel.tint",
+        "}",
+    ]);
+    let rendered = tree(&text);
+    assert!(
+        rendered.contains("fragment(blend: alpha, faces: front) function"),
+        "{rendered}"
+    );
+    // Значение по умолчанию не показывается.
+    assert!(
+        rendered.contains("fragment function vector4_float32 Plain"),
+        "{rendered}"
+    );
+
+    let wrong = parse_text(&lines(&[
+        "module game",
+        "fragment(blend: alfa, faces: front, faces: both, depth: less) function vector4_float32 A(Pixel pixel)",
+        "{",
+        "}",
+        "vertex(faces: front) function Pixel B(Corner corner)",
+        "{",
+        "}",
+    ]));
+    assert_eq!(
+        messages(&wrong),
+        vec![
+            "unknown blending `alfa`",
+            "`faces` is set twice",
+            "unknown drawing setting `depth`",
+            "a vertex shader has no drawing settings",
+        ]
+    );
+}

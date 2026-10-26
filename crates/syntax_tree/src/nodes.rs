@@ -273,10 +273,56 @@ impl ShaderStage {
     }
 }
 
+/// `fragment(blend: alpha, faces: front) function ...`: настройки рисования пиксельного
+/// шейдера (часть конвейера Vulkan, известны при сборке).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShaderDeclaration {
     pub stage: ShaderStage,
+    pub blending: Blending,
+    pub faces: Faces,
     pub span: Span,
+}
+
+/// Как цвет пикселя ложится на цвет цели.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Blending {
+    /// Заменяет прежний цвет (по умолчанию).
+    #[default]
+    Replace,
+    /// Прозрачность: `цвет·a + прежний·(1 − a)` (у прозрачности: `a + прежняя·(1 − a)`).
+    Alpha,
+    /// Сложение (свет, искры): `цвет + прежний`.
+    Add,
+}
+
+impl Blending {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Blending::Replace => "replace",
+            Blending::Alpha => "alpha",
+            Blending::Add => "add",
+        }
+    }
+}
+
+/// Какие стороны треугольников рисуются. Лицевая — вершины идут против часовой стрелки
+/// так, как их видно на экране.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Faces {
+    /// Обе (по умолчанию).
+    #[default]
+    Both,
+    /// Только лицевые: обратные стороны (изнанка закрытых моделей) не рисуются.
+    Front,
+}
+
+impl Faces {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Faces::Both => "both",
+            Faces::Front => "front",
+        }
+    }
 }
 
 /// `kernel(x, y, z)`: размер группы потоков ядра (1–3 числа).

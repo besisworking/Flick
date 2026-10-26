@@ -570,7 +570,18 @@ fn render_function_signature(declaration: &FunctionDeclaration) -> String {
         format!("kernel({}) ", sizes.join(", "))
     });
     let shader = declaration.shader.map_or(String::new(), |shader| {
-        format!("{} ", shader.stage.keyword())
+        let mut settings = Vec::new();
+        if shader.blending != Blending::default() {
+            settings.push(format!("blend: {}", shader.blending.keyword()));
+        }
+        if shader.faces != Faces::default() {
+            settings.push(format!("faces: {}", shader.faces.keyword()));
+        }
+        if settings.is_empty() {
+            format!("{} ", shader.stage.keyword())
+        } else {
+            format!("{}({}) ", shader.stage.keyword(), settings.join(", "))
+        }
     });
     let operator = declaration.operator.map_or(String::new(), |operator| {
         format!("operator({}) ", operator.operator.symbol())

@@ -3658,6 +3658,79 @@ const DRAWING: &[&str] = &[
     "    if (lane == 2) { value = result.z }",
     "    return value",
     "}",
+    "",
+    "fragment(blend: alpha) function vector4_float32 Glass(Painted pixel)",
+    "{",
+    "    return pixel.tint",
+    "}",
+    "",
+    "fragment(blend: add) function vector4_float32 Glow(Painted pixel)",
+    "{",
+    "    return pixel.tint",
+    "}",
+    "",
+    "fragment(faces: front) function vector4_float32 Solid(Painted pixel)",
+    "{",
+    "    return pixel.tint",
+    "}",
+    "",
+    "/// Треугольник на весь экран цвета `tint` поверх фона `background`; `mode`: 0 — прозрачность,",
+    "/// 1 — сложение, 2 — только лицевые (вершины по часовой стрелке на экране), 3 — то же",
+    "/// против часовой. Ответ — цвет точки (2, 2).",
+    "may_block function Result<vector4_float32, GpuError> Over(vector4_float32 background, vector4_float32 tint, uint32 mode)",
+    "{",
+    "    var corners = try Gpu.NewArray(3, At(-1.0, -1.0, 0.5, 1.0, tint, 0))",
+    "    corners.Write(1, At(3.0, -1.0, 0.5, 1.0, tint, 0))",
+    "    corners.Write(2, At(-1.0, 3.0, 0.5, 1.0, tint, 0))",
+    "    if (mode == 3)",
+    "    {",
+    "        corners.Write(1, At(-1.0, 3.0, 0.5, 1.0, tint, 0))",
+    "        corners.Write(2, At(3.0, -1.0, 0.5, 1.0, tint, 0))",
+    "    }",
+    "    var frame = try Gpu.NewTexture(4, 4, background)",
+    "    if (mode == 0)",
+    "    {",
+    "        try Gpu.Draw(Pass, Glass, corners, frame)",
+    "    }",
+    "    else if (mode == 1)",
+    "    {",
+    "        try Gpu.Draw(Pass, Glow, corners, frame)",
+    "    }",
+    "    else",
+    "    {",
+    "        try Gpu.Draw(Pass, Solid, corners, frame)",
+    "    }",
+    "    return ok(frame.Read(2, 2))",
+    "}",
+    "",
+    "/// Случаи проверки: фон, цвет треугольника и способ (см. `Over`).",
+    "may_block function float32 OverLane(uint32 case, uint32 lane)",
+    "{",
+    "    mutable vector4_float32 background = vector4_float32{x: 1.0, y: 0.0, z: 0.0, w: 1.0}",
+    "    mutable vector4_float32 tint = vector4_float32{x: 0.0, y: 0.0, z: 1.0, w: 1.0}",
+    "    mutable uint32 mode = case",
+    "    if (case == 0) { tint = vector4_float32{x: 0.0, y: 1.0, z: 0.0, w: 0.25} }",
+    "    if (case == 4)",
+    "    {",
+    "        tint = vector4_float32{x: 0.0, y: 3.0, z: -1.0, w: 0.25}",
+    "        mode = 0",
+    "    }",
+    "    if (case == 1)",
+    "    {",
+    "        background = vector4_float32{x: 0.25, y: 0.5, z: 0.0, w: 1.0}",
+    "        tint = vector4_float32{x: 0.5, y: 0.25, z: 0.0, w: 0.25}",
+    "    }",
+    "    let color = match (Over(background, tint, mode))",
+    "    {",
+    "        Ok(color) => color",
+    "        Error(_) => vector4_float32{x: -1.0, y: -1.0, z: -1.0, w: -1.0}",
+    "    }",
+    "    mutable float32 value = color.w",
+    "    if (lane == 0) { value = color.x }",
+    "    if (lane == 1) { value = color.y }",
+    "    if (lane == 2) { value = color.z }",
+    "    return value",
+    "}",
 ];
 
 /// Рисование на процессоре по правилам Vulkan: покрытие без щелей и наложений, смешивание
@@ -3787,4 +3860,36 @@ fn drawing_follows_the_vulkan_rules() {
     assert_eq!(layers(true, 0.125, false), [0.0, 1.0, 0.125, 7.0]);
     assert_eq!(layers(true, 0.75, true), [0.0, 1.0, 0.75, 7.0]);
     assert_eq!(layers(false, 0.75, false), [0.0, 1.0, 1.0, 7.0]);
+    // Смешивание и стороны.
+    let over = |case: u32| -> [f32; 4] {
+        std::array::from_fn(|index| {
+            let arguments = vec![Value::Integer(case.into()), Value::Integer(index as i128)];
+            assert_eq!(
+                assert_agreement(&module, "game.OverLane", std::slice::from_ref(&arguments)),
+                1
+            );
+            match machine().call_by_name("game.OverLane", arguments).unwrap() {
+                Value::Float(value) => value as f32,
+                other => panic!("{other:?}"),
+            }
+        })
+    };
+    // Фон уже хранится ступенями 1/255, поэтому смесь — с точностью до ступени.
+    let near_all = |actual: [f32; 4], expected: [f32; 4]| {
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() <= 1.0 / 255.0 + 1e-6,
+                "{actual} is not {expected}"
+            );
+        }
+    };
+    // Зелёное стекло с прозрачностью 0.25 поверх красного; цвет шейдера больше 1 и меньше 0
+    // сначала обрезается.
+    near_all(over(0), [0.75, 0.25, 0.0, 1.0]);
+    near_all(over(4), [0.75, 0.25, 0.0, 1.0]);
+    // Сложение: сумма, больше 1 — 1.
+    near_all(over(1), [0.75, 0.75, 0.0, 1.0]);
+    // Только лицевые: по часовой стрелке на экране не рисуется, против — рисуется.
+    near_all(over(2), [1.0, 0.0, 0.0, 1.0]);
+    near_all(over(3), [0.0, 0.0, 1.0, 1.0]);
 }

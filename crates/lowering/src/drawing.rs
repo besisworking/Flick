@@ -16,7 +16,7 @@ use intermediate_representation::{
     texture_functions,
 };
 use name_resolution::{Location, SymbolId};
-use syntax_tree::{Argument, Expression};
+use syntax_tree::{Argument, Blending, Expression, Faces};
 use type_checking::{Primitive, Type};
 
 use crate::lowerer::{
@@ -56,6 +56,9 @@ struct DrawContext {
     varying: intermediate_representation::StructId,
     /// Выход первой вершины треугольника: целые поля берутся у неё.
     provoking: ValueId,
+    /// Настройки пиксельного шейдера: смешивание и стороны.
+    blending: Blending,
+    faces: Faces,
 }
 
 /// Вершина треугольника на экране: точка, глубина, `1 / w` и выход вершинного шейдера.
@@ -224,12 +227,19 @@ impl Lowerer<'_> {
             .insert((vertex, fragment, with_depth), id);
 
         let fragment_types = parameter_types[first_value + vertex_count..].to_vec();
+        let settings = self
+            .functions
+            .get(&fragment)
+            .and_then(|(_, declaration)| declaration.shader)
+            .map_or((Blending::default(), Faces::default()), |shader| {
+                (shader.blending, shader.faces)
+            });
         let triangle_function = self.triangle_function(
             &name,
             file,
             fragment_function,
             &fragment_types,
-            (varying, with_depth),
+            (varying, with_depth, settings),
             span,
         )?;
         let builder = FunctionBuilder::new(name, parameter_types, IrType::Unit);
@@ -538,7 +548,11 @@ impl Lowerer<'_> {
         file: source_files::FileId,
         fragment_function: FunctionId,
         fragment_types: &[IrType],
-        (varying, with_depth): (intermediate_representation::StructId, bool),
+        (varying, with_depth, (blending, faces)): (
+            intermediate_representation::StructId,
+            bool,
+            (Blending, Faces),
+        ),
         span: source_files::Span,
     ) -> LoweringResult<FunctionId> {
         let name = format!("{draw_name}.triangle");
@@ -568,6 +582,8 @@ impl Lowerer<'_> {
             height,
             varying,
             provoking: parameters[first_value + fragment_count],
+            blending,
+            faces,
         };
         let outputs = &parameters[first_value + fragment_count + 1..];
         let position_field = self.module.structs[varying.0]
@@ -665,7 +681,13 @@ impl Lowerer<'_> {
         let not_flat = self.compare(state, Comparison::Greater, size, zero);
         self.only_if(state, not_flat, &mut |lowerer, state| {
             let finite = lowerer.compare(state, Comparison::LessOrEqual, size, largest);
-            lowerer.only_if(state, finite, &mut |lowerer, state| {
+            // Только лицевые: против часовой стрелки на экране (`y` вниз) — площадь меньше нуля.
+            let side = match context.faces {
+                Faces::Front => lowerer.compare(state, Comparison::Less, area, zero),
+                Faces::Both => lowerer.constant(state, Constant::Boolean(true), IrType::Boolean),
+            };
+            let drawn = lowerer.select_boolean(state, finite, side);
+            lowerer.only_if(state, drawn, &mut |lowerer, state| {
                 // Обход вершин любой: знак площади приводит рёбра к одному направлению.
                 let sign = lowerer.arithmetic(state, BinaryOperator::Divide, area, size, FLOAT);
                 let owners = [
@@ -916,6 +938,7 @@ impl Lowerer<'_> {
                     },
                     IrType::Vector(4),
                 );
+                let color = lowerer.blend(state, context, color, (x, y));
                 let write = lowerer.texture_function(texture_functions::WRITE);
                 lowerer.append(
                     state,
@@ -928,6 +951,87 @@ impl Lowerer<'_> {
                 Ok(())
             })
         })
+    }
+
+    /// Смешивание с прежним цветом точки по правилам Vulkan для цели RGBA8: цвет шейдера
+    /// сначала обрезается до 0…1 (NaN — 0); прозрачность — `цвет·a + прежний·(1 − a)`
+    /// (у самой прозрачности — `a + прежняя·(1 − a)`), сложение — `цвет + прежний`.
+    fn blend(
+        &mut self,
+        state: &mut FunctionState,
+        context: &DrawContext,
+        color: ValueId,
+        (x, y): (ValueId, ValueId),
+    ) -> ValueId {
+        if context.blending == Blending::Replace {
+            return color;
+        }
+        let mut lanes = Vec::new();
+        for lane in 0..4 {
+            let value = self.lane(state, color, lane);
+            let zero = self.float(state, 0.0);
+            let one = self.float(state, 1.0);
+            let positive = self.compare(state, Comparison::Greater, value, zero);
+            let limited = self.math(state, MathFunction::Minimum, vec![value, one]);
+            lanes.push(self.select(state, positive, limited, zero, FLOAT));
+        }
+        let source = self.append(
+            state,
+            Operation::MakeVector {
+                lanes: lanes.clone(),
+            },
+            IrType::Vector(4),
+        );
+        let read = self.texture_function(texture_functions::READ);
+        let previous = self.append(
+            state,
+            Operation::Call {
+                function: read,
+                arguments: vec![context.texture, x, y],
+            },
+            IrType::Vector(4),
+        );
+        if context.blending == Blending::Add {
+            return self.arithmetic(
+                state,
+                BinaryOperator::Add,
+                source,
+                previous,
+                IrType::Vector(4),
+            );
+        }
+        let alpha = lanes[3];
+        let one = self.float(state, 1.0);
+        let rest = self.arithmetic(state, BinaryOperator::Subtract, one, alpha, FLOAT);
+        let source_factor = self.append(
+            state,
+            Operation::MakeVector {
+                lanes: vec![alpha, alpha, alpha, one],
+            },
+            IrType::Vector(4),
+        );
+        let previous_factor = self.splat(state, rest, &IrType::Vector(4));
+        let source_part = self.arithmetic(
+            state,
+            BinaryOperator::Multiply,
+            source,
+            source_factor,
+            IrType::Vector(4),
+        );
+        let previous_part = self.arithmetic(
+            state,
+            BinaryOperator::Multiply,
+            previous,
+            previous_factor,
+            IrType::Vector(4),
+        );
+        self.arithmetic(
+            state,
+            BinaryOperator::Add,
+            source_part,
+            previous_part,
+            IrType::Vector(4),
+        )
     }
 
     /// `w0·v0 + w1·v1 + w2·v2` (векторы — каждое место).

@@ -445,6 +445,10 @@ fn needs_space(left: TokenKind, right: TokenKind, had_space: bool) -> bool {
     {
         return true;
     }
+    // `kernel(64) function`, `fragment(blend: alpha) realtime function`.
+    if left == K::RightParenthesis && matches!(right, K::Keyword(_)) {
+        return true;
+    }
     had_space
 }
 

@@ -138,6 +138,7 @@ pub(crate) struct Lowerer<'a> {
     tests_that_stop: Vec<FunctionId>,
     kernels: Vec<(FunctionId, [u32; 3])>,
     shaders: Vec<(FunctionId, intermediate_representation::ShaderStage)>,
+    fragment_settings: Vec<(FunctionId, syntax_tree::Blending, syntax_tree::Faces)>,
     /// Раскладка `dynamic Contract` для каждого контракта.
     pub(crate) dynamic_layouts: HashMap<SymbolId, intermediate_representation::StructId>,
     /// Переходник `dynamic` для каждого метода-реализации.
@@ -206,6 +207,7 @@ impl<'a> Lowerer<'a> {
             tests_that_stop: Vec::new(),
             kernels: Vec::new(),
             shaders: Vec::new(),
+            fragment_settings: Vec::new(),
             dynamic_layouts: HashMap::new(),
             dynamic_thunks: HashMap::new(),
             constant_functions: HashMap::new(),
@@ -249,6 +251,7 @@ impl<'a> Lowerer<'a> {
             tests_that_stop: self.tests_that_stop,
             kernels: self.kernels,
             shaders: self.shaders,
+            fragment_settings: self.fragment_settings,
             constants: self.constants_to_evaluate,
             diagnostics: self.diagnostics,
         }
@@ -345,6 +348,15 @@ impl<'a> Lowerer<'a> {
                     }
                 };
                 self.shaders.push((id, stage));
+                if let Some(shader) = self
+                    .functions
+                    .get(&symbol)
+                    .and_then(|(_, declaration)| declaration.shader)
+                    && shader.stage == syntax_tree::ShaderStage::Fragment
+                {
+                    self.fragment_settings
+                        .push((id, shader.blending, shader.faces));
+                }
             }
             match self.program.symbol(symbol).kind {
                 SymbolKind::Test => self.tests.push(id),

@@ -55,6 +55,13 @@ pub struct LoweredProgram {
         intermediate_representation::FunctionId,
         intermediate_representation::ShaderStage,
     )>,
+    /// Настройки рисования пиксельных шейдеров (`fragment(blend: alpha, faces: front)`) —
+    /// часть конвейера Vulkan.
+    pub fragment_settings: Vec<(
+        intermediate_representation::FunctionId,
+        syntax_tree::Blending,
+        syntax_tree::Faces,
+    )>,
     /// Ядра, которые делят значения с группой: для генератора SPIR-V.
     pub group_kernels: Vec<GroupKernel>,
     pub diagnostics: Vec<Vec<Diagnostic>>,

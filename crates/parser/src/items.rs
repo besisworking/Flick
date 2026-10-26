@@ -3,12 +3,12 @@
 use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
-    BitField, BitPosition, Block, ConstantDeclaration, ContractDeclaration, Effect, EffectKind,
-    EnumDeclaration, EnumVariant, ExtendDeclaration, FieldDeclaration, FunctionDeclaration,
-    FunctionKind, Item, ItemKind, KernelDeclaration, Name, NumberLiteral, OperatorDeclaration,
-    OverloadedOperator, Parameter, Path, Receiver, RegisterAccess, RegisterDeclaration,
-    RegistersDeclaration, ShaderDeclaration, ShaderStage, StructDeclaration, TypeAliasDeclaration,
-    TypeReference, VariantField,
+    BitField, BitPosition, Blending, Block, ConstantDeclaration, ContractDeclaration, Effect,
+    EffectKind, EnumDeclaration, EnumVariant, ExtendDeclaration, Faces, FieldDeclaration,
+    FunctionDeclaration, FunctionKind, Item, ItemKind, KernelDeclaration, Name, NumberLiteral,
+    OperatorDeclaration, OverloadedOperator, Parameter, Path, Receiver, RegisterAccess,
+    RegisterDeclaration, RegistersDeclaration, ShaderDeclaration, ShaderStage, StructDeclaration,
+    TypeAliasDeclaration, TypeReference, VariantField,
 };
 
 use crate::parser::{Abort, ParseResult, Parser};
@@ -242,13 +242,10 @@ impl Parser<'_> {
             None
         };
         // `vertex` / `fragment` — слова только перед `function`.
-        let shader = self.shader_word().map(|stage| {
-            let token = self.advance();
-            ShaderDeclaration {
-                stage,
-                span: token.span,
-            }
-        });
+        let shader = match self.shader_word() {
+            Some(stage) => Some(self.parse_shader_declaration(stage)?),
+            None => None,
+        };
         // `operator(*)` — слово только перед методом математического типа.
         let operator = if self.is_operator_word() {
             Some(self.parse_operator_declaration()?)
@@ -363,11 +360,14 @@ impl Parser<'_> {
         })
     }
 
-    /// `vertex function` или `fragment function`.
+    /// `vertex function`, `fragment function` или `fragment(...) function`.
     fn shader_word(&self) -> Option<ShaderStage> {
         let token = self.current();
         if token.kind != TokenKind::Identifier
-            || self.nth(1).kind != TokenKind::Keyword(Keyword::Function)
+            || !matches!(
+                self.nth(1).kind,
+                TokenKind::Keyword(Keyword::Function) | TokenKind::LeftParenthesis
+            )
         {
             return None;
         }
@@ -376,6 +376,79 @@ impl Parser<'_> {
             "fragment" => Some(ShaderStage::Fragment),
             _ => None,
         }
+    }
+
+    /// `fragment(blend: alpha, faces: front)`: настройки рисования — слово и значение.
+    fn parse_shader_declaration(&mut self, stage: ShaderStage) -> ParseResult<ShaderDeclaration> {
+        let word = self.advance();
+        let mut declaration = ShaderDeclaration {
+            stage,
+            blending: Blending::default(),
+            faces: Faces::default(),
+            span: word.span,
+        };
+        if self.current().kind != TokenKind::LeftParenthesis {
+            return Ok(declaration);
+        }
+        let (settings, span) = self.parse_bracketed(
+            TokenKind::LeftParenthesis,
+            "`(`",
+            TokenKind::RightParenthesis,
+            "`)`",
+            |parser| {
+                let name = parser.expect(
+                    TokenKind::Identifier,
+                    "a drawing setting (`blend`, `faces`)",
+                )?;
+                parser.expect(TokenKind::Colon, "`:`")?;
+                let value = parser.expect(TokenKind::Identifier, "the value of the setting")?;
+                Ok((
+                    parser.text_of(name).to_string(),
+                    parser.text_of(value).to_string(),
+                    name.span.join(value.span),
+                ))
+            },
+        )?;
+        declaration.span = word.span.join(span);
+        if stage == ShaderStage::Vertex {
+            self.report_error(
+                span,
+                "a vertex shader has no drawing settings",
+                Some("blending and faces are settings of the fragment shader: `fragment(blend: alpha)`"),
+            );
+            return Ok(declaration);
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for (name, value, setting_span) in settings {
+            if seen.contains(&name) {
+                self.report_error(setting_span, format!("`{name}` is set twice"), None);
+                continue;
+            }
+            seen.push(name.clone());
+            match (name.as_str(), value.as_str()) {
+                ("blend", "replace") => declaration.blending = Blending::Replace,
+                ("blend", "alpha") => declaration.blending = Blending::Alpha,
+                ("blend", "add") => declaration.blending = Blending::Add,
+                ("blend", _) => self.report_error(
+                    setting_span,
+                    format!("unknown blending `{value}`"),
+                    Some("`blend: replace`, `blend: alpha` or `blend: add`"),
+                ),
+                ("faces", "both") => declaration.faces = Faces::Both,
+                ("faces", "front") => declaration.faces = Faces::Front,
+                ("faces", _) => self.report_error(
+                    setting_span,
+                    format!("unknown faces `{value}`"),
+                    Some("`faces: both` or `faces: front`"),
+                ),
+                _ => self.report_error(
+                    setting_span,
+                    format!("unknown drawing setting `{name}`"),
+                    Some("a fragment shader has `blend` and `faces`"),
+                ),
+            }
+        }
+        Ok(declaration)
     }
 
     fn is_kernel_word(&self) -> bool {
