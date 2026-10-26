@@ -973,6 +973,10 @@ impl Checker<'_> {
                 "CheckedAdd" | "CheckedSubtract" | "CheckedMultiply" => {
                     (true, other(), self.option_of(value.clone()))
                 }
+                "Minimum" | "Maximum" => (true, other(), value.clone()),
+                // Модуль — только у чисел со знаком; у наименьшего числа модуля в типе нет,
+                // и это переполнение, как у `-x`.
+                "Absolute" if !primitive.is_unsigned_integer() => (true, Vec::new(), value.clone()),
                 _ => return None,
             }
         } else if primitive.is_float() {

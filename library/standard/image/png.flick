@@ -302,9 +302,9 @@ function boolean Unfilter(exclusive Array<uint8> rows, PngLayout layout)
 function uint8 Paeth(uint8 left, uint8 above, uint8 corner)
 {
     let estimate = int32.From(left) + int32.From(above) - int32.From(corner)
-    let toLeft = Difference(estimate, int32.From(left))
-    let toAbove = Difference(estimate, int32.From(above))
-    let toCorner = Difference(estimate, int32.From(corner))
+    let toLeft = (estimate - int32.From(left)).Absolute()
+    let toAbove = (estimate - int32.From(above)).Absolute()
+    let toCorner = (estimate - int32.From(corner)).Absolute()
     if (toLeft <= toAbove && toLeft <= toCorner)
     {
         return left
@@ -314,16 +314,6 @@ function uint8 Paeth(uint8 left, uint8 above, uint8 corner)
         return above
     }
     return corner
-}
-
-/// `|a − b|`.
-function int32 Difference(int32 a, int32 b)
-{
-    if (a >= b)
-    {
-        return a - b
-    }
-    return b - a
 }
 
 /// Значение канала `channel` точки `column` строки (с началом данных строки `start`) — как

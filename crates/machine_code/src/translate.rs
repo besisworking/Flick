@@ -2418,6 +2418,18 @@ impl Translator<'_, '_> {
             None => None,
         };
         let other = || second.ok_or_else(|| format!("`{}` needs two values", function.name()));
+        // Целые: меньшее и большее — одна команда (`cmov`), со знаком или без.
+        if let IrType::Integer(integer) = self.ir_type(arguments[0]) {
+            let signed = integer.is_signed;
+            let instructions = self.builder.ins();
+            return Ok(match (function, signed) {
+                (MathFunction::Minimum, true) => instructions.smin(first, other()?),
+                (MathFunction::Minimum, false) => instructions.umin(first, other()?),
+                (MathFunction::Maximum, true) => instructions.smax(first, other()?),
+                (MathFunction::Maximum, false) => instructions.umax(first, other()?),
+                _ => return Err(format!("`{}` of integers", function.name())),
+            });
+        }
         let instructions = self.builder.ins();
         Ok(match function {
             MathFunction::SquareRoot => instructions.sqrt(first),

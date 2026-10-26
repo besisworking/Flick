@@ -823,6 +823,40 @@ fn texts_are_constants_compared_by_bytes() {
 }
 
 #[test]
+fn integer_minimum_maximum_and_absolute_match_the_interpreter() {
+    let module = compile_one(&[
+        "function int8 Smaller(int8 first, int8 second) { return first.Minimum(second) }",
+        "function int8 Larger(int8 first, int8 second) { return first.Maximum(second) }",
+        "function uint8 SmallerUnsigned(uint8 first, uint8 second) { return first.Minimum(second) }",
+        "function uint8 LargerUnsigned(uint8 first, uint8 second) { return first.Maximum(second) }",
+        "function int8 Absolute(int8 value) { return value.Absolute() }",
+    ]);
+    let signed = integer_pairs(&INT8_EDGES);
+    let unsigned = integer_pairs(&UINT8_EDGES);
+    assert_eq!(assert_agreement(&module, "game.Smaller", &signed), 81);
+    assert_eq!(assert_agreement(&module, "game.Larger", &signed), 81);
+    assert_eq!(
+        assert_agreement(&module, "game.SmallerUnsigned", &unsigned),
+        49
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.LargerUnsigned", &unsigned),
+        49
+    );
+    // −128 — переполнение (модуля нет в int8), остальные восемь сравниваются.
+    assert_eq!(
+        assert_agreement(&module, "game.Absolute", &integers(&INT8_EDGES)),
+        8
+    );
+    let absolute = module.function_by_name("game.Absolute").expect("Absolute");
+    assert!(
+        Machine::new(&module)
+            .call(absolute, vec![Value::Integer(-128)])
+            .is_err()
+    );
+}
+
+#[test]
 fn float_math_matches_the_interpreter() {
     let module = compile_one(&[
         "function float32 Root32(float32 value) { return value.SquareRoot() }",

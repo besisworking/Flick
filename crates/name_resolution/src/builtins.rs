@@ -211,7 +211,10 @@ pub(crate) const CONVERSION_METHODS: [&str; 5] =
 pub(crate) const INTEGER_TYPES: [&str; 9] = [
     "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "index",
 ];
-pub(crate) const INTEGER_METHODS: [&str; 8] = [
+pub(crate) const INTEGER_METHODS: [&str; 11] = [
+    "Minimum",
+    "Maximum",
+    "Absolute",
     "WrappingAdd",
     "WrappingSubtract",
     "WrappingMultiply",

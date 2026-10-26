@@ -3042,6 +3042,29 @@ impl<'m> Generator<'m> {
                     sum.unwrap_or_else(|| self.constant_bits(float, 0)),
                 ))
             }
+            MathFunction::Minimum | MathFunction::Maximum
+                if let IrType::Integer(integer) = &argument_type =>
+            {
+                // Целые: сравнение и выбор (`OpSelect`), со знаком или без.
+                let less = if integer.is_signed {
+                    op::S_LESS_THAN
+                } else {
+                    op::U_LESS_THAN
+                };
+                let bool_type = self.bool_type();
+                let first_is_less = self.emit(state, less, bool_type, &[values[0], values[1]]);
+                let (when_less, otherwise) = if function == MathFunction::Minimum {
+                    (values[0], values[1])
+                } else {
+                    (values[1], values[0])
+                };
+                Ok(Value::Id(self.emit(
+                    state,
+                    op::SELECT,
+                    type_id,
+                    &[first_is_less, when_less, otherwise],
+                )))
+            }
             MathFunction::Minimum | MathFunction::Maximum => {
                 // Как на процессоре: NaN, если одно из чисел NaN; `-0.0 < 0.0`.
                 let lanes = match argument_type {

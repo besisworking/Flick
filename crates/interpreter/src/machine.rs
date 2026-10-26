@@ -1564,6 +1564,12 @@ fn math_function(
         [Value::Float(first), Value::Float(second)] => {
             arithmetic::float_math(function, *first, *second, operand_type).map(Value::Float)
         }
+        // Целые хранятся точными значениями своего типа, поэтому сравнение одно на все типы.
+        [Value::Integer(first), Value::Integer(second)] => match function {
+            MathFunction::Minimum => Some(Value::Integer(*first.min(second))),
+            MathFunction::Maximum => Some(Value::Integer(*first.max(second))),
+            _ => None,
+        },
         [Value::Vector(first)] => lanes(function, first, None),
         [Value::Vector(first), Value::Vector(second)] => lanes(function, first, Some(second)),
         _ => None,

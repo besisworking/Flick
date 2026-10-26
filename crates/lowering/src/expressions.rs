@@ -1983,6 +1983,29 @@ impl Lowerer<'_> {
         for argument in arguments {
             values.push(self.lower_expression(state, &argument.value)?);
         }
+        // Модуль целого: большее из `x` и `0 - x`. Вычитание проверяемое, поэтому у
+        // наименьшего числа типа — та же остановка по переполнению, что у `-x`.
+        if name == "Absolute" && matches!(receiver_type, IrType::Integer(_)) {
+            let zero = self.constant(state, Constant::Integer(0), receiver_type.clone());
+            let negated = self.append(
+                state,
+                Operation::Binary {
+                    operator: BinaryOperator::Subtract,
+                    mode: ArithmeticMode::Checked,
+                    left: zero,
+                    right: receiver,
+                },
+                receiver_type.clone(),
+            );
+            return Ok(self.append(
+                state,
+                Operation::Math {
+                    function: MathFunction::Maximum,
+                    arguments: vec![receiver, negated],
+                },
+                receiver_type,
+            ));
+        }
         let math = match name.as_str() {
             "SquareRoot" => Some(MathFunction::SquareRoot),
             "Absolute" => Some(MathFunction::Absolute),

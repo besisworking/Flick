@@ -776,10 +776,16 @@ impl FunctionVerifier<'_> {
                     }
                     self.expect_result(&result_type, &IrType::Float32);
                 } else {
-                    if !matches!(
-                        operand_type,
-                        IrType::Float32 | IrType::Float64 | IrType::Vector(_)
-                    ) {
+                    // У целых — только меньшее и большее из двух.
+                    let integer_allowed =
+                        matches!(function, MathFunction::Minimum | MathFunction::Maximum)
+                            && matches!(operand_type, IrType::Integer(_));
+                    if !integer_allowed
+                        && !matches!(
+                            operand_type,
+                            IrType::Float32 | IrType::Float64 | IrType::Vector(_)
+                        )
+                    {
                         self.error(format!(
                             "`{}` needs floats or vectors, found `{}`",
                             function.name(),

@@ -262,6 +262,8 @@ let moved = world * point                // Transform: метод выбран �
 | `count.WrappingAdd(other)`, `WrappingSubtract`, `WrappingMultiply` | Заворачивание при переполнении |
 | `SaturatingAdd`, `SaturatingSubtract` | Насыщение: остановка на границе типа |
 | `CheckedAdd`, `CheckedSubtract`, `CheckedMultiply` | `Option`: `None` при переполнении |
+| `a.Minimum(b)`, `a.Maximum(b)` | Меньшее и большее из двух (одна команда, без ветвления) |
+| `value.Absolute()` | Модуль; только у целых со знаком. У наименьшего числа типа (`int8`: −128) модуля в типе нет — остановка по переполнению, как у `-value` |
 
 `From` и `TryFrom` есть у всех числовых примитивов (целые, `index`, `float32`, `float64`),
 арифметические методы — у целых и `index`. Без потерь в дробный тип переходят только целые,
