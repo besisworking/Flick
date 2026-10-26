@@ -102,16 +102,11 @@ fn wrap_line(text: &str, tokens: &[Token], depth: usize) -> Vec<(usize, Vec<Toke
     };
     let mut lines = wrap_line(text, &tokens[..=open], depth);
     let mut item = Vec::new();
-    let mut nesting = 0usize;
+    let mut groups = Groups::default();
     for (index, token) in tokens[open + 1..close].iter().enumerate() {
-        let position = open + 1 + index;
-        if opens_group(tokens, position) {
-            nesting += 1;
-        } else if closes_group(tokens, position, nesting) {
-            nesting = nesting.saturating_sub(1);
-        }
+        groups.step(tokens, open + 1 + index);
         item.push(*token);
-        if token.kind == TokenKind::Comma && nesting == 0 {
+        if token.kind == TokenKind::Comma && groups.depth() == 0 {
             lines.extend(wrap_line(text, &std::mem::take(&mut item), depth + 1));
         }
     }
@@ -185,9 +180,34 @@ fn continues_command(kind: TokenKind) -> bool {
 }
 
 /// Места переноса формулы: знаки самого слабого уровня вне скобок (`||`, затем `&&`,
-/// затем `+` и `-`, затем `*`, `/`, `%`), после которых строка продолжается. `None` — если
-/// таких знаков нет или формула внутри скобок.
+/// затем `+` и `-`, затем `*`, `/`, `%`), после которых строка продолжается. Условие
+/// `if (…)` / `while (…)` целиком в скобках — его знаки внутри них. `None` — если таких
+/// знаков нет.
 fn formula_breaks(tokens: &[Token]) -> Option<Vec<usize>> {
+    breaks_at_depth(tokens, 0).or_else(|| {
+        use TokenKind as K;
+        let start = usize::from(tokens.first()?.kind == K::Keyword(Keyword::Else));
+        if !matches!(
+            tokens.get(start)?.kind,
+            K::Keyword(Keyword::If | Keyword::While)
+        ) || tokens.get(start + 1)?.kind != K::LeftParenthesis
+        {
+            return None;
+        }
+        // Скобка условия закрывается последним токеном строки.
+        let mut groups = Groups::default();
+        for position in start + 1..tokens.len() {
+            groups.step(tokens, position);
+            if groups.depth() == 0 && position != tokens.len() - 1 {
+                return None;
+            }
+        }
+        breaks_at_depth(tokens, 1)
+    })
+}
+
+/// Знаки самого слабого уровня на глубине скобок `target`.
+fn breaks_at_depth(tokens: &[Token], target: usize) -> Option<Vec<usize>> {
     use TokenKind as K;
     let levels: [&[K]; 4] = [
         &[K::LogicalOr],
@@ -196,15 +216,14 @@ fn formula_breaks(tokens: &[Token]) -> Option<Vec<usize>> {
         &[K::Asterisk, K::Slash, K::Percent],
     ];
     for level in levels {
-        let mut nesting = 0usize;
+        let mut groups = Groups::default();
         let mut breaks = Vec::new();
         for position in 0..tokens.len() {
             let kind = tokens[position].kind;
-            if opens_group(tokens, position) {
-                nesting += 1;
-            } else if closes_group(tokens, position, nesting) {
-                nesting = nesting.saturating_sub(1);
-            } else if nesting == 0
+            if groups.step(tokens, position) {
+                continue;
+            }
+            if groups.depth() == target
                 && level.contains(&kind)
                 && position + 1 < tokens.len()
                 && !is_comment(tokens[position + 1].kind)
@@ -241,7 +260,12 @@ fn widest_list(tokens: &[Token]) -> Option<(usize, usize)> {
         let kind = tokens[position].kind;
         if is_opening(kind) || opens_angle(tokens, position) {
             stack.push((position, false));
-        } else if is_closing(kind) || (closes_angle(tokens, position) && !stack.is_empty()) {
+        } else if is_closing(kind)
+            || (closes_angle(tokens, position)
+                && stack
+                    .last()
+                    .is_some_and(|(open, _)| tokens[*open].kind == TokenKind::LessThan))
+        {
             // Самый длинный список: внешний длиннее вложенных, из соседних — тот, где
             // больше текста (`Make(1, 2).Apply(Pair{...})` переносит литерал).
             if let Some((open, has_comma)) = stack.pop()
@@ -265,8 +289,33 @@ fn opens_group(tokens: &[Token], position: usize) -> bool {
     is_opening(tokens[position].kind) || opens_angle(tokens, position)
 }
 
-fn closes_group(tokens: &[Token], position: usize, nesting: usize) -> bool {
-    is_closing(tokens[position].kind) || (nesting > 0 && closes_angle(tokens, position))
+/// Открытые группы строки: у каждой — угловая ли она (`<…>` типа). `>` закрывает группу,
+/// только если внутренняя открытая — угловая: сдвиг `a >> 4` лексер даёт двумя `>`.
+#[derive(Default)]
+struct Groups {
+    angles: Vec<bool>,
+}
+
+impl Groups {
+    /// Учитывает токен; ответ — открыл или закрыл ли он группу.
+    fn step(&mut self, tokens: &[Token], position: usize) -> bool {
+        if opens_group(tokens, position) {
+            self.angles
+                .push(tokens[position].kind == TokenKind::LessThan);
+            true
+        } else if is_closing(tokens[position].kind)
+            || (closes_angle(tokens, position) && self.angles.last() == Some(&true))
+        {
+            self.angles.pop();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn depth(&self) -> usize {
+        self.angles.len()
+    }
 }
 
 fn opens_angle(tokens: &[Token], position: usize) -> bool {
@@ -304,6 +353,9 @@ fn format_tokens(text: &str, tokens: &[Token]) -> String {
     let mut pending_blank_lines = 0;
     let mut previous_opens_block = true; // начало файла: пустые строки не нужны
     let mut previous_continues = false;
+    // Отступ строки, с которой началась команда-продолжение: все её продолжения — на шаг
+    // глубже, но не мельче скобок, внутри которых стоят.
+    let mut chain_start: Option<usize> = None;
     for line in &lines {
         if line.tokens.is_empty() {
             continue;
@@ -325,8 +377,11 @@ fn format_tokens(text: &str, tokens: &[Token]) -> String {
         let starts_block = line.tokens.first().is_some_and(|token| {
             matches!(token.kind, TokenKind::LeftBrace | TokenKind::RightBrace)
         });
-        let depth = levels.len() - usize::from(partly_closed && !levels.is_empty())
-            + usize::from(previous_continues && !starts_block);
+        let base = levels.len() - usize::from(partly_closed && !levels.is_empty());
+        let depth = match chain_start {
+            Some(start) if previous_continues && !starts_block => base.max(start + 1),
+            _ => base,
+        };
         let mut opened_here = false;
         for token in &line.tokens[position..] {
             if is_opening(token.kind) {
@@ -357,12 +412,18 @@ fn format_tokens(text: &str, tokens: &[Token]) -> String {
             output.push('\n');
         }
         pending_blank_lines = line.blank_lines_after;
-        previous_continues = line
+        let continues = line
             .tokens
             .iter()
             .rev()
             .find(|token| !is_comment(token.kind))
             .is_some_and(|token| continues_command(token.kind));
+        chain_start = match (continues, previous_continues) {
+            (false, _) => None,
+            (true, true) => chain_start.or(Some(depth)),
+            (true, false) => Some(depth),
+        };
+        previous_continues = continues;
         previous_opens_block = line
             .tokens
             .iter()
@@ -642,6 +703,31 @@ mod tests {
         ];
         let once = format(&source);
         assert!(once.contains("\n    }.HitBox(box)) < 0.0\n"), "{once}");
+        let lines: Vec<&str> = once.lines().collect();
+        assert_eq!(format(&lines), once, "второй проход ничего не меняет");
+    }
+
+    #[test]
+    fn long_conditions_wrap_inside_their_parentheses() {
+        let source = [
+            "module game",
+            "function boolean F(uint8 method, uint8 flags)",
+            "{",
+            "    if (method & 15 != 8 || method >> 4 > 7 || (uint32.From(method) * 256 + uint32.From(flags)) % 31 != 0 || flags & 32 != 0)",
+            "    {",
+            "        return false",
+            "    }",
+            "    return true",
+            "}",
+        ];
+        let once = format(&source);
+        // Сдвиг `>>` — не конец угловой скобки; продолжения — на одном уровне.
+        assert!(
+            once.contains(
+                "    if (method & 15 != 8 ||\n        method >> 4 > 7 ||\n        (uint32.From(method) * 256 + uint32.From(flags)) % 31 != 0 ||\n        flags & 32 != 0)\n"
+            ),
+            "{once}"
+        );
         let lines: Vec<&str> = once.lines().collect();
         assert_eq!(format(&lines), once, "второй проход ничего не меняет");
     }

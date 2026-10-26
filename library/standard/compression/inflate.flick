@@ -123,8 +123,8 @@ public function Result<Array<uint8>, InflateError> InflateZlib(
     let flags = data[1]
     // Метод 8 (DEFLATE), окно не больше 32 КБ, проверка заголовка, без словаря.
     if (method & 15 != 8 || method >> 4 > 7 ||
-            (uint32.From(method) * 256 + uint32.From(flags)) % 31 != 0 ||
-            flags & 32 != 0)
+        (uint32.From(method) * 256 + uint32.From(flags)) % 31 != 0 ||
+        flags & 32 != 0)
     {
         return error(InflateError.Damaged)
     }
@@ -504,7 +504,8 @@ function boolean ReadDynamicCodes(
     }
     // Неполный код допустим, только если в нём один код длины 1.
     let literals = Build(lengthCounts, lengthSymbols, lengths[0..literalCount], offsets)
-    if (literals < 0 || (literals > 0 && literalCount != index.From(lengthCounts[0]) + index.From(lengthCounts[1])))
+    if (literals < 0 ||
+        (literals > 0 && literalCount != index.From(lengthCounts[0]) + index.From(lengthCounts[1])))
     {
         return false
     }

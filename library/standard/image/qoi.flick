@@ -26,7 +26,11 @@ public enum ImageError
 public function Result<Image, ImageError> DecodeQoi(shared Region frame, shared Array<uint8> bytes)
 {
     // Заголовок 14 байт и метка конца 8 байт.
-    if (bytes.count < 22 || bytes[0] != 113 || bytes[1] != 111 || bytes[2] != 105 || bytes[3] != 102)
+    if (bytes.count < 22 ||
+        bytes[0] != 113 ||
+        bytes[1] != 111 ||
+        bytes[2] != 105 ||
+        bytes[3] != 102)
     {
         return error(ImageError.NotQoi)
     }
