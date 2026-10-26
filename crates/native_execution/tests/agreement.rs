@@ -857,6 +857,59 @@ fn integer_minimum_maximum_and_absolute_match_the_interpreter() {
 }
 
 #[test]
+fn bit_counting_matches_the_interpreter_at_every_width() {
+    let module = compile_one(&[
+        "function int8 Ones8(int8 value) { return value.CountOnes() }",
+        "function int8 Leading8(int8 value) { return value.LeadingZeros() }",
+        "function int8 Trailing8(int8 value) { return value.TrailingZeros() }",
+        "function uint16 Ones16(uint16 value) { return value.CountOnes() }",
+        "function uint16 Leading16(uint16 value) { return value.LeadingZeros() }",
+        "function uint16 Trailing16(uint16 value) { return value.TrailingZeros() }",
+        "function int32 Ones32(int32 value) { return value.CountOnes() }",
+        "function int32 Leading32(int32 value) { return value.LeadingZeros() }",
+        "function int32 Trailing32(int32 value) { return value.TrailingZeros() }",
+        "function uint64 Ones64(uint64 value) { return value.CountOnes() }",
+        "function uint64 Leading64(uint64 value) { return value.LeadingZeros() }",
+        "function uint64 Trailing64(uint64 value) { return value.TrailingZeros() }",
+    ]);
+    let widths: [(&str, Vec<i128>); 4] = [
+        ("8", INT8_EDGES.to_vec()),
+        ("16", vec![0, 1, 2, 0x80, 0x8000, 0xFFFF, 0x1234]),
+        (
+            "32",
+            vec![0, 1, -1, i32::MIN.into(), i32::MAX.into(), 0x0F00, -256],
+        ),
+        (
+            "64",
+            vec![0, 1, u64::MAX.into(), 1 << 63, 0xF0_0000_0000, 12345],
+        ),
+    ];
+    for (width, values) in widths {
+        for kind in ["Ones", "Leading", "Trailing"] {
+            let name = format!("game.{kind}{width}");
+            assert_eq!(
+                assert_agreement(&module, &name, &integers(&values)),
+                values.len(),
+                "{name}"
+            );
+        }
+    }
+    // Ответы по определению: у нуля — ширина типа, у −1 в int8 — восемь единиц.
+    let call = |name: &str, value: i128| {
+        let function = module.function_by_name(name).expect(name);
+        Machine::new(&module)
+            .call(function, vec![Value::Integer(value)])
+            .expect(name)
+    };
+    assert_eq!(call("game.Leading64", 0), Value::Integer(64));
+    assert_eq!(call("game.Trailing16", 0), Value::Integer(16));
+    assert_eq!(call("game.Ones8", -1), Value::Integer(8));
+    assert_eq!(call("game.Leading8", -1), Value::Integer(0));
+    assert_eq!(call("game.Trailing32", 0x0F00), Value::Integer(8));
+    assert_eq!(call("game.Leading16", 0x80), Value::Integer(8));
+}
+
+#[test]
 fn float_math_matches_the_interpreter() {
     let module = compile_one(&[
         "function float32 Root32(float32 value) { return value.SquareRoot() }",

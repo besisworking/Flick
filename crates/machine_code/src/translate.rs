@@ -2423,6 +2423,9 @@ impl Translator<'_, '_> {
             let signed = integer.is_signed;
             let instructions = self.builder.ins();
             return Ok(match (function, signed) {
+                (MathFunction::CountOnes, _) => instructions.popcnt(first),
+                (MathFunction::LeadingZeros, _) => instructions.clz(first),
+                (MathFunction::TrailingZeros, _) => instructions.ctz(first),
                 (MathFunction::Minimum, true) => instructions.smin(first, other()?),
                 (MathFunction::Minimum, false) => instructions.umin(first, other()?),
                 (MathFunction::Maximum, true) => instructions.smax(first, other()?),
@@ -2440,6 +2443,12 @@ impl Translator<'_, '_> {
             MathFunction::Truncate => instructions.trunc(first),
             MathFunction::Minimum => instructions.fmin(first, other()?),
             MathFunction::Maximum => instructions.fmax(first, other()?),
+            MathFunction::CountOnes | MathFunction::LeadingZeros | MathFunction::TrailingZeros => {
+                return Err(format!(
+                    "`{}` of a value that is not an integer",
+                    function.name()
+                ));
+            }
             MathFunction::Dot => {
                 let IrType::Vector(lanes) = *self.ir_type(arguments[0]) else {
                     return Err("`dot` of values that are not vectors".to_string());

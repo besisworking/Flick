@@ -123,6 +123,7 @@ function engine.math.SumOfSquares(v0: i64) -> i64
 | `pointer_cast v` | тот же адрес с другим типом (адрес копии в `dynamic`) |
 | `region_create`, `region_release`, `region_allocate_array` | регионы (`memory-v1.md`) |
 | `square_root`, `absolute`, `floor`, `ceiling`, `round`, `truncate`, `minimum`, `maximum` | математика дробных; для векторов — по каждому числу; `minimum` и `maximum` — и для целых (со знаком или без — по типу) |
+| `count_ones`, `leading_zeros`, `trailing_zeros` | подсчёт битов целого; результат того же типа, у нуля — ширина типа |
 | `dot a, b` | скалярное произведение векторов: `((x·x′ + y·y′) + z·z′) + w·w′` — порядок задан, ответ не зависит от процессора |
 | `vector a, b, …`, `lane v.N`, `replace_lane v.N, x` | создать вектор, прочитать число, заменить число |
 | `device_read a + смещение`, `device_write a + смещение, v` | регистр устройства: ровно одно обращение нужной ширины, без перестановок и склеек |

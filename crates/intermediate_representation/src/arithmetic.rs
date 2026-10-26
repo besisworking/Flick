@@ -131,7 +131,10 @@ pub fn float_math(
         MathFunction::Truncate => value.trunc(),
         MathFunction::Minimum => float_minimum(value, other),
         MathFunction::Maximum => float_maximum(value, other),
-        MathFunction::Dot => return None,
+        MathFunction::Dot
+        | MathFunction::CountOnes
+        | MathFunction::LeadingZeros
+        | MathFunction::TrailingZeros => return None,
     };
     Some(round_float(float_type, result))
 }

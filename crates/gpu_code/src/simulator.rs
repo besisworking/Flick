@@ -1398,6 +1398,17 @@ impl Machine<'_, '_> {
                     return Err("an unknown instruction set".to_string());
                 }
                 let function = operands[3];
+                // Целые функции: номера битов (у нуля — −1).
+                if function == glsl::FIND_I_LSB || function == glsl::FIND_U_MSB {
+                    let value = self.word(operands[4])?;
+                    let found = match (value, function) {
+                        (0, _) => u32::MAX,
+                        (_, glsl::FIND_I_LSB) => value.trailing_zeros(),
+                        _ => 31 - value.leading_zeros(),
+                    };
+                    self.set(operands[1], Value::Word(found));
+                    return Ok(());
+                }
                 let argument = self.get(operands[4])?;
                 let apply = |value: f32| match function {
                     glsl::TRUNC => Ok(value.trunc()),
@@ -1470,6 +1481,10 @@ impl Machine<'_, '_> {
             op::NOT => {
                 let value = self.word(operands[2])?;
                 self.set(operands[1], Value::Word(!value));
+            }
+            op::BIT_COUNT => {
+                let value = self.word(operands[2])?;
+                self.set(operands[1], Value::Word(value.count_ones()));
             }
             op::LOGICAL_NOT => {
                 let value = self.boolean(operands[2])?;

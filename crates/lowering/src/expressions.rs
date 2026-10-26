@@ -2016,6 +2016,9 @@ impl Lowerer<'_> {
             "Minimum" => Some(MathFunction::Minimum),
             "Maximum" => Some(MathFunction::Maximum),
             "Dot" => Some(MathFunction::Dot),
+            "CountOnes" => Some(MathFunction::CountOnes),
+            "LeadingZeros" => Some(MathFunction::LeadingZeros),
+            "TrailingZeros" => Some(MathFunction::TrailingZeros),
             _ => None,
         };
         if let Some(function) = math {

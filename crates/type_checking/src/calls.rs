@@ -974,6 +974,7 @@ impl Checker<'_> {
                     (true, other(), self.option_of(value.clone()))
                 }
                 "Minimum" | "Maximum" => (true, other(), value.clone()),
+                "CountOnes" | "LeadingZeros" | "TrailingZeros" => (true, Vec::new(), value.clone()),
                 // Модуль — только у чисел со знаком; у наименьшего числа модуля в типе нет,
                 // и это переполнение, как у `-x`.
                 "Absolute" if !primitive.is_unsigned_integer() => (true, Vec::new(), value.clone()),

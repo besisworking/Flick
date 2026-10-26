@@ -102,6 +102,7 @@ pub(crate) mod op {
     pub const BITWISE_XOR: u16 = 198;
     pub const BITWISE_AND: u16 = 199;
     pub const NOT: u16 = 200;
+    pub const BIT_COUNT: u16 = 205;
     pub const CONTROL_BARRIER: u16 = 224;
     pub const ATOMIC_LOAD: u16 = 227;
     pub const ATOMIC_STORE: u16 = 228;
@@ -175,6 +176,10 @@ pub(crate) mod glsl {
     pub const FLOOR: u32 = 8;
     pub const CEIL: u32 = 9;
     pub const SQRT: u32 = 31;
+    /// Номер младшей единицы; у нуля — −1.
+    pub const FIND_I_LSB: u32 = 73;
+    /// Номер старшей единицы без знака; у нуля — −1.
+    pub const FIND_U_MSB: u32 = 75;
 }
 
 /// Одна команда: номер, затем слова операндов.

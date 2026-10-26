@@ -3042,6 +3042,33 @@ impl<'m> Generator<'m> {
                     sum.unwrap_or_else(|| self.constant_bits(float, 0)),
                 ))
             }
+            MathFunction::CountOnes | MathFunction::LeadingZeros | MathFunction::TrailingZeros => {
+                if !matches!(argument_type, IrType::Integer(integer) if integer.bits == 32) {
+                    return Err(format!(
+                        "`{}` of integers other than 32-bit ones on the GPU",
+                        function.name()
+                    ));
+                }
+                let value = values[0];
+                Ok(Value::Id(match function {
+                    MathFunction::CountOnes => self.emit(state, op::BIT_COUNT, type_id, &[value]),
+                    // 31 − номер старшей единицы; у нуля номер −1, и выходит 32.
+                    MathFunction::LeadingZeros => {
+                        let highest = self.glsl_call(state, type_id, glsl::FIND_U_MSB, &[value]);
+                        let thirty_one = self.constant_bits(type_id, 31);
+                        self.emit(state, op::I_SUB, type_id, &[thirty_one, highest])
+                    }
+                    // Номер младшей единицы; у нуля — 32.
+                    _ => {
+                        let lowest = self.glsl_call(state, type_id, glsl::FIND_I_LSB, &[value]);
+                        let zero = self.constant_bits(type_id, 0);
+                        let width = self.constant_bits(type_id, 32);
+                        let bool_type = self.bool_type();
+                        let is_zero = self.emit(state, op::I_EQUAL, bool_type, &[value, zero]);
+                        self.emit(state, op::SELECT, type_id, &[is_zero, width, lowest])
+                    }
+                }))
+            }
             MathFunction::Minimum | MathFunction::Maximum
                 if let IrType::Integer(integer) = &argument_type =>
             {

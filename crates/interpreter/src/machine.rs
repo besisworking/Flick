@@ -1564,6 +1564,20 @@ fn math_function(
         [Value::Float(first), Value::Float(second)] => {
             arithmetic::float_math(function, *first, *second, operand_type).map(Value::Float)
         }
+        [Value::Integer(value)] if function.is_bit_counting() => {
+            let IrType::Integer(integer) = operand_type else {
+                return Err(malformed());
+            };
+            // Биты числа в его ширине: у отрицательных — дополнительный код.
+            let bits = integer.bits;
+            let pattern = (*value as u128) & (u128::MAX >> (128 - bits));
+            let count = match function {
+                MathFunction::CountOnes => pattern.count_ones(),
+                MathFunction::LeadingZeros => pattern.leading_zeros() - (128 - bits),
+                _ => pattern.trailing_zeros().min(bits),
+            };
+            Some(Value::Integer(i128::from(count)))
+        }
         // Целые хранятся точными значениями своего типа, поэтому сравнение одно на все типы.
         [Value::Integer(first), Value::Integer(second)] => match function {
             MathFunction::Minimum => Some(Value::Integer(*first.min(second))),

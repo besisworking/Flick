@@ -242,6 +242,12 @@ pub enum MathFunction {
     /// Скалярное произведение векторов: `((x·x′ + y·y′) + z·z′) + w·w′` — именно в этом
     /// порядке, чтобы результат не зависел от процессора.
     Dot,
+    /// Целые: число единичных битов (`popcnt`). Результат — того же типа.
+    CountOnes,
+    /// Целые: нулевых битов перед старшей единицей (`lzcnt`); у нуля — ширина типа.
+    LeadingZeros,
+    /// Целые: нулевых битов после младшей единицы (`tzcnt`); у нуля — ширина типа.
+    TrailingZeros,
 }
 
 impl MathFunction {
@@ -256,7 +262,18 @@ impl MathFunction {
             MathFunction::Minimum => "minimum",
             MathFunction::Maximum => "maximum",
             MathFunction::Dot => "dot",
+            MathFunction::CountOnes => "count_ones",
+            MathFunction::LeadingZeros => "leading_zeros",
+            MathFunction::TrailingZeros => "trailing_zeros",
         }
+    }
+
+    /// Только для целых: подсчёт битов.
+    pub fn is_bit_counting(self) -> bool {
+        matches!(
+            self,
+            MathFunction::CountOnes | MathFunction::LeadingZeros | MathFunction::TrailingZeros
+        )
     }
 
     /// Сколько значений принимает функция.

@@ -775,6 +775,15 @@ impl FunctionVerifier<'_> {
                         self.error("`dot` needs vectors".to_string());
                     }
                     self.expect_result(&result_type, &IrType::Float32);
+                } else if function.is_bit_counting() {
+                    if !matches!(operand_type, IrType::Integer(_)) {
+                        self.error(format!(
+                            "`{}` needs an integer, found `{}`",
+                            function.name(),
+                            self.type_name(&operand_type)
+                        ));
+                    }
+                    self.expect_result(&result_type, &operand_type);
                 } else {
                     // У целых — только меньшее и большее из двух.
                     let integer_allowed =
