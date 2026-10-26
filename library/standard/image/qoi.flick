@@ -1,0 +1,159 @@
+module standard.image
+
+/// Картинка RGBA по 8 бит на канал: байты строками сверху вниз, по 4 на точку (красный —
+/// первый). Так же лежат точки текстуры видеокарты: `texture.WritePixels(image.pixels)`.
+public struct Image
+{
+    public uint32 width
+    public uint32 height
+    public Array<uint8> pixels
+}
+
+/// Почему картинку не удалось прочитать.
+public enum ImageError
+{
+    /// Это не QOI (нет подписи `qoif`) или размеры нулевые либо больше 16384.
+    NotQoi
+    /// Данные кончились или противоречат размерам картинки.
+    Damaged
+    /// Картинка не поместилась в регион.
+    RegionFull
+}
+
+/// Читает картинку формата QOI (qoiformat.org): без потерь, как PNG, но устроен проще и
+/// разбирается в разы быстрее. Точки и таблица из 64 недавних цветов (256 байт) — в регионе
+/// `frame`. Ширина и высота — до 16384 (предел текстуры у видеокарт).
+public function Result<Image, ImageError> DecodeQoi(shared Region frame, shared Array<uint8> bytes)
+{
+    // Заголовок 14 байт и метка конца 8 байт.
+    if (bytes.count < 22 || bytes[0] != 113 || bytes[1] != 111 || bytes[2] != 105 || bytes[3] != 102)
+    {
+        return error(ImageError.NotQoi)
+    }
+    let width = BigEndian(bytes, 4)
+    let height = BigEndian(bytes, 8)
+    if (width == 0 || height == 0 || width > 16384 || height > 16384)
+    {
+        return error(ImageError.NotQoi)
+    }
+    let count = index.From(width) * index.From(height)
+    uint8 blank = 0
+    var pixels = match (frame.NewArray(count * 4, blank))
+    {
+        Ok(array) => array
+        Error(_) => return error(ImageError.RegionFull)
+    }
+    uint32 empty = 0
+    var seen = match (frame.NewArray(64, empty))
+    {
+        Ok(array) => array
+        Error(_) => return error(ImageError.RegionFull)
+    }
+    let end = bytes.count - 8
+    mutable index position = 14
+    mutable index pixel = 0
+    mutable uint8 red = 0
+    mutable uint8 green = 0
+    mutable uint8 blue = 0
+    mutable uint8 alpha = 255
+    while (pixel < count)
+    {
+        if (position >= end)
+        {
+            return error(ImageError.Damaged)
+        }
+        let first = bytes[position]
+        position = position + 1
+        let low = first & 63
+        mutable index repeat = 1
+        if (first == 254)
+        {
+            // Цвет целиком, прозрачность прежняя.
+            if (position + 3 > end)
+            {
+                return error(ImageError.Damaged)
+            }
+            red = bytes[position]
+            green = bytes[position + 1]
+            blue = bytes[position + 2]
+            position = position + 3
+        }
+        else if (first == 255)
+        {
+            // Цвет и прозрачность.
+            if (position + 4 > end)
+            {
+                return error(ImageError.Damaged)
+            }
+            red = bytes[position]
+            green = bytes[position + 1]
+            blue = bytes[position + 2]
+            alpha = bytes[position + 3]
+            position = position + 4
+        }
+        else if (first >> 6 == 0)
+        {
+            // Цвет из таблицы недавних.
+            let packed = seen[index.From(low)]
+            red = uint8.WrappingFrom(packed)
+            green = uint8.WrappingFrom(packed >> 8)
+            blue = uint8.WrappingFrom(packed >> 16)
+            alpha = uint8.WrappingFrom(packed >> 24)
+        }
+        else if (first >> 6 == 1)
+        {
+            // Малые разности каналов: −2…1, по кругу 256.
+            red = red.WrappingAdd((first >> 4) & 3).WrappingSubtract(2)
+            green = green.WrappingAdd((first >> 2) & 3).WrappingSubtract(2)
+            blue = blue.WrappingAdd(first & 3).WrappingSubtract(2)
+        }
+        else if (first >> 6 == 2)
+        {
+            // Разность зелёного −32…31 и разности красного и синего от неё −8…7.
+            if (position + 1 > end)
+            {
+                return error(ImageError.Damaged)
+            }
+            let second = bytes[position]
+            position = position + 1
+            green = green.WrappingAdd(low).WrappingSubtract(32)
+            red = red.WrappingAdd(low).WrappingSubtract(40).WrappingAdd(second >> 4)
+            blue = blue.WrappingAdd(low).WrappingSubtract(40).WrappingAdd(second & 15)
+        }
+        else
+        {
+            // Прежний цвет ещё 1…62 раза.
+            repeat = index.From(low) + 1
+        }
+        let packed = uint32.From(red) |
+            uint32.From(green) << 8 |
+            uint32.From(blue) << 16 |
+            uint32.From(alpha) << 24
+        let slot = (uint32.From(red) * 3 + uint32.From(green) * 5 + uint32.From(blue) * 7 + uint32.From(alpha) * 11) %
+            64
+        seen[index.From(slot)] = packed
+        if (pixel + repeat > count)
+        {
+            return error(ImageError.Damaged)
+        }
+        for (let _ in 0..repeat)
+        {
+            let offset = pixel * 4
+            pixels[offset] = red
+            pixels[offset + 1] = green
+            pixels[offset + 2] = blue
+            pixels[offset + 3] = alpha
+            pixel = pixel + 1
+        }
+    }
+    return ok(Image{width: width, height: height, pixels: pixels})
+}
+
+/// Число из четырёх байтов, старший первым.
+realtime function uint32 BigEndian(Array<uint8> bytes, index start)
+{
+    return uint32.From(bytes[start]) << 24 |
+        uint32.From(bytes[start + 1]) << 16 |
+        uint32.From(bytes[start + 2]) << 8 |
+        uint32.From(bytes[start + 3])
+}

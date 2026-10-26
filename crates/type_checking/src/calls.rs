@@ -1720,6 +1720,17 @@ impl Checker<'_> {
                 )],
                 color,
             ),
+            "WritePixels" => (
+                Some(PassingMode::Exclusive),
+                vec![FieldInfo::new(
+                    Some("pixels".to_string()),
+                    Type::Named {
+                        symbol: self.library.array?,
+                        arguments: vec![Type::Primitive(Primitive::UInt8)],
+                    },
+                )],
+                Type::Primitive(Primitive::Boolean),
+            ),
             "Width" | "Height" => (None, Vec::new(), Type::Primitive(Primitive::UInt32)),
             "Release" => (Some(PassingMode::Owned), Vec::new(), Type::void()),
             _ => return None,

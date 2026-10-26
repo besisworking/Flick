@@ -227,7 +227,7 @@ fragment function vector4_float32 Shade(Painted pixel, shared GpuTexture albedo)
 
 | Где | Что можно |
 |---|---|
-| процессор | `Gpu.NewTexture(width, height, color)` → `Result<GpuTexture, GpuError>`; `Read(x, y)`, `Write(x, y, color)`, `Sample(point)`, `Width()`, `Height()`, `Release()` (освобождается и сама) |
+| процессор | `Gpu.NewTexture(width, height, color)` → `Result<GpuTexture, GpuError>`; `Read(x, y)`, `Write(x, y, color)`, `Sample(point)`, `Width()`, `Height()`, `Release()` (освобождается и сама); `WritePixels(pixels)` — вся картинка байтами RGBA (`Array<uint8>`, по 4 на точку; `false`, если байтов не столько) — например, из `standard.image` |
 | ядро, `shared GpuTexture` | `Read(x, y)` — любая точка, `Sample(point)`, `Width()`, `Height()` |
 | ядро, `exclusive GpuTexture` | `Write(thread.x, thread.y, color)` и `Read(thread.x, thread.y)` — только своя точка (номера записаны именно так), `Width()`, `Height()` |
 | шейдеры | только `shared`: `Read`, `Sample`, `Width`, `Height` |

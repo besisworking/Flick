@@ -146,6 +146,24 @@ for (let model in models.Items())
 Проверки видимости осторожные: у угла пирамиды фигура, которая чуть снаружи, может
 получить «да» (её просто нарисуют), но видимая никогда не получит «нет».
 
+## `standard.image`
+
+`DecodeQoi(frame, bytes)` → `Result<Image, ImageError>` — картинка формата QOI
+(qoiformat.org): без потерь, как PNG, но устроен проще и разбирается в разы быстрее
+(PNG — позже). `Image` — `width`, `height` и `pixels`: байты RGBA строками сверху вниз, как
+у текстуры видеокарты. `ImageError`: `NotQoi`, `Damaged`, `RegionFull`. Точки и таблица
+недавних цветов (256 байт) — в регионе `frame`.
+
+```flick
+region level capacity 64 * 1024 * 1024
+{
+    let bytes = try level.ReadFile("textures/stone.qoi")
+    let image = try DecodeQoi(level, bytes)
+    var texture = try Gpu.NewTexture(image.width, image.height, black)
+    texture.WritePixels(image.pixels)
+}
+```
+
 ## `standard.random`
 
 `RandomNumbers` — xorshift64*, 8 байт состояния: `RandomNumbers.Seeded(seed)`,

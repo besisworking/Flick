@@ -1,0 +1,101 @@
+module standard.image
+
+/// Картинка 6×3 от эталонного кодировщика QOI: в ней все шесть видов записи (цвет, цвет с
+/// прозрачностью, из таблицы, малая разность, разность от зелёного, повтор).
+constant Array<uint8> Sample = [
+    113, 111, 105, 102, 0, 0, 0, 6, 0, 0, 0, 3, 4, 0, 254, 10, 20, 30, 193, 119, 171, 182, 254,
+    200, 0, 7, 9, 255, 200, 0, 7, 128, 87, 0, 193, 255, 30, 60, 90, 255, 192, 127, 254, 100, 100,
+    100, 9, 14, 0, 0, 0, 0, 0, 0, 0, 1
+]
+
+/// Те же точки, что дал кодировщику: RGBA по строкам.
+constant Array<uint8> SamplePixels = [
+    10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 11, 19, 31, 255, 25, 30, 40, 255, 200, 0,
+    7, 255, 10, 20, 30, 255, 200, 0, 7, 128, 199, 255, 8, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    30, 60, 90, 255, 30, 60, 90, 255, 31, 61, 91, 255, 100, 100, 100, 255, 200, 0, 7, 128, 11,
+    19, 31, 255
+]
+
+test QoiPicturesDecodeExactly
+{
+    region frame capacity 4096
+    {
+        match (DecodeQoi(frame, Sample))
+        {
+            Ok(image) =>
+            {
+                Test.ExpectEqual(image.width, 6)
+                Test.ExpectEqual(image.height, 3)
+                Test.ExpectEqual(image.pixels.count, SamplePixels.count)
+                for (let i in 0..SamplePixels.count)
+                {
+                    Test.ExpectEqual(image.pixels[i], SamplePixels[i])
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test BrokenQoiPicturesAreRefused
+{
+    region frame capacity 4096
+    {
+        let damaged = match (DecodeQoi(frame, Sample[0..40]))
+        {
+            Ok(_) => false
+            Error(Damaged) => true
+            Error(_) => false
+        }
+        Test.Expect(damaged)
+        let foreign = match (DecodeQoi(frame, SamplePixels))
+        {
+            Ok(_) => false
+            Error(NotQoi) => true
+            Error(_) => false
+        }
+        Test.Expect(foreign)
+    }
+    region tiny capacity 64
+    {
+        let full = match (DecodeQoi(tiny, Sample))
+        {
+            Ok(_) => false
+            Error(RegionFull) => true
+            Error(_) => false
+        }
+        Test.Expect(full)
+    }
+}
+
+test PicturesGoIntoTextures
+{
+    region frame capacity 4096
+    {
+        match (DecodeQoi(frame, Sample))
+        {
+            Ok(image) =>
+            {
+                let clear = vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0}
+                match (Gpu.NewTexture(image.width, image.height, clear))
+                {
+                    Ok(created) =>
+                    {
+                        var texture = created
+                        Test.Expect(texture.WritePixels(image.pixels))
+                        // Точка (2, 1) — номер 8 от нуля (строка 1, место 2): (199, 255, 8, 128).
+                        let color = texture.Read(2, 1)
+                        Test.ExpectEqual(color.x, 199.0 / 255.0)
+                        Test.ExpectEqual(color.y, 1.0)
+                        Test.ExpectEqual(color.w, 128.0 / 255.0)
+                        // Байтов не столько, сколько точек, — ничего не пишется.
+                        Test.Expect(!texture.WritePixels(SamplePixels[0..8]))
+                        Test.ExpectEqual(texture.Read(2, 1).x, 199.0 / 255.0)
+                    }
+                    Error(_) => Test.Expect(false)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

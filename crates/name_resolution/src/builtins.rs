@@ -113,9 +113,17 @@ pub(crate) const GPU_METHODS: [&str; 7] = [
 /// Массив видеокарты на процессоре: `Read(i)`, `Write(i, value)`, `Count()`, `Release()`.
 pub(crate) const GPU_ARRAY_METHODS: [&str; 4] = ["Read", "Write", "Count", "Release"];
 /// Текстура видеокарты (цвета RGBA по 8 бит): точки по номерам, сглаженное чтение по
-/// координатам 0…1, размеры.
-pub(crate) const GPU_TEXTURE_METHODS: [&str; 6] =
-    ["Read", "Write", "Sample", "Width", "Height", "Release"];
+/// координатам 0…1, размеры; на процессоре — запись всей картинки байтами RGBA
+/// (`WritePixels`).
+pub(crate) const GPU_TEXTURE_METHODS: [&str; 7] = [
+    "Read",
+    "Write",
+    "Sample",
+    "Width",
+    "Height",
+    "WritePixels",
+    "Release",
+];
 /// Буфер глубины рисования: по числу `float32` на точку (1 — дальняя плоскость).
 pub(crate) const GPU_DEPTH_BUFFER_METHODS: [&str; 5] =
     ["Read", "Clear", "Width", "Height", "Release"];

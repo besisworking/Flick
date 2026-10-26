@@ -550,7 +550,8 @@ impl EffectChecker<'_> {
                         || (owner.name == "GroupValues" && walk.is_kernel)
                         // Текстура бывает только у ядра или шейдера (иначе уже сказано о
                         // параметре).
-                        || (owner.name == "GpuTexture" && symbol.name != "Release")
+                        || (owner.name == "GpuTexture"
+                            && !matches!(symbol.name.as_str(), "Release" | "WritePixels"))
                         || owner.name == "GpuThread")
             }
             // Варианты перечислений (`Option.Some(x)`) — просто значения.

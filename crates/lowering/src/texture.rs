@@ -58,7 +58,7 @@ impl Lowerer<'_> {
         let ExpressionKind::Member { object, .. } = &callee.kind else {
             return unsupported(callee.span, "a `GpuTexture` method without a value");
         };
-        let texture = if name == "Write" {
+        let texture = if matches!(name, "Write" | "WritePixels") {
             // Запись — в ту же текстуру: её ручка (точки лежат в памяти, сама структура не
             // меняется).
             let place = self.lower_place(state, object)?;
@@ -85,6 +85,7 @@ impl Lowerer<'_> {
             "Sample" => texture_functions::SAMPLE,
             "Width" => texture_functions::WIDTH,
             "Height" => texture_functions::HEIGHT,
+            "WritePixels" => WRITE_PIXELS,
             _ => return unsupported(expression.span, format!("`GpuTexture.{name}`")),
         };
         let function = self.texture_function(helper);
@@ -232,6 +233,7 @@ impl Lowerer<'_> {
                 build_sample(texture, read)
             }
             texture_functions::WIDTH => build_size(texture, 1, name),
+            WRITE_PIXELS => build_write_pixels(texture),
             _ => build_size(texture, 2, name),
         };
         let id = FunctionId(self.module.functions.len());
@@ -249,6 +251,10 @@ fn checked(operator: BinaryOperator, left: ValueId, right: ValueId) -> Operation
         right,
     }
 }
+
+/// `GpuTexture.WritePixels(texture, pixels) → boolean`: вся картинка байтами RGBA (по
+/// строкам сверху вниз) — только на процессоре.
+const WRITE_PIXELS: &str = "GpuTexture.WritePixels";
 
 /// Служебные функции буфера глубины (только на процессоре: в коде видеокарты буфера нет —
 /// с ним работает само рисование).
@@ -790,6 +796,109 @@ fn build_read(texture_type: IrType) -> intermediate_representation::Function {
     }
     let color = emit.op(Operation::MakeVector { lanes }, COLOR);
     emit.builder.terminate(Terminator::Return(Some(color)));
+    emit.finish()
+}
+
+/// `GpuTexture.WritePixels(texture, pixels) → boolean`: байтов ровно `4 × точек` — каждые
+/// четыре становятся точкой (красный — младший байт); иначе ничего не пишется, ответ `false`.
+fn build_write_pixels(texture_type: IrType) -> intermediate_representation::Function {
+    let bytes_type = IrType::Array(Box::new(IrType::Integer(IntegerType {
+        bits: 8,
+        is_signed: false,
+    })));
+    let byte = IrType::Integer(IntegerType {
+        bits: 8,
+        is_signed: false,
+    });
+    let mut emit = Emit::new(
+        WRITE_PIXELS,
+        vec![texture_type, bytes_type],
+        IrType::Boolean,
+    );
+    let (texture, pixels) = (emit.parameter(0), emit.parameter(1));
+    let texels = emit.op(
+        Operation::ExtractField {
+            value: texture,
+            field: 3,
+        },
+        IrType::Array(Box::new(UINT32)),
+    );
+    let count = emit.op(Operation::ArrayCount { array: texels }, INDEX);
+    let byte_count = emit.op(Operation::ArrayCount { array: pixels }, INDEX);
+    let four = emit.op(Operation::Constant(Constant::Integer(4)), INDEX);
+    let needed = emit.binary(BinaryOperator::Multiply, count, four, INDEX);
+    let fits = emit.compare(Comparison::Equal, needed, byte_count);
+    let copy = emit.builder.create_block();
+    let refuse = emit.builder.create_block();
+    emit.builder.branch(fits, copy, refuse, refuse);
+    emit.builder.switch_to(refuse);
+    let no = emit.op(
+        Operation::Constant(Constant::Boolean(false)),
+        IrType::Boolean,
+    );
+    emit.builder.terminate(Terminator::Return(Some(no)));
+    emit.builder.switch_to(copy);
+    let zero = emit.op(Operation::Constant(Constant::Integer(0)), INDEX);
+    let one = emit.op(Operation::Constant(Constant::Integer(1)), INDEX);
+    let header = emit.builder.create_block();
+    let index = emit.builder.add_block_parameter(header, INDEX);
+    let check = emit.builder.create_block();
+    let inside = emit.builder.create_block();
+    let step = emit.builder.create_block();
+    let next = emit.builder.add_block_parameter(step, INDEX);
+    let exit = emit.builder.create_block();
+    emit.builder.jump(header, vec![zero]);
+    emit.builder.switch_to(header);
+    emit.builder.enter_loop(check, exit, step);
+    emit.builder.switch_to(check);
+    let more = emit.compare(Comparison::Less, index, count);
+    emit.builder.branch(more, inside, exit, inside);
+    emit.builder.switch_to(inside);
+    let base = emit.binary(BinaryOperator::Multiply, index, four, INDEX);
+    let mut packed = emit.integer(0);
+    for lane in 0..4u32 {
+        let offset = emit.op(
+            Operation::Constant(Constant::Integer(i128::from(lane))),
+            INDEX,
+        );
+        let position = emit.binary(BinaryOperator::Add, base, offset, INDEX);
+        let address = emit.op(
+            Operation::ArrayElementAddress {
+                array: pixels,
+                index: position,
+            },
+            IrType::pointer_to(byte.clone()),
+        );
+        let value = emit.op(Operation::Load { pointer: address }, byte.clone());
+        let wide = emit.convert(value, ConversionMode::Exact, UINT32);
+        let shift = emit.integer(8 * lane);
+        let shifted = emit.binary(BinaryOperator::ShiftLeft, wide, shift, UINT32);
+        packed = emit.binary(BinaryOperator::BitwiseOr, packed, shifted, UINT32);
+    }
+    let target = emit.op(
+        Operation::ArrayElementAddress {
+            array: texels,
+            index,
+        },
+        IrType::pointer_to(UINT32),
+    );
+    emit.op(
+        Operation::Store {
+            pointer: target,
+            value: packed,
+        },
+        IrType::Unit,
+    );
+    let following = emit.binary(BinaryOperator::Add, index, one, INDEX);
+    emit.builder.jump(step, vec![following]);
+    emit.builder.switch_to(step);
+    emit.builder.jump(header, vec![next]);
+    emit.builder.switch_to(exit);
+    let yes = emit.op(
+        Operation::Constant(Constant::Boolean(true)),
+        IrType::Boolean,
+    );
+    emit.builder.terminate(Terminator::Return(Some(yes)));
     emit.finish()
 }
 
