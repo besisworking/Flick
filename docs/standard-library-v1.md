@@ -155,12 +155,29 @@ for (let model in models.Items())
 недавних цветов (256 байт) — в регионе `frame`.
 
 ```flick
-region level capacity 64 * 1024 * 1024
+may_block function Result<GpuTexture, LoadError> LoadTexture(shared Region level, Text path)
 {
-    let bytes = try level.ReadFile("textures/stone.qoi")
-    let image = try DecodeQoi(level, bytes)
-    var texture = try Gpu.NewTexture(image.width, image.height, black)
-    texture.WritePixels(image.pixels)
+    let bytes = match (level.ReadFile(path))
+    {
+        Ok(bytes) => bytes
+        Error(_) => return error(LoadError.Missing)
+    }
+    let image = match (DecodeQoi(level, bytes))
+    {
+        Ok(image) => image
+        Error(_) => return error(LoadError.Broken)
+    }
+    let black = vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 1.0}
+    var texture = match (Gpu.NewTexture(image.width, image.height, black))
+    {
+        Ok(texture) => texture
+        Error(_) => return error(LoadError.NoMemory)
+    }
+    if (!texture.WritePixels(image.pixels))
+    {
+        return error(LoadError.Broken)
+    }
+    return ok(texture)
 }
 ```
 
