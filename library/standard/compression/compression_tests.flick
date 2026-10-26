@@ -603,6 +603,13 @@ test BrokenStreamsAreRefused
     }
 }
 
+test Crc32MatchesTheStandard
+{
+    // Проверочное значение CRC-32: «123456789» → 0xCBF43926.
+    Test.ExpectEqual(Crc32("123456789".Bytes()), 0xCBF43926)
+    Test.ExpectEqual(Crc32(Fixed[0..0]), 0)
+}
+
 test Adler32MatchesTheStandard
 {
     // Пример из RFC 1950 и Википедии: «Wikipedia» → 0x11E60398.

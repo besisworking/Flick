@@ -153,15 +153,22 @@ for (let model in models.Items())
 `InflateRaw(frame, data, capacity)` → `Result<Array<uint8>, InflateError>`; `InflateError`:
 `Damaged`, `TooLarge` (распакованное длиннее `capacity`), `RegionFull`. Результат — в регионе,
 размер места задаёт вызывающий (у форматов он известен заранее): память берётся один раз.
-`Adler32(bytes)` — сама сумма. Проверено на данных настоящего zlib: несжатые блоки,
+`Adler32(bytes)` и `Crc32(bytes)` — контрольные суммы (CRC-32 — та же у PNG, zip, gzip). Проверено на данных настоящего zlib: несжатые блоки,
 постоянные и свои коды, длинные повторы, поток из нескольких блоков.
 
 ## `standard.image`
 
+`DecodePng(frame, bytes)` → `Result<Image, ImageError>` — картинка PNG: все виды цвета
+(серый, RGB, палитра, серый с прозрачностью, RGBA), прозрачность `tRNS`, глубины 1, 2, 4,
+8, 16 бит (16 — старший байт), все пять фильтров строк, данные в нескольких кусках `IDAT`;
+контрольные суммы CRC-32 проверяются. Картинка через строку (Adam7) — `Unsupported`.
+Сжатые и распакованные строки живут во временном регионе внутри функции; в `frame` остаётся
+только готовая картинка. Проверено на файлах всех видов, сверенных с независимым декодером.
+
 `DecodeQoi(frame, bytes)` → `Result<Image, ImageError>` — картинка формата QOI
 (qoiformat.org): без потерь, как PNG, но устроен проще и разбирается в разы быстрее
 (PNG — позже). `Image` — `width`, `height` и `pixels`: байты RGBA строками сверху вниз, как
-у текстуры видеокарты. `ImageError`: `NotQoi`, `Damaged`, `RegionFull`. Точки и таблица
+у текстуры видеокарты. `ImageError`: `WrongFormat`, `Unsupported`, `Damaged`, `RegionFull`. Точки и таблица
 недавних цветов (256 байт) — в регионе `frame`.
 
 ```flick
@@ -172,7 +179,7 @@ may_block function Result<GpuTexture, LoadError> LoadTexture(shared Region level
         Ok(bytes) => bytes
         Error(_) => return error(LoadError.Missing)
     }
-    let image = match (DecodeQoi(level, bytes))
+    let image = match (DecodePng(level, bytes))
     {
         Ok(image) => image
         Error(_) => return error(LoadError.Broken)

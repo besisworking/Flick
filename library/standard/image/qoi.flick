@@ -12,9 +12,11 @@ public struct Image
 /// Почему картинку не удалось прочитать.
 public enum ImageError
 {
-    /// Это не QOI (нет подписи `qoif`) или размеры нулевые либо больше 16384.
-    NotQoi
-    /// Данные кончились или противоречат размерам картинки.
+    /// Не тот формат (нет его подписи) или размеры нулевые либо больше 16384.
+    WrongFormat
+    /// Формат тот, но такой вид картинки не поддержан (PNG через строку — Adam7).
+    Unsupported
+    /// Данные кончились, не сходится контрольная сумма или противоречат размерам.
     Damaged
     /// Картинка не поместилась в регион.
     RegionFull
@@ -32,13 +34,13 @@ public function Result<Image, ImageError> DecodeQoi(shared Region frame, shared 
         bytes[2] != 105 ||
         bytes[3] != 102)
     {
-        return error(ImageError.NotQoi)
+        return error(ImageError.WrongFormat)
     }
     let width = BigEndian(bytes, 4)
     let height = BigEndian(bytes, 8)
     if (width == 0 || height == 0 || width > 16384 || height > 16384)
     {
-        return error(ImageError.NotQoi)
+        return error(ImageError.WrongFormat)
     }
     let count = index.From(width) * index.From(height)
     uint8 blank = 0

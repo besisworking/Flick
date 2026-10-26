@@ -51,7 +51,7 @@ test BrokenQoiPicturesAreRefused
         let foreign = match (DecodeQoi(frame, SamplePixels))
         {
             Ok(_) => false
-            Error(NotQoi) => true
+            Error(WrongFormat) => true
             Error(_) => false
         }
         Test.Expect(foreign)

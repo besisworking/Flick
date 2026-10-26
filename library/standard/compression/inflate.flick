@@ -192,6 +192,28 @@ public realtime function uint32 Adler32(Array<uint8> bytes)
     return high << 16 | low
 }
 
+/// Контрольная сумма CRC-32 (многочлен 0xEDB88320; та же у PNG, zip и gzip).
+public realtime function uint32 Crc32(Array<uint8> bytes)
+{
+    mutable uint32 crc = 0xFFFFFFFF
+    for (let byte in bytes)
+    {
+        crc = crc ^ uint32.From(byte)
+        for (let _ in 0..8)
+        {
+            if (crc & 1 != 0)
+            {
+                crc = crc >> 1 ^ 0xEDB88320
+            }
+            else
+            {
+                crc = crc >> 1
+            }
+        }
+    }
+    return crc ^ 0xFFFFFFFF
+}
+
 /// Блоки потока до последнего: несжатые, с постоянными кодами и со своими кодами.
 function Result<void, InflateError> InflateBlocks(
     shared Region frame,

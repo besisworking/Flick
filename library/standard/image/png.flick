@@ -1,0 +1,458 @@
+module standard.image
+
+import standard.compression.Crc32
+import standard.compression.InflateZlib
+
+/// Подпись файла PNG.
+constant Array<uint8> PngSignature = [137, 80, 78, 71, 13, 10, 26, 10]
+
+/// Куски файла по их четырём буквам (старшим байтом — первая).
+constant uint32 HeaderChunk = 0x49484452
+constant uint32 PaletteChunk = 0x504C5445
+constant uint32 TransparencyChunk = 0x74524E53
+constant uint32 DataChunk = 0x49444154
+constant uint32 EndChunk = 0x49454E44
+
+/// Что известно о картинке после разбора кусков.
+struct PngLayout
+{
+    uint32 width
+    uint32 height
+    uint32 depth
+    uint32 colorType
+    uint32 channels
+    index rowBytes
+    index paletteStart
+    index paletteCount
+    index transparencyStart
+    index transparencyCount
+    index dataBytes
+}
+
+/// Читает картинку PNG: все виды цвета (серый, RGB, палитра, серый с прозрачностью, RGBA)
+/// с прозрачностью `tRNS`, глубины 1, 2, 4, 8 и 16 бит, все пять фильтров строк, данные в
+/// нескольких кусках `IDAT`; контрольные суммы CRC-32 проверяются. Картинка через строку
+/// (Adam7) — `Unsupported`. Результат — RGBA по 8 бит в регионе `frame` (16 бит — старший
+/// байт); сжатые и распакованные строки живут во временном регионе и освобождаются сразу.
+public function Result<Image, ImageError> DecodePng(shared Region frame, shared Array<uint8> bytes)
+{
+    let layout = match (ReadPngChunks(bytes))
+    {
+        Ok(layout) => layout
+        Error(problem) => return error(problem)
+    }
+    let count = index.From(layout.width) * index.From(layout.height)
+    uint8 blank = 0
+    var pixels = match (frame.NewArray(count * 4, blank))
+    {
+        Ok(array) => array
+        Error(_) => return error(ImageError.RegionFull)
+    }
+    let rawBytes = index.From(layout.height) * (layout.rowBytes + 1)
+    region scratch capacity layout.dataBytes + rawBytes + 8192
+    {
+        var compressed = match (scratch.NewArray(layout.dataBytes, blank))
+        {
+            Ok(array) => array
+            Error(_) => return error(ImageError.RegionFull)
+        }
+        // Данные всех кусков `IDAT` подряд.
+        mutable index position = 8
+        mutable index filled = 0
+        while (position + 12 <= bytes.count)
+        {
+            let length = index.From(BigEndian(bytes, position))
+            if (BigEndian(bytes, position + 4) == DataChunk)
+            {
+                for (let offset in 0..length)
+                {
+                    compressed[filled + offset] = bytes[position + 8 + offset]
+                }
+                filled = filled + length
+            }
+            position = position + 12 + length
+        }
+        var rows = match (InflateZlib(scratch, compressed, rawBytes))
+        {
+            Ok(array) => array
+            Error(_) => return error(ImageError.Damaged)
+        }
+        if (rows.count != rawBytes || !Unfilter(rows, layout))
+        {
+            return error(ImageError.Damaged)
+        }
+        if (!ConvertToRgba(rows, layout, bytes, pixels))
+        {
+            return error(ImageError.Damaged)
+        }
+    }
+    return ok(Image{width: layout.width, height: layout.height, pixels: pixels})
+}
+
+/// Первый проход по кускам: заголовок, палитра, прозрачность, сколько байт данных; суммы.
+function Result<PngLayout, ImageError> ReadPngChunks(Array<uint8> bytes)
+{
+    if (bytes.count < 8)
+    {
+        return error(ImageError.WrongFormat)
+    }
+    for (let position in 0..PngSignature.count)
+    {
+        if (bytes[position] != PngSignature[position])
+        {
+            return error(ImageError.WrongFormat)
+        }
+    }
+    var layout = PngLayout{
+        width: 0,
+        height: 0,
+        depth: 0,
+        colorType: 0,
+        channels: 0,
+        rowBytes: 0,
+        paletteStart: 0,
+        paletteCount: 0,
+        transparencyStart: 0,
+        transparencyCount: 0,
+        dataBytes: 0
+    }
+    mutable boolean hasHeader = false
+    mutable index position = 8
+    while (true)
+    {
+        if (position + 12 > bytes.count)
+        {
+            return error(ImageError.Damaged)
+        }
+        let length = index.From(BigEndian(bytes, position))
+        let data = position + 8
+        if (length > bytes.count - data - 4)
+        {
+            return error(ImageError.Damaged)
+        }
+        if (Crc32(bytes[position + 4..data + length]) != BigEndian(bytes, data + length))
+        {
+            return error(ImageError.Damaged)
+        }
+        let kind = BigEndian(bytes, position + 4)
+        if (kind == HeaderChunk)
+        {
+            if (length != 13 || hasHeader)
+            {
+                return error(ImageError.Damaged)
+            }
+            hasHeader = true
+            layout.width = BigEndian(bytes, data)
+            layout.height = BigEndian(bytes, data + 4)
+            layout.depth = uint32.From(bytes[data + 8])
+            layout.colorType = uint32.From(bytes[data + 9])
+            if (bytes[data + 10] != 0 || bytes[data + 11] != 0)
+            {
+                return error(ImageError.Damaged)
+            }
+            if (bytes[data + 12] != 0)
+            {
+                return error(ImageError.Unsupported)
+            }
+        }
+        else if (!hasHeader)
+        {
+            return error(ImageError.Damaged)
+        }
+        else if (kind == PaletteChunk)
+        {
+            if (length % 3 != 0 || length > 768)
+            {
+                return error(ImageError.Damaged)
+            }
+            layout.paletteStart = data
+            layout.paletteCount = length / 3
+        }
+        else if (kind == TransparencyChunk)
+        {
+            layout.transparencyStart = data
+            layout.transparencyCount = length
+        }
+        else if (kind == DataChunk)
+        {
+            layout.dataBytes = layout.dataBytes + length
+        }
+        else if (kind == EndChunk)
+        {
+            return CheckLayout(layout)
+        }
+        else if (bytes[position + 4] & 32 == 0)
+        {
+            // Неизвестный обязательный кусок (первая буква большая) — читать нельзя.
+            return error(ImageError.Unsupported)
+        }
+        position = data + length + 4
+    }
+    return error(ImageError.Damaged)
+}
+
+/// Размеры, вид цвета и глубина допустимы; сколько каналов и байт в строке.
+function Result<PngLayout, ImageError> CheckLayout(PngLayout found)
+{
+    var layout = found
+    if (layout.width == 0 || layout.height == 0 || layout.width > 16384 || layout.height > 16384)
+    {
+        return error(ImageError.WrongFormat)
+    }
+    let depth = layout.depth
+    let lowDepth = depth == 1 || depth == 2 || depth == 4
+    let fullDepth = depth == 8 || depth == 16
+    if (layout.colorType == 0 && (lowDepth || fullDepth))
+    {
+        layout.channels = 1
+    }
+    else if (layout.colorType == 2 && fullDepth)
+    {
+        layout.channels = 3
+    }
+    else if (layout.colorType == 3 && (lowDepth || depth == 8))
+    {
+        layout.channels = 1
+        if (layout.paletteCount == 0)
+        {
+            return error(ImageError.Damaged)
+        }
+    }
+    else if (layout.colorType == 4 && fullDepth)
+    {
+        layout.channels = 2
+    }
+    else if (layout.colorType == 6 && fullDepth)
+    {
+        layout.channels = 4
+    }
+    else
+    {
+        return error(ImageError.Damaged)
+    }
+    if (layout.dataBytes == 0)
+    {
+        return error(ImageError.Damaged)
+    }
+    let bitsPerRow = index.From(layout.width) * index.From(layout.channels * depth)
+    layout.rowBytes = (bitsPerRow + 7) / 8
+    return ok(layout)
+}
+
+/// Снимает фильтры строк на месте: перед каждой строкой — её фильтр (0 — нет, 1 — от левого,
+/// 2 — от верхнего, 3 — от среднего, 4 — Паэт). Соседи — уже восстановленные байты.
+function boolean Unfilter(exclusive Array<uint8> rows, PngLayout layout)
+{
+    let stride = layout.rowBytes + 1
+    mutable index step = index.From(layout.channels * layout.depth / 8)
+    if (step == 0)
+    {
+        step = 1
+    }
+    for (let row in 0..index.From(layout.height))
+    {
+        let start = row * stride
+        let filter = rows[start]
+        if (filter > 4)
+        {
+            return false
+        }
+        let current = start + 1
+        for (let column in 0..layout.rowBytes)
+        {
+            mutable uint8 left = 0
+            mutable uint8 above = 0
+            mutable uint8 corner = 0
+            if (column >= step)
+            {
+                left = rows[current + column - step]
+            }
+            if (row > 0)
+            {
+                above = rows[current - stride + column]
+                if (column >= step)
+                {
+                    corner = rows[current - stride + column - step]
+                }
+            }
+            mutable uint8 prediction = 0
+            if (filter == 1)
+            {
+                prediction = left
+            }
+            else if (filter == 2)
+            {
+                prediction = above
+            }
+            else if (filter == 3)
+            {
+                prediction = uint8.WrappingFrom((uint32.From(left) + uint32.From(above)) / 2)
+            }
+            else if (filter == 4)
+            {
+                prediction = Paeth(left, above, corner)
+            }
+            rows[current + column] = rows[current + column].WrappingAdd(prediction)
+        }
+    }
+    return true
+}
+
+/// Предсказание Паэта: из левого, верхнего и углового — ближайший к `левый + верхний − угол`.
+function uint8 Paeth(uint8 left, uint8 above, uint8 corner)
+{
+    let estimate = int32.From(left) + int32.From(above) - int32.From(corner)
+    let toLeft = Difference(estimate, int32.From(left))
+    let toAbove = Difference(estimate, int32.From(above))
+    let toCorner = Difference(estimate, int32.From(corner))
+    if (toLeft <= toAbove && toLeft <= toCorner)
+    {
+        return left
+    }
+    if (toAbove <= toCorner)
+    {
+        return above
+    }
+    return corner
+}
+
+/// `|a − b|`.
+function int32 Difference(int32 a, int32 b)
+{
+    if (a >= b)
+    {
+        return a - b
+    }
+    return b - a
+}
+
+/// Значение канала `channel` точки `column` строки (с началом данных строки `start`) — как
+/// записано (до 16 бит).
+function uint32 RawSample(
+    Array<uint8> rows,
+    index start,
+    PngLayout layout,
+    index column,
+    index channel
+)
+{
+    let channels = index.From(layout.channels)
+    if (layout.depth == 16)
+    {
+        let offset = start + (column * channels + channel) * 2
+        return uint32.From(rows[offset]) << 8 | uint32.From(rows[offset + 1])
+    }
+    if (layout.depth == 8)
+    {
+        return uint32.From(rows[start + column * channels + channel])
+    }
+    // 1, 2 или 4 бита: точки слева направо, от старших битов байта.
+    let depth = index.From(layout.depth)
+    let bitOffset = column * depth
+    let shift = 8 - depth - bitOffset % 8
+    let mask = (uint32.From(1) << layout.depth) - 1
+    return uint32.From(rows[start + bitOffset / 8]) >> shift & mask
+}
+
+/// Значение канала, приведённое к 8 битам.
+function uint8 Scaled(uint32 sample, uint32 depth)
+{
+    if (depth == 16)
+    {
+        return uint8.WrappingFrom(sample >> 8)
+    }
+    if (depth == 8)
+    {
+        return uint8.WrappingFrom(sample)
+    }
+    let largest = (uint32.From(1) << depth) - 1
+    return uint8.WrappingFrom(sample * 255 / largest)
+}
+
+/// 16-битное значение из куска `tRNS` (старший байт первым).
+function uint32 KeySample(Array<uint8> bytes, index start, index number)
+{
+    return uint32.From(bytes[start + number * 2]) << 8 | uint32.From(bytes[start + number * 2 + 1])
+}
+
+/// Строки без фильтров → RGBA по 8 бит. `false` — номер цвета за пределами палитры.
+function boolean ConvertToRgba(
+    Array<uint8> rows,
+    PngLayout layout,
+    Array<uint8> bytes,
+    exclusive Array<uint8> pixels
+)
+{
+    let width = index.From(layout.width)
+    let stride = layout.rowBytes + 1
+    let depth = layout.depth
+    for (let row in 0..index.From(layout.height))
+    {
+        let start = row * stride + 1
+        for (let column in 0..width)
+        {
+            mutable uint8 red = 0
+            mutable uint8 green = 0
+            mutable uint8 blue = 0
+            mutable uint8 alpha = 255
+            if (layout.colorType == 3)
+            {
+                let number = index.From(RawSample(rows, start, layout, column, 0))
+                if (number >= layout.paletteCount)
+                {
+                    return false
+                }
+                let entry = layout.paletteStart + number * 3
+                red = bytes[entry]
+                green = bytes[entry + 1]
+                blue = bytes[entry + 2]
+                if (number < layout.transparencyCount)
+                {
+                    alpha = bytes[layout.transparencyStart + number]
+                }
+            }
+            else if (layout.colorType == 0 || layout.colorType == 4)
+            {
+                let gray = RawSample(rows, start, layout, column, 0)
+                red = Scaled(gray, depth)
+                green = red
+                blue = red
+                if (layout.colorType == 4)
+                {
+                    alpha = Scaled(RawSample(rows, start, layout, column, 1), depth)
+                }
+                else if (layout.transparencyCount >= 2 &&
+                    gray == KeySample(bytes, layout.transparencyStart, 0))
+                {
+                    alpha = 0
+                }
+            }
+            else
+            {
+                let r = RawSample(rows, start, layout, column, 0)
+                let g = RawSample(rows, start, layout, column, 1)
+                let b = RawSample(rows, start, layout, column, 2)
+                red = Scaled(r, depth)
+                green = Scaled(g, depth)
+                blue = Scaled(b, depth)
+                if (layout.colorType == 6)
+                {
+                    alpha = Scaled(RawSample(rows, start, layout, column, 3), depth)
+                }
+                else if (layout.transparencyCount >= 6 &&
+                    r == KeySample(bytes, layout.transparencyStart, 0) &&
+                    g == KeySample(bytes, layout.transparencyStart, 1) &&
+                    b == KeySample(bytes, layout.transparencyStart, 2))
+                {
+                    alpha = 0
+                }
+            }
+            let offset = (row * width + column) * 4
+            pixels[offset] = red
+            pixels[offset + 1] = green
+            pixels[offset + 2] = blue
+            pixels[offset + 3] = alpha
+        }
+    }
+    return true
+}
