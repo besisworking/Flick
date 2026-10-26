@@ -226,8 +226,9 @@ fn tests_are_chosen_by_name() {
         .expect("flick запускается");
     let report = standard_output(&output);
     assert!(output.status.success(), "{report}");
-    assert!(report.ends_with("2 tests: 2 passed, 0 failed"), "{report}");
+    assert!(report.ends_with("3 tests: 3 passed, 0 failed"), "{report}");
     assert!(report.contains("BuilderRefusesWhatDoesNotFit"), "{report}");
+    assert!(!report.contains("DecimalsThatDoNotFit"), "{report}");
 }
 
 /// Программа пользуется библиотекой через `import`, библиотека добавляется сама.

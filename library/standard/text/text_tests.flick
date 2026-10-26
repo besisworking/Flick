@@ -104,3 +104,61 @@ test PartsShareTheBytes
     Test.ExpectEqual(line.Part(0, 8), "Счёт")
     Test.ExpectEqual(line.Part(10, 12), "42")
 }
+
+test BuilderWritesDecimals
+{
+    region frame capacity 512
+    {
+        match (TextBuilder.Create(frame, 128))
+        {
+            Ok(created) =>
+            {
+                var line = created
+                Test.Expect(line.AppendDecimal(3.14159, 2))
+                Test.Expect(line.Append(" "))
+                Test.Expect(line.AppendDecimal(-0.5, 0))
+                Test.Expect(line.Append(" "))
+                Test.Expect(line.AppendDecimal(2.5, 0))
+                Test.Expect(line.Append(" "))
+                Test.Expect(line.AppendDecimal(-0.001, 2))
+                Test.Expect(line.Append(" "))
+                Test.Expect(line.AppendDecimal(0.125, 2))
+                Test.Expect(line.Append(" "))
+                Test.Expect(line.AppendDecimal(-1234.5678, 3))
+                Test.Expect(line.Append(" "))
+                Test.Expect(line.AppendDecimal(59.97, 1))
+                Test.Expect(line.Append(" "))
+                Test.Expect(line.AppendDecimal(0.0 / 0.0, 2))
+                Test.Expect(line.Append(" "))
+                Test.Expect(line.AppendDecimal(-1.0 / 0.0, 2))
+                Test.Expect(!line.AppendDecimal(1.0, 10))
+                Test.Expect(!line.AppendDecimal(100000000000.0, 9))
+                match (line.ToText(frame))
+                {
+                    Ok(text) => Test.ExpectEqual(text, "3.14 0 2 0.00 0.12 -1234.568 60.0 NaN -inf")
+                    Error(_) => Test.Expect(false)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test DecimalsThatDoNotFitAddNothing
+{
+    region frame capacity 64
+    {
+        match (TextBuilder.Create(frame, 4))
+        {
+            Ok(created) =>
+            {
+                var line = created
+                Test.Expect(!line.AppendDecimal(12.5, 2))
+                Test.ExpectEqual(line.ByteCount(), 0)
+                Test.Expect(line.AppendDecimal(-1.5, 1))
+                Test.ExpectEqual(line.ByteCount(), 4)
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

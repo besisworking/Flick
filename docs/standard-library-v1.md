@@ -163,6 +163,7 @@ for (let model in models.Items())
 | `TextBuilder.Create(frame, byteCapacity)` | пустой сборщик в регионе: `Result<TextBuilder, MemoryError>` |
 | `Append(text)`, `AppendCharacter(code)` | текст, символ по коду Unicode; `false` — не поместилось (или не символ), ничего не добавлено |
 | `AppendInteger(int64)`, `AppendUnsigned(uint64)` | число десятичными цифрами, как у `Console.Print` |
+| `AppendDecimal(float32, digits)` | дробное с `digits` знаками после точки (0…9), до ближайшего, посередине — к чётному (`3.14`, `60.0`); одинаково на любом процессоре; `NaN`, `inf`, `-inf` |
 | `ByteCount()`, `ByteCapacity()`, `Clear()` | сколько собрано, сколько помещается, начать заново |
 | `ToText(frame)` | `Result<Text, TextError>`: копия собранного в регионе |
 

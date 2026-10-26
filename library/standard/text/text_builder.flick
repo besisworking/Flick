@@ -121,6 +121,98 @@ extend TextBuilder
         return this.AppendDigits(value, false)
     }
 
+    /// Добавляет дробное число с `digits` знаками после точки (от 0 до 9), округляя до
+    /// ближайшего, ровно посередине — к чётному: `AppendDecimal(3.14159, 2)` — `3.14`,
+    /// `AppendDecimal(2.5, 0)` — `2`. Округляется точное значение числа (`float32`, умноженное
+    /// на 10ⁿ, точно помещается в `float64`), поэтому ответ одинаков на любом процессоре.
+    /// Не число — `NaN`, бесконечности — `inf` и `-inf`; минус у нуля не пишется. `false` —
+    /// не поместилось, `digits` больше 9 или вместе с дробной частью больше 18 цифр; тогда
+    /// ничего не добавлено.
+    public realtime function boolean AppendDecimal(exclusive this, float32 value, uint32 digits)
+    {
+        if (value != value)
+        {
+            return this.Append("NaN")
+        }
+        if (value - value != 0.0)
+        {
+            if (value < 0.0)
+            {
+                return this.Append("-inf")
+            }
+            return this.Append("inf")
+        }
+        if (digits > 9)
+        {
+            return false
+        }
+        mutable float64 scale = 1.0
+        mutable uint64 divisor = 1
+        for (let _ in 0..digits)
+        {
+            scale = scale * 10.0
+            divisor = divisor * 10
+        }
+        let rounded = (float64.From(value) * scale).Round()
+        // Не больше 18 цифр: так число точно помещается в `int64`.
+        if (rounded.Absolute() >= 1000000000000000000.0)
+        {
+            return false
+        }
+        let whole = match (int64.TryFrom(rounded))
+        {
+            Some(number) => number
+            None => 0
+        }
+        let isNegative = whole < 0
+        mutable uint64 magnitude = uint64.WrappingFrom(whole)
+        if (isNegative)
+        {
+            uint64 zero = 0
+            magnitude = zero.WrappingSubtract(magnitude)
+        }
+        let integerPart = magnitude / divisor
+        mutable index integerDigits = 1
+        mutable uint64 rest = integerPart / 10
+        while (rest > 0) maximum_iterations 20
+        {
+            integerDigits = integerDigits + 1
+            rest = rest / 10
+        }
+        mutable index width = integerDigits
+        if (isNegative)
+        {
+            width = width + 1
+        }
+        if (digits > 0)
+        {
+            width = width + 1 + index.From(digits)
+        }
+        if (width > this.buffer.count - this.count)
+        {
+            return false
+        }
+        // Место проверено выше: целая часть помещается.
+        if (!this.AppendDigits(integerPart, isNegative))
+        {
+            return false
+        }
+        if (digits > 0)
+        {
+            this.buffer[this.count] = 46
+            mutable uint64 fraction = magnitude % divisor
+            mutable index position = this.count + 1 + index.From(digits)
+            for (let _ in 0..digits)
+            {
+                position = position - 1
+                this.buffer[position] = 48 + uint8.WrappingFrom(fraction % 10)
+                fraction = fraction / 10
+            }
+            this.count = this.count + 1 + index.From(digits)
+        }
+        return true
+    }
+
     /// Цифры пишутся с конца: сначала считается, сколько их, и хватит ли места.
     realtime function boolean AppendDigits(exclusive this, uint64 magnitude, boolean isNegative)
     {
