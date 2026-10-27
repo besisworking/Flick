@@ -892,6 +892,47 @@ fn option_and_result_methods_match_the_interpreter() {
 }
 
 #[test]
+fn floats_convert_to_narrow_integers() {
+    let module = compile_one(&[
+        "function int8 ToInt8(float32 value) { return int8.TryFrom(value).Or(99) }",
+        "function uint8 ToUint8(float64 value) { return uint8.TryFrom(value).Or(99) }",
+        "function int16 ToInt16(float64 value) { return int16.TryFrom(value).Or(99) }",
+        "function uint16 ToUint16(float32 value) { return uint16.TryFrom(value).Or(99) }",
+    ]);
+    let values = floats(&[
+        0.0,
+        -0.0,
+        1.9,
+        -1.9,
+        127.5,
+        128.0,
+        -128.9,
+        -129.0,
+        255.9,
+        256.0,
+        32767.0,
+        32768.0,
+        -32768.5,
+        65535.0,
+        65536.0,
+        f64::INFINITY,
+        f64::NAN,
+    ]);
+    for function in [
+        "game.ToInt8",
+        "game.ToUint8",
+        "game.ToInt16",
+        "game.ToUint16",
+    ] {
+        assert_eq!(
+            assert_agreement(&module, function, &values),
+            17,
+            "{function}"
+        );
+    }
+}
+
+#[test]
 fn float_bits_match_the_interpreter() {
     let module = compile_one(&[
         "function uint32 Bits32(float32 value) { return value.Bits() }",

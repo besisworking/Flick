@@ -1,0 +1,275 @@
+module standard.audio
+
+constant Array<float32> HalfLoud = [0.5, 0.5, 0.5, 0.5]
+constant Array<float32> Wave = [0.0, 1.0, 0.0, -1.0]
+constant Array<float32> Pair = [0.125, 0.25]
+constant Array<float32> StereoSteps = [0.125, -0.125, 0.25, -0.25]
+
+function Sound MonoSound(Array<float32> samples, uint32 sampleRate)
+{
+    return Sound{sampleRate: sampleRate, channels: 1, samples: samples}
+}
+
+/// Совпадает ли канал вывода (0 — левый, 1 — правый) с ожидаемым.
+function boolean SameChannel(Array<float32> output, index channel, Array<float32> expected)
+{
+    if (output.count != expected.count * 2)
+    {
+        return false
+    }
+    for (let frame in 0..expected.count)
+    {
+        if (output[frame * 2 + channel] != expected[frame])
+        {
+            return false
+        }
+    }
+    return true
+}
+
+/// Микшер на четыре голоса и буфер вывода на `frames` моментов.
+struct Bench
+{
+    Mixer mixer
+    Array<float32> output
+}
+
+function Result<Bench, MemoryError> NewBench(shared Region frame, index frames)
+{
+    let mixer = try Mixer.Create(frame, 4, 48000)
+    float32 silence = 0.0
+    let output = try frame.NewArray(frames * 2, silence)
+    return ok(Bench{mixer: mixer, output: output})
+}
+
+constant Array<float32> HalfLoudOut = [0.5, 0.5, 0.5, 0.5]
+constant Array<float32> Nothing4 = [0.0, 0.0, 0.0, 0.0]
+
+test MixerPlaysASoundToItsEnd
+{
+    region frame capacity 4096
+    {
+        match (NewBench(frame, 4))
+        {
+            Ok(created) =>
+            {
+                var bench = created
+                let handle = bench.mixer.Play(
+                    MonoSound(HalfLoud, 48000),
+                    volume: 1.0,
+                    pan: 0.0,
+                    speed: 1.0,
+                    looping: false
+                )
+                Test.Expect(handle.IsSome())
+                bench.mixer.Mix(bench.output)
+                Test.Expect(SameChannel(bench.output, 0, HalfLoudOut))
+                Test.Expect(SameChannel(bench.output, 1, HalfLoudOut))
+                // Звук кончился: следующий кусок тихий, голос свободен.
+                bench.mixer.Mix(bench.output)
+                Test.Expect(SameChannel(bench.output, 0, Nothing4))
+                Test.ExpectEqual(bench.mixer.PlayingCount(), 0)
+                match (handle)
+                {
+                    Some(voice) => Test.Expect(!bench.mixer.IsPlaying(voice))
+                    None => Test.Expect(false)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+constant Array<float32> LeftOnly = [0.5, 0.5, 0.5, 0.5]
+constant Array<float32> Clipped = [1.0, 1.0, 1.0, 1.0]
+
+test PanVolumeAndLimitsShapeTheOutput
+{
+    region frame capacity 4096
+    {
+        match (NewBench(frame, 4))
+        {
+            Ok(created) =>
+            {
+                var bench = created
+                let _ = bench.mixer.Play(
+                    MonoSound(HalfLoud, 48000),
+                    volume: 1.0,
+                    pan: -1.0,
+                    speed: 1.0,
+                    looping: false
+                )
+                bench.mixer.Mix(bench.output)
+                Test.Expect(SameChannel(bench.output, 0, LeftOnly))
+                Test.Expect(SameChannel(bench.output, 1, Nothing4))
+                // Три громкости по 0,5 · 1 — больше единицы: вывод ограничен.
+                bench.mixer.StopAll()
+                let _ = bench.mixer.Play(
+                    MonoSound(HalfLoud, 48000),
+                    volume: 3.0,
+                    pan: 0.0,
+                    speed: 1.0,
+                    looping: false
+                )
+                bench.mixer.Mix(bench.output)
+                Test.Expect(SameChannel(bench.output, 1, Clipped))
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+constant Array<float32> WaveAtDoubleRate = [0.0, 0.5, 1.0, 0.5, 0.0, -0.5, -1.0, -1.0]
+
+test SlowerSoundsAreInterpolated
+{
+    region frame capacity 4096
+    {
+        match (NewBench(frame, 8))
+        {
+            Ok(created) =>
+            {
+                var bench = created
+                // 24 000 моментов в секунду при выводе 48 000: каждый момент звука — два
+                // момента вывода, между ними — середина.
+                let _ = bench.mixer.Play(
+                    MonoSound(Wave, 24000),
+                    volume: 1.0,
+                    pan: 0.0,
+                    speed: 1.0,
+                    looping: false
+                )
+                bench.mixer.Mix(bench.output)
+                Test.Expect(SameChannel(bench.output, 0, WaveAtDoubleRate))
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+constant Array<float32> PairRepeated = [0.125, 0.25, 0.125, 0.25, 0.125, 0.25]
+constant Array<float32> StereoLeft = [0.125, 0.25, 0.0]
+constant Array<float32> StereoRight = [-0.125, -0.25, 0.0]
+
+test LoopsRepeatAndStereoKeepsItsChannels
+{
+    region frame capacity 4096
+    {
+        match (NewBench(frame, 6))
+        {
+            Ok(created) =>
+            {
+                var bench = created
+                let _ = bench.mixer.Play(
+                    MonoSound(Pair, 48000),
+                    volume: 1.0,
+                    pan: 0.0,
+                    speed: 1.0,
+                    looping: true
+                )
+                bench.mixer.Mix(bench.output)
+                Test.Expect(SameChannel(bench.output, 0, PairRepeated))
+                Test.ExpectEqual(bench.mixer.PlayingCount(), 1)
+            }
+            Error(_) => Test.Expect(false)
+        }
+        match (NewBench(frame, 3))
+        {
+            Ok(created) =>
+            {
+                var bench = created
+                let stereo = Sound{sampleRate: 48000, channels: 2, samples: StereoSteps}
+                let _ = bench.mixer.Play(stereo, volume: 1.0, pan: 0.0, speed: 1.0, looping: false)
+                bench.mixer.Mix(bench.output)
+                Test.Expect(SameChannel(bench.output, 0, StereoLeft))
+                Test.Expect(SameChannel(bench.output, 1, StereoRight))
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test VoicesAreLimitedAndOldHandlesFindNothing
+{
+    region frame capacity 4096
+    {
+        match (NewBench(frame, 4))
+        {
+            Ok(created) =>
+            {
+                var bench = created
+                let sound = MonoSound(HalfLoud, 48000)
+                let first = bench.mixer.Play(
+                    sound,
+                    volume: 1.0,
+                    pan: 0.0,
+                    speed: 1.0,
+                    looping: true
+                )
+                for (let _ in 0..3)
+                {
+                    let _ = bench.mixer.Play(
+                        sound,
+                        volume: 1.0,
+                        pan: 0.0,
+                        speed: 1.0,
+                        looping: true
+                    )
+                }
+                Test.ExpectEqual(bench.mixer.PlayingCount(), 4)
+                Test.Expect(bench.mixer
+                    .Play(sound, volume: 1.0, pan: 0.0, speed: 1.0, looping: true)
+                    .IsNone())
+                match (first)
+                {
+                    Some(handle) =>
+                    {
+                        bench.mixer.Stop(handle)
+                        Test.Expect(!bench.mixer.IsPlaying(handle))
+                        // Место занято снова — старый дескриптор его не находит.
+                        let again = bench.mixer.Play(
+                            sound,
+                            volume: 1.0,
+                            pan: 0.0,
+                            speed: 1.0,
+                            looping: true
+                        )
+                        Test.Expect(again.IsSome())
+                        Test.Expect(!bench.mixer.IsPlaying(handle))
+                        bench.mixer.SetVolume(handle, 0.0, 0.0)
+                        bench.mixer.Mix(bench.output)
+                        // Четыре голоса по 0,5 — ограничено единицей; старый дескриптор
+                        // не приглушил чужой голос.
+                        Test.Expect(SameChannel(bench.output, 0, Clipped))
+                    }
+                    None => Test.Expect(false)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+constant Array<float32> Loudness = [1.0, -1.0, 0.5, 2.0, -0.25]
+constant Array<int16> Signed = [32767, -32767, 16384, 32767, -8192]
+
+test SamplesBecomeSixteenBitIntegers
+{
+    region frame capacity 1024
+    {
+        int16 zero = 0
+        match (frame.NewArray(5, zero))
+        {
+            Ok(created) =>
+            {
+                var output = created
+                ConvertToSigned16(Loudness, output)
+                for (let place in 0..output.count)
+                {
+                    Test.ExpectEqual(output[place], Signed[place])
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

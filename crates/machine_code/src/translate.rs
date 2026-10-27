@@ -2962,14 +2962,26 @@ impl Translator<'_, '_> {
                         .fcmp(FloatCC::GreaterThanOrEqual, truncated, minimum);
                 let below_limit = self.builder.ins().fcmp(FloatCC::LessThan, truncated, limit);
                 let fits = self.builder.ins().band(above_minimum, below_limit);
-                let converted = if to.is_signed {
+                // Процессор переводит дробное только в 32- или 64-битное целое: узкий тип —
+                // через 32 бита и младшие биты (если число не помещается, ответ — `None`).
+                let conversion_machine = if to.bits < 32 {
+                    types::I32
+                } else {
+                    target_machine
+                };
+                let wide = if to.is_signed {
                     self.builder
                         .ins()
-                        .fcvt_to_sint_sat(target_machine, truncated)
+                        .fcvt_to_sint_sat(conversion_machine, truncated)
                 } else {
                     self.builder
                         .ins()
-                        .fcvt_to_uint_sat(target_machine, truncated)
+                        .fcvt_to_uint_sat(conversion_machine, truncated)
+                };
+                let converted = if conversion_machine == target_machine {
+                    wide
+                } else {
+                    self.builder.ins().ireduce(target_machine, wide)
                 };
                 Ok((converted, Some(fits)))
             }

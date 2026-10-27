@@ -228,6 +228,35 @@ may_block function Result<GpuTexture, LoadError> LoadTexture(shared Region level
 }
 ```
 
+## `standard.audio`
+
+Звук — вычисления: разбор файлов и смешивание голосов. Вывод на звуковую карту — дело
+системы (этап Clutch OS); ей достаётся готовый буфер.
+
+### Звук и WAV
+
+| Что | Что делает |
+|---|---|
+| `Sound` | `sampleRate`, `channels` (1 или 2), `samples` — `float32` от −1 до 1, по каналам подряд (левый, правый, …) |
+| `sound.FrameCount()`, `sound.Seconds()` | моментов на канал и длина в секундах |
+| `DecodeWav(frame, bytes)` | `Result<Sound, AudioError>`: целые отсчёты 8 (без знака), 16, 24, 32 бита и дробные 32 бита; моно и стерео; вид `WAVE_FORMAT_EXTENSIBLE` с теми же данными; лишние блоки (`LIST` и др.) пропускаются |
+| `AudioError` | `WrongFormat`, `Unsupported` (сжатие, больше двух каналов), `Damaged`, `RegionFull` |
+
+### `Mixer` — смешивание голосов
+
+| Метод | Что делает |
+|---|---|
+| `Mixer.Create(frame, voiceCount, outputRate)` | `Result<Mixer, MemoryError>`: голоса и частота вывода (48000 — обычная) |
+| `mixer.Play(sound, volume:, pan:, speed:, looping:)` | `Option<VoiceHandle>`; `None` — все голоса заняты. `pan` от −1 (только левый) через 0 (оба на полную) до 1; `speed` — скорость и высота (до 16) |
+| `mixer.Stop(handle)`, `mixer.StopAll()`, `mixer.IsPlaying(handle)`, `mixer.PlayingCount()` | старый дескриптор не находит голос, занявший то же место |
+| `mixer.SetVolume(handle, volume, pan)`, `mixer.SetSpeed(handle, speed)` | менять на ходу |
+| `mixer.Mix(output)` | следующие `output.count / 2` моментов в стерео-буфер; итог ограничен от −1 до 1; доигравшие голоса освобождаются |
+| `ConvertToSigned16(samples, output)` | в 16-битные целые для звуковой карты |
+
+Звук любой частоты пересчитывается к частоте вывода линейной интерполяцией. Место в звуке —
+целое с 32 битами дробной части: оно точное и одинаковое на любом процессоре, ошибка не
+копится и за час звучания. `Mix` — `realtime`, без выделения памяти.
+
 ## `standard.random`
 
 `RandomNumbers` — xorshift64*, 8 байт состояния: `RandomNumbers.Seeded(seed)`,

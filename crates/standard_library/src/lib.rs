@@ -54,6 +54,14 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/collections/bit_set.flick"),
     },
     LibraryFile {
+        name: "<standard>/audio/wav.flick",
+        text: include_str!("../../../library/standard/audio/wav.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/audio/mixer.flick",
+        text: include_str!("../../../library/standard/audio/mixer.flick"),
+    },
+    LibraryFile {
         name: "<standard>/random/random_numbers.flick",
         text: include_str!("../../../library/standard/random/random_numbers.flick"),
     },

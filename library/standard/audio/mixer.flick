@@ -1,0 +1,281 @@
+module standard.audio
+
+/// Дескриптор голоса микшера: место и его поколение. Голос, который уже доиграл (а место
+/// занял другой звук), по старому дескриптору не найдётся.
+public struct VoiceHandle
+{
+    index slot
+    uint32 generation
+}
+
+/// Звучащий голос: звук, место в нём и громкость каналов.
+struct Voice
+{
+    Sound sound
+    /// Место в звуке в моментах, с 32 битами дробной части: точное, без накопления ошибки.
+    uint64 position
+    /// На сколько моментов звука сдвигается каждый момент вывода (та же запись).
+    uint64 step
+    float32 leftGain
+    float32 rightGain
+    boolean looping
+}
+
+/// Микшер: до `voiceCount` звуков сразу, смешанных в стерео с частотой `outputRate`.
+/// Каждый звук пересчитывается к частоте вывода (линейная интерполяция), с громкостью,
+/// панорамой и скоростью. `Mix` — `realtime`: звук на каждом кадре без выделения памяти.
+public struct Mixer
+{
+    Array<Voice> voices
+    /// Поколение каждого места: нечётное — голос звучит, чётное — место свободно.
+    Array<uint32> generations
+    uint32 outputRate
+}
+
+constant Array<float32> NoSamples = []
+
+/// Наибольшая скорость: в 16 раз быстрее.
+constant float32 FastestSpeed = 16.0
+
+extend Mixer
+{
+    /// Микшер на `voiceCount` голосов в регионе `frame`; вывод — `outputRate` моментов в
+    /// секунду (48000 — обычная частота звуковых карт).
+    public function Result<Mixer, MemoryError> Create(
+        shared Region frame,
+        index voiceCount,
+        uint32 outputRate
+    )
+    {
+        let silent = Voice{
+            sound: Sound{sampleRate: outputRate, channels: 1, samples: NoSamples},
+            position: 0,
+            step: 0,
+            leftGain: 0.0,
+            rightGain: 0.0,
+            looping: false
+        }
+        let voices = try frame.NewArray(voiceCount, silent)
+        uint32 free = 0
+        let generations = try frame.NewArray(voiceCount, free)
+        return ok(Mixer{voices: voices, generations: generations, outputRate: outputRate})
+    }
+
+    public realtime function uint32 OutputRate(this)
+    {
+        return this.outputRate
+    }
+
+    /// Сколько голосов звучит.
+    public realtime function index PlayingCount(this)
+    {
+        mutable index count = 0
+        for (let generation in this.generations)
+        {
+            count = count + index.From(generation & 1)
+        }
+        return count
+    }
+
+    /// Запускает звук. `volume` — множитель (1 — как записано), `pan` от −1 (только левый
+    /// канал) через 0 (оба на полную) до 1 (только правый), `speed` — множитель скорости и
+    /// высоты (2 — вдвое быстрее и на октаву выше). `None` — все голоса заняты.
+    public realtime function Option<VoiceHandle> Play(
+        exclusive this,
+        Sound sound,
+        float32 volume,
+        float32 pan,
+        float32 speed,
+        boolean looping
+    )
+    {
+        for (let slot in 0..this.generations.count)
+        {
+            if (this.generations[slot] & 1 == 0)
+            {
+                this.generations[slot] = this.generations[slot] + 1
+                var voice = Voice{
+                    sound: sound,
+                    position: 0,
+                    step: 0,
+                    leftGain: 0.0,
+                    rightGain: 0.0,
+                    looping: looping
+                }
+                voice.step = StepOf(sound.sampleRate, this.outputRate, speed)
+                let gains = GainsOf(volume, pan)
+                voice.leftGain = gains.x
+                voice.rightGain = gains.y
+                this.voices[slot] = voice
+                return Option.Some(VoiceHandle{slot: slot, generation: this.generations[slot]})
+            }
+        }
+        return Option.None
+    }
+
+    /// Звучит ли ещё голос.
+    public realtime function boolean IsPlaying(this, VoiceHandle handle)
+    {
+        return handle.slot < this.generations.count &&
+            this.generations[handle.slot] == handle.generation
+    }
+
+    /// Останавливает голос (если он ещё звучит).
+    public realtime function void Stop(exclusive this, VoiceHandle handle)
+    {
+        if (this.IsPlaying(handle))
+        {
+            this.generations[handle.slot] = this.generations[handle.slot] + 1
+        }
+    }
+
+    public realtime function void StopAll(exclusive this)
+    {
+        for (let slot in 0..this.generations.count)
+        {
+            if (this.generations[slot] & 1 == 1)
+            {
+                this.generations[slot] = this.generations[slot] + 1
+            }
+        }
+    }
+
+    /// Новая громкость и панорама звучащего голоса.
+    public realtime function void SetVolume(
+        exclusive this,
+        VoiceHandle handle,
+        float32 volume,
+        float32 pan
+    )
+    {
+        if (this.IsPlaying(handle))
+        {
+            var voice = this.voices[handle.slot]
+            let gains = GainsOf(volume, pan)
+            voice.leftGain = gains.x
+            voice.rightGain = gains.y
+            this.voices[handle.slot] = voice
+        }
+    }
+
+    /// Новая скорость звучащего голоса.
+    public realtime function void SetSpeed(exclusive this, VoiceHandle handle, float32 speed)
+    {
+        if (this.IsPlaying(handle))
+        {
+            var voice = this.voices[handle.slot]
+            voice.step = StepOf(voice.sound.sampleRate, this.outputRate, speed)
+            this.voices[handle.slot] = voice
+        }
+    }
+
+    /// Смешивает следующие `output.count / 2` моментов в `output` (стерео: левый, правый,
+    /// левый…). Отсчёты ограничены от −1 до 1. Доигравшие голоса освобождаются.
+    public realtime function void Mix(exclusive this, exclusive Array<float32> output)
+    {
+        for (let place in 0..output.count)
+        {
+            output[place] = 0.0
+        }
+        for (let slot in 0..this.voices.count)
+        {
+            if (this.generations[slot] & 1 == 1)
+            {
+                var voice = this.voices[slot]
+                if (!MixVoice(voice, output))
+                {
+                    this.generations[slot] = this.generations[slot] + 1
+                }
+                this.voices[slot] = voice
+            }
+        }
+        for (let place in 0..output.count)
+        {
+            output[place] = output[place].Maximum(-1.0).Minimum(1.0)
+        }
+    }
+}
+
+/// Шаг по звуку на момент вывода в записи с 32 битами дробной части.
+realtime function uint64 StepOf(uint32 soundRate, uint32 outputRate, float32 speed)
+{
+    let limited = float64.From(speed.Maximum(0.0).Minimum(FastestSpeed))
+    let step = float64.From(soundRate) * limited / float64.From(outputRate) * 4294967296.0
+    return uint64.TryFrom(step.Round()).Or(0)
+}
+
+/// Громкость левого и правого каналов (в `x` и `y`).
+realtime function vector2_float32 GainsOf(float32 volume, float32 pan)
+{
+    let limited = pan.Maximum(-1.0).Minimum(1.0)
+    let loudness = volume.Maximum(0.0)
+    return vector2_float32{
+        x: loudness * (1.0 - limited).Minimum(1.0),
+        y: loudness * (1.0 + limited).Minimum(1.0)
+    }
+}
+
+/// Добавляет голос в `output`. Ответ — звучит ли голос дальше.
+realtime function boolean MixVoice(exclusive Voice voice, exclusive Array<float32> output)
+{
+    let channels = index.From(voice.sound.channels)
+    let frameCount = voice.sound.samples.count / channels
+    if (frameCount == 0)
+    {
+        return false
+    }
+    let soundLength = uint64.From(frameCount) << 32
+    let samples = voice.sound.samples
+    for (let outputFrame in 0..output.count / 2)
+    {
+        if (voice.position >= soundLength)
+        {
+            if (!voice.looping)
+            {
+                return false
+            }
+            voice.position = voice.position % soundLength
+        }
+        let frame = index.From(voice.position >> 32)
+        let fraction = float32.NearestFrom(voice.position & 0xFFFF_FFFF) / 4294967296.0
+        // Следующий момент для интерполяции: в повторе — начало звука, иначе — тот же.
+        mutable index next = frame + 1
+        if (next == frameCount)
+        {
+            next = frame
+            if (voice.looping)
+            {
+                next = 0
+            }
+        }
+        let left = Between(samples[frame * channels], samples[next * channels], fraction)
+        mutable float32 right = left
+        if (channels == 2)
+        {
+            right = Between(samples[frame * 2 + 1], samples[next * 2 + 1], fraction)
+        }
+        let place = outputFrame * 2
+        output[place] = output[place] + left * voice.leftGain
+        output[place + 1] = output[place + 1] + right * voice.rightGain
+        voice.position = voice.position + voice.step
+    }
+    return true
+}
+
+realtime function float32 Between(float32 from, float32 to, float32 amount)
+{
+    return from + (to - from) * amount
+}
+
+/// Отсчёты от −1 до 1 в 16-битные целые для звуковой карты.
+public realtime function void ConvertToSigned16(
+    Array<float32> samples,
+    exclusive Array<int16> output
+)
+{
+    for (let place in 0..samples.count)
+    {
+        let scaled = (samples[place].Maximum(-1.0).Minimum(1.0) * 32767.0).Round()
+        output[place] = int16.TryFrom(scaled).Or(0)
+    }
+}
