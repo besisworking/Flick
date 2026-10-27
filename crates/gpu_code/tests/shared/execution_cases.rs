@@ -417,7 +417,19 @@ fn float_functions_agree_with_the_processor() {
         };
         let expected = expected as f32;
         let actual = gpu[index as usize];
-        if expected.to_bits() != actual.to_bits() && !(expected.is_nan() && actual.is_nan()) {
+        // Корень (5) и деление (8) — с допуском исполнителя (`ROUNDED_ULPS`).
+        let allowed = if which == 5 || which == 8 {
+            crate::engine::ROUNDED_ULPS
+        } else {
+            0
+        };
+        let same_sign = (expected.to_bits() >> 31) == (actual.to_bits() >> 31);
+        let ulps = expected.to_bits().abs_diff(actual.to_bits());
+        let close = expected.is_finite() && actual.is_finite() && same_sign && ulps <= allowed;
+        if expected.to_bits() != actual.to_bits()
+            && !(expected.is_nan() && actual.is_nan())
+            && !close
+        {
             wrong.push(format!(
                 "Pick({left}, {right}, {which}): processor {expected}, GPU {actual}"
             ));

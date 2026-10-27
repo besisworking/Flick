@@ -199,6 +199,8 @@ pub(crate) struct Generator<'m> {
     null_constants: HashMap<u32, u32>,
     /// Текстуры всех точек входа.
     textures: Vec<TextureVariable>,
+    /// Функция точного остатка `float32` (`remainder_function`), если уже построена.
+    remainder: Option<u32>,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -237,6 +239,7 @@ impl<'m> Generator<'m> {
             segment_bindings: HashMap::new(),
             null_constants: HashMap::new(),
             textures: Vec::new(),
+            remainder: None,
         };
         // Shader; модель памяти Logical GLSL450; набор математики GLSL.std.450.
         instruction(&mut generator.capabilities, op::CAPABILITY, &[1]);
@@ -2629,12 +2632,19 @@ impl<'m> Generator<'m> {
                     );
                 }
                 let result = self.ir_type(result_type)?;
+                if operator == BinaryOperator::Remainder {
+                    return Ok(Value::Id(self.emit_float_remainder(
+                        state,
+                        left,
+                        right,
+                        result_type,
+                    )?));
+                }
                 let opcode = match operator {
                     BinaryOperator::Add => op::F_ADD,
                     BinaryOperator::Subtract => op::F_SUB,
                     BinaryOperator::Multiply => op::F_MUL,
                     BinaryOperator::Divide => op::F_DIV,
-                    BinaryOperator::Remainder => op::F_REM,
                     other => return Err(format!("`{other:?}` on floats")),
                 };
                 Ok(Value::Id(self.emit_exact(
@@ -3182,6 +3192,467 @@ impl<'m> Generator<'m> {
             }
             _ => Err(format!("`{function:?}` on the GPU")),
         }
+    }
+
+    /// Остаток дробных `left % right` — точный, как `fmod` процессора (знак — у делимого).
+    /// `OpFRem` видеокарты неточен и теряет знак нуля, поэтому — своя функция; у векторов —
+    /// по каждому месту.
+    fn emit_float_remainder(
+        &mut self,
+        state: &mut FunctionState,
+        left: u32,
+        right: u32,
+        result_type: &IrType,
+    ) -> Result<u32> {
+        let function = self.remainder_function();
+        let float = self.type_id(TypeKey::Float);
+        match result_type {
+            IrType::Vector(lanes) => {
+                let vector = self.ir_type(result_type)?;
+                let mut parts = Vec::new();
+                for lane in 0..u32::from(*lanes) {
+                    let x = self.emit(state, op::COMPOSITE_EXTRACT, float, &[left, lane]);
+                    let y = self.emit(state, op::COMPOSITE_EXTRACT, float, &[right, lane]);
+                    parts.push(self.emit(state, op::FUNCTION_CALL, float, &[function, x, y]));
+                }
+                Ok(self.emit(state, op::COMPOSITE_CONSTRUCT, vector, &parts))
+            }
+            _ => Ok(self.emit(state, op::FUNCTION_CALL, float, &[function, left, right])),
+        }
+    }
+
+    /// Функция SPIR-V `float32 remainder(float32 x, float32 y)` (строится один раз).
+    ///
+    /// Алгоритм `fmod` над битами (как в musl): мантиссы — целые с явной единицей, `x`
+    /// уменьшается вычитанием `y`, сдвинутого на разницу порядков, — по одному порядку за
+    /// шаг цикла (не больше 277 шагов); затем нормализация. Всё в целых командах: ответ
+    /// точный, `±0`, NaN и бесконечности — по IEEE 754.
+    fn remainder_function(&mut self) -> u32 {
+        if let Some(function) = self.remainder {
+            return function;
+        }
+        let float = self.type_id(TypeKey::Float);
+        let uint = self.uint_type();
+        let int = self.type_id(TypeKey::Int { signed: true });
+        let boolean = self.bool_type();
+        let function_type = self.type_id(TypeKey::Function {
+            result: float,
+            parameters: vec![float, float],
+        });
+        let uint_pointer = self.pointer_type(storage::FUNCTION, uint);
+        let int_pointer = self.pointer_type(storage::FUNCTION, int);
+        let constant =
+            |generator: &mut Self, type_id: u32, bits: u32| generator.constant_bits(type_id, bits);
+        let sign_bit = constant(self, uint, 0x8000_0000);
+        let magnitude_mask = constant(self, uint, 0x7FFF_FFFF);
+        let mantissa_mask = constant(self, uint, 0x007F_FFFF);
+        let hidden_bit = constant(self, uint, 0x0080_0000);
+        let infinity = constant(self, uint, 0x7F80_0000);
+        let quiet_nan = constant(self, uint, 0x7FC0_0000);
+        let uint_zero = constant(self, uint, 0);
+        let uint_one = constant(self, uint, 1);
+        let twenty_three_uint = constant(self, uint, 23);
+        let all_exponent = constant(self, uint, 255);
+        let int_zero = constant(self, int, 0);
+        let int_one = constant(self, int, 1);
+        let int_twenty_three = constant(self, int, 23);
+        let int_thirty_one = constant(self, int, 31);
+        let glsl = self.glsl;
+
+        let function = self.new_id();
+        self.remainder = Some(function);
+        let x = self.new_id();
+        let y = self.new_id();
+        let entry = self.new_id();
+        let header = self.new_id();
+        let body = self.new_id();
+        let continuing = self.new_id();
+        let merge = self.new_id();
+        let mantissa_variable = self.new_id();
+        let exponent_variable = self.new_id();
+        self.name(function, "flick.remainder.float32");
+
+        let mut words = Vec::new();
+        instruction(
+            &mut words,
+            op::FUNCTION,
+            &[float, function, 0, function_type],
+        );
+        instruction(&mut words, op::FUNCTION_PARAMETER, &[float, x]);
+        instruction(&mut words, op::FUNCTION_PARAMETER, &[float, y]);
+        instruction(&mut words, op::LABEL, &[entry]);
+        instruction(
+            &mut words,
+            op::VARIABLE,
+            &[uint_pointer, mantissa_variable, storage::FUNCTION],
+        );
+        instruction(
+            &mut words,
+            op::VARIABLE,
+            &[int_pointer, exponent_variable, storage::FUNCTION],
+        );
+        // Одна команда с результатом: новый ид, команда в `words`.
+        let emit =
+            |generator: &mut Self, words: &mut Vec<u32>, opcode, type_id, operands: &[u32]| {
+                let id = generator.new_id();
+                let mut all = vec![type_id, id];
+                all.extend_from_slice(operands);
+                instruction(words, opcode, &all);
+                id
+            };
+        let x_bits = emit(self, &mut words, op::BITCAST, uint, &[x]);
+        let y_bits = emit(self, &mut words, op::BITCAST, uint, &[y]);
+        let sign = emit(self, &mut words, op::BITWISE_AND, uint, &[x_bits, sign_bit]);
+        let x_magnitude = emit(
+            self,
+            &mut words,
+            op::BITWISE_AND,
+            uint,
+            &[x_bits, magnitude_mask],
+        );
+        let y_magnitude = emit(
+            self,
+            &mut words,
+            op::BITWISE_AND,
+            uint,
+            &[y_bits, magnitude_mask],
+        );
+        // Особые случаи: `y` — ноль или NaN, `x` — бесконечность или NaN → NaN; `|x| < |y|`
+        // → `x`; `|x| = |y|` → ноль со знаком `x`.
+        let y_zero = emit(
+            self,
+            &mut words,
+            op::I_EQUAL,
+            boolean,
+            &[y_magnitude, uint_zero],
+        );
+        let y_nan = emit(
+            self,
+            &mut words,
+            op::U_GREATER_THAN,
+            boolean,
+            &[y_magnitude, infinity],
+        );
+        let x_exponent_raw = emit(
+            self,
+            &mut words,
+            op::SHIFT_RIGHT_LOGICAL,
+            uint,
+            &[x_magnitude, twenty_three_uint],
+        );
+        let y_exponent_raw = emit(
+            self,
+            &mut words,
+            op::SHIFT_RIGHT_LOGICAL,
+            uint,
+            &[y_magnitude, twenty_three_uint],
+        );
+        let x_not_finite = emit(
+            self,
+            &mut words,
+            op::I_EQUAL,
+            boolean,
+            &[x_exponent_raw, all_exponent],
+        );
+        let gives_nan = emit(self, &mut words, op::LOGICAL_OR, boolean, &[y_zero, y_nan]);
+        let gives_nan = emit(
+            self,
+            &mut words,
+            op::LOGICAL_OR,
+            boolean,
+            &[gives_nan, x_not_finite],
+        );
+        let gives_x = emit(
+            self,
+            &mut words,
+            op::U_LESS_THAN,
+            boolean,
+            &[x_magnitude, y_magnitude],
+        );
+        let gives_zero = emit(
+            self,
+            &mut words,
+            op::I_EQUAL,
+            boolean,
+            &[x_magnitude, y_magnitude],
+        );
+
+        // Мантисса с явной единицей и порядок; у субнормальных — сдвиг к старшему биту.
+        let normalize =
+            |generator: &mut Self, words: &mut Vec<u32>, magnitude: u32, exponent_raw: u32| {
+                let mantissa = emit(
+                    generator,
+                    words,
+                    op::BITWISE_AND,
+                    uint,
+                    &[magnitude, mantissa_mask],
+                );
+                let is_subnormal = emit(
+                    generator,
+                    words,
+                    op::I_EQUAL,
+                    boolean,
+                    &[exponent_raw, uint_zero],
+                );
+                let highest = emit(
+                    generator,
+                    words,
+                    op::EXT_INST,
+                    int,
+                    &[glsl, glsl::FIND_U_MSB, mantissa],
+                );
+                let shift = emit(
+                    generator,
+                    words,
+                    op::I_SUB,
+                    int,
+                    &[int_twenty_three, highest],
+                );
+                let shifted = emit(
+                    generator,
+                    words,
+                    op::SHIFT_LEFT_LOGICAL,
+                    uint,
+                    &[mantissa, shift],
+                );
+                let subnormal_exponent = emit(generator, words, op::I_SUB, int, &[int_one, shift]);
+                let with_hidden = emit(
+                    generator,
+                    words,
+                    op::BITWISE_OR,
+                    uint,
+                    &[mantissa, hidden_bit],
+                );
+                let exponent = emit(generator, words, op::BITCAST, int, &[exponent_raw]);
+                let mantissa = emit(
+                    generator,
+                    words,
+                    op::SELECT,
+                    uint,
+                    &[is_subnormal, shifted, with_hidden],
+                );
+                let exponent = emit(
+                    generator,
+                    words,
+                    op::SELECT,
+                    int,
+                    &[is_subnormal, subnormal_exponent, exponent],
+                );
+                (mantissa, exponent)
+            };
+        let (x_mantissa, x_exponent) = normalize(self, &mut words, x_magnitude, x_exponent_raw);
+        let (y_mantissa, y_exponent) = normalize(self, &mut words, y_magnitude, y_exponent_raw);
+        instruction(&mut words, op::STORE, &[mantissa_variable, x_mantissa]);
+        instruction(&mut words, op::STORE, &[exponent_variable, x_exponent]);
+        instruction(&mut words, op::BRANCH, &[header]);
+
+        // Цикл: пока порядок `x` больше порядка `y` — вычесть `y`, если можно, и сдвинуть.
+        instruction(&mut words, op::LABEL, &[header]);
+        let exponent = emit(self, &mut words, op::LOAD, int, &[exponent_variable]);
+        let more = emit(
+            self,
+            &mut words,
+            op::S_GREATER_THAN,
+            boolean,
+            &[exponent, y_exponent],
+        );
+        instruction(&mut words, op::LOOP_MERGE, &[merge, continuing, 0]);
+        instruction(&mut words, op::BRANCH_CONDITIONAL, &[more, body, merge]);
+        instruction(&mut words, op::LABEL, &[body]);
+        let mantissa = emit(self, &mut words, op::LOAD, uint, &[mantissa_variable]);
+        let difference = emit(self, &mut words, op::I_SUB, uint, &[mantissa, y_mantissa]);
+        let signed_difference = emit(self, &mut words, op::BITCAST, int, &[difference]);
+        let fits = emit(
+            self,
+            &mut words,
+            op::S_GREATER_THAN_EQUAL,
+            boolean,
+            &[signed_difference, int_zero],
+        );
+        let reduced = emit(
+            self,
+            &mut words,
+            op::SELECT,
+            uint,
+            &[fits, difference, mantissa],
+        );
+        let doubled = emit(
+            self,
+            &mut words,
+            op::SHIFT_LEFT_LOGICAL,
+            uint,
+            &[reduced, uint_one],
+        );
+        instruction(&mut words, op::STORE, &[mantissa_variable, doubled]);
+        let lower = emit(self, &mut words, op::I_SUB, int, &[exponent, int_one]);
+        instruction(&mut words, op::STORE, &[exponent_variable, lower]);
+        instruction(&mut words, op::BRANCH, &[continuing]);
+        instruction(&mut words, op::LABEL, &[continuing]);
+        instruction(&mut words, op::BRANCH, &[header]);
+
+        // После цикла: последнее вычитание, нормализация, сборка числа.
+        instruction(&mut words, op::LABEL, &[merge]);
+        let mantissa = emit(self, &mut words, op::LOAD, uint, &[mantissa_variable]);
+        let exponent = emit(self, &mut words, op::LOAD, int, &[exponent_variable]);
+        let difference = emit(self, &mut words, op::I_SUB, uint, &[mantissa, y_mantissa]);
+        let signed_difference = emit(self, &mut words, op::BITCAST, int, &[difference]);
+        let fits = emit(
+            self,
+            &mut words,
+            op::S_GREATER_THAN_EQUAL,
+            boolean,
+            &[signed_difference, int_zero],
+        );
+        let mantissa = emit(
+            self,
+            &mut words,
+            op::SELECT,
+            uint,
+            &[fits, difference, mantissa],
+        );
+        let exact_zero = emit(
+            self,
+            &mut words,
+            op::I_EQUAL,
+            boolean,
+            &[mantissa, uint_zero],
+        );
+        let highest = emit(
+            self,
+            &mut words,
+            op::EXT_INST,
+            int,
+            &[glsl, glsl::FIND_U_MSB, mantissa],
+        );
+        let shift = emit(
+            self,
+            &mut words,
+            op::I_SUB,
+            int,
+            &[int_twenty_three, highest],
+        );
+        // В особых случаях (`y` — ноль) мантисса не нормальна: сдвиг — не меньше нуля, чтобы
+        // команда оставалась определённой (ответ всё равно заменяется).
+        let negative = emit(
+            self,
+            &mut words,
+            op::S_LESS_THAN,
+            boolean,
+            &[shift, int_zero],
+        );
+        let shift = emit(
+            self,
+            &mut words,
+            op::SELECT,
+            int,
+            &[negative, int_zero, shift],
+        );
+        let mantissa = emit(
+            self,
+            &mut words,
+            op::SHIFT_LEFT_LOGICAL,
+            uint,
+            &[mantissa, shift],
+        );
+        let exponent = emit(self, &mut words, op::I_SUB, int, &[exponent, shift]);
+        // Нормальное: порядок в биты 23…30; субнормальное: сдвиг вправо на `1 − порядок`.
+        let normal = emit(
+            self,
+            &mut words,
+            op::S_GREATER_THAN,
+            boolean,
+            &[exponent, int_zero],
+        );
+        let without_hidden = emit(self, &mut words, op::I_SUB, uint, &[mantissa, hidden_bit]);
+        let exponent_bits = emit(
+            self,
+            &mut words,
+            op::SHIFT_LEFT_LOGICAL,
+            int,
+            &[exponent, int_twenty_three],
+        );
+        let exponent_bits = emit(self, &mut words, op::BITCAST, uint, &[exponent_bits]);
+        let normal_bits = emit(
+            self,
+            &mut words,
+            op::BITWISE_OR,
+            uint,
+            &[without_hidden, exponent_bits],
+        );
+        let right_shift = emit(self, &mut words, op::I_SUB, int, &[int_one, exponent]);
+        // Сдвиг вправо — от 0 до 31 (точный ответ так далеко не уходит; у нормального числа
+        // значение не используется).
+        let too_far = emit(
+            self,
+            &mut words,
+            op::S_GREATER_THAN,
+            boolean,
+            &[right_shift, int_thirty_one],
+        );
+        let right_shift = emit(
+            self,
+            &mut words,
+            op::SELECT,
+            int,
+            &[too_far, int_thirty_one, right_shift],
+        );
+        let below = emit(
+            self,
+            &mut words,
+            op::S_LESS_THAN,
+            boolean,
+            &[right_shift, int_zero],
+        );
+        let right_shift = emit(
+            self,
+            &mut words,
+            op::SELECT,
+            int,
+            &[below, int_zero, right_shift],
+        );
+        let subnormal_bits = emit(
+            self,
+            &mut words,
+            op::SHIFT_RIGHT_LOGICAL,
+            uint,
+            &[mantissa, right_shift],
+        );
+        let bits = emit(
+            self,
+            &mut words,
+            op::SELECT,
+            uint,
+            &[normal, normal_bits, subnormal_bits],
+        );
+        let bits = emit(self, &mut words, op::BITWISE_OR, uint, &[bits, sign]);
+        // Особые случаи — поверх (в обратном порядке старшинства).
+        let bits = emit(
+            self,
+            &mut words,
+            op::SELECT,
+            uint,
+            &[exact_zero, sign, bits],
+        );
+        let bits = emit(
+            self,
+            &mut words,
+            op::SELECT,
+            uint,
+            &[gives_zero, sign, bits],
+        );
+        let bits = emit(self, &mut words, op::SELECT, uint, &[gives_x, x_bits, bits]);
+        let bits = emit(
+            self,
+            &mut words,
+            op::SELECT,
+            uint,
+            &[gives_nan, quiet_nan, bits],
+        );
+        let result = emit(self, &mut words, op::BITCAST, float, &[bits]);
+        instruction(&mut words, op::RETURN_VALUE, &[result]);
+        instruction(&mut words, op::FUNCTION_END, &[]);
+        self.functions.extend(words);
+        function
     }
 
     /// Меньшее (или большее) из двух `float32` по правилам процессора Flick.

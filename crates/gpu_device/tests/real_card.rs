@@ -9,6 +9,10 @@
 mod engine {
     use std::sync::{Mutex, OnceLock};
 
+    /// Допуск деления и корня в единицах последнего разряда: видеокарта считает их со своей
+    /// точностью (Vulkan допускает до 2,5 единицы).
+    pub const ROUNDED_ULPS: u32 = 3;
+
     use gpu_code::GpuProgram;
     use gpu_code::simulator::{Dispatch, GpuTrap, ShaderCall, ShaderResult};
     use gpu_device::GpuDevice;
