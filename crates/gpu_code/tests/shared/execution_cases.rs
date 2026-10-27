@@ -397,6 +397,7 @@ fn float_functions_agree_with_the_processor() {
         .into_iter()
         .map(f32::from_bits)
         .collect();
+    let mut wrong = Vec::new();
     for index in 0..threads {
         let left = numbers[(index % count) as usize];
         let right = numbers[((index / count) % count) as usize];
@@ -416,11 +417,14 @@ fn float_functions_agree_with_the_processor() {
         };
         let expected = expected as f32;
         let actual = gpu[index as usize];
-        assert!(
-            expected.to_bits() == actual.to_bits() || (expected.is_nan() && actual.is_nan()),
-            "Pick({left}, {right}, {which}): processor {expected}, GPU {actual}"
-        );
+        if expected.to_bits() != actual.to_bits() && !(expected.is_nan() && actual.is_nan()) {
+            wrong.push(format!(
+                "Pick({left}, {right}, {which}): processor {expected}, GPU {actual}"
+            ));
+        }
     }
+    // Все расхождения сразу: по ним видно, какое правило дробных нарушено.
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// Структуры с векторами в общей памяти: раскладка видеокарты — та же, что у процессора

@@ -54,6 +54,7 @@ pub struct DrawCall<'a> {
 impl GpuDevice {
     /// Рисует треугольники на видеокарте. Ответ — ловушка шейдера, если была.
     pub fn draw(&self, program: &GpuProgram, call: DrawCall) -> Result<Option<GpuTrap>, String> {
+        self.check_float_rules()?;
         if let Some(missing) = &self.missing_shader_writes {
             return Err(format!(
                 "the video card cannot record traps in shaders ({missing} is not supported)"

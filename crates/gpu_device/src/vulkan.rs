@@ -151,6 +151,15 @@ pub const ADDRESS_REPEAT: u32 = 0;
 
 /// Номера полей `VkPhysicalDeviceFeatures` (55 чисел `VkBool32`).
 pub const FEATURE_COUNT: usize = 55;
+
+/// `VkPhysicalDeviceProperties2` и `VkPhysicalDeviceFloatControlsProperties` (Vulkan 1.2,
+/// `VK_KHR_shader_float_controls`): `sType` и номер поля
+/// `shaderSignedZeroInfNanPreserveFloat32` в числах `u32` структуры.
+pub const PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
+pub const PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES: u32 = 1_000_197_000;
+pub const SIGNED_ZERO_INF_NAN_PRESERVE_FLOAT32_WORD: usize = 7;
+/// Размер `VkExtensionProperties`: имя (256 байтов) и версия.
+pub const EXTENSION_PROPERTIES_SIZE: usize = 260;
 pub const FEATURE_VERTEX_PIPELINE_STORES_AND_ATOMICS: usize = 25;
 pub const FEATURE_FRAGMENT_STORES_AND_ATOMICS: usize = 26;
 
@@ -843,6 +852,8 @@ vulkan_functions! {
     GetPhysicalDeviceQueueFamilyProperties: fn(Handle, *mut u32, *mut QueueFamilyProperties);
     GetPhysicalDeviceMemoryProperties: fn(Handle, *mut PhysicalDeviceMemoryProperties);
     GetPhysicalDeviceFeatures: fn(Handle, *mut u32);
+    GetPhysicalDeviceProperties2: fn(Handle, *mut c_void);
+    EnumerateDeviceExtensionProperties: fn(Handle, *const c_char, *mut u32, *mut c_void) -> VkResult;
     CreateDevice: fn(Handle, *const DeviceCreateInfo, *const c_void, *mut Handle) -> VkResult;
     DestroyDevice: fn(Handle, *const c_void);
     GetDeviceQueue: fn(Handle, u32, u32, *mut Handle);

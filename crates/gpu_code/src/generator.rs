@@ -157,6 +157,10 @@ struct FunctionState<'f> {
     label: u32,
 }
 
+/// Возможность и режим точки входа из `SPV_KHR_float_controls`.
+const SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
+const SIGNED_ZERO_INF_NAN_PRESERVE_MODE: u32 = 4461;
+
 pub(crate) struct Generator<'m> {
     module: &'m Module,
     layout: DataLayout,
@@ -236,12 +240,35 @@ impl<'m> Generator<'m> {
         };
         // Shader; модель памяти Logical GLSL450; набор математики GLSL.std.450.
         instruction(&mut generator.capabilities, op::CAPABILITY, &[1]);
+        // Дробные — строго по IEEE 754, как на процессоре: без этого режима Vulkan разрешает
+        // драйверу не различать `±0` и не сохранять NaN и бесконечности (драйвер NVIDIA
+        // так и делает). Режим ставится каждой точке входа (`SignedZeroInfNanPreserve 32`).
+        instruction(
+            &mut generator.capabilities,
+            op::CAPABILITY,
+            &[SIGNED_ZERO_INF_NAN_PRESERVE],
+        );
+        instruction(
+            &mut generator.imports,
+            op::EXTENSION,
+            &string_words("SPV_KHR_float_controls"),
+        );
         generator.glsl = generator.new_id();
         let mut operands = vec![generator.glsl];
         operands.extend(string_words("GLSL.std.450"));
         instruction(&mut generator.imports, op::EXT_INST_IMPORT, &operands);
         instruction(&mut generator.memory_model, op::MEMORY_MODEL, &[0, 1]);
         generator
+    }
+
+    /// `OpExecutionMode точка SignedZeroInfNanPreserve 32`: `±0`, NaN и бесконечности
+    /// `float32` сохраняются (см. `new`).
+    fn preserve_float_rules(&mut self, entry: u32) {
+        instruction(
+            &mut self.execution_modes,
+            op::EXECUTION_MODE,
+            &[entry, SIGNED_ZERO_INF_NAN_PRESERVE_MODE, 32],
+        );
     }
 
     fn new_id(&mut self) -> u32 {
@@ -851,6 +878,7 @@ impl<'m> Generator<'m> {
             op::EXECUTION_MODE,
             &[entry, 17, group_size[0], group_size[1], group_size[2]],
         );
+        self.preserve_float_rules(entry);
 
         // Ядро с обменом: общая память группы на каждый обмен и «жив ли поток».
         let group_kernel = self.groups.get(&kernel).cloned();
@@ -1348,6 +1376,7 @@ impl<'m> Generator<'m> {
         operands.extend(string_words(&name));
         operands.extend(&interface);
         instruction(&mut self.entry_points, op::ENTRY_POINT, &operands);
+        self.preserve_float_rules(entry);
         if !is_vertex {
             // Начало координат пикселей — левый верхний угол (так требует Vulkan).
             instruction(&mut self.execution_modes, op::EXECUTION_MODE, &[entry, 7]);

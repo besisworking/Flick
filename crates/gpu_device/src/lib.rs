@@ -32,6 +32,9 @@ pub struct GpuDevice {
     name: String,
     /// Чего не хватает видеокарте, чтобы шейдеры записывали ловушки (`None` — всё есть).
     missing_shader_writes: Option<String>,
+    /// Умеет ли видеокарта считать дробные строго (`±0`, NaN, бесконечности):
+    /// `shaderSignedZeroInfNanPreserveFloat32`. Без этого код Flick на ней не запускается.
+    keeps_float_rules: bool,
 }
 
 // Видеокарта используется из одного потока за раз (`&mut` не нужен: запуски независимы).
@@ -84,6 +87,7 @@ impl GpuDevice {
             },
             name: String::new(),
             missing_shader_writes: None,
+            keeps_float_rules: false,
         };
         opened.choose_device()?;
         Ok(opened)
@@ -208,6 +212,24 @@ impl GpuDevice {
         if !missing.is_empty() {
             self.missing_shader_writes = Some(missing.join(", "));
         }
+        // Строгие дробные: режим `SignedZeroInfNanPreserve` модулей Flick требует
+        // `VK_KHR_shader_float_controls` (в Vulkan 1.2 — встроено) и его свойства.
+        let float_controls_name = c"VK_KHR_shader_float_controls";
+        let has_float_controls = device_has_extension(functions, physical, float_controls_name)?;
+        let mut float_controls = [0u32; 32];
+        float_controls[0] = vulkan::PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+        let mut properties2 = [0u64; 128];
+        properties2[0] = u64::from(vulkan::PHYSICAL_DEVICE_PROPERTIES_2);
+        properties2[1] = float_controls.as_mut_ptr() as u64;
+        // SAFETY: 1024 байта больше `VkPhysicalDeviceProperties2`; цепочка — одна структура
+        // свойств дробных (128 байтов больше нужных 68).
+        unsafe {
+            (functions.GetPhysicalDeviceProperties2)(physical, properties2.as_mut_ptr().cast())
+        };
+        self.keeps_float_rules =
+            float_controls[vulkan::SIGNED_ZERO_INF_NAN_PRESERVE_FLOAT32_WORD] != 0;
+        let extension_names = [float_controls_name.as_ptr()];
+        let extension_count = u32::from(has_float_controls);
         let priority = 1.0f32;
         let queue_info = vulkan::DeviceQueueCreateInfo {
             sType: structure::DEVICE_QUEUE_CREATE_INFO,
@@ -225,8 +247,8 @@ impl GpuDevice {
             pQueueCreateInfos: &queue_info,
             enabledLayerCount: 0,
             ppEnabledLayerNames: std::ptr::null(),
-            enabledExtensionCount: 0,
-            ppEnabledExtensionNames: std::ptr::null(),
+            enabledExtensionCount: extension_count,
+            ppEnabledExtensionNames: extension_names.as_ptr(),
             pEnabledFeatures: enabled.as_ptr().cast(),
         };
         check(
@@ -248,6 +270,7 @@ impl GpuDevice {
         program: &GpuProgram,
         dispatch: Dispatch,
     ) -> Result<Option<GpuTrap>, String> {
+        self.check_float_rules()?;
         let Some(kernel) = program
             .kernels
             .iter()
@@ -257,6 +280,19 @@ impl GpuDevice {
         };
         let mut run = Run::new(self);
         run.kernel(program, kernel, dispatch)
+    }
+
+    /// Ошибка, если видеокарта не умеет считать дробные строго.
+    fn check_float_rules(&self) -> Result<(), String> {
+        if self.keeps_float_rules {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} cannot keep the sign of zero, NaN and infinities in its float arithmetic \
+                 (`shaderSignedZeroInfNanPreserveFloat32`), which Flick code requires",
+                self.name
+            ))
+        }
     }
 
     fn memory_type(&self, allowed: u32, wanted: u32) -> Option<u32> {
@@ -967,6 +1003,50 @@ fn image_write(
         pBufferInfo: std::ptr::null(),
         pTexelBufferView: std::ptr::null(),
     }
+}
+
+/// Есть ли у видеокарты расширение с этим именем.
+fn device_has_extension(
+    functions: &Functions,
+    physical: Handle,
+    name: &std::ffi::CStr,
+) -> Result<bool, String> {
+    let mut count = 0;
+    // SAFETY: сначала число, затем сами описания — обычный порядок Vulkan.
+    check(
+        unsafe {
+            (functions.EnumerateDeviceExtensionProperties)(
+                physical,
+                std::ptr::null(),
+                &mut count,
+                std::ptr::null_mut(),
+            )
+        },
+        "vkEnumerateDeviceExtensionProperties",
+    )?;
+    let mut properties = vec![0u8; count as usize * vulkan::EXTENSION_PROPERTIES_SIZE];
+    check(
+        unsafe {
+            (functions.EnumerateDeviceExtensionProperties)(
+                physical,
+                std::ptr::null(),
+                &mut count,
+                properties.as_mut_ptr().cast(),
+            )
+        },
+        "vkEnumerateDeviceExtensionProperties",
+    )?;
+    let wanted = name.to_bytes();
+    Ok(properties
+        .chunks_exact(vulkan::EXTENSION_PROPERTIES_SIZE)
+        .take(count as usize)
+        .any(|entry| {
+            let end = entry[..256]
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(256);
+            &entry[..end] == wanted
+        }))
 }
 
 fn check(result: vulkan::VkResult, what: &str) -> Result<(), String> {

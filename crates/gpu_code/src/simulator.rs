@@ -2182,6 +2182,7 @@ fn result_id(opcode: u16, operands: &[u32]) -> Option<u32> {
         | op::TYPE_SAMPLED_IMAGE
         | op::LABEL => operands.first().copied(),
         op::NAME
+        | op::EXTENSION
         | op::MEMORY_MODEL
         | op::ENTRY_POINT
         | op::EXECUTION_MODE
