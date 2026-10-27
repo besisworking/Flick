@@ -114,6 +114,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::TextPart { .. }
         | Operation::ArrayCount { .. }
         | Operation::ArrayElementAddress { .. }
+        | Operation::ArrayElementAddressInside { .. }
         | Operation::ArraySlice { .. }
         | Operation::ConstantArray { .. }
         | Operation::RegionCopyArray { .. }

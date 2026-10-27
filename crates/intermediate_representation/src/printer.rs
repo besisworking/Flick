@@ -267,6 +267,9 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::ArrayElementAddress { array, index } => {
             format!("element_address v{}[v{}]", array.0, index.0)
         }
+        Operation::ArrayElementAddressInside { array, index } => {
+            format!("element_address.inside v{}[v{}]", array.0, index.0)
+        }
         Operation::ArraySlice { array, start, end } => {
             format!("array_slice v{}[v{}..v{}]", array.0, start.0, end.0)
         }

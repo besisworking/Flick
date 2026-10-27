@@ -14,6 +14,8 @@
 //! 6. **Упрощение графа блоков.**
 //! 7. **Поворот циклов**: условие цикла проверяется в конце, а не в начале
 //!    (один переход на шаг цикла вместо двух); затем снова шаги 2–6.
+//! 8. **Снятие доказанных проверок границ** (`bounds_checks`): `values[place]` под
+//!    условием `place < values.count`.
 //!
 //! Шаги 2–6 повторяются, пока что-то меняется (каждый открывает работу другим).
 //!
@@ -24,6 +26,7 @@
 
 mod aggregate_fields;
 mod block_parameters;
+mod bounds_checks;
 mod constant_folding;
 mod dead_code;
 mod inlining;
@@ -37,6 +40,7 @@ use intermediate_representation::{Function, Module, simplify_control_flow};
 
 pub use aggregate_fields::simplify_aggregate_fields;
 pub use block_parameters::remove_redundant_block_parameters;
+pub use bounds_checks::remove_proven_bounds_checks;
 pub use constant_folding::fold_constants;
 pub use dead_code::remove_dead_code;
 pub use inlining::inline_small_functions;
@@ -99,6 +103,10 @@ pub fn optimize_function(function: &mut Function) {
     if rotate_loops(function) {
         simplify_control_flow(function);
         simplify_repeatedly(function);
+    }
+    // Адрес без проверки ничего не делает сам: неиспользуемые такие адреса убираются.
+    if remove_proven_bounds_checks(function) {
+        remove_dead_code(function);
     }
     function.renumber_values();
 }

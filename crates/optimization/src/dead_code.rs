@@ -54,6 +54,7 @@ fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
         | Operation::Load { .. }
         | Operation::FieldAddress { .. }
         | Operation::ArrayCount { .. }
+        | Operation::ArrayElementAddressInside { .. }
         | Operation::ConstantArray { .. }
         | Operation::TimestampCounterFrequency
         | Operation::TextByteCount { .. }

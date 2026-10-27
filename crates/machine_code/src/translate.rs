@@ -1057,6 +1057,17 @@ impl Translator<'_, '_> {
                 let offset = self.builder.ins().imul(index, element_size);
                 Some(self.builder.ins().iadd(data, offset))
             }
+            Operation::ArrayElementAddressInside { array, index } => {
+                let IrType::Array(element_type) = self.ir_type(*array).clone() else {
+                    return Err("`element_address` of a value that is not an array".to_string());
+                };
+                let (data, _) = self.array_parts_of(*array)?;
+                let index = self.value(*index)?;
+                let (element_size, _) = self.size_and_alignment(&element_type);
+                let element_size = self.integer_constant(self.pointer, i128::from(element_size));
+                let offset = self.builder.ins().imul(index, element_size);
+                Some(self.builder.ins().iadd(data, offset))
+            }
             Operation::Call {
                 function,
                 arguments,

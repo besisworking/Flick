@@ -891,6 +891,121 @@ fn option_and_result_methods_match_the_interpreter() {
     assert_eq!(answer(9), Value::Integer(-100));
 }
 
+/// Сколько обращений к элементам функция делает без проверки границ и сколько — с ней.
+fn bounds_checks(module: &Module, name: &str) -> (usize, usize) {
+    let id = module.function_by_name(name).expect(name);
+    let mut proven = 0;
+    let mut checked = 0;
+    for block in &module.functions[id.0].blocks {
+        for instruction in &block.instructions {
+            match instruction.operation {
+                intermediate_representation::Operation::ArrayElementAddressInside { .. } => {
+                    proven += 1;
+                }
+                intermediate_representation::Operation::ArrayElementAddress { .. } => {
+                    checked += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    (proven, checked)
+}
+
+#[test]
+fn bounds_checks_are_removed_only_where_proven() {
+    let module = compile_one(&[
+        "constant Array<int64> Numbers = [5, 7, 9, 11]",
+        "constant Array<int64> Short = [1, 2]",
+        "",
+        "function int64 Sum(index limit)",
+        "{",
+        "    let values = Numbers[0..limit]",
+        "    mutable int64 total = 0",
+        "    for (let place in 0..values.count)",
+        "    {",
+        "        total = total + values[place]",
+        "    }",
+        "    return total",
+        "}",
+        "",
+        "function int64 OtherArray(index limit)",
+        "{",
+        "    let values = Numbers[0..limit]",
+        "    let other = Short",
+        "    mutable int64 total = 0",
+        "    for (let place in 0..values.count)",
+        "    {",
+        "        total = total + other[place]",
+        "    }",
+        "    return total",
+        "}",
+        "",
+        "function int64 NextOne(index limit)",
+        "{",
+        "    let values = Numbers[0..limit]",
+        "    mutable int64 total = 0",
+        "    for (let place in 0..values.count)",
+        "    {",
+        "        total = total + values[place + 1]",
+        "    }",
+        "    return total",
+        "}",
+        "",
+        "function int64 Guarded(index place)",
+        "{",
+        "    let values = Numbers",
+        "    if (place < values.count)",
+        "    {",
+        "        return values[place]",
+        "    }",
+        "    if (values.count > place)",
+        "    {",
+        "        return 1",
+        "    }",
+        "    return values[place]",
+        "}",
+        "",
+        "function int64 OneTooFar(index limit)",
+        "{",
+        "    let values = Numbers[0..limit]",
+        "    mutable int64 total = 0",
+        "    mutable index place = 0",
+        "    while (place <= values.count) maximum_iterations 8",
+        "    {",
+        "        total = total + values[place]",
+        "        place = place + 1",
+        "    }",
+        "    return total",
+        "}",
+    ]);
+    assert_eq!(bounds_checks(&module, "game.Sum"), (1, 0));
+    assert_eq!(bounds_checks(&module, "game.OtherArray"), (0, 1));
+    assert_eq!(bounds_checks(&module, "game.NextOne"), (0, 1));
+    // `values[place]` после `return` под условием — без проверки; последнее — вне условия.
+    assert_eq!(bounds_checks(&module, "game.Guarded"), (1, 1));
+    assert_eq!(bounds_checks(&module, "game.OneTooFar"), (0, 1));
+    let limits = integers(&[0, 1, 2, 3, 4]);
+    for function in [
+        "game.Sum",
+        "game.OtherArray",
+        "game.NextOne",
+        "game.OneTooFar",
+    ] {
+        assert_agreement(&module, function, &limits);
+    }
+    assert_eq!(
+        assert_agreement(&module, "game.Guarded", &integers(&[0, 1, 2, 3])),
+        4
+    );
+    // Выход за границы остаётся остановкой там, где проверка осталась.
+    let one_too_far = module.function_by_name("game.OneTooFar").unwrap();
+    assert!(matches!(
+        Machine::new(&module).call(one_too_far, vec![Value::Integer(2)]),
+        Err(interpreter::Trap::IndexOutOfBounds { .. })
+    ));
+}
+
 #[test]
 fn several_values_match_together() {
     let module = compile_one(&[

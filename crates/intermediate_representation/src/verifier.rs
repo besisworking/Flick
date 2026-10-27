@@ -566,7 +566,8 @@ impl FunctionVerifier<'_> {
                 }
                 self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
             }
-            Operation::ArrayElementAddress { array, index } => {
+            Operation::ArrayElementAddress { array, index }
+            | Operation::ArrayElementAddressInside { array, index } => {
                 self.expect_type(
                     *index,
                     &IrType::Integer(crate::IntegerType::INDEX),

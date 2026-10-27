@@ -778,7 +778,10 @@ impl<'module> Machine<'module> {
                 let elements = self.array_elements(&get(values, *array)?)?.to_vec();
                 self.allocate_in_region(&region, elements, &element_type, *result)
             }
-            Operation::ArrayElementAddress { array, index } => {
+            // Доказанное обращение интерпретатор всё равно проверяет: ошибка доказательства
+            // была бы видна как остановка здесь и расхождение с машинным кодом.
+            Operation::ArrayElementAddress { array, index }
+            | Operation::ArrayElementAddressInside { array, index } => {
                 let handle = get(values, *array)?;
                 let Value::Integer(position) = get(values, *index)? else {
                     return Err(Trap::MalformedProgram(

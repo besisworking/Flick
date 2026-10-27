@@ -372,6 +372,12 @@ pub enum Operation {
         array: ValueId,
         index: ValueId,
     },
+    /// Адрес элемента, номер которого заведомо меньше числа элементов (доказал
+    /// оптимизатор: обращение стоит под условием `index < count(array)`). Без проверки.
+    ArrayElementAddressInside {
+        array: ValueId,
+        index: ValueId,
+    },
     /// Срез `array[start..end]`: ручка на элементы `start..end` тех же данных. Если
     /// `start > end` или `end` больше числа элементов — остановка программы.
     ArraySlice {
@@ -760,7 +766,8 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
             visit(count);
             visit(initial);
         }
-        Operation::ArrayElementAddress { array, index } => {
+        Operation::ArrayElementAddress { array, index }
+        | Operation::ArrayElementAddressInside { array, index } => {
             visit(array);
             visit(index);
         }
