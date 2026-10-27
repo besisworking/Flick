@@ -1,0 +1,844 @@
+//! Рисование `Gpu.Draw` на видеокарте: конвейер Vulkan из пары шейдеров программы.
+//!
+//! Цель (RGBA8) и буфер глубины (`D32_SFLOAT`) приходят байтами процессора: они копируются
+//! в картинки видеокарты, рисование идёт в проходе с `LOAD` (прежние точки сохраняются), и
+//! результат копируется обратно. Правила — те же, что у эталона на процессоре
+//! (`gpu-v1.md`, «Рисование»).
+
+use std::ffi::CString;
+
+use gpu_code::simulator::GpuTrap;
+use gpu_code::{GpuProgram, SHADER_PUSH_HALF, ShaderInterface};
+use intermediate_representation::{IntegerType, IrType, ShaderStage};
+
+use crate::vulkan::{self, NonDispatchable, structure};
+use crate::{GpuDevice, Run, check};
+
+/// Как цвет пиксельного шейдера ложится на прежний (`blend:` у объявления шейдера).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blending {
+    Replace,
+    Alpha,
+    Add,
+}
+
+/// Какие стороны треугольников рисуются (`faces:` у объявления шейдера).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Faces {
+    Both,
+    Front,
+}
+
+/// Одно рисование: шейдеры, вершины (байты массива входов, шаг — `input_stride`),
+/// константы рисунка (вершинного — байты 0…63, пиксельного — 64…127), цель и глубина.
+pub struct DrawCall<'a> {
+    pub vertex_shader: &'a str,
+    pub fragment_shader: &'a str,
+    pub vertices: &'a [u8],
+    pub vertex_count: u32,
+    pub push_constants: &'a [u8],
+    pub blending: Blending,
+    pub faces: Faces,
+    pub width: u32,
+    pub height: u32,
+    /// Точки цели: по 4 байта RGBA, строками сверху вниз; меняются на месте.
+    pub target: &'a mut [u8],
+    /// Буфер глубины (`Gpu.DrawWithDepth`): по числу на точку; меняется на месте.
+    pub depth: Option<&'a mut [f32]>,
+}
+
+impl GpuDevice {
+    /// Рисует треугольники на видеокарте. Ответ — ловушка шейдера, если была.
+    pub fn draw(&self, program: &GpuProgram, call: DrawCall) -> Result<Option<GpuTrap>, String> {
+        if let Some(missing) = &self.missing_shader_writes {
+            return Err(format!(
+                "the video card cannot record traps in shaders ({missing} is not supported)"
+            ));
+        }
+        let find = |name: &str, stage: ShaderStage| {
+            program
+                .shaders
+                .iter()
+                .find(|shader| shader.name == name && shader.stage == stage)
+                .ok_or_else(|| format!("there is no {stage:?} shader `{name}`"))
+        };
+        let vertex = find(call.vertex_shader, ShaderStage::Vertex)?;
+        let fragment = find(call.fragment_shader, ShaderStage::Fragment)?;
+        if !vertex.textures.is_empty() || !fragment.textures.is_empty() {
+            return Err("textures in shaders on the video card are not supported yet".to_string());
+        }
+        let pixels = call.width as usize * call.height as usize;
+        if call.width == 0 || call.height == 0 || call.target.len() != pixels * 4 {
+            return Err(format!(
+                "the target has {} bytes, not {} for {}×{}",
+                call.target.len(),
+                pixels * 4,
+                call.width,
+                call.height
+            ));
+        }
+        if let Some(depth) = &call.depth
+            && depth.len() != pixels
+        {
+            return Err("the depth buffer is not the size of the target".to_string());
+        }
+        let mut run = Run::new(self);
+        run.draw(program, vertex, fragment, call)
+    }
+}
+
+/// Формат вершинного входа по типу поля.
+fn attribute_format(value_type: &IrType) -> Result<u32, String> {
+    Ok(match value_type {
+        IrType::Float32 => vulkan::FORMAT_R32_FLOAT,
+        IrType::Vector(2) => vulkan::FORMAT_R32G32_FLOAT,
+        IrType::Vector(3) => vulkan::FORMAT_R32G32B32_FLOAT,
+        IrType::Vector(4) => vulkan::FORMAT_R32G32B32A32_FLOAT,
+        IrType::Integer(IntegerType {
+            bits: 32,
+            is_signed: false,
+        }) => vulkan::FORMAT_R32_UINT,
+        IrType::Integer(IntegerType {
+            bits: 32,
+            is_signed: true,
+        }) => vulkan::FORMAT_R32_SINT,
+        other => return Err(format!("a vertex input of type {other:?}")),
+    })
+}
+
+/// Картинка видеокарты и её вид.
+pub(crate) struct Image {
+    pub(crate) image: NonDispatchable,
+    pub(crate) memory: NonDispatchable,
+    pub(crate) view: NonDispatchable,
+}
+
+impl Run<'_> {
+    /// Картинка в памяти видеокарты (без начального содержимого) и её вид.
+    fn image(
+        &mut self,
+        format: u32,
+        usage: u32,
+        aspect: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<usize, String> {
+        let functions = self.functions();
+        let device = self.device.device;
+        let info = vulkan::ImageCreateInfo {
+            sType: structure::IMAGE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            imageType: vulkan::IMAGE_TYPE_2D,
+            format,
+            extent: vulkan::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+            mipLevels: 1,
+            arrayLayers: 1,
+            samples: vulkan::SAMPLE_COUNT_1,
+            tiling: vulkan::IMAGE_TILING_OPTIMAL,
+            usage,
+            sharingMode: 0,
+            queueFamilyIndexCount: 0,
+            pQueueFamilyIndices: std::ptr::null(),
+            initialLayout: vulkan::LAYOUT_UNDEFINED,
+        };
+        let mut image = 0;
+        check(
+            unsafe { (functions.CreateImage)(device, &info, std::ptr::null(), &mut image) },
+            "vkCreateImage",
+        )?;
+        let mut requirements = vulkan::MemoryRequirements::default();
+        unsafe { (functions.GetImageMemoryRequirements)(device, image, &mut requirements) };
+        let memory_type = self
+            .device
+            .memory_type(requirements.memoryTypeBits, vulkan::MEMORY_DEVICE_LOCAL)
+            .or_else(|| self.device.memory_type(requirements.memoryTypeBits, 0));
+        let Some(memory_type) = memory_type else {
+            unsafe { (functions.DestroyImage)(device, image, std::ptr::null()) };
+            return Err("the video card has no memory for a picture".to_string());
+        };
+        let allocate = vulkan::MemoryAllocateInfo {
+            sType: structure::MEMORY_ALLOCATE_INFO,
+            pNext: std::ptr::null(),
+            allocationSize: requirements.size,
+            memoryTypeIndex: memory_type,
+        };
+        let mut memory = 0;
+        if let Err(error) = check(
+            unsafe { (functions.AllocateMemory)(device, &allocate, std::ptr::null(), &mut memory) },
+            "vkAllocateMemory",
+        ) {
+            unsafe { (functions.DestroyImage)(device, image, std::ptr::null()) };
+            return Err(error);
+        }
+        self.images.push(Image {
+            image,
+            memory,
+            view: 0,
+        });
+        let index = self.images.len() - 1;
+        check(
+            unsafe { (functions.BindImageMemory)(device, image, memory, 0) },
+            "vkBindImageMemory",
+        )?;
+        let view_info = vulkan::ImageViewCreateInfo {
+            sType: structure::IMAGE_VIEW_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            image,
+            viewType: vulkan::IMAGE_VIEW_TYPE_2D,
+            format,
+            components: [0; 4],
+            subresourceRange: whole(aspect),
+        };
+        check(
+            unsafe {
+                (functions.CreateImageView)(
+                    device,
+                    &view_info,
+                    std::ptr::null(),
+                    &mut self.images[index].view,
+                )
+            },
+            "vkCreateImageView",
+        )?;
+        Ok(index)
+    }
+
+    fn draw(
+        &mut self,
+        program: &GpuProgram,
+        vertex: &ShaderInterface,
+        fragment: &ShaderInterface,
+        call: DrawCall,
+    ) -> Result<Option<GpuTrap>, String> {
+        let functions = self.functions();
+        let device = self.device.device;
+        let (width, height) = (call.width, call.height);
+        let has_depth = call.depth.is_some();
+
+        // Буферы: вершины, точки цели, глубина, ловушки.
+        let vertex_buffer = self.buffer(call.vertices)?;
+        let color_buffer = self.buffer(call.target)?;
+        let depth_bytes: Vec<u8> = call
+            .depth
+            .as_deref()
+            .map(|depth| depth.iter().flat_map(|value| value.to_le_bytes()).collect())
+            .unwrap_or_default();
+        let depth_buffer = if has_depth {
+            Some(self.buffer(&depth_bytes)?)
+        } else {
+            None
+        };
+        let trap_buffer = self.buffer(&gpu_code::NO_TRAP)?;
+
+        // Картинки: цель и глубина.
+        let transfer =
+            vulkan::IMAGE_USAGE_TRANSFER_SOURCE | vulkan::IMAGE_USAGE_TRANSFER_DESTINATION;
+        let color_image = self.image(
+            vulkan::FORMAT_R8G8B8A8_UNORM,
+            transfer | vulkan::IMAGE_USAGE_COLOR_ATTACHMENT,
+            vulkan::ASPECT_COLOR,
+            width,
+            height,
+        )?;
+        let depth_image = if has_depth {
+            Some(self.image(
+                vulkan::FORMAT_D32_FLOAT,
+                transfer | vulkan::IMAGE_USAGE_DEPTH_ATTACHMENT,
+                vulkan::ASPECT_DEPTH,
+                width,
+                height,
+            )?)
+        } else {
+            None
+        };
+
+        // Проход: цель (и глубина) загружаются и сохраняются.
+        let mut attachments = vec![attachment(vulkan::FORMAT_R8G8B8A8_UNORM)];
+        if has_depth {
+            attachments.push(attachment(vulkan::FORMAT_D32_FLOAT));
+        }
+        let color_reference = vulkan::AttachmentReference {
+            attachment: 0,
+            layout: vulkan::LAYOUT_COLOR_ATTACHMENT,
+        };
+        let depth_reference = vulkan::AttachmentReference {
+            attachment: 1,
+            layout: vulkan::LAYOUT_DEPTH_ATTACHMENT,
+        };
+        let subpass = vulkan::SubpassDescription {
+            flags: 0,
+            pipelineBindPoint: vulkan::BIND_POINT_GRAPHICS,
+            inputAttachmentCount: 0,
+            pInputAttachments: std::ptr::null(),
+            colorAttachmentCount: 1,
+            pColorAttachments: &color_reference,
+            pResolveAttachments: std::ptr::null(),
+            pDepthStencilAttachment: if has_depth {
+                &depth_reference
+            } else {
+                std::ptr::null()
+            },
+            preserveAttachmentCount: 0,
+            pPreserveAttachments: std::ptr::null(),
+        };
+        let attachment_stages = vulkan::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+            | vulkan::PIPELINE_STAGE_EARLY_FRAGMENT_TESTS
+            | vulkan::PIPELINE_STAGE_LATE_FRAGMENT_TESTS;
+        let attachment_access = vulkan::ACCESS_COLOR_READ
+            | vulkan::ACCESS_COLOR_WRITE
+            | vulkan::ACCESS_DEPTH_READ
+            | vulkan::ACCESS_DEPTH_WRITE;
+        let dependencies = [
+            vulkan::SubpassDependency {
+                srcSubpass: vulkan::SUBPASS_EXTERNAL,
+                dstSubpass: 0,
+                srcStageMask: vulkan::PIPELINE_STAGE_TRANSFER,
+                dstStageMask: attachment_stages,
+                srcAccessMask: vulkan::ACCESS_TRANSFER_WRITE,
+                dstAccessMask: attachment_access,
+                dependencyFlags: 0,
+            },
+            vulkan::SubpassDependency {
+                srcSubpass: 0,
+                dstSubpass: vulkan::SUBPASS_EXTERNAL,
+                srcStageMask: attachment_stages,
+                dstStageMask: vulkan::PIPELINE_STAGE_TRANSFER,
+                srcAccessMask: vulkan::ACCESS_COLOR_WRITE | vulkan::ACCESS_DEPTH_WRITE,
+                dstAccessMask: vulkan::ACCESS_TRANSFER_READ,
+                dependencyFlags: 0,
+            },
+        ];
+        let render_pass_info = vulkan::RenderPassCreateInfo {
+            sType: structure::RENDER_PASS_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            attachmentCount: attachments.len() as u32,
+            pAttachments: attachments.as_ptr(),
+            subpassCount: 1,
+            pSubpasses: &subpass,
+            dependencyCount: dependencies.len() as u32,
+            pDependencies: dependencies.as_ptr(),
+        };
+        let mut render_pass = 0;
+        check(
+            unsafe {
+                (functions.CreateRenderPass)(
+                    device,
+                    &render_pass_info,
+                    std::ptr::null(),
+                    &mut render_pass,
+                )
+            },
+            "vkCreateRenderPass",
+        )?;
+        self.render_passes.push(render_pass);
+        let mut views = vec![self.images[color_image].view];
+        if let Some(depth_image) = depth_image {
+            views.push(self.images[depth_image].view);
+        }
+        let framebuffer_info = vulkan::FramebufferCreateInfo {
+            sType: structure::FRAMEBUFFER_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            renderPass: render_pass,
+            attachmentCount: views.len() as u32,
+            pAttachments: views.as_ptr(),
+            width,
+            height,
+            layers: 1,
+        };
+        let mut framebuffer = 0;
+        check(
+            unsafe {
+                (functions.CreateFramebuffer)(
+                    device,
+                    &framebuffer_info,
+                    std::ptr::null(),
+                    &mut framebuffer,
+                )
+            },
+            "vkCreateFramebuffer",
+        )?;
+        self.framebuffers.push(framebuffer);
+
+        // Раскладка: набор 0 пуст (текстур пока нет), набор 1 — ловушки.
+        let shader_stages = vulkan::STAGE_VERTEX | vulkan::STAGE_FRAGMENT;
+        let empty_layout = self.storage_set_layout(&[], shader_stages)?;
+        let traps_layout = self.storage_set_layout(&[0], shader_stages)?;
+        let set_layouts = [empty_layout, traps_layout];
+        let half = SHADER_PUSH_HALF as u32;
+        let push_ranges = [
+            vulkan::PushConstantRange {
+                stageFlags: vulkan::STAGE_VERTEX,
+                offset: 0,
+                size: half,
+            },
+            vulkan::PushConstantRange {
+                stageFlags: vulkan::STAGE_FRAGMENT,
+                offset: half,
+                size: half,
+            },
+        ];
+        let layout_info = vulkan::PipelineLayoutCreateInfo {
+            sType: structure::PIPELINE_LAYOUT_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            setLayoutCount: 2,
+            pSetLayouts: set_layouts.as_ptr(),
+            pushConstantRangeCount: 2,
+            pPushConstantRanges: push_ranges.as_ptr(),
+        };
+        let mut pipeline_layout = 0;
+        check(
+            unsafe {
+                (functions.CreatePipelineLayout)(
+                    device,
+                    &layout_info,
+                    std::ptr::null(),
+                    &mut pipeline_layout,
+                )
+            },
+            "vkCreatePipelineLayout",
+        )?;
+        self.pipeline_layouts.push(pipeline_layout);
+
+        // Конвейер.
+        let module = self.shader_module(&program.words)?;
+        let vertex_entry = CString::new(vertex.name.clone()).map_err(|error| error.to_string())?;
+        let fragment_entry =
+            CString::new(fragment.name.clone()).map_err(|error| error.to_string())?;
+        let stages = [
+            stage(vulkan::STAGE_VERTEX, module, &vertex_entry),
+            stage(vulkan::STAGE_FRAGMENT, module, &fragment_entry),
+        ];
+        let binding = vulkan::VertexInputBindingDescription {
+            binding: 0,
+            stride: vertex.input_stride,
+            inputRate: vulkan::VERTEX_INPUT_RATE_VERTEX,
+        };
+        let mut attributes = Vec::new();
+        for slot in &vertex.inputs {
+            let Some(location) = slot.location else {
+                continue;
+            };
+            attributes.push(vulkan::VertexInputAttributeDescription {
+                location,
+                binding: 0,
+                format: attribute_format(&slot.value_type)?,
+                offset: slot.offset,
+            });
+        }
+        let vertex_input = vulkan::PipelineVertexInputStateCreateInfo {
+            sType: structure::PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            vertexBindingDescriptionCount: 1,
+            pVertexBindingDescriptions: &binding,
+            vertexAttributeDescriptionCount: attributes.len() as u32,
+            pVertexAttributeDescriptions: attributes.as_ptr(),
+        };
+        let input_assembly = vulkan::PipelineInputAssemblyStateCreateInfo {
+            sType: structure::PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            topology: vulkan::TOPOLOGY_TRIANGLE_LIST,
+            primitiveRestartEnable: 0,
+        };
+        let viewport = vulkan::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: width as f32,
+            height: height as f32,
+            minDepth: 0.0,
+            maxDepth: 1.0,
+        };
+        let scissor = vulkan::Rect2D {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let viewport_state = vulkan::PipelineViewportStateCreateInfo {
+            sType: structure::PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            viewportCount: 1,
+            pViewports: &viewport,
+            scissorCount: 1,
+            pScissors: &scissor,
+        };
+        let rasterization = vulkan::PipelineRasterizationStateCreateInfo {
+            sType: structure::PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            depthClampEnable: 0,
+            rasterizerDiscardEnable: 0,
+            polygonMode: vulkan::POLYGON_MODE_FILL,
+            cullMode: match call.faces {
+                Faces::Both => vulkan::CULL_NONE,
+                Faces::Front => vulkan::CULL_BACK,
+            },
+            frontFace: vulkan::FRONT_COUNTER_CLOCKWISE,
+            depthBiasEnable: 0,
+            depthBiasConstantFactor: 0.0,
+            depthBiasClamp: 0.0,
+            depthBiasSlopeFactor: 0.0,
+            lineWidth: 1.0,
+        };
+        let multisample = vulkan::PipelineMultisampleStateCreateInfo {
+            sType: structure::PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            rasterizationSamples: vulkan::SAMPLE_COUNT_1,
+            sampleShadingEnable: 0,
+            minSampleShading: 0.0,
+            pSampleMask: std::ptr::null(),
+            alphaToCoverageEnable: 0,
+            alphaToOneEnable: 0,
+        };
+        let depth_stencil = vulkan::PipelineDepthStencilStateCreateInfo {
+            sType: structure::PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            depthTestEnable: u32::from(has_depth),
+            depthWriteEnable: u32::from(has_depth),
+            depthCompareOp: vulkan::COMPARE_LESS,
+            depthBoundsTestEnable: 0,
+            stencilTestEnable: 0,
+            front: vulkan::StencilOpState::default(),
+            back: vulkan::StencilOpState::default(),
+            minDepthBounds: 0.0,
+            maxDepthBounds: 1.0,
+        };
+        let (color_factors, alpha_factors) = match call.blending {
+            Blending::Replace => (
+                (vulkan::BLEND_ONE, vulkan::BLEND_ZERO),
+                (vulkan::BLEND_ONE, vulkan::BLEND_ZERO),
+            ),
+            Blending::Alpha => (
+                (
+                    vulkan::BLEND_SOURCE_ALPHA,
+                    vulkan::BLEND_ONE_MINUS_SOURCE_ALPHA,
+                ),
+                (vulkan::BLEND_ONE, vulkan::BLEND_ONE_MINUS_SOURCE_ALPHA),
+            ),
+            Blending::Add => (
+                (vulkan::BLEND_ONE, vulkan::BLEND_ONE),
+                (vulkan::BLEND_ONE, vulkan::BLEND_ONE),
+            ),
+        };
+        let blend_attachment = vulkan::PipelineColorBlendAttachmentState {
+            blendEnable: u32::from(call.blending != Blending::Replace),
+            srcColorBlendFactor: color_factors.0,
+            dstColorBlendFactor: color_factors.1,
+            colorBlendOp: vulkan::BLEND_OPERATION_ADD,
+            srcAlphaBlendFactor: alpha_factors.0,
+            dstAlphaBlendFactor: alpha_factors.1,
+            alphaBlendOp: vulkan::BLEND_OPERATION_ADD,
+            colorWriteMask: vulkan::COLOR_WRITE_ALL,
+        };
+        let color_blend = vulkan::PipelineColorBlendStateCreateInfo {
+            sType: structure::PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            logicOpEnable: 0,
+            logicOp: 0,
+            attachmentCount: 1,
+            pAttachments: &blend_attachment,
+            blendConstants: [0.0; 4],
+        };
+        let pipeline_info = vulkan::GraphicsPipelineCreateInfo {
+            sType: structure::GRAPHICS_PIPELINE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            stageCount: 2,
+            pStages: stages.as_ptr(),
+            pVertexInputState: &vertex_input,
+            pInputAssemblyState: &input_assembly,
+            pTessellationState: std::ptr::null(),
+            pViewportState: &viewport_state,
+            pRasterizationState: &rasterization,
+            pMultisampleState: &multisample,
+            pDepthStencilState: &depth_stencil,
+            pColorBlendState: &color_blend,
+            pDynamicState: std::ptr::null(),
+            layout: pipeline_layout,
+            renderPass: render_pass,
+            subpass: 0,
+            basePipelineHandle: 0,
+            basePipelineIndex: -1,
+        };
+        let mut pipeline = 0;
+        check(
+            unsafe {
+                (functions.CreateGraphicsPipelines)(
+                    device,
+                    0,
+                    1,
+                    &pipeline_info,
+                    std::ptr::null(),
+                    &mut pipeline,
+                )
+            },
+            "vkCreateGraphicsPipelines",
+        )?;
+        self.pipelines.push(pipeline);
+
+        // Набор ловушек.
+        let pool_size = vulkan::DescriptorPoolSize {
+            descriptorType: vulkan::DESCRIPTOR_STORAGE_BUFFER,
+            descriptorCount: 1,
+        };
+        let pool_info = vulkan::DescriptorPoolCreateInfo {
+            sType: structure::DESCRIPTOR_POOL_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            maxSets: 1,
+            poolSizeCount: 1,
+            pPoolSizes: &pool_size,
+        };
+        let mut pool = 0;
+        check(
+            unsafe {
+                (functions.CreateDescriptorPool)(device, &pool_info, std::ptr::null(), &mut pool)
+            },
+            "vkCreateDescriptorPool",
+        )?;
+        self.descriptor_pools.push(pool);
+        let allocate_info = vulkan::DescriptorSetAllocateInfo {
+            sType: structure::DESCRIPTOR_SET_ALLOCATE_INFO,
+            pNext: std::ptr::null(),
+            descriptorPool: pool,
+            descriptorSetCount: 1,
+            pSetLayouts: &traps_layout,
+        };
+        let mut traps_set = 0;
+        check(
+            unsafe { (functions.AllocateDescriptorSets)(device, &allocate_info, &mut traps_set) },
+            "vkAllocateDescriptorSets",
+        )?;
+        let trap_info = vulkan::DescriptorBufferInfo {
+            buffer: self.buffers[trap_buffer].buffer,
+            offset: 0,
+            range: vulkan::WHOLE_SIZE,
+        };
+        let write = crate::storage_write(traps_set, 0, &trap_info);
+        unsafe { (functions.UpdateDescriptorSets)(device, 1, &write, 0, std::ptr::null()) };
+
+        // Команды.
+        let mut push_bytes = call.push_constants.to_vec();
+        push_bytes.resize(2 * half as usize, 0);
+        let command_buffer = self.command_buffer()?;
+        let mut targets = vec![(color_image, color_buffer, vulkan::ASPECT_COLOR)];
+        if let (Some(image), Some(buffer)) = (depth_image, depth_buffer) {
+            targets.push((image, buffer, vulkan::ASPECT_DEPTH));
+        }
+        unsafe {
+            // Байты процессора → картинки.
+            for &(image, _, aspect) in &targets {
+                let barrier = image_barrier(
+                    self.images[image].image,
+                    aspect,
+                    0,
+                    vulkan::ACCESS_TRANSFER_WRITE,
+                    vulkan::LAYOUT_UNDEFINED,
+                    vulkan::LAYOUT_TRANSFER_DESTINATION,
+                );
+                (functions.CmdPipelineBarrier)(
+                    command_buffer,
+                    vulkan::PIPELINE_STAGE_TOP_OF_PIPE,
+                    vulkan::PIPELINE_STAGE_TRANSFER,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    1,
+                    &barrier,
+                );
+            }
+            for &(image, buffer, aspect) in &targets {
+                let region = copy_region(aspect, width, height);
+                (functions.CmdCopyBufferToImage)(
+                    command_buffer,
+                    self.buffers[buffer].buffer,
+                    self.images[image].image,
+                    vulkan::LAYOUT_TRANSFER_DESTINATION,
+                    1,
+                    &region,
+                );
+            }
+            let begin = vulkan::RenderPassBeginInfo {
+                sType: structure::RENDER_PASS_BEGIN_INFO,
+                pNext: std::ptr::null(),
+                renderPass: render_pass,
+                framebuffer,
+                renderArea: vulkan::Rect2D {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                clearValueCount: 0,
+                pClearValues: std::ptr::null(),
+            };
+            (functions.CmdBeginRenderPass)(command_buffer, &begin, 0);
+            (functions.CmdBindPipeline)(command_buffer, vulkan::BIND_POINT_GRAPHICS, pipeline);
+            (functions.CmdBindDescriptorSets)(
+                command_buffer,
+                vulkan::BIND_POINT_GRAPHICS,
+                pipeline_layout,
+                1,
+                1,
+                &traps_set,
+                0,
+                std::ptr::null(),
+            );
+            (functions.CmdPushConstants)(
+                command_buffer,
+                pipeline_layout,
+                vulkan::STAGE_VERTEX,
+                0,
+                half,
+                push_bytes.as_ptr().cast(),
+            );
+            (functions.CmdPushConstants)(
+                command_buffer,
+                pipeline_layout,
+                vulkan::STAGE_FRAGMENT,
+                half,
+                half,
+                push_bytes[half as usize..].as_ptr().cast(),
+            );
+            let offset = 0u64;
+            (functions.CmdBindVertexBuffers)(
+                command_buffer,
+                0,
+                1,
+                &self.buffers[vertex_buffer].buffer,
+                &offset,
+            );
+            let vertex_count = call.vertex_count / 3 * 3;
+            if vertex_count > 0 {
+                (functions.CmdDraw)(command_buffer, vertex_count, 1, 0, 0);
+            }
+            (functions.CmdEndRenderPass)(command_buffer);
+            // Картинки → байты процессора.
+            for &(image, buffer, aspect) in &targets {
+                let region = copy_region(aspect, width, height);
+                (functions.CmdCopyImageToBuffer)(
+                    command_buffer,
+                    self.images[image].image,
+                    vulkan::LAYOUT_TRANSFER_SOURCE,
+                    self.buffers[buffer].buffer,
+                    1,
+                    &region,
+                );
+            }
+        }
+        self.barrier_before_reading(command_buffer);
+        self.submit_and_wait(command_buffer)?;
+
+        self.read_buffer(color_buffer, call.target)?;
+        if let (Some(depth), Some(buffer)) = (call.depth, depth_buffer) {
+            let mut bytes = vec![0u8; depth.len() * 4];
+            self.read_buffer(buffer, &mut bytes)?;
+            for (value, chunk) in depth.iter_mut().zip(bytes.chunks_exact(4)) {
+                *value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        }
+        let mut trap = [0u8; 4];
+        self.read_buffer(trap_buffer, &mut trap)?;
+        Ok(gpu_code::decode_trap(trap))
+    }
+}
+
+/// Вложение прохода: прежнее содержимое загружается, новое сохраняется.
+fn attachment(format: u32) -> vulkan::AttachmentDescription {
+    vulkan::AttachmentDescription {
+        flags: 0,
+        format,
+        samples: vulkan::SAMPLE_COUNT_1,
+        loadOp: vulkan::ATTACHMENT_LOAD,
+        storeOp: vulkan::ATTACHMENT_STORE,
+        stencilLoadOp: vulkan::ATTACHMENT_LOAD_DONT_CARE,
+        stencilStoreOp: vulkan::ATTACHMENT_STORE_DONT_CARE,
+        initialLayout: vulkan::LAYOUT_TRANSFER_DESTINATION,
+        finalLayout: vulkan::LAYOUT_TRANSFER_SOURCE,
+    }
+}
+
+fn stage(
+    stage: u32,
+    module: NonDispatchable,
+    entry: &CString,
+) -> vulkan::PipelineShaderStageCreateInfo {
+    vulkan::PipelineShaderStageCreateInfo {
+        sType: structure::PIPELINE_SHADER_STAGE_CREATE_INFO,
+        pNext: std::ptr::null(),
+        flags: 0,
+        stage,
+        module,
+        pName: entry.as_ptr(),
+        pSpecializationInfo: std::ptr::null(),
+    }
+}
+
+fn whole(aspect: u32) -> vulkan::ImageSubresourceRange {
+    vulkan::ImageSubresourceRange {
+        aspectMask: aspect,
+        baseMipLevel: 0,
+        levelCount: 1,
+        baseArrayLayer: 0,
+        layerCount: 1,
+    }
+}
+
+fn image_barrier(
+    image: NonDispatchable,
+    aspect: u32,
+    source_access: u32,
+    destination_access: u32,
+    old_layout: u32,
+    new_layout: u32,
+) -> vulkan::ImageMemoryBarrier {
+    vulkan::ImageMemoryBarrier {
+        sType: structure::IMAGE_MEMORY_BARRIER,
+        pNext: std::ptr::null(),
+        srcAccessMask: source_access,
+        dstAccessMask: destination_access,
+        oldLayout: old_layout,
+        newLayout: new_layout,
+        srcQueueFamilyIndex: vulkan::QUEUE_FAMILY_IGNORED,
+        dstQueueFamilyIndex: vulkan::QUEUE_FAMILY_IGNORED,
+        image,
+        subresourceRange: whole(aspect),
+    }
+}
+
+/// Вся картинка ↔ плотный буфер (строки подряд).
+fn copy_region(aspect: u32, width: u32, height: u32) -> vulkan::BufferImageCopy {
+    vulkan::BufferImageCopy {
+        bufferOffset: 0,
+        bufferRowLength: 0,
+        bufferImageHeight: 0,
+        imageSubresource: vulkan::ImageSubresourceLayers {
+            aspectMask: aspect,
+            mipLevel: 0,
+            baseArrayLayer: 0,
+            layerCount: 1,
+        },
+        imageOffset: [0; 3],
+        imageExtent: vulkan::Extent3D {
+            width,
+            height,
+            depth: 1,
+        },
+    }
+}

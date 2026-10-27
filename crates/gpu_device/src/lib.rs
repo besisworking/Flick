@@ -7,8 +7,11 @@
 //! Запуск ядра — те же `Dispatch` и ответ, что у `gpu_code::simulator`: проверки сравнивают
 //! видеокарту с исполнителем и с процессором одной и той же записью.
 
+mod drawing;
 mod library;
 pub mod vulkan;
+
+pub use drawing::{Blending, DrawCall, Faces};
 
 use std::ffi::{CString, c_void};
 
@@ -26,6 +29,8 @@ pub struct GpuDevice {
     queue_family: u32,
     memory: vulkan::PhysicalDeviceMemoryProperties,
     name: String,
+    /// Чего не хватает видеокарте, чтобы шейдеры записывали ловушки (`None` — всё есть).
+    missing_shader_writes: Option<String>,
 }
 
 // Видеокарта используется из одного потока за раз (`&mut` не нужен: запуски независимы).
@@ -77,6 +82,7 @@ impl GpuDevice {
                 memoryHeaps: [vulkan::MemoryHeap::default(); 16],
             },
             name: String::new(),
+            missing_shader_writes: None,
         };
         opened.choose_device()?;
         Ok(opened)
@@ -176,6 +182,31 @@ impl GpuDevice {
             .unwrap_or("unknown");
         self.name = format!("{name} ({kind})");
         unsafe { (functions.GetPhysicalDeviceMemoryProperties)(physical, &mut self.memory) };
+        // Запись в буферы из вершинных и пиксельных шейдеров (ловушки) — возможности,
+        // которые включаются при создании устройства.
+        let mut supported = [0u32; vulkan::FEATURE_COUNT];
+        unsafe { (functions.GetPhysicalDeviceFeatures)(physical, supported.as_mut_ptr()) };
+        let mut enabled = [0u32; vulkan::FEATURE_COUNT];
+        let mut missing = Vec::new();
+        for (feature, name) in [
+            (
+                vulkan::FEATURE_VERTEX_PIPELINE_STORES_AND_ATOMICS,
+                "vertexPipelineStoresAndAtomics",
+            ),
+            (
+                vulkan::FEATURE_FRAGMENT_STORES_AND_ATOMICS,
+                "fragmentStoresAndAtomics",
+            ),
+        ] {
+            if supported[feature] != 0 {
+                enabled[feature] = 1;
+            } else {
+                missing.push(name);
+            }
+        }
+        if !missing.is_empty() {
+            self.missing_shader_writes = Some(missing.join(", "));
+        }
         let priority = 1.0f32;
         let queue_info = vulkan::DeviceQueueCreateInfo {
             sType: structure::DEVICE_QUEUE_CREATE_INFO,
@@ -195,7 +226,7 @@ impl GpuDevice {
             ppEnabledLayerNames: std::ptr::null(),
             enabledExtensionCount: 0,
             ppEnabledExtensionNames: std::ptr::null(),
-            pEnabledFeatures: std::ptr::null(),
+            pEnabledFeatures: enabled.as_ptr().cast(),
         };
         check(
             unsafe {
@@ -269,6 +300,9 @@ struct Run<'d> {
     descriptor_pools: Vec<NonDispatchable>,
     command_pools: Vec<NonDispatchable>,
     fences: Vec<NonDispatchable>,
+    images: Vec<drawing::Image>,
+    render_passes: Vec<NonDispatchable>,
+    framebuffers: Vec<NonDispatchable>,
 }
 
 impl<'d> Run<'d> {
@@ -283,6 +317,9 @@ impl<'d> Run<'d> {
             descriptor_pools: Vec::new(),
             command_pools: Vec::new(),
             fences: Vec::new(),
+            images: Vec::new(),
+            render_passes: Vec::new(),
+            framebuffers: Vec::new(),
         }
     }
 
@@ -301,6 +338,7 @@ impl<'d> Run<'d> {
             flags: 0,
             size,
             usage: vulkan::BUFFER_USAGE_STORAGE
+                | vulkan::BUFFER_USAGE_VERTEX
                 | vulkan::BUFFER_USAGE_TRANSFER_SOURCE
                 | vulkan::BUFFER_USAGE_TRANSFER_DESTINATION,
             sharingMode: 0,
@@ -646,6 +684,7 @@ impl<'d> Run<'d> {
             );
             (functions.CmdDispatch)(command_buffer, groups[0], groups[1], groups[2]);
         }
+        self.barrier_before_reading(command_buffer);
         self.submit_and_wait(command_buffer)?;
 
         // Ответ: массивы — обратно в байты запуска, ловушка — из её буфера.
@@ -701,6 +740,32 @@ impl<'d> Run<'d> {
             "vkBeginCommandBuffer",
         )?;
         Ok(command_buffer)
+    }
+
+    /// Барьер в конце команд: всё, что записали шейдеры и копирования, видно процессору
+    /// после ожидания (без него Vulkan не обещает, что прочитаются новые байты).
+    fn barrier_before_reading(&self, command_buffer: Handle) {
+        let barrier = vulkan::MemoryBarrier {
+            sType: structure::MEMORY_BARRIER,
+            pNext: std::ptr::null(),
+            srcAccessMask: vulkan::ACCESS_SHADER_WRITE | vulkan::ACCESS_TRANSFER_WRITE,
+            dstAccessMask: vulkan::ACCESS_HOST_READ,
+        };
+        // SAFETY: буфер команд начат и ещё не закончен.
+        unsafe {
+            (self.functions().CmdPipelineBarrier)(
+                command_buffer,
+                vulkan::PIPELINE_STAGE_ALL_COMMANDS,
+                vulkan::PIPELINE_STAGE_HOST,
+                0,
+                1,
+                &barrier,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            )
+        };
     }
 
     /// Заканчивает буфер команд, отправляет в очередь и ждёт (до 20 секунд).
@@ -759,6 +824,19 @@ impl Drop for Run<'_> {
             }
             for &pool in &self.descriptor_pools {
                 (functions.DestroyDescriptorPool)(device, pool, std::ptr::null());
+            }
+            for &framebuffer in &self.framebuffers {
+                (functions.DestroyFramebuffer)(device, framebuffer, std::ptr::null());
+            }
+            for &render_pass in &self.render_passes {
+                (functions.DestroyRenderPass)(device, render_pass, std::ptr::null());
+            }
+            for image in &self.images {
+                if image.view != 0 {
+                    (functions.DestroyImageView)(device, image.view, std::ptr::null());
+                }
+                (functions.DestroyImage)(device, image.image, std::ptr::null());
+                (functions.FreeMemory)(device, image.memory, std::ptr::null());
             }
             for &pipeline in &self.pipelines {
                 (functions.DestroyPipeline)(device, pipeline, std::ptr::null());

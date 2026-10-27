@@ -3163,37 +3163,50 @@ impl<'m> Generator<'m> {
         right: u32,
         is_minimum: bool,
     ) -> u32 {
+        // Всё — в целых числах над битами: драйвер вправе не различать `±0` и выбрасывать
+        // проверки NaN в дробных командах (Vulkan 1.1 без `SignedZeroInfNanPreserve`), а в
+        // целых он ничего не меняет.
         let float = self.type_id(TypeKey::Float);
+        let int = self.type_id(TypeKey::Int { signed: true });
         let uint = self.uint_type();
         let bool_type = self.bool_type();
-        let left_nan = self.emit(state, op::IS_NAN, bool_type, &[left]);
-        let right_nan = self.emit(state, op::IS_NAN, bool_type, &[right]);
-        let any_nan = self.emit(state, op::LOGICAL_OR, bool_type, &[left_nan, right_nan]);
+        let magnitude_mask = self.constant_bits(uint, 0x7FFF_FFFF);
+        let infinity = self.constant_bits(uint, 0x7F80_0000);
+        let thirty_one = self.uint_constant(31);
+        let mut bits = Vec::new();
+        let mut keys = Vec::new();
+        let mut nans = Vec::new();
+        for value in [left, right] {
+            let raw = self.emit(state, op::BITCAST, uint, &[value]);
+            // NaN: модуль битов больше битов бесконечности.
+            let magnitude = self.emit(state, op::BITWISE_AND, uint, &[raw, magnitude_mask]);
+            nans.push(self.emit(state, op::U_GREATER_THAN, bool_type, &[magnitude, infinity]));
+            // Ключ порядка: у отрицательных биты модуля переворачиваются, тогда сравнение
+            // целых со знаком совпадает с порядком дробных, и `-0` (ключ −1) меньше `+0` (0).
+            let signed = self.emit(state, op::BITCAST, int, &[raw]);
+            let sign = self.emit(
+                state,
+                op::SHIFT_RIGHT_ARITHMETIC,
+                int,
+                &[signed, thirty_one],
+            );
+            let sign = self.emit(state, op::BITCAST, uint, &[sign]);
+            let flip = self.emit(state, op::BITWISE_AND, uint, &[sign, magnitude_mask]);
+            let key = self.emit(state, op::BITWISE_XOR, uint, &[raw, flip]);
+            keys.push(self.emit(state, op::BITCAST, int, &[key]));
+            bits.push(raw);
+        }
+        let any_nan = self.emit(state, op::LOGICAL_OR, bool_type, &[nans[0], nans[1]]);
         let compare = if is_minimum {
-            op::F_ORD_LESS_THAN
+            op::S_LESS_THAN
         } else {
-            op::F_ORD_GREATER_THAN
+            op::S_GREATER_THAN
         };
-        let left_wins = self.emit(state, compare, bool_type, &[left, right]);
-        let ordered = self.emit(state, op::SELECT, float, &[left_wins, left, right]);
-        // Равные числа: у `±0` выбирается знак — «или» битов даёт `-0`, «и» — `+0`.
-        let equal = self.emit(state, op::F_ORD_EQUAL, bool_type, &[left, right]);
-        let left_bits = self.emit(state, op::BITCAST, uint, &[left]);
-        let right_bits = self.emit(state, op::BITCAST, uint, &[right]);
-        let combined = self.emit(
-            state,
-            if is_minimum {
-                op::BITWISE_OR
-            } else {
-                op::BITWISE_AND
-            },
-            uint,
-            &[left_bits, right_bits],
-        );
-        let combined = self.emit(state, op::BITCAST, float, &[combined]);
-        let chosen = self.emit(state, op::SELECT, float, &[equal, combined, ordered]);
-        let nan = self.constant_bits(float, 0x7FC0_0000);
-        self.emit(state, op::SELECT, float, &[any_nan, nan, chosen])
+        let left_wins = self.emit(state, compare, bool_type, &[keys[0], keys[1]]);
+        let chosen = self.emit(state, op::SELECT, uint, &[left_wins, bits[0], bits[1]]);
+        let nan = self.constant_bits(uint, 0x7FC0_0000);
+        let result = self.emit(state, op::SELECT, uint, &[any_nan, nan, chosen]);
+        self.emit(state, op::BITCAST, float, &[result])
     }
 
     fn emit_call(

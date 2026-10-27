@@ -8,6 +8,7 @@ edition.workspace = true
 # загружается во время работы, без сторонних библиотек.
 [dependencies]
 gpu_code = { path = "../gpu_code" }
+intermediate_representation = { path = "../intermediate_representation" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -20,7 +21,6 @@ parser = { path = "../parser" }
 name_resolution = { path = "../name_resolution" }
 type_checking = { path = "../type_checking" }
 lowering = { path = "../lowering" }
-intermediate_representation = { path = "../intermediate_representation" }
 
 [lints.rust]
 unsafe_code = "allow"

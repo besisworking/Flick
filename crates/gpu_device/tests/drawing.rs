@@ -1,0 +1,716 @@
+//! Рисование `Gpu.Draw` на настоящей видеокарте против эталона на процессоре.
+//!
+//! Одна и та же сцена (вершины, константы, настройки шейдеров) рисуется интерпретатором
+//! (эталонный растеризатор `lowering/src/drawing.rs`; программа печатает точки) и
+//! видеокартой через `GpuDevice::draw`. Допуски — из `gpu-v1.md`: канал может отличаться на
+//! одну-две ступени (смешивание и смешивание значений в точности видеокарты), а точка на
+//! самой границе треугольника может достаться соседу.
+//!
+//! Без видеокарты проверки только собирают сцену и эталон; `FLICK_REQUIRE_GPU=1` делает
+//! отсутствие видеокарты ошибкой.
+
+use std::sync::{Mutex, OnceLock};
+
+use gpu_code::{GpuProgram, ShaderInterface, generate};
+use gpu_device::{Blending, DrawCall, Faces, GpuDevice};
+use intermediate_representation::{Module, ShaderStage};
+use interpreter::Machine;
+use name_resolution::{ProgramFile, resolve_names};
+use source_files::SourceFile;
+use type_checking::check_types;
+
+fn device() -> Option<&'static Mutex<GpuDevice>> {
+    static DEVICE: OnceLock<Option<Mutex<GpuDevice>>> = OnceLock::new();
+    DEVICE
+        .get_or_init(|| match GpuDevice::open() {
+            Ok(device) => {
+                eprintln!("video card: {}", device.name());
+                Some(Mutex::new(device))
+            }
+            Err(error) => {
+                assert!(
+                    std::env::var("FLICK_REQUIRE_GPU").as_deref() != Ok("1"),
+                    "a video card is required: {error}"
+                );
+                eprintln!("no video card ({error}): only the reference is checked");
+                None
+            }
+        })
+        .as_ref()
+}
+
+const SHADERS: &str = "
+struct Corner
+{
+    vector4_float32 place
+    vector4_float32 tint
+    uint32 layer
+}
+
+struct Painted
+{
+    vector4_float32 position
+    vector4_float32 tint
+    uint32 layer
+}
+
+/// Сдвиг на `shift` (в долях экрана, до деления на `w`).
+vertex function Painted Pass(Corner corner, vector2_float32 shift)
+{
+    let place = corner.place
+    let moved = vector4_float32{x: place.x + shift.x * place.w, y: place.y + shift.y * place.w, z: place.z, w: place.w}
+    return Painted{position: moved, tint: corner.tint, layer: corner.layer}
+}
+
+fragment function vector4_float32 Fill(Painted pixel)
+{
+    return pixel.tint
+}
+
+/// Слой (целое — от первой вершины), глубина и место точки.
+fragment function vector4_float32 Describe(Painted pixel, float32 scale)
+{
+    return vector4_float32{x: float32.NearestFrom(pixel.layer) / 10.0, y: pixel.position.z, z: pixel.position.x * scale, w: pixel.position.y * scale}
+}
+
+fragment(blend: alpha) function vector4_float32 Glass(Painted pixel)
+{
+    return pixel.tint
+}
+
+fragment(blend: add) function vector4_float32 Glow(Painted pixel)
+{
+    return pixel.tint
+}
+
+fragment(faces: front) function vector4_float32 Solid(Painted pixel)
+{
+    return pixel.tint
+}
+
+function uint32 Byte(float32 value)
+{
+    return match (uint32.TryFrom(value * 255.0 + 0.5))
+    {
+        Some(number) => number
+        None => 0
+    }
+}
+
+function uint32 Millionths(float32 value)
+{
+    return match (uint32.TryFrom(value * 1000000.0 + 0.5))
+    {
+        Some(number) => number
+        None => 0
+    }
+}
+";
+
+/// Вершина сцены: место в пространстве отсечения, цвет, слой.
+#[derive(Clone, Copy)]
+struct Corner {
+    place: [f32; 4],
+    tint: [f32; 4],
+    layer: u32,
+}
+
+fn corner(x: f32, y: f32, z: f32, w: f32, tint: [f32; 4], layer: u32) -> Corner {
+    Corner {
+        place: [x * w, y * w, z * w, w],
+        tint,
+        layer,
+    }
+}
+
+/// Одно рисование сцены.
+struct Draw {
+    fragment: &'static str,
+    corners: Vec<Corner>,
+    shift: [f32; 2],
+    scale: f32,
+}
+
+impl Draw {
+    fn new(fragment: &'static str, corners: Vec<Corner>) -> Draw {
+        Draw {
+            fragment,
+            corners,
+            shift: [0.0, 0.0],
+            scale: 1.0,
+        }
+    }
+}
+
+struct Scene {
+    width: u32,
+    height: u32,
+    background: [f32; 4],
+    with_depth: bool,
+    draws: Vec<Draw>,
+}
+
+/// Число дробью Flick (всегда с точкой).
+fn literal(value: f32) -> String {
+    let text = format!("{value:?}");
+    assert!(!text.contains('e'), "{text}");
+    text
+}
+
+fn vector4(values: [f32; 4]) -> String {
+    format!(
+        "vector4_float32{{x: {}, y: {}, z: {}, w: {}}}",
+        literal(values[0]),
+        literal(values[1]),
+        literal(values[2]),
+        literal(values[3])
+    )
+}
+
+/// Программа сцены: шейдеры и `Render`, которая рисует и печатает точки (байты RGBA) и
+/// глубину (миллионные).
+fn program_text(scene: &Scene) -> String {
+    let mut lines = vec![
+        "may_block function Result<uint32, GpuError> Render()".to_string(),
+        "{".to_string(),
+        format!(
+            "    var frame = try Gpu.NewTexture({}, {}, {})",
+            scene.width,
+            scene.height,
+            vector4(scene.background)
+        ),
+        format!(
+            "    var depth = try Gpu.NewDepthBuffer({}, {})",
+            scene.width, scene.height
+        ),
+    ];
+    for (number, draw) in scene.draws.iter().enumerate() {
+        let corners = format!("corners{number}");
+        for (index, corner) in draw.corners.iter().enumerate() {
+            let value = format!(
+                "Corner{{place: {}, tint: {}, layer: {}}}",
+                vector4(corner.place),
+                vector4(corner.tint),
+                corner.layer
+            );
+            if index == 0 {
+                lines.push(format!(
+                    "    var {corners} = try Gpu.NewArray({}, {value})",
+                    draw.corners.len()
+                ));
+            } else {
+                lines.push(format!("    {corners}.Write({index}, {value})"));
+            }
+        }
+        let shift = format!(
+            "vector2_float32{{x: {}, y: {}}}",
+            literal(draw.shift[0]),
+            literal(draw.shift[1])
+        );
+        let fragment_values = if draw.fragment == "Describe" {
+            format!(", {}", literal(draw.scale))
+        } else {
+            String::new()
+        };
+        if scene.with_depth {
+            lines.push(format!(
+                "    try Gpu.DrawWithDepth(Pass, {}, {corners}, frame, depth, {shift}{fragment_values})",
+                draw.fragment
+            ));
+        } else {
+            lines.push(format!(
+                "    try Gpu.Draw(Pass, {}, {corners}, frame, {shift}{fragment_values})",
+                draw.fragment
+            ));
+        }
+    }
+    lines.extend([
+        format!("    uint32 height = {}", scene.height),
+        format!("    uint32 width = {}", scene.width),
+        "    for (let y in 0..height)".to_string(),
+        "    {".to_string(),
+        "        for (let x in 0..width)".to_string(),
+        "        {".to_string(),
+        "            let color = frame.Read(x, y)".to_string(),
+        "            Console.Print(Byte(color.x))".to_string(),
+        "            Console.Print(\" \")".to_string(),
+        "            Console.Print(Byte(color.y))".to_string(),
+        "            Console.Print(\" \")".to_string(),
+        "            Console.Print(Byte(color.z))".to_string(),
+        "            Console.Print(\" \")".to_string(),
+        "            Console.Print(Byte(color.w))".to_string(),
+        "            Console.Print(\" \")".to_string(),
+        "            Console.PrintLine(Millionths(depth.Read(x, y)))".to_string(),
+        "        }".to_string(),
+        "    }".to_string(),
+        "    return ok(0)".to_string(),
+        "}".to_string(),
+    ]);
+    format!("module game\n{SHADERS}\n{}\n", lines.join("\n"))
+}
+
+fn compile(text: &str) -> (Module, GpuProgram) {
+    let source_files = [SourceFile::new("main.flick", text)];
+    let parsed: Vec<parser::ParsedFile> = source_files.iter().map(parser::parse).collect();
+    assert!(
+        parsed[0].diagnostics.is_empty(),
+        "{:?}\n{text}",
+        parsed[0].diagnostics
+    );
+    let program_files: Vec<ProgramFile> = source_files
+        .iter()
+        .zip(&parsed)
+        .map(|(source_file, parsed_file)| ProgramFile {
+            source_file,
+            tree: &parsed_file.tree,
+        })
+        .collect();
+    let program = resolve_names(&program_files);
+    let typed = check_types(&program_files, &program);
+    let errors: Vec<String> = program
+        .diagnostics
+        .iter()
+        .chain(&typed.diagnostics)
+        .flatten()
+        .filter(|diagnostic| diagnostic.severity == diagnostics::Severity::Error)
+        .map(|diagnostic| diagnostic.message.clone())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}\n{text}");
+    let lowered = lowering::lower_program(&program_files, &program, &typed);
+    assert!(
+        lowered.diagnostics.iter().all(Vec::is_empty),
+        "{:?}",
+        lowered.diagnostics
+    );
+    let gpu = generate(
+        &lowered.module,
+        &lowered.kernels,
+        &lowered.shaders,
+        &lowered.group_kernels,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    if let Ok(folder) = std::env::var("FLICK_DUMP_SPIRV") {
+        let bytes: Vec<u8> = gpu
+            .words
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let _ = std::fs::create_dir_all(&folder);
+        let _ = std::fs::write(std::path::Path::new(&folder).join("drawing.spv"), bytes);
+    }
+    (lowered.module, gpu)
+}
+
+/// Точка картинки: байты RGBA и глубина в миллионных.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Point {
+    color: [u8; 4],
+    depth: u32,
+}
+
+/// Эталон: интерпретатор рисует сцену и печатает точки.
+fn reference(module: &Module, scene: &Scene) -> Vec<Point> {
+    let mut machine = Machine::new(module);
+    let result = machine.call_by_name("game.Render", Vec::new());
+    assert!(result.is_ok(), "{result:?}");
+    let points: Vec<Point> = machine
+        .output()
+        .lines()
+        .map(|line| {
+            let numbers: Vec<u32> = line
+                .split(' ')
+                .map(|part| part.parse().unwrap_or_else(|_| panic!("{line}")))
+                .collect();
+            Point {
+                color: [
+                    numbers[0] as u8,
+                    numbers[1] as u8,
+                    numbers[2] as u8,
+                    numbers[3] as u8,
+                ],
+                depth: numbers[4],
+            }
+        })
+        .collect();
+    assert_eq!(points.len(), (scene.width * scene.height) as usize);
+    points
+}
+
+fn shader<'a>(program: &'a GpuProgram, name: &str, stage: ShaderStage) -> &'a ShaderInterface {
+    program
+        .shaders
+        .iter()
+        .find(|shader| shader.name == format!("game.{name}") && shader.stage == stage)
+        .unwrap_or_else(|| panic!("no shader {name}"))
+}
+
+/// Вершины — байтами массива входов: поля по смещениям `ShaderSlot.offset`.
+fn vertex_bytes(vertex: &ShaderInterface, corners: &[Corner]) -> Vec<u8> {
+    let stride = vertex.input_stride as usize;
+    let mut bytes = vec![0u8; stride * corners.len()];
+    for (index, corner) in corners.iter().enumerate() {
+        for slot in &vertex.inputs {
+            let words: Vec<u32> = match slot.field.as_str() {
+                "place" => corner.place.iter().map(|value| value.to_bits()).collect(),
+                "tint" => corner.tint.iter().map(|value| value.to_bits()).collect(),
+                "layer" => vec![corner.layer],
+                other => panic!("unknown field {other}"),
+            };
+            let start = index * stride + slot.offset as usize;
+            for (number, word) in words.iter().enumerate() {
+                bytes[start + number * 4..start + number * 4 + 4]
+                    .copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+    bytes
+}
+
+fn byte_of(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8
+}
+
+/// Сцена на видеокарте; `None` — видеокарты нет.
+fn on_the_card(program: &GpuProgram, scene: &Scene) -> Option<Vec<Point>> {
+    let device = device()?
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let pixels = (scene.width * scene.height) as usize;
+    let background = scene.background.map(byte_of);
+    let mut target: Vec<u8> = (0..pixels).flat_map(|_| background).collect();
+    let mut depth = vec![1.0f32; pixels];
+    let vertex = shader(program, "Pass", ShaderStage::Vertex);
+    for draw in &scene.draws {
+        let fragment = shader(program, draw.fragment, ShaderStage::Fragment);
+        let mut push = vec![0u8; 128];
+        let shift_offset = vertex.value_offsets[0] as usize;
+        push[shift_offset..shift_offset + 4].copy_from_slice(&draw.shift[0].to_le_bytes());
+        push[shift_offset + 4..shift_offset + 8].copy_from_slice(&draw.shift[1].to_le_bytes());
+        if let Some(offset) = fragment.value_offsets.first() {
+            let offset = *offset as usize;
+            push[offset..offset + 4].copy_from_slice(&draw.scale.to_le_bytes());
+        }
+        let (blending, faces) = match draw.fragment {
+            "Glass" => (Blending::Alpha, Faces::Both),
+            "Glow" => (Blending::Add, Faces::Both),
+            "Solid" => (Blending::Replace, Faces::Front),
+            _ => (Blending::Replace, Faces::Both),
+        };
+        let vertices = vertex_bytes(vertex, &draw.corners);
+        let trap = device
+            .draw(
+                program,
+                DrawCall {
+                    vertex_shader: &vertex.name,
+                    fragment_shader: &fragment.name,
+                    vertices: &vertices,
+                    vertex_count: draw.corners.len() as u32,
+                    push_constants: &push,
+                    blending,
+                    faces,
+                    width: scene.width,
+                    height: scene.height,
+                    target: &mut target,
+                    depth: if scene.with_depth {
+                        Some(&mut depth)
+                    } else {
+                        None
+                    },
+                },
+            )
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+    }
+    Some(
+        (0..pixels)
+            .map(|index| Point {
+                color: [
+                    target[index * 4],
+                    target[index * 4 + 1],
+                    target[index * 4 + 2],
+                    target[index * 4 + 3],
+                ],
+                depth: (f64::from(depth[index]) * 1_000_000.0 + 0.5) as u32,
+            })
+            .collect(),
+    )
+}
+
+/// Сравнение с допусками: цвет — до `color_steps` ступеней, глубина — до 2 миллионных;
+/// иначе точка должна лежать на границе (у эталона рядом есть точка другого цвета), и таких
+/// точек не больше `edge_limit`.
+fn compare(
+    scene: &Scene,
+    expected: &[Point],
+    actual: &[Point],
+    color_steps: u8,
+    edge_limit: usize,
+) {
+    let width = scene.width as usize;
+    let height = scene.height as usize;
+    let close = |left: &Point, right: &Point| {
+        left.color
+            .iter()
+            .zip(&right.color)
+            .all(|(a, b)| a.abs_diff(*b) <= color_steps)
+            && left.depth.abs_diff(right.depth) <= 2
+    };
+    let mut edge_points = Vec::new();
+    let mut wrong = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x;
+            if close(&expected[index], &actual[index]) {
+                continue;
+            }
+            let on_edge = [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)]
+                .iter()
+                .any(|(dx, dy)| {
+                    let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                    nx >= 0
+                        && ny >= 0
+                        && (nx as usize) < width
+                        && (ny as usize) < height
+                        && !close(
+                            &expected[ny as usize * width + nx as usize],
+                            &expected[index],
+                        )
+                });
+            if on_edge {
+                edge_points.push((x, y));
+            } else {
+                wrong.push(format!(
+                    "({x}, {y}): processor {:?}, GPU {:?}",
+                    expected[index], actual[index]
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "{}×{}: {} edge points differ",
+        scene.width,
+        scene.height,
+        edge_points.len()
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} points differ inside triangles; first: {:#?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(8)]
+    );
+    assert!(
+        edge_points.len() <= edge_limit,
+        "{} edge points differ (limit {edge_limit}): {:?}",
+        edge_points.len(),
+        &edge_points[..edge_points.len().min(16)]
+    );
+}
+
+/// Рисует сцену обоими путями и сравнивает.
+fn check(scene: Scene, color_steps: u8, edge_limit: usize) {
+    let text = program_text(&scene);
+    let (module, program) = compile(&text);
+    let expected = reference(&module, &scene);
+    if std::env::var("FLICK_SHOW_REFERENCE").is_ok() {
+        for row in expected.chunks(scene.width as usize) {
+            let line: String = row
+                .iter()
+                .map(|point| match point.color {
+                    [51, 102, 153, 204] => '.',
+                    [r, g, b, _] if r >= g && r >= b => 'r',
+                    [_, g, b, _] if g >= b => 'g',
+                    _ => 'b',
+                })
+                .collect();
+            eprintln!("{line}");
+        }
+    }
+    if let Some(actual) = on_the_card(&program, &scene) {
+        compare(&scene, &expected, &actual, color_steps, edge_limit);
+    }
+}
+
+const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+const BACKGROUND: [f32; 4] = [0.2, 0.4, 0.6, 0.8];
+
+/// Цветные треугольники с перспективой (разные `w`), сдвиг вершинным значением, лишняя
+/// вершина в конце (не рисуется).
+#[test]
+fn colored_triangles_match_the_processor() {
+    let corners = vec![
+        corner(-0.9, -0.8, 0.5, 1.0, RED, 0),
+        corner(0.7, -0.6, 0.5, 3.0, GREEN, 0),
+        corner(-0.4, 0.9, 0.5, 1.5, BLUE, 0),
+        corner(0.1, 0.1, 0.2, 1.0, [0.5, 0.25, 0.75, 1.0], 0),
+        corner(0.95, 0.3, 0.2, 2.0, [0.1, 0.9, 0.3, 0.6], 0),
+        corner(0.6, 0.95, 0.2, 1.0, [1.0, 1.0, 0.0, 0.2], 0),
+        corner(0.0, 0.0, 0.2, 1.0, RED, 0),
+    ];
+    let mut shifted = Draw::new(
+        "Fill",
+        vec![
+            corner(-1.0, -1.0, 0.3, 1.0, [0.3, 0.3, 0.3, 1.0], 0),
+            corner(-0.5, -1.0, 0.3, 1.0, [0.6, 0.6, 0.6, 1.0], 0),
+            corner(-1.0, -0.5, 0.3, 1.0, [0.9, 0.9, 0.9, 1.0], 0),
+        ],
+    );
+    shifted.shift = [0.25, 1.1];
+    check(
+        Scene {
+            width: 40,
+            height: 30,
+            background: BACKGROUND,
+            with_depth: false,
+            draws: vec![Draw::new("Fill", corners), shifted],
+        },
+        2,
+        24,
+    );
+}
+
+/// Константы обоих шейдеров, целое поле от первой вершины, `position` пиксельного шейдера
+/// (место точки и глубина).
+#[test]
+fn shader_values_and_flat_fields_match_the_processor() {
+    let mut draw = Draw::new(
+        "Describe",
+        vec![
+            corner(-1.0, -1.0, 0.25, 1.0, RED, 3),
+            corner(1.0, -1.0, 0.5, 2.0, GREEN, 5),
+            corner(-1.0, 1.0, 0.75, 1.0, BLUE, 7),
+        ],
+    );
+    draw.scale = 0.0625;
+    draw.shift = [0.0, 0.0];
+    check(
+        Scene {
+            width: 16,
+            height: 16,
+            background: [0.0; 4],
+            with_depth: false,
+            draws: vec![draw],
+        },
+        2,
+        8,
+    );
+}
+
+/// Буфер глубины: дальний треугольник после ближнего не виден; глубина записывается.
+#[test]
+fn depth_testing_matches_the_processor() {
+    let near = Draw::new(
+        "Fill",
+        vec![
+            corner(-1.0, -1.0, 0.25, 1.0, RED, 0),
+            corner(0.8, -1.0, 0.75, 1.0, RED, 0),
+            corner(-1.0, 0.8, 0.5, 1.0, RED, 0),
+        ],
+    );
+    let far = Draw::new(
+        "Fill",
+        vec![
+            corner(1.0, 1.0, 0.4, 1.0, GREEN, 0),
+            corner(-1.6, 1.0, 0.4, 1.0, GREEN, 0),
+            corner(1.0, -1.6, 0.4, 1.0, GREEN, 0),
+        ],
+    );
+    check(
+        Scene {
+            width: 24,
+            height: 24,
+            background: BACKGROUND,
+            with_depth: true,
+            draws: vec![near, far],
+        },
+        2,
+        24,
+    );
+}
+
+/// Прозрачность и сложение поверх фона и друг друга; лицевые стороны: треугольник по
+/// часовой стрелке на экране не рисуется, против — рисуется.
+#[test]
+fn blending_and_faces_match_the_processor() {
+    let glass = Draw::new(
+        "Glass",
+        vec![
+            corner(-1.0, -1.0, 0.5, 1.0, [1.0, 0.0, 0.0, 0.5], 0),
+            corner(1.0, -1.0, 0.5, 1.0, [1.0, 0.0, 0.0, 0.25], 0),
+            corner(-1.0, 1.0, 0.5, 1.0, [1.0, 0.0, 0.0, 0.75], 0),
+        ],
+    );
+    let glow = Draw::new(
+        "Glow",
+        vec![
+            corner(1.0, 1.0, 0.5, 1.0, [0.1, 0.2, 0.3, 0.1], 0),
+            corner(-1.0, 1.0, 0.5, 1.0, [0.1, 0.2, 0.3, 0.1], 0),
+            corner(1.0, -1.0, 0.5, 1.0, [0.1, 0.2, 0.3, 0.1], 0),
+        ],
+    );
+    // На экране `y` растёт вниз: (−0.9, −0.9) → (−0.1, −0.9) → (−0.9, −0.1) — по часовой.
+    let clockwise = Draw::new(
+        "Solid",
+        vec![
+            corner(-0.9, -0.9, 0.5, 1.0, GREEN, 0),
+            corner(-0.1, -0.9, 0.5, 1.0, GREEN, 0),
+            corner(-0.9, -0.1, 0.5, 1.0, GREEN, 0),
+        ],
+    );
+    let counter_clockwise = Draw::new(
+        "Solid",
+        vec![
+            corner(0.1, 0.1, 0.5, 1.0, BLUE, 0),
+            corner(0.1, 0.9, 0.5, 1.0, BLUE, 0),
+            corner(0.9, 0.1, 0.5, 1.0, BLUE, 0),
+        ],
+    );
+    check(
+        Scene {
+            width: 20,
+            height: 20,
+            background: BACKGROUND,
+            with_depth: false,
+            draws: vec![glass, glow, clockwise, counter_clockwise],
+        },
+        2,
+        24,
+    );
+}
+
+/// Пол, уходящий за камеру: вершина с `w < 0` отсекается ближней плоскостью.
+#[test]
+fn clipping_at_the_camera_matches_the_processor() {
+    let floor = Draw::new(
+        "Fill",
+        vec![
+            Corner {
+                place: [-1.0, 1.0, 1.578_947_4, 2.0],
+                tint: RED,
+                layer: 0,
+            },
+            Corner {
+                place: [1.0, 1.0, 1.578_947_4, 2.0],
+                tint: GREEN,
+                layer: 0,
+            },
+            Corner {
+                place: [0.0, 1.0, -2.631_579, -2.0],
+                tint: BLUE,
+                layer: 0,
+            },
+        ],
+    );
+    check(
+        Scene {
+            width: 16,
+            height: 16,
+            background: BACKGROUND,
+            with_depth: true,
+            draws: vec![floor],
+        },
+        2,
+        16,
+    );
+}

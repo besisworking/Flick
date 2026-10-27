@@ -100,16 +100,22 @@ pub const ASPECT_COLOR: u32 = 0x1;
 pub const ASPECT_DEPTH: u32 = 0x2;
 
 pub const LAYOUT_UNDEFINED: u32 = 0;
+pub const LAYOUT_COLOR_ATTACHMENT: u32 = 2;
+pub const LAYOUT_DEPTH_ATTACHMENT: u32 = 3;
 pub const LAYOUT_TRANSFER_SOURCE: u32 = 6;
 pub const LAYOUT_TRANSFER_DESTINATION: u32 = 7;
 
-pub const STAGE_TOP_OF_PIPE: u32 = 0x1;
-pub const STAGE_EARLY_FRAGMENT_TESTS: u32 = 0x100;
-pub const STAGE_LATE_FRAGMENT_TESTS: u32 = 0x200;
-pub const STAGE_COLOR_ATTACHMENT_OUTPUT: u32 = 0x400;
-pub const STAGE_COMPUTE_SHADER: u32 = 0x800;
-pub const STAGE_TRANSFER: u32 = 0x1000;
-pub const STAGE_HOST: u32 = 0x4000;
+/// Стадии конвейера (для барьеров; не путать со стадиями шейдеров `STAGE_*`).
+pub const PIPELINE_STAGE_TOP_OF_PIPE: u32 = 0x1;
+pub const PIPELINE_STAGE_VERTEX_SHADER: u32 = 0x8;
+pub const PIPELINE_STAGE_FRAGMENT_SHADER: u32 = 0x80;
+pub const PIPELINE_STAGE_EARLY_FRAGMENT_TESTS: u32 = 0x100;
+pub const PIPELINE_STAGE_LATE_FRAGMENT_TESTS: u32 = 0x200;
+pub const PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT: u32 = 0x400;
+pub const PIPELINE_STAGE_COMPUTE_SHADER: u32 = 0x800;
+pub const PIPELINE_STAGE_TRANSFER: u32 = 0x1000;
+pub const PIPELINE_STAGE_HOST: u32 = 0x4000;
+pub const PIPELINE_STAGE_ALL_COMMANDS: u32 = 0x10000;
 
 pub const ACCESS_SHADER_WRITE: u32 = 0x40;
 pub const ACCESS_COLOR_READ: u32 = 0x80;
@@ -121,6 +127,24 @@ pub const ACCESS_TRANSFER_WRITE: u32 = 0x1000;
 pub const ACCESS_HOST_READ: u32 = 0x2000;
 
 pub const SUBPASS_EXTERNAL: u32 = !0;
+pub const QUEUE_FAMILY_IGNORED: u32 = !0;
+pub const ATTACHMENT_LOAD: u32 = 0;
+pub const ATTACHMENT_LOAD_DONT_CARE: u32 = 2;
+pub const ATTACHMENT_STORE: u32 = 0;
+pub const ATTACHMENT_STORE_DONT_CARE: u32 = 1;
+pub const SAMPLE_COUNT_1: u32 = 1;
+pub const IMAGE_TYPE_2D: u32 = 1;
+pub const IMAGE_VIEW_TYPE_2D: u32 = 1;
+pub const IMAGE_TILING_OPTIMAL: u32 = 0;
+pub const COLOR_WRITE_ALL: u32 = 0xF;
+pub const BLEND_OPERATION_ADD: u32 = 0;
+pub const VERTEX_INPUT_RATE_VERTEX: u32 = 0;
+pub const POLYGON_MODE_FILL: u32 = 0;
+
+/// Номера полей `VkPhysicalDeviceFeatures` (55 чисел `VkBool32`).
+pub const FEATURE_COUNT: usize = 55;
+pub const FEATURE_VERTEX_PIPELINE_STORES_AND_ATOMICS: usize = 25;
+pub const FEATURE_FRAGMENT_STORES_AND_ATOMICS: usize = 26;
 
 pub const BLEND_ZERO: u32 = 0;
 pub const BLEND_ONE: u32 = 1;
@@ -788,6 +812,7 @@ vulkan_functions! {
     GetPhysicalDeviceProperties: fn(Handle, *mut c_void);
     GetPhysicalDeviceQueueFamilyProperties: fn(Handle, *mut u32, *mut QueueFamilyProperties);
     GetPhysicalDeviceMemoryProperties: fn(Handle, *mut PhysicalDeviceMemoryProperties);
+    GetPhysicalDeviceFeatures: fn(Handle, *mut u32);
     CreateDevice: fn(Handle, *const DeviceCreateInfo, *const c_void, *mut Handle) -> VkResult;
     DestroyDevice: fn(Handle, *const c_void);
     GetDeviceQueue: fn(Handle, u32, u32, *mut Handle);
