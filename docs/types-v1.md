@@ -264,6 +264,7 @@ let moved = world * point                // Transform: метод выбран �
 | `int8.TryFrom(value)` | Любое число → `Option<int8>`: `None`, если значение не помещается. У дробных отбрасывается дробная часть, `NaN` не помещается никуда |
 | `uint8.WrappingFrom(value)` | Целое → целое: младшие биты, по модулю 2ⁿ (`uint8.WrappingFrom(-1) == 255`) |
 | `float32.NearestFrom(value)` | Любое число → дробное: ближайшее представимое, одно округление (как команда процессора); слишком большое — бесконечность |
+| `float32.FromBits(raw)`, `value.Bits()` | Те же биты в другом типе: `float32` ↔ `uint32`, `float64` ↔ `uint64` (IEEE 754). Для форматов файлов и сети; одна команда или ничего. В интерпретаторе сигнальное NaN становится тихим |
 | `count.WrappingAdd(other)`, `WrappingSubtract`, `WrappingMultiply` | Заворачивание при переполнении |
 | `SaturatingAdd`, `SaturatingSubtract` | Насыщение: остановка на границе типа |
 | `CheckedAdd`, `CheckedSubtract`, `CheckedMultiply` | `Option`: `None` при переполнении |

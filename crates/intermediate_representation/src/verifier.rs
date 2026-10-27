@@ -415,10 +415,33 @@ impl FunctionVerifier<'_> {
                 }
             }
             Operation::Convert { value, mode } => {
-                let target = match mode {
-                    ConversionMode::Exact | ConversionMode::Wrapping | ConversionMode::Nearest => {
-                        Some(result_type.clone())
+                if *mode == ConversionMode::Bits {
+                    let width = |value_type: &IrType| match value_type {
+                        IrType::Float32 => Some((32, true)),
+                        IrType::Float64 => Some((64, true)),
+                        IrType::Integer(integer) if !integer.is_signed => {
+                            Some((integer.bits, false))
+                        }
+                        _ => None,
+                    };
+                    let source = width(self.value_type(*value));
+                    let target = width(&result_type);
+                    let is_pair = matches!((source, target),
+                        (Some((source_bits, source_float)), Some((target_bits, target_float)))
+                            if source_bits == target_bits && source_float != target_float);
+                    if !is_pair {
+                        self.error(
+                            "`bits_convert` goes between a float and an unsigned integer of its width"
+                                .to_string(),
+                        );
                     }
+                    return;
+                }
+                let target = match mode {
+                    ConversionMode::Exact
+                    | ConversionMode::Wrapping
+                    | ConversionMode::Nearest
+                    | ConversionMode::Bits => Some(result_type.clone()),
                     ConversionMode::Checked(layout) => {
                         if result_type != IrType::Enum(*layout) {
                             self.error(

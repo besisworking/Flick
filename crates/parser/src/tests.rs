@@ -1258,3 +1258,39 @@ fn fragment_shaders_take_drawing_settings() {
         ]
     );
 }
+
+#[test]
+fn register_words_are_ordinary_names_elsewhere() {
+    let parsed = parse_text(&lines(&[
+        "module device",
+        "",
+        "registers Status",
+        "{",
+        "    read_only uint32 state at 0x04",
+        "    {",
+        "        bit ready at 0",
+        "        bits mode at 1..3",
+        "    }",
+        "}",
+        "",
+        "function uint32 Count(uint32 bits, uint32 at)",
+        "{",
+        "    let bit = bits >> at",
+        "    return bit & 1",
+        "}",
+    ]));
+    assert!(messages(&parsed).is_empty(), "{:?}", messages(&parsed));
+    // На своём месте слово обязательно.
+    let broken = parse_text(&lines(&[
+        "module device",
+        "",
+        "registers Status",
+        "{",
+        "    uint32 state 0x04",
+        "}",
+    ]));
+    assert_eq!(
+        messages(&broken),
+        vec!["expected `at` and the register offset, found number `0x04`".to_string()]
+    );
+}

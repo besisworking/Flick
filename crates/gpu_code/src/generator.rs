@@ -2845,6 +2845,10 @@ impl<'m> Generator<'m> {
     ) -> Result<Value> {
         let source_type = state.function.value_type(value).clone();
         let value = self.id(state, value)?;
+        if mode == ConversionMode::Bits {
+            let target = self.ir_type(result_type)?;
+            return Ok(Value::Id(self.emit(state, op::BITCAST, target, &[value])));
+        }
         let bool_type = self.bool_type();
         // `index` на видеокарте — `uint32`.
         let as_gpu = |value_type: &IrType| match value_type {

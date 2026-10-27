@@ -655,7 +655,7 @@ impl Parser<'_> {
 
         let type_reference = self.parse_type()?;
         let name = self.expect_identifier()?;
-        self.expect_keyword(Keyword::At, "`at` and the register offset")?;
+        self.expect_word("at", "`at` and the register offset")?;
         let offset = self.parse_number_literal()?;
         let header_end = self.previous_end();
 
@@ -682,16 +682,22 @@ impl Parser<'_> {
     }
 
     fn parse_bit_field(&mut self) -> ParseResult<BitField> {
+        // `bit`, `bits` и `at` — слова только здесь: в остальном коде это обычные имена.
         let keyword = self.current();
-        let is_range = match keyword.kind {
-            TokenKind::Keyword(Keyword::Bit) => false,
-            TokenKind::Keyword(Keyword::Bits) => true,
+        let word = if keyword.kind == TokenKind::Identifier {
+            self.text_of(keyword)
+        } else {
+            ""
+        };
+        let is_range = match word {
+            "bit" => false,
+            "bits" => true,
             _ => return Err(self.error_expected("`bit` or `bits`")),
         };
         self.advance();
 
         let name = self.expect_identifier()?;
-        self.expect_keyword(Keyword::At, "`at` and the bit position")?;
+        self.expect_word("at", "`at` and the bit position")?;
         let first = self.parse_number_literal()?;
         let position = if is_range {
             self.expect(TokenKind::DotDot, "`..` between the first and the last bit")?;

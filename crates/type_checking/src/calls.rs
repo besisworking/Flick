@@ -988,6 +988,16 @@ impl Checker<'_> {
                 "SquareRoot" | "Absolute" | "Floor" | "Ceiling" | "Round" | "Truncate" => {
                     (true, Vec::new(), value.clone())
                 }
+                // Биты числа: `float32` ↔ `uint32`, `float64` ↔ `uint64`.
+                "Bits" => (true, Vec::new(), Type::Primitive(bits_type(primitive))),
+                "FromBits" => (
+                    false,
+                    vec![FieldInfo::new(
+                        Some("raw".to_string()),
+                        Type::Primitive(bits_type(primitive)),
+                    )],
+                    value.clone(),
+                ),
                 "Minimum" | "Maximum" => (true, other(), value.clone()),
                 _ => return None,
             }
@@ -2446,5 +2456,14 @@ fn replace_in_signature(signature: Signature, base: &Type, distinct: &Type) -> S
             })
             .collect(),
         return_type: replace(&signature.return_type, base, distinct),
+    }
+}
+
+/// Целое без знака той же ширины, что дробный тип.
+fn bits_type(float: Primitive) -> Primitive {
+    if float == Primitive::Float64 {
+        Primitive::UInt64
+    } else {
+        Primitive::UInt32
     }
 }

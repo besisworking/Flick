@@ -114,7 +114,7 @@
         },
         {
           "name": "keyword.declaration.flick",
-          "match": "\\b(module|import|function|task|struct|enum|resource|type|distinct|registers|let|var|mutable|constant|extend|contract|fulfills|public|hardware_permissions|bit|bits|at|read_only|write_only|write_one_to_clear|cleanup|kernel|vertex|fragment|operator|stops)\\b"
+          "match": "\\b(module|import|function|task|struct|enum|resource|type|distinct|registers|let|var|mutable|constant|extend|contract|fulfills|public|hardware_permissions|read_only|write_only|write_one_to_clear|cleanup|kernel|vertex|fragment|operator|stops)\\b"
         },
         {
           "name": "storage.modifier.flick",

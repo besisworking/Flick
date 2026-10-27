@@ -307,6 +307,16 @@ impl<'source> Parser<'source> {
         self.expect(TokenKind::Keyword(keyword), description)
     }
 
+    /// Слово на своём месте (`at` в регистрах): не ключевое, в другом месте это имя.
+    pub(crate) fn expect_word(&mut self, word: &str, description: &str) -> ParseResult<Token> {
+        let token = self.current();
+        if token.kind == TokenKind::Identifier && self.text_of(token) == word {
+            Ok(self.advance())
+        } else {
+            Err(self.error_expected(description))
+        }
+    }
+
     pub(crate) fn expect_identifier(&mut self) -> ParseResult<Name> {
         let token = self.current();
         if token.kind == TokenKind::Identifier {

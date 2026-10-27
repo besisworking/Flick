@@ -1433,11 +1433,33 @@ impl<'module> Machine<'module> {
         target_type: &IrType,
         mode: ConversionMode,
     ) -> Result<Value, Trap> {
+        if mode == ConversionMode::Bits {
+            // Дробные хранятся как `f64`; `float32` — точно представимым, поэтому его биты
+            // восстанавливаются без потерь.
+            return match (source, target_type) {
+                (Value::Float(value), IrType::Integer(_)) if *source_type == IrType::Float32 => {
+                    Ok(Value::Integer(i128::from((value as f32).to_bits())))
+                }
+                (Value::Float(value), IrType::Integer(_)) => {
+                    Ok(Value::Integer(i128::from(value.to_bits())))
+                }
+                (Value::Integer(bits), IrType::Float32) => {
+                    Ok(Value::Float(f64::from(f32::from_bits(bits as u32))))
+                }
+                (Value::Integer(bits), IrType::Float64) => {
+                    Ok(Value::Float(f64::from_bits(bits as u64)))
+                }
+                (other, _) => Err(Trap::MalformedProgram(format!(
+                    "cannot take the bits of {other}"
+                ))),
+            };
+        }
         // Для `TryFrom` результат — `Option`, а нужный числовой тип — его значение `Some`.
         let numeric_target = match mode {
-            ConversionMode::Exact | ConversionMode::Wrapping | ConversionMode::Nearest => {
-                target_type.clone()
-            }
+            ConversionMode::Exact
+            | ConversionMode::Wrapping
+            | ConversionMode::Nearest
+            | ConversionMode::Bits => target_type.clone(),
             ConversionMode::Checked(layout) => {
                 let some = self.variant_index(layout, "Some")?;
                 self.module.enums[layout.0].variants[some].payload[0].clone()
@@ -1478,10 +1500,12 @@ impl<'module> Machine<'module> {
                 Number::Float(value) => Value::Float(value),
             });
         match mode {
-            ConversionMode::Exact | ConversionMode::Wrapping | ConversionMode::Nearest => converted
-                .ok_or_else(|| {
-                    Trap::MalformedProgram("an exact conversion lost the value".to_string())
-                }),
+            ConversionMode::Exact
+            | ConversionMode::Wrapping
+            | ConversionMode::Nearest
+            | ConversionMode::Bits => converted.ok_or_else(|| {
+                Trap::MalformedProgram("an exact conversion lost the value".to_string())
+            }),
             ConversionMode::Checked(layout) => match converted {
                 Some(value) => self.some(layout, value),
                 None => self.none(layout),

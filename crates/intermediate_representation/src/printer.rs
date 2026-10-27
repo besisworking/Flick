@@ -216,6 +216,7 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
             ConversionMode::Checked(_) => format!("try_convert v{}", value.0),
             ConversionMode::Wrapping => format!("wrapping_convert v{}", value.0),
             ConversionMode::Nearest => format!("nearest_convert v{}", value.0),
+            ConversionMode::Bits => format!("bits_convert v{}", value.0),
         },
         Operation::MakeStruct { layout, fields } => format!(
             "make {} {{{}}}",

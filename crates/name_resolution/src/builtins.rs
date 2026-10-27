@@ -237,7 +237,9 @@ pub(crate) const INTEGER_METHODS: [&str; 14] = [
 
 /// Дробные примитивы и их математические функции (`value.SquareRoot()`, `a.Minimum(b)`).
 pub(crate) const FLOAT_TYPES: [&str; 2] = ["float32", "float64"];
-pub(crate) const FLOAT_METHODS: [&str; 8] = [
+pub(crate) const FLOAT_METHODS: [&str; 10] = [
+    "Bits",
+    "FromBits",
     "SquareRoot",
     "Absolute",
     "Floor",

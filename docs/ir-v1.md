@@ -109,6 +109,7 @@ function engine.math.SumOfSquares(v0: i64) -> i64
 | `bitwise_and/or/xor`, `shift_left/right` | битовые операции; у сдвига величина может быть любого целого типа |
 | `equal`, `not_equal`, `less`, ... | сравнения, результат `bool` |
 | `convert v` / `try_convert v` | `T.From(x)` / `T.TryFrom(x)` (второе даёт `Option`) |
+| `bits_convert v` | `float32.FromBits(raw)`, `value.Bits()`: те же биты, другой тип той же ширины |
 | `make S {…}`, `field v.N` | создать структуру, прочитать поле значения |
 | `variant V(…)`, `tag v`, `variant_field v.V.N` | создать вариант, узнать номер, достать данные |
 | `stack_slot T`, `load p`, `store p, v` | место в памяти функции, чтение, запись |

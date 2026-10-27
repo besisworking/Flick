@@ -1099,14 +1099,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        for expected in [
-            Keyword::Registers,
-            Keyword::At,
-            Keyword::Bit,
-            Keyword::Bits,
-            Keyword::ReadOnly,
-            Keyword::Hardware,
-        ] {
+        for expected in [Keyword::Registers, Keyword::ReadOnly, Keyword::Hardware] {
             assert!(keywords.contains(&expected), "missing {expected:?}");
         }
         assert!(

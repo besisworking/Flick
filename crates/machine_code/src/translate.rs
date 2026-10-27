@@ -2848,10 +2848,19 @@ impl Translator<'_, '_> {
     ) -> TranslationResult<Value> {
         let source_type = self.ir_type(value).clone();
         let source = self.value(value)?;
+        if mode == ConversionMode::Bits {
+            // Регистр тот же по ширине: одна команда `movd`/`movq` или вовсе ничего.
+            let target = self.machine_type_of(result_type)?;
+            return Ok(self
+                .builder
+                .ins()
+                .bitcast(target, MemFlagsData::new(), source));
+        }
         let target_type = match mode {
-            ConversionMode::Exact | ConversionMode::Wrapping | ConversionMode::Nearest => {
-                result_type.clone()
-            }
+            ConversionMode::Exact
+            | ConversionMode::Wrapping
+            | ConversionMode::Nearest
+            | ConversionMode::Bits => result_type.clone(),
             ConversionMode::Checked(layout) => {
                 let some = self.variant_index(layout, "Some")?;
                 self.module.enums[layout.0].variants[some].payload[0].clone()
@@ -2861,9 +2870,10 @@ impl Translator<'_, '_> {
         // дробного: `Wrapping` и `Nearest` — это они же, без проверки «помещается».
         let (converted, fits) = self.convert_number(source, &source_type, &target_type)?;
         match mode {
-            ConversionMode::Exact | ConversionMode::Wrapping | ConversionMode::Nearest => {
-                Ok(converted)
-            }
+            ConversionMode::Exact
+            | ConversionMode::Wrapping
+            | ConversionMode::Nearest
+            | ConversionMode::Bits => Ok(converted),
             ConversionMode::Checked(layout) => {
                 let fits = match fits {
                     Some(fits) => fits,

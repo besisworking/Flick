@@ -892,6 +892,43 @@ fn option_and_result_methods_match_the_interpreter() {
 }
 
 #[test]
+fn float_bits_match_the_interpreter() {
+    let module = compile_one(&[
+        "function uint32 Bits32(float32 value) { return value.Bits() }",
+        "function uint64 Bits64(float64 value) { return value.Bits() }",
+        "function float32 FromBits32(uint32 raw) { return float32.FromBits(raw) }",
+        "function float64 FromBits64(uint64 raw) { return float64.FromBits(raw) }",
+        "function boolean RoundTrip(float32 value) { return float32.FromBits(value.Bits()) == value }",
+    ]);
+    let numbers = floats(&[0.0, -0.0, 1.5, -2.25, 1e10, f64::INFINITY, f64::NAN]);
+    assert_eq!(assert_agreement(&module, "game.Bits32", &numbers), 7);
+    assert_eq!(assert_agreement(&module, "game.Bits64", &numbers), 7);
+    assert_eq!(assert_agreement(&module, "game.RoundTrip", &numbers), 7);
+    let words = integers(&[0, 1, 0x3FC0_0000, 0x8000_0000, 0x7F80_0000, 0x7FC0_0000]);
+    assert_eq!(assert_agreement(&module, "game.FromBits32", &words), 6);
+    let wide = integers(&[0, 1, 0x3FF8_0000_0000_0000, 0x8000_0000_0000_0000]);
+    assert_eq!(assert_agreement(&module, "game.FromBits64", &wide), 4);
+    let call = |name: &str, value: Value| {
+        let function = module.function_by_name(name).expect(name);
+        Machine::new(&module)
+            .call(function, vec![value])
+            .expect(name)
+    };
+    assert_eq!(
+        call("game.Bits32", Value::Float(1.5)),
+        Value::Integer(0x3FC0_0000)
+    );
+    assert_eq!(
+        call("game.Bits64", Value::Float(-0.0)),
+        Value::Integer(0x8000_0000_0000_0000)
+    );
+    assert_eq!(
+        call("game.FromBits32", Value::Integer(0x4049_0FDB)),
+        Value::Float(f64::from(std::f32::consts::PI))
+    );
+}
+
+#[test]
 fn bit_counting_matches_the_interpreter_at_every_width() {
     let module = compile_one(&[
         "function int8 Ones8(int8 value) { return value.CountOnes() }",

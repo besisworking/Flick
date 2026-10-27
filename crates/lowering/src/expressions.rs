@@ -1950,7 +1950,7 @@ impl Lowerer<'_> {
         }
         if matches!(
             name.as_str(),
-            "From" | "TryFrom" | "Filled" | "WrappingFrom" | "NearestFrom"
+            "From" | "TryFrom" | "Filled" | "WrappingFrom" | "NearestFrom" | "FromBits"
         ) {
             // Методы, вызванные через тип: `int64.From(x)`, `vector3_float32.Filled(0.0)`.
             let Some(argument) = arguments.first() else {
@@ -1969,6 +1969,10 @@ impl Lowerer<'_> {
                 ("NearestFrom", _) => Operation::Convert {
                     value: argument,
                     mode: ConversionMode::Nearest,
+                },
+                ("FromBits", _) => Operation::Convert {
+                    value: argument,
+                    mode: ConversionMode::Bits,
                 },
                 ("TryFrom", IrType::Enum(layout)) => Operation::Convert {
                     value: argument,
@@ -1991,6 +1995,16 @@ impl Lowerer<'_> {
         let mut values = vec![receiver];
         for argument in arguments {
             values.push(self.lower_expression(state, &argument.value)?);
+        }
+        if name == "Bits" {
+            return Ok(self.append(
+                state,
+                Operation::Convert {
+                    value: receiver,
+                    mode: ConversionMode::Bits,
+                },
+                result_type,
+            ));
         }
         // Модуль целого: большее из `x` и `0 - x`. Вычитание проверяемое, поэтому у
         // наименьшего числа типа — та же остановка по переполнению, что у `-x`.

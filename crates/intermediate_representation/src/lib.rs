@@ -290,6 +290,9 @@ impl MathFunction {
 pub enum ConversionMode {
     /// Без потерь — проверено компилятором (`int64.From`).
     Exact,
+    /// Те же биты в другом типе той же ширины: `float32` ↔ `uint32`, `float64` ↔ `uint64`
+    /// (`float32.FromBits(raw)`, `value.Bits()`).
+    Bits,
     /// С проверкой: `Option` с этой раскладкой, `None`, если не помещается (`int8.TryFrom`).
     Checked(EnumId),
     /// Целое → целое: младшие биты (`uint8.WrappingFrom`), по модулю 2ⁿ.
