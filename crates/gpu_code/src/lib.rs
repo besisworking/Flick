@@ -29,7 +29,8 @@ mod spirv;
 
 use intermediate_representation::{FunctionId, GroupKernel, IrType, Module, ShaderStage};
 
-/// Коды ловушек в буфере ловушек (0 — ловушки не было).
+/// Коды ловушек. Запись ловушки — одно число `номер потока · 16 + код` в начале буфера
+/// ловушек (набор 1, привязка 0); `0xFFFFFFFF` — ловушки не было (`decode_trap`).
 pub mod trap_codes {
     pub const OVERFLOW: u32 = 1;
     pub const DIVISION_BY_ZERO: u32 = 2;
@@ -40,6 +41,18 @@ pub mod trap_codes {
     pub const OTHER: u32 = 7;
     pub const POINT_OUTSIDE_TEXTURE: u32 = 8;
 }
+
+/// Ловушка из первых четырёх байтов буфера ловушек: `None`, если её не было.
+pub fn decode_trap(record: [u8; 4]) -> Option<simulator::GpuTrap> {
+    let key = u32::from_le_bytes(record);
+    (key != u32::MAX).then_some(simulator::GpuTrap {
+        code: key & 15,
+        thread: key >> 4,
+    })
+}
+
+/// Начальные байты буфера ловушек: «ловушки не было».
+pub const NO_TRAP: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
 
 /// Готовый модуль SPIR-V и описание его ядер.
 #[derive(Debug, Clone)]

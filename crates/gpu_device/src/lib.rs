@@ -1,0 +1,828 @@
+//! Запуск кода Flick на настоящей видеокарте через Vulkan.
+//!
+//! Драйвер Vulkan загружается во время работы (`vulkan-1.dll` в Windows, `libvulkan.so.1` в
+//! Linux), поэтому компилятор собирается и работает и там, где Vulkan нет: тогда
+//! `GpuDevice::open` отвечает ошибкой, и проверки идут только на исполнителе SPIR-V.
+//!
+//! Запуск ядра — те же `Dispatch` и ответ, что у `gpu_code::simulator`: проверки сравнивают
+//! видеокарту с исполнителем и с процессором одной и той же записью.
+
+mod library;
+pub mod vulkan;
+
+use std::ffi::{CString, c_void};
+
+use gpu_code::simulator::{Dispatch, GpuTrap};
+use gpu_code::{GpuProgram, KernelInterface};
+
+use vulkan::{Functions, Handle, NonDispatchable, structure};
+
+/// Открытая видеокарта: экземпляр Vulkan, устройство и очередь вычислений.
+pub struct GpuDevice {
+    functions: Functions,
+    instance: Handle,
+    device: Handle,
+    queue: Handle,
+    queue_family: u32,
+    memory: vulkan::PhysicalDeviceMemoryProperties,
+    name: String,
+}
+
+// Видеокарта используется из одного потока за раз (`&mut` не нужен: запуски независимы).
+unsafe impl Send for GpuDevice {}
+
+impl GpuDevice {
+    /// Открывает видеокарту: дискретную, если есть, иначе первую с очередью вычислений.
+    /// Номер другой — в переменной окружения `FLICK_GPU` (по списку `vkEnumeratePhysicalDevices`).
+    pub fn open() -> Result<GpuDevice, String> {
+        let (get_instance_proc_address, create_instance) = library::load()?;
+        let application_name = c"Flick";
+        let application = vulkan::ApplicationInfo {
+            sType: structure::APPLICATION_INFO,
+            pNext: std::ptr::null(),
+            pApplicationName: application_name.as_ptr(),
+            applicationVersion: 1,
+            pEngineName: application_name.as_ptr(),
+            engineVersion: 1,
+            apiVersion: vulkan::API_VERSION_1_1,
+        };
+        let instance_info = vulkan::InstanceCreateInfo {
+            sType: structure::INSTANCE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            pApplicationInfo: &application,
+            enabledLayerCount: 0,
+            ppEnabledLayerNames: std::ptr::null(),
+            enabledExtensionCount: 0,
+            ppEnabledExtensionNames: std::ptr::null(),
+        };
+        let mut instance: Handle = std::ptr::null_mut();
+        // SAFETY: структуры заполнены по спецификации, указатели живут до конца вызова.
+        check(
+            unsafe { create_instance(&instance_info, std::ptr::null(), &mut instance) },
+            "vkCreateInstance",
+        )?;
+        // SAFETY: функция и живой экземпляр — от того же драйвера.
+        let functions = unsafe { Functions::load(get_instance_proc_address, instance) }?;
+        let mut opened = GpuDevice {
+            functions,
+            instance,
+            device: std::ptr::null_mut(),
+            queue: std::ptr::null_mut(),
+            queue_family: 0,
+            memory: vulkan::PhysicalDeviceMemoryProperties {
+                memoryTypeCount: 0,
+                memoryTypes: [vulkan::MemoryType::default(); 32],
+                memoryHeapCount: 0,
+                memoryHeaps: [vulkan::MemoryHeap::default(); 16],
+            },
+            name: String::new(),
+        };
+        opened.choose_device()?;
+        Ok(opened)
+    }
+
+    /// Имя видеокарты и её вид («discrete», «integrated»…).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn choose_device(&mut self) -> Result<(), String> {
+        let functions = &self.functions;
+        let mut count = 0;
+        // SAFETY: сначала число, затем сами описатели — обычный порядок Vulkan.
+        check(
+            unsafe {
+                (functions.EnumeratePhysicalDevices)(
+                    self.instance,
+                    &mut count,
+                    std::ptr::null_mut(),
+                )
+            },
+            "vkEnumeratePhysicalDevices",
+        )?;
+        let mut devices = vec![std::ptr::null_mut(); count as usize];
+        check(
+            unsafe {
+                (functions.EnumeratePhysicalDevices)(
+                    self.instance,
+                    &mut count,
+                    devices.as_mut_ptr(),
+                )
+            },
+            "vkEnumeratePhysicalDevices",
+        )?;
+        devices.truncate(count as usize);
+        let wanted: Option<usize> = std::env::var("FLICK_GPU")
+            .ok()
+            .and_then(|text| text.trim().parse().ok());
+        let mut candidates = Vec::new();
+        for (number, &physical) in devices.iter().enumerate() {
+            // Свойства — большая структура; нужны первые поля: версия, вид, имя.
+            let mut properties = [0u64; 128];
+            // SAFETY: 1024 байта больше `VkPhysicalDeviceProperties` (824 байта).
+            unsafe {
+                (functions.GetPhysicalDeviceProperties)(physical, properties.as_mut_ptr().cast())
+            };
+            let bytes: &[u8] = bytemuck_bytes(&properties);
+            let device_type = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let name_bytes = &bytes[20..276];
+            let end = name_bytes
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(name_bytes.len());
+            let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
+            let mut family_count = 0;
+            unsafe {
+                (functions.GetPhysicalDeviceQueueFamilyProperties)(
+                    physical,
+                    &mut family_count,
+                    std::ptr::null_mut(),
+                )
+            };
+            let mut families =
+                vec![vulkan::QueueFamilyProperties::default(); family_count as usize];
+            unsafe {
+                (functions.GetPhysicalDeviceQueueFamilyProperties)(
+                    physical,
+                    &mut family_count,
+                    families.as_mut_ptr(),
+                )
+            };
+            // Очередь, которая умеет и рисовать, и считать: она нужна для обоих видов работы.
+            let Some(family) = families.iter().position(|family| {
+                family.queueFlags & (vulkan::QUEUE_COMPUTE | vulkan::QUEUE_GRAPHICS)
+                    == vulkan::QUEUE_COMPUTE | vulkan::QUEUE_GRAPHICS
+            }) else {
+                continue;
+            };
+            candidates.push((number, physical, device_type, name, family as u32));
+        }
+        let chosen = match wanted {
+            Some(number) => candidates.iter().find(|candidate| candidate.0 == number),
+            // Дискретная (2), затем встроенная (1), затем любая.
+            None => candidates
+                .iter()
+                .find(|candidate| candidate.2 == 2)
+                .or_else(|| candidates.iter().find(|candidate| candidate.2 == 1))
+                .or_else(|| candidates.first()),
+        };
+        let Some((_, physical, device_type, name, family)) = chosen.cloned() else {
+            return Err("there is no video card with a graphics and compute queue".to_string());
+        };
+        let kind = vulkan::DEVICE_TYPE_NAMES
+            .get(device_type as usize)
+            .copied()
+            .unwrap_or("unknown");
+        self.name = format!("{name} ({kind})");
+        unsafe { (functions.GetPhysicalDeviceMemoryProperties)(physical, &mut self.memory) };
+        let priority = 1.0f32;
+        let queue_info = vulkan::DeviceQueueCreateInfo {
+            sType: structure::DEVICE_QUEUE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            queueFamilyIndex: family,
+            queueCount: 1,
+            pQueuePriorities: &priority,
+        };
+        let device_info = vulkan::DeviceCreateInfo {
+            sType: structure::DEVICE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &queue_info,
+            enabledLayerCount: 0,
+            ppEnabledLayerNames: std::ptr::null(),
+            enabledExtensionCount: 0,
+            ppEnabledExtensionNames: std::ptr::null(),
+            pEnabledFeatures: std::ptr::null(),
+        };
+        check(
+            unsafe {
+                (functions.CreateDevice)(physical, &device_info, std::ptr::null(), &mut self.device)
+            },
+            "vkCreateDevice",
+        )?;
+        unsafe { (functions.GetDeviceQueue)(self.device, family, 0, &mut self.queue) };
+        self.queue_family = family;
+        Ok(())
+    }
+
+    /// Выполняет ядро на видеокарте: буферы — байты по привязкам набора 0 (меняются на
+    /// месте), константы запуска, число потоков — как у исполнителя SPIR-V. Ответ — ловушка
+    /// потока с наименьшим номером, если была.
+    pub fn run_kernel(
+        &self,
+        program: &GpuProgram,
+        dispatch: Dispatch,
+    ) -> Result<Option<GpuTrap>, String> {
+        let Some(kernel) = program
+            .kernels
+            .iter()
+            .find(|kernel| kernel.name == dispatch.kernel)
+        else {
+            return Err(format!("there is no kernel `{}`", dispatch.kernel));
+        };
+        if !kernel.textures.is_empty() || !dispatch.images.is_empty() {
+            return Err("textures on the video card are not supported yet".to_string());
+        }
+        let mut run = Run::new(self);
+        run.kernel(program, kernel, dispatch)
+    }
+
+    fn memory_type(&self, allowed: u32, wanted: u32) -> Option<u32> {
+        (0..self.memory.memoryTypeCount).find(|&index| {
+            allowed & (1 << index) != 0
+                && self.memory.memoryTypes[index as usize].propertyFlags & wanted == wanted
+        })
+    }
+}
+
+impl Drop for GpuDevice {
+    fn drop(&mut self) {
+        // SAFETY: устройство и экземпляр созданы этим объектом и больше не используются.
+        unsafe {
+            if !self.device.is_null() {
+                (self.functions.DeviceWaitIdle)(self.device);
+                (self.functions.DestroyDevice)(self.device, std::ptr::null());
+            }
+            (self.functions.DestroyInstance)(self.instance, std::ptr::null());
+        }
+    }
+}
+
+/// Буфер в памяти, видной и процессору, и видеокарте.
+struct Buffer {
+    buffer: NonDispatchable,
+    memory: NonDispatchable,
+    size: u64,
+}
+
+/// Всё, что создано для одного запуска; освобождается в конце (и при ошибке).
+struct Run<'d> {
+    device: &'d GpuDevice,
+    buffers: Vec<Buffer>,
+    shader_modules: Vec<NonDispatchable>,
+    set_layouts: Vec<NonDispatchable>,
+    pipeline_layouts: Vec<NonDispatchable>,
+    pipelines: Vec<NonDispatchable>,
+    descriptor_pools: Vec<NonDispatchable>,
+    command_pools: Vec<NonDispatchable>,
+    fences: Vec<NonDispatchable>,
+}
+
+impl<'d> Run<'d> {
+    fn new(device: &'d GpuDevice) -> Run<'d> {
+        Run {
+            device,
+            buffers: Vec::new(),
+            shader_modules: Vec::new(),
+            set_layouts: Vec::new(),
+            pipeline_layouts: Vec::new(),
+            pipelines: Vec::new(),
+            descriptor_pools: Vec::new(),
+            command_pools: Vec::new(),
+            fences: Vec::new(),
+        }
+    }
+
+    fn functions(&self) -> &'d Functions {
+        &self.device.functions
+    }
+
+    /// Буфер хранения с этими байтами (не меньше 16 байтов: пустой буфер Vulkan не принимает).
+    fn buffer(&mut self, bytes: &[u8]) -> Result<usize, String> {
+        let functions = self.functions();
+        let device = self.device.device;
+        let size = (bytes.len().max(16) as u64).next_multiple_of(16);
+        let info = vulkan::BufferCreateInfo {
+            sType: structure::BUFFER_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            size,
+            usage: vulkan::BUFFER_USAGE_STORAGE
+                | vulkan::BUFFER_USAGE_TRANSFER_SOURCE
+                | vulkan::BUFFER_USAGE_TRANSFER_DESTINATION,
+            sharingMode: 0,
+            queueFamilyIndexCount: 0,
+            pQueueFamilyIndices: std::ptr::null(),
+        };
+        let mut buffer = 0;
+        check(
+            unsafe { (functions.CreateBuffer)(device, &info, std::ptr::null(), &mut buffer) },
+            "vkCreateBuffer",
+        )?;
+        let mut requirements = vulkan::MemoryRequirements::default();
+        unsafe { (functions.GetBufferMemoryRequirements)(device, buffer, &mut requirements) };
+        let Some(memory_type) = self.device.memory_type(
+            requirements.memoryTypeBits,
+            vulkan::MEMORY_HOST_VISIBLE | vulkan::MEMORY_HOST_COHERENT,
+        ) else {
+            unsafe { (functions.DestroyBuffer)(device, buffer, std::ptr::null()) };
+            return Err("the video card has no memory the processor can see".to_string());
+        };
+        let allocate = vulkan::MemoryAllocateInfo {
+            sType: structure::MEMORY_ALLOCATE_INFO,
+            pNext: std::ptr::null(),
+            allocationSize: requirements.size,
+            memoryTypeIndex: memory_type,
+        };
+        let mut memory = 0;
+        if let Err(error) = check(
+            unsafe { (functions.AllocateMemory)(device, &allocate, std::ptr::null(), &mut memory) },
+            "vkAllocateMemory",
+        ) {
+            unsafe { (functions.DestroyBuffer)(device, buffer, std::ptr::null()) };
+            return Err(error);
+        }
+        self.buffers.push(Buffer {
+            buffer,
+            memory,
+            size,
+        });
+        check(
+            unsafe { (functions.BindBufferMemory)(device, buffer, memory, 0) },
+            "vkBindBufferMemory",
+        )?;
+        self.write_buffer(self.buffers.len() - 1, bytes)?;
+        Ok(self.buffers.len() - 1)
+    }
+
+    fn write_buffer(&self, index: usize, bytes: &[u8]) -> Result<(), String> {
+        let functions = self.functions();
+        let buffer = &self.buffers[index];
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        check(
+            unsafe {
+                (functions.MapMemory)(
+                    self.device.device,
+                    buffer.memory,
+                    0,
+                    buffer.size,
+                    0,
+                    &mut mapped,
+                )
+            },
+            "vkMapMemory",
+        )?;
+        // SAFETY: отображено `size` байтов, `size >= bytes.len()`; остаток — нули.
+        unsafe {
+            std::ptr::write_bytes(mapped.cast::<u8>(), 0, buffer.size as usize);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
+            (functions.UnmapMemory)(self.device.device, buffer.memory);
+        }
+        Ok(())
+    }
+
+    fn read_buffer(&self, index: usize, bytes: &mut [u8]) -> Result<(), String> {
+        let functions = self.functions();
+        let buffer = &self.buffers[index];
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        check(
+            unsafe {
+                (functions.MapMemory)(
+                    self.device.device,
+                    buffer.memory,
+                    0,
+                    buffer.size,
+                    0,
+                    &mut mapped,
+                )
+            },
+            "vkMapMemory",
+        )?;
+        // SAFETY: отображено `size >= bytes.len()` байтов.
+        unsafe {
+            std::ptr::copy_nonoverlapping(mapped.cast::<u8>(), bytes.as_mut_ptr(), bytes.len());
+            (functions.UnmapMemory)(self.device.device, buffer.memory);
+        }
+        Ok(())
+    }
+
+    fn shader_module(&mut self, words: &[u32]) -> Result<NonDispatchable, String> {
+        let info = vulkan::ShaderModuleCreateInfo {
+            sType: structure::SHADER_MODULE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            codeSize: words.len() * 4,
+            pCode: words.as_ptr(),
+        };
+        let mut module = 0;
+        check(
+            unsafe {
+                (self.functions().CreateShaderModule)(
+                    self.device.device,
+                    &info,
+                    std::ptr::null(),
+                    &mut module,
+                )
+            },
+            "vkCreateShaderModule",
+        )?;
+        self.shader_modules.push(module);
+        Ok(module)
+    }
+
+    /// Набор привязок: по буферу хранения на привязку.
+    fn storage_set_layout(
+        &mut self,
+        bindings: &[u32],
+        stages: u32,
+    ) -> Result<NonDispatchable, String> {
+        let descriptions: Vec<vulkan::DescriptorSetLayoutBinding> = bindings
+            .iter()
+            .map(|&binding| vulkan::DescriptorSetLayoutBinding {
+                binding,
+                descriptorType: vulkan::DESCRIPTOR_STORAGE_BUFFER,
+                descriptorCount: 1,
+                stageFlags: stages,
+                pImmutableSamplers: std::ptr::null(),
+            })
+            .collect();
+        let info = vulkan::DescriptorSetLayoutCreateInfo {
+            sType: structure::DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            bindingCount: descriptions.len() as u32,
+            pBindings: descriptions.as_ptr(),
+        };
+        let mut layout = 0;
+        check(
+            unsafe {
+                (self.functions().CreateDescriptorSetLayout)(
+                    self.device.device,
+                    &info,
+                    std::ptr::null(),
+                    &mut layout,
+                )
+            },
+            "vkCreateDescriptorSetLayout",
+        )?;
+        self.set_layouts.push(layout);
+        Ok(layout)
+    }
+
+    fn kernel(
+        &mut self,
+        program: &GpuProgram,
+        kernel: &KernelInterface,
+        dispatch: Dispatch,
+    ) -> Result<Option<GpuTrap>, String> {
+        let functions = self.functions();
+        let device = self.device.device;
+        // Буферы массивов (по привязкам) и буфер ловушек.
+        let mut array_buffers = Vec::new();
+        for array in &kernel.arrays {
+            let Some(bytes) = dispatch.buffers.get(array.binding as usize) else {
+                return Err(format!("no bytes for binding {}", array.binding));
+            };
+            array_buffers.push((array.binding, self.buffer(bytes)?));
+        }
+        let trap_buffer = self.buffer(&gpu_code::NO_TRAP)?;
+        let module = self.shader_module(&program.words)?;
+        let bindings: Vec<u32> = kernel.arrays.iter().map(|array| array.binding).collect();
+        let arrays_layout = self.storage_set_layout(&bindings, vulkan::STAGE_COMPUTE)?;
+        let traps_layout = self.storage_set_layout(&[0], vulkan::STAGE_COMPUTE)?;
+        let set_layouts = [arrays_layout, traps_layout];
+        let push_size = kernel.push_constant_size.max(4).next_multiple_of(4);
+        let push_range = vulkan::PushConstantRange {
+            stageFlags: vulkan::STAGE_COMPUTE,
+            offset: 0,
+            size: push_size,
+        };
+        let layout_info = vulkan::PipelineLayoutCreateInfo {
+            sType: structure::PIPELINE_LAYOUT_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            setLayoutCount: 2,
+            pSetLayouts: set_layouts.as_ptr(),
+            pushConstantRangeCount: 1,
+            pPushConstantRanges: &push_range,
+        };
+        let mut pipeline_layout = 0;
+        check(
+            unsafe {
+                (functions.CreatePipelineLayout)(
+                    device,
+                    &layout_info,
+                    std::ptr::null(),
+                    &mut pipeline_layout,
+                )
+            },
+            "vkCreatePipelineLayout",
+        )?;
+        self.pipeline_layouts.push(pipeline_layout);
+        let entry = CString::new(kernel.name.clone()).map_err(|error| error.to_string())?;
+        let pipeline_info = vulkan::ComputePipelineCreateInfo {
+            sType: structure::COMPUTE_PIPELINE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            stage: vulkan::PipelineShaderStageCreateInfo {
+                sType: structure::PIPELINE_SHADER_STAGE_CREATE_INFO,
+                pNext: std::ptr::null(),
+                flags: 0,
+                stage: vulkan::STAGE_COMPUTE,
+                module,
+                pName: entry.as_ptr(),
+                pSpecializationInfo: std::ptr::null(),
+            },
+            layout: pipeline_layout,
+            basePipelineHandle: 0,
+            basePipelineIndex: -1,
+        };
+        let mut pipeline = 0;
+        check(
+            unsafe {
+                (functions.CreateComputePipelines)(
+                    device,
+                    0,
+                    1,
+                    &pipeline_info,
+                    std::ptr::null(),
+                    &mut pipeline,
+                )
+            },
+            "vkCreateComputePipelines",
+        )?;
+        self.pipelines.push(pipeline);
+
+        // Наборы привязок.
+        let pool_size = vulkan::DescriptorPoolSize {
+            descriptorType: vulkan::DESCRIPTOR_STORAGE_BUFFER,
+            descriptorCount: kernel.arrays.len() as u32 + 1,
+        };
+        let pool_info = vulkan::DescriptorPoolCreateInfo {
+            sType: structure::DESCRIPTOR_POOL_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            maxSets: 2,
+            poolSizeCount: 1,
+            pPoolSizes: &pool_size,
+        };
+        let mut pool = 0;
+        check(
+            unsafe {
+                (functions.CreateDescriptorPool)(device, &pool_info, std::ptr::null(), &mut pool)
+            },
+            "vkCreateDescriptorPool",
+        )?;
+        self.descriptor_pools.push(pool);
+        let allocate_info = vulkan::DescriptorSetAllocateInfo {
+            sType: structure::DESCRIPTOR_SET_ALLOCATE_INFO,
+            pNext: std::ptr::null(),
+            descriptorPool: pool,
+            descriptorSetCount: 2,
+            pSetLayouts: set_layouts.as_ptr(),
+        };
+        let mut sets = [0; 2];
+        check(
+            unsafe {
+                (functions.AllocateDescriptorSets)(device, &allocate_info, sets.as_mut_ptr())
+            },
+            "vkAllocateDescriptorSets",
+        )?;
+        let mut buffer_infos = Vec::new();
+        for &(_, buffer) in &array_buffers {
+            buffer_infos.push(vulkan::DescriptorBufferInfo {
+                buffer: self.buffers[buffer].buffer,
+                offset: 0,
+                range: vulkan::WHOLE_SIZE,
+            });
+        }
+        buffer_infos.push(vulkan::DescriptorBufferInfo {
+            buffer: self.buffers[trap_buffer].buffer,
+            offset: 0,
+            range: vulkan::WHOLE_SIZE,
+        });
+        let mut writes = Vec::new();
+        for (position, &(binding, _)) in array_buffers.iter().enumerate() {
+            writes.push(storage_write(sets[0], binding, &buffer_infos[position]));
+        }
+        writes.push(storage_write(
+            sets[1],
+            0,
+            &buffer_infos[array_buffers.len()],
+        ));
+        unsafe {
+            (functions.UpdateDescriptorSets)(
+                device,
+                writes.len() as u32,
+                writes.as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
+
+        // Команды: конвейер, наборы, константы, запуск групп.
+        let mut push_bytes = dispatch.push_constants.to_vec();
+        push_bytes.resize(push_size as usize, 0);
+        let groups: Vec<u32> = (0..3)
+            .map(|axis| {
+                dispatch.threads[axis]
+                    .div_ceil(kernel.group_size[axis].max(1))
+                    .max(1)
+            })
+            .collect();
+        let command_buffer = self.command_buffer()?;
+        unsafe {
+            (functions.CmdBindPipeline)(command_buffer, vulkan::BIND_POINT_COMPUTE, pipeline);
+            (functions.CmdBindDescriptorSets)(
+                command_buffer,
+                vulkan::BIND_POINT_COMPUTE,
+                pipeline_layout,
+                0,
+                2,
+                sets.as_ptr(),
+                0,
+                std::ptr::null(),
+            );
+            (functions.CmdPushConstants)(
+                command_buffer,
+                pipeline_layout,
+                vulkan::STAGE_COMPUTE,
+                0,
+                push_size,
+                push_bytes.as_ptr().cast(),
+            );
+            (functions.CmdDispatch)(command_buffer, groups[0], groups[1], groups[2]);
+        }
+        self.submit_and_wait(command_buffer)?;
+
+        // Ответ: массивы — обратно в байты запуска, ловушка — из её буфера.
+        for &(binding, buffer) in &array_buffers {
+            let bytes = &mut dispatch.buffers[binding as usize];
+            self.read_buffer(buffer, bytes)?;
+        }
+        let mut trap = [0u8; 4];
+        self.read_buffer(trap_buffer, &mut trap)?;
+        Ok(gpu_code::decode_trap(trap))
+    }
+
+    /// Новый буфер команд, уже начатый.
+    fn command_buffer(&mut self) -> Result<Handle, String> {
+        let functions = self.functions();
+        let device = self.device.device;
+        let pool_info = vulkan::CommandPoolCreateInfo {
+            sType: structure::COMMAND_POOL_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            queueFamilyIndex: self.device.queue_family,
+        };
+        let mut pool = 0;
+        check(
+            unsafe {
+                (functions.CreateCommandPool)(device, &pool_info, std::ptr::null(), &mut pool)
+            },
+            "vkCreateCommandPool",
+        )?;
+        self.command_pools.push(pool);
+        let allocate_info = vulkan::CommandBufferAllocateInfo {
+            sType: structure::COMMAND_BUFFER_ALLOCATE_INFO,
+            pNext: std::ptr::null(),
+            commandPool: pool,
+            level: vulkan::COMMAND_BUFFER_PRIMARY,
+            commandBufferCount: 1,
+        };
+        let mut command_buffer: Handle = std::ptr::null_mut();
+        check(
+            unsafe {
+                (functions.AllocateCommandBuffers)(device, &allocate_info, &mut command_buffer)
+            },
+            "vkAllocateCommandBuffers",
+        )?;
+        let begin_info = vulkan::CommandBufferBeginInfo {
+            sType: structure::COMMAND_BUFFER_BEGIN_INFO,
+            pNext: std::ptr::null(),
+            flags: vulkan::COMMAND_BUFFER_ONE_TIME_SUBMIT,
+            pInheritanceInfo: std::ptr::null(),
+        };
+        check(
+            unsafe { (functions.BeginCommandBuffer)(command_buffer, &begin_info) },
+            "vkBeginCommandBuffer",
+        )?;
+        Ok(command_buffer)
+    }
+
+    /// Заканчивает буфер команд, отправляет в очередь и ждёт (до 20 секунд).
+    fn submit_and_wait(&mut self, command_buffer: Handle) -> Result<(), String> {
+        let functions = self.functions();
+        let device = self.device.device;
+        check(
+            unsafe { (functions.EndCommandBuffer)(command_buffer) },
+            "vkEndCommandBuffer",
+        )?;
+        let fence_info = vulkan::FenceCreateInfo {
+            sType: structure::FENCE_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+        };
+        let mut fence = 0;
+        check(
+            unsafe { (functions.CreateFence)(device, &fence_info, std::ptr::null(), &mut fence) },
+            "vkCreateFence",
+        )?;
+        self.fences.push(fence);
+        let submit = vulkan::SubmitInfo {
+            sType: structure::SUBMIT_INFO,
+            pNext: std::ptr::null(),
+            waitSemaphoreCount: 0,
+            pWaitSemaphores: std::ptr::null(),
+            pWaitDstStageMask: std::ptr::null(),
+            commandBufferCount: 1,
+            pCommandBuffers: &command_buffer,
+            signalSemaphoreCount: 0,
+            pSignalSemaphores: std::ptr::null(),
+        };
+        check(
+            unsafe { (functions.QueueSubmit)(self.device.queue, 1, &submit, fence) },
+            "vkQueueSubmit",
+        )?;
+        check(
+            unsafe { (functions.WaitForFences)(device, 1, &fence, 1, 20_000_000_000) },
+            "vkWaitForFences",
+        )
+    }
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        let functions = self.functions();
+        let device = self.device.device;
+        // SAFETY: всё создано этим запуском; сначала ждём конца работы видеокарты.
+        unsafe {
+            (functions.DeviceWaitIdle)(device);
+            for &fence in &self.fences {
+                (functions.DestroyFence)(device, fence, std::ptr::null());
+            }
+            for &pool in &self.command_pools {
+                (functions.DestroyCommandPool)(device, pool, std::ptr::null());
+            }
+            for &pool in &self.descriptor_pools {
+                (functions.DestroyDescriptorPool)(device, pool, std::ptr::null());
+            }
+            for &pipeline in &self.pipelines {
+                (functions.DestroyPipeline)(device, pipeline, std::ptr::null());
+            }
+            for &layout in &self.pipeline_layouts {
+                (functions.DestroyPipelineLayout)(device, layout, std::ptr::null());
+            }
+            for &layout in &self.set_layouts {
+                (functions.DestroyDescriptorSetLayout)(device, layout, std::ptr::null());
+            }
+            for &module in &self.shader_modules {
+                (functions.DestroyShaderModule)(device, module, std::ptr::null());
+            }
+            for buffer in &self.buffers {
+                (functions.DestroyBuffer)(device, buffer.buffer, std::ptr::null());
+                (functions.FreeMemory)(device, buffer.memory, std::ptr::null());
+            }
+        }
+    }
+}
+
+fn storage_write(
+    set: NonDispatchable,
+    binding: u32,
+    info: &vulkan::DescriptorBufferInfo,
+) -> vulkan::WriteDescriptorSet {
+    vulkan::WriteDescriptorSet {
+        sType: structure::WRITE_DESCRIPTOR_SET,
+        pNext: std::ptr::null(),
+        dstSet: set,
+        dstBinding: binding,
+        dstArrayElement: 0,
+        descriptorCount: 1,
+        descriptorType: vulkan::DESCRIPTOR_STORAGE_BUFFER,
+        pImageInfo: std::ptr::null(),
+        pBufferInfo: info,
+        pTexelBufferView: std::ptr::null(),
+    }
+}
+
+fn check(result: vulkan::VkResult, what: &str) -> Result<(), String> {
+    if result == vulkan::SUCCESS {
+        return Ok(());
+    }
+    let meaning = match result {
+        1 => "VK_NOT_READY",
+        2 => "VK_TIMEOUT: the video card did not finish in time",
+        -1 => "VK_ERROR_OUT_OF_HOST_MEMORY",
+        -2 => "VK_ERROR_OUT_OF_DEVICE_MEMORY",
+        -3 => "VK_ERROR_INITIALIZATION_FAILED",
+        -4 => "VK_ERROR_DEVICE_LOST: the video card stopped responding",
+        -5 => "VK_ERROR_MEMORY_MAP_FAILED",
+        -6 => "VK_ERROR_LAYER_NOT_PRESENT",
+        -7 => "VK_ERROR_EXTENSION_NOT_PRESENT",
+        -8 => "VK_ERROR_FEATURE_NOT_PRESENT",
+        -9 => "VK_ERROR_INCOMPATIBLE_DRIVER: there is no Vulkan driver for a video card",
+        -1_000_012_000 => "VK_ERROR_INVALID_SHADER_NV",
+        _ => "an unknown Vulkan error",
+    };
+    Err(format!("{what} failed: {meaning} ({result})"))
+}
+
+/// Байты массива чисел.
+fn bytemuck_bytes(words: &[u64]) -> &[u8] {
+    // SAFETY: у `u64` нет запрещённых значений байтов; длина — в байтах того же массива.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
+}

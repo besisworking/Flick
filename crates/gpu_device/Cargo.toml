@@ -1,0 +1,26 @@
+[package]
+name = "gpu_device"
+version.workspace = true
+edition.workspace = true
+
+# Запуск на настоящей видеокарте через Vulkan. Второй (после `native_execution`) модуль, где
+# разрешён `unsafe`: с драйвером говорят только через его функции по адресам. Драйвер
+# загружается во время работы, без сторонних библиотек.
+[dependencies]
+gpu_code = { path = "../gpu_code" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+interpreter = { path = "../interpreter" }
+diagnostics = { path = "../diagnostics" }
+source_files = { path = "../source_files" }
+parser = { path = "../parser" }
+name_resolution = { path = "../name_resolution" }
+type_checking = { path = "../type_checking" }
+lowering = { path = "../lowering" }
+intermediate_representation = { path = "../intermediate_representation" }
+
+[lints.rust]
+unsafe_code = "allow"

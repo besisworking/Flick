@@ -633,7 +633,7 @@ impl Simulator {
             buffers: dispatch.buffers,
             images: dispatch.images,
             push_constants: dispatch.push_constants,
-            trap_buffer: vec![0; 8],
+            trap_buffer: crate::NO_TRAP.to_vec(),
             private: HashMap::new(),
             frames: Vec::new(),
             workgroup: HashMap::new(),
@@ -684,7 +684,7 @@ impl Simulator {
                                     private: std::mem::take(&mut machine.private),
                                     frames: vec![HashMap::new()],
                                     cursor: Cursor::default(),
-                                    trap_buffer: vec![0; 8],
+                                    trap_buffer: crate::NO_TRAP.to_vec(),
                                     is_finished: false,
                                 });
                             }
@@ -720,17 +720,11 @@ impl Simulator {
                         }
                     }
                     for invocation in &invocations {
-                        let code = u32::from_le_bytes(
-                            invocation.trap_buffer[0..4].try_into().unwrap_or([0; 4]),
-                        );
-                        if code != 0 {
-                            let thread = u32::from_le_bytes(
-                                invocation.trap_buffer[4..8].try_into().unwrap_or([0; 4]),
-                            );
-                            let trap = GpuTrap { code, thread };
-                            if first_trap.is_none_or(|first| thread < first.thread) {
-                                first_trap = Some(trap);
-                            }
+                        let record = invocation.trap_buffer[0..4].try_into().unwrap_or([0xFF; 4]);
+                        if let Some(trap) = crate::decode_trap(record)
+                            && first_trap.is_none_or(|first| trap.thread < first.thread)
+                        {
+                            first_trap = Some(trap);
                         }
                     }
                 }
@@ -774,7 +768,7 @@ impl Simulator {
             buffers: &mut buffers,
             images: call.images,
             push_constants: call.push_constants,
-            trap_buffer: vec![0; 8],
+            trap_buffer: crate::NO_TRAP.to_vec(),
             private: HashMap::new(),
             frames: Vec::new(),
             workgroup: HashMap::new(),
@@ -806,11 +800,7 @@ impl Simulator {
             return Err(format!("shader `{}` takes fewer inputs", call.shader));
         }
         machine.call(entry, Vec::new())?;
-        let code = u32::from_le_bytes(machine.trap_buffer[0..4].try_into().unwrap_or([0; 4]));
-        let trap = (code != 0).then(|| GpuTrap {
-            code,
-            thread: u32::from_le_bytes(machine.trap_buffer[4..8].try_into().unwrap_or([0; 4])),
-        });
+        let trap = crate::decode_trap(machine.trap_buffer[0..4].try_into().unwrap_or([0xFF; 4]));
         let outputs = outputs
             .iter()
             .map(|variable| words_of(&machine.private[variable]))

@@ -302,6 +302,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpu_device"
+version = "0.1.0"
+dependencies = [
+ "diagnostics",
+ "gpu_code",
+ "intermediate_representation",
+ "interpreter",
+ "libc",
+ "lowering",
+ "name_resolution",
+ "parser",
+ "source_files",
+ "type_checking",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,1357 @@
+// Ядра Flick → SPIR-V → исполнитель (`crate::engine`): исполнитель SPIR-V в проверках
+// `gpu_code`, настоящая видеокарта — в проверках `gpu_device`. Ответы сверяются с формулами
+// и с интерпретатором IR (та же функция, вызванная на процессоре). Файл подключается
+// `include!`, поэтому здесь обычные комментарии вместо `//!`.
+
+use crate::engine::Simulator;
+use gpu_code::simulator::{Dispatch, GpuTrap, ImageSize};
+use gpu_code::{GpuProgram, generate, trap_codes};
+use intermediate_representation::Module;
+use interpreter::{Machine, Value};
+use name_resolution::{ProgramFile, resolve_names};
+use source_files::SourceFile;
+use type_checking::check_types;
+
+/// Программа модуля `game`: IR до оптимизаций и модуль SPIR-V её ядер.
+fn compile(lines: &[&str]) -> (Module, GpuProgram, Simulator) {
+    let text = format!("module game\n\n{}\n", lines.join("\n"));
+    let source_files = [SourceFile::new("main.flick", text.as_str())];
+    let parsed: Vec<parser::ParsedFile> = source_files.iter().map(parser::parse).collect();
+    assert!(
+        parsed[0].diagnostics.is_empty(),
+        "{:?}",
+        parsed[0].diagnostics
+    );
+    let program_files: Vec<ProgramFile> = source_files
+        .iter()
+        .zip(&parsed)
+        .map(|(source_file, parsed_file)| ProgramFile {
+            source_file,
+            tree: &parsed_file.tree,
+        })
+        .collect();
+    let program = resolve_names(&program_files);
+    let typed = check_types(&program_files, &program);
+    let errors: Vec<String> = program
+        .diagnostics
+        .iter()
+        .chain(&typed.diagnostics)
+        .flatten()
+        .filter(|diagnostic| diagnostic.severity == diagnostics::Severity::Error)
+        .map(|diagnostic| diagnostic.message.clone())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let lowered = lowering::lower_program(&program_files, &program, &typed);
+    assert!(
+        lowered.diagnostics.iter().all(Vec::is_empty),
+        "{:?}",
+        lowered.diagnostics
+    );
+    let gpu = generate(
+        &lowered.module,
+        &lowered.kernels,
+        &lowered.shaders,
+        &lowered.group_kernels,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let simulator = crate::engine::for_program(&gpu);
+    (lowered.module, gpu, simulator)
+}
+
+fn floats(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+fn words(values: &[u32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+fn read_words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
+
+/// Константы запуска: число потоков и значения по смещениям ядра.
+fn launch(program: &GpuProgram, kernel: &str, threads: [u32; 3], values: &[u32]) -> Vec<u8> {
+    let interface = program
+        .kernels
+        .iter()
+        .find(|interface| interface.name == kernel)
+        .unwrap_or_else(|| panic!("no kernel {kernel}"));
+    let mut bytes = vec![0u8; interface.push_constant_size as usize];
+    for (axis, count) in threads.iter().enumerate() {
+        bytes[axis * 4..axis * 4 + 4].copy_from_slice(&count.to_le_bytes());
+    }
+    for (offset, value) in interface.value_offsets.iter().zip(values) {
+        let offset = *offset as usize;
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn a_kernel_scales_numbers_through_a_helper() {
+    let (_, program, simulator) = compile(&[
+        "realtime function float32 Twice(float32 value)",
+        "{",
+        "    return value * 2.0",
+        "}",
+        "",
+        "kernel(64) function void Scale(GpuThread thread, exclusive GpuArray<float32> numbers, float32 factor)",
+        "{",
+        "    numbers[thread.index] = Twice(numbers[thread.index]) * factor",
+        "}",
+    ]);
+    let input: Vec<f32> = (0..100).map(|value| value as f32 * 0.5).collect();
+    let mut buffers = vec![floats(&input)];
+    let push = launch(&program, "game.Scale", [100, 1, 1], &[1.5f32.to_bits()]);
+    let trap = simulator
+        .run(Dispatch {
+            images: &[],
+            kernel: "game.Scale",
+            threads: [100, 1, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .unwrap();
+    assert_eq!(trap, None);
+    let output: Vec<f32> = read_words(&buffers[0])
+        .into_iter()
+        .map(f32::from_bits)
+        .collect();
+    let expected: Vec<f32> = input.iter().map(|value| value * 2.0 * 1.5).collect();
+    assert_eq!(output, expected);
+    assert_eq!(program.kernels[0].group_size, [64, 1, 1]);
+    assert!(program.kernels[0].arrays[0].is_written);
+}
+
+#[test]
+fn threads_know_their_place_in_a_two_dimensional_grid() {
+    let (_, program, simulator) = compile(&[
+        "kernel(4, 2) function void Record(GpuThread thread, exclusive GpuArray<uint32> codes)",
+        "{",
+        "    codes[thread.index] = thread.x + 100 * thread.y + 10000 * thread.localIndex + 1000000 * thread.groupIndex",
+        "}",
+    ]);
+    let (width, height) = (10u32, 3u32);
+    let mut buffers = vec![words(&vec![7; (width * height) as usize])];
+    let push = launch(&program, "game.Record", [width, height, 1], &[]);
+    let trap = simulator
+        .run(Dispatch {
+            images: &[],
+            kernel: "game.Record",
+            threads: [width, height, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .unwrap();
+    assert_eq!(trap, None);
+    let groups_x = width.div_ceil(4);
+    let mut expected = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let local = (x % 4) + (y % 2) * 4;
+            let group = (x / 4) + (y / 2) * groups_x;
+            expected.push(x + 100 * y + 10000 * local + 1_000_000 * group);
+        }
+    }
+    assert_eq!(read_words(&buffers[0]), expected);
+}
+
+#[test]
+fn traps_name_the_first_thread_and_the_reason() {
+    let (_, program, simulator) = compile(&[
+        "kernel(16) function void Grow(GpuThread thread, exclusive GpuArray<int32> values)",
+        "{",
+        "    values[thread.index] = values[thread.index] * 1000",
+        "}",
+        "",
+        "kernel(16) function void Shift(GpuThread thread, shared GpuArray<int32> source, exclusive GpuArray<int32> target)",
+        "{",
+        "    target[thread.index] = source[thread.index + 1]",
+        "}",
+    ]);
+    // 3 000 000 · 1000 не помещается в int32: ловушка у потока 3 (и дальше).
+    let input: Vec<u32> = [1, 2, 3, 3_000_000, 5, 3_000_000]
+        .iter()
+        .map(|value| *value as u32)
+        .collect();
+    let mut buffers = vec![words(&input)];
+    let push = launch(&program, "game.Grow", [6, 1, 1], &[]);
+    let trap = simulator
+        .run(Dispatch {
+            images: &[],
+            kernel: "game.Grow",
+            threads: [6, 1, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .unwrap();
+    assert_eq!(
+        trap,
+        Some(GpuTrap {
+            code: trap_codes::OVERFLOW,
+            thread: 3
+        })
+    );
+    // Последний поток читает за концом массива.
+    let mut buffers = vec![words(&[1, 2, 3, 4]), words(&[0, 0, 0, 0])];
+    let push = launch(&program, "game.Shift", [4, 1, 1], &[]);
+    let trap = simulator
+        .run(Dispatch {
+            images: &[],
+            kernel: "game.Shift",
+            threads: [4, 1, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .unwrap();
+    assert_eq!(
+        trap,
+        Some(GpuTrap {
+            code: trap_codes::INDEX_OUT_OF_BOUNDS,
+            thread: 3
+        })
+    );
+    assert_eq!(read_words(&buffers[1]), vec![2, 3, 4, 0]);
+}
+
+/// Функция с ветвлениями, циклами, `match`, структурами и преобразованиями: на видеокарте
+/// (через ядро) и на процессоре (интерпретатор IR) — одни и те же ответы.
+#[test]
+fn gpu_code_agrees_with_the_processor() {
+    let lines = [
+        "enum Shape",
+        "{",
+        "    Point",
+        "    Square(float32 side)",
+        "    Box(float32 width, float32 height)",
+        "}",
+        "",
+        "struct Pair",
+        "{",
+        "    int32 first",
+        "    int32 second",
+        "}",
+        "",
+        "realtime function Shape ShapeOf(int32 number)",
+        "{",
+        "    return match (number % 3)",
+        "    {",
+        "        0 => Shape.Point",
+        "        1 => Shape.Square(float32.NearestFrom(number))",
+        "        _ => Shape.Box(1.5, float32.NearestFrom(number) * 0.25)",
+        "    }",
+        "}",
+        "",
+        "realtime function float32 Area(Shape shape)",
+        "{",
+        "    return match (shape)",
+        "    {",
+        "        Point => 0.0",
+        "        Square(side) => side * side",
+        "        Box(width, height) => width * height",
+        "    }",
+        "}",
+        "",
+        "realtime function int32 Mix(int32 number)",
+        "{",
+        "    mutable int32 total = 0",
+        "    for (let step in 0..number % 7) maximum_iterations 8",
+        "    {",
+        "        if (step % 2 == 0 && step != 4)",
+        "        {",
+        "            total = total + step * number",
+        "        }",
+        "        else",
+        "        {",
+        "            total = total - 3",
+        "        }",
+        "    }",
+        "    let pair = Pair{first: total, second: number}",
+        "    let same = pair == Pair{first: total, second: 5}",
+        "    let small = match (uint32.TryFrom(total))",
+        "    {",
+        "        Some(value) => int32.WrappingFrom(value % 1000)",
+        "        None => -1",
+        "    }",
+        "    let wrapped = total.WrappingMultiply(1000003)",
+        "    let saturated = number.SaturatingAdd(2147483600)",
+        "    let shifted = (number << 3) >> 1",
+        "    let area = Area(ShapeOf(number))",
+        "    let rounded = match (int32.TryFrom(area.Round()))",
+        "    {",
+        "        Some(value) => value",
+        "        None => 0",
+        "    }",
+        "    let clamped = (total - 20).Absolute().Minimum(40).Maximum(number - 30)",
+        "    let unsignedLarger = uint32.WrappingFrom(total).Maximum(uint32.WrappingFrom(number))",
+        "    let floatBits = int32.WrappingFrom((float32.NearestFrom(number) * 1.5).Bits() >> 7)",
+        "    let restored = float32.FromBits(uint32.WrappingFrom(number) + 0x3F800000)",
+        "    let counted = total.CountOnes() + (number * 4).TrailingZeros() * 3 + number.LeadingZeros() * 5",
+        "    var result = wrapped ^ saturated ^ shifted + small + rounded + clamped ^ int32.WrappingFrom(unsignedLarger) + counted + floatBits ^ int32.TryFrom((restored * 1000.0).Round()).Or(0)",
+        "    if (same)",
+        "    {",
+        "        result = result + 1",
+        "    }",
+        "    return result",
+        "}",
+        "",
+        "kernel(32) function void Compute(GpuThread thread, exclusive GpuArray<int32> results)",
+        "{",
+        "    results[thread.index] = Mix(int32.WrappingFrom(thread.index))",
+        "}",
+    ];
+    let (module, program, simulator) = compile(&lines);
+    let count = 50u32;
+    let mut buffers = vec![words(&vec![0; count as usize])];
+    let push = launch(&program, "game.Compute", [count, 1, 1], &[]);
+    let trap = simulator
+        .run(Dispatch {
+            images: &[],
+            kernel: "game.Compute",
+            threads: [count, 1, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .unwrap();
+    assert_eq!(trap, None);
+    let gpu = read_words(&buffers[0]);
+    for number in 0..count {
+        let expected = Machine::new(&module)
+            .call_by_name("game.Mix", vec![Value::Integer(i128::from(number))])
+            .unwrap();
+        assert_eq!(
+            Value::Integer(i128::from(gpu[number as usize] as i32)),
+            expected,
+            "Mix({number})"
+        );
+    }
+}
+
+/// Дробные: округления, корень, `Minimum`/`Maximum` с NaN и `±0`, `Dot`, деление — как у
+/// процессора (деление и корень в исполнителе точные; на видеокарте — с её точностью).
+#[test]
+fn float_functions_agree_with_the_processor() {
+    let lines = [
+        "realtime function float32 Pick(float32 left, float32 right, uint32 which)",
+        "{",
+        "    let vector = vector3_float32{x: left, y: right, z: 0.5}",
+        "    return match (which)",
+        "    {",
+        "        0 => left.Minimum(right)",
+        "        1 => left.Maximum(right)",
+        "        2 => left.Round()",
+        "        3 => left.Floor() + right.Ceiling()",
+        "        4 => left.Truncate() - right.Absolute()",
+        "        5 => left.SquareRoot()",
+        "        6 => vector.Dot(vector3_float32{x: right, y: left, z: 2.0})",
+        "        7 => left % right",
+        "        _ => left / right",
+        "    }",
+        "}",
+        "",
+        "kernel(8) function void Table(GpuThread thread, shared GpuArray<float32> numbers, exclusive GpuArray<float32> results)",
+        "{",
+        "    let count = numbers.Count()",
+        "    let left = numbers[thread.index % count]",
+        "    let right = numbers[(thread.index / count) % count]",
+        "    results[thread.index] = Pick(left, right, thread.index / (count * count))",
+        "}",
+    ];
+    let (module, program, simulator) = compile(&lines);
+    let numbers = [
+        0.0f32,
+        -0.0,
+        2.5,
+        -2.5,
+        3.5,
+        f32::NAN,
+        f32::INFINITY,
+        7.25,
+        -1e-3,
+    ];
+    let count = numbers.len() as u32;
+    let threads = count * count * 9;
+    let mut buffers = vec![floats(&numbers), floats(&vec![0.0; threads as usize])];
+    let push = launch(&program, "game.Table", [threads, 1, 1], &[]);
+    let trap = simulator
+        .run(Dispatch {
+            images: &[],
+            kernel: "game.Table",
+            threads: [threads, 1, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .unwrap();
+    assert_eq!(trap, None);
+    let gpu: Vec<f32> = read_words(&buffers[1])
+        .into_iter()
+        .map(f32::from_bits)
+        .collect();
+    for index in 0..threads {
+        let left = numbers[(index % count) as usize];
+        let right = numbers[((index / count) % count) as usize];
+        let which = index / (count * count);
+        let expected = Machine::new(&module)
+            .call_by_name(
+                "game.Pick",
+                vec![
+                    Value::Float(f64::from(left)),
+                    Value::Float(f64::from(right)),
+                    Value::Integer(i128::from(which)),
+                ],
+            )
+            .unwrap();
+        let Value::Float(expected) = expected else {
+            panic!("Pick gives a float");
+        };
+        let expected = expected as f32;
+        let actual = gpu[index as usize];
+        assert!(
+            expected.to_bits() == actual.to_bits() || (expected.is_nan() && actual.is_nan()),
+            "Pick({left}, {right}, {which}): processor {expected}, GPU {actual}"
+        );
+    }
+}
+
+/// Структуры с векторами в общей памяти: раскладка видеокарты — та же, что у процессора
+/// (`vector3` занимает 16 байт).
+#[test]
+fn structs_with_vectors_keep_the_processor_layout() {
+    let (_, program, simulator) = compile(&[
+        "struct Particle",
+        "{",
+        "    vector3_float32 position",
+        "    vector3_float32 velocity",
+        "    float32 mass",
+        "}",
+        "",
+        "realtime function Particle Step(Particle particle, float32 seconds)",
+        "{",
+        "    var moved = particle",
+        "    moved.position = particle.position + particle.velocity.Scaled(seconds)",
+        "    moved.mass = particle.mass * 0.5",
+        "    return moved",
+        "}",
+        "",
+        "kernel(4) function void Move(GpuThread thread, exclusive GpuArray<Particle> particles, float32 seconds)",
+        "{",
+        "    particles[thread.index] = Step(particles[thread.index], seconds)",
+        "}",
+    ]);
+    let interface = &program.kernels[0];
+    assert_eq!(interface.arrays[0].stride, 48);
+    let mut bytes = Vec::new();
+    for index in 0..5 {
+        let base = index as f32;
+        for value in [
+            base,
+            base + 1.0,
+            base + 2.0,
+            0.0,
+            1.0,
+            -2.0,
+            0.5,
+            0.0,
+            10.0 + base,
+            0.0,
+            0.0,
+            0.0,
+        ] {
+            bytes.extend_from_slice(&f32::to_le_bytes(value));
+        }
+    }
+    let mut buffers = vec![bytes];
+    let seconds = 0.25f32;
+    let push = launch(&program, "game.Move", [5, 1, 1], &[seconds.to_bits()]);
+    let trap = simulator
+        .run(Dispatch {
+            images: &[],
+            kernel: "game.Move",
+            threads: [5, 1, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .unwrap();
+    assert_eq!(trap, None);
+    let values: Vec<f32> = read_words(&buffers[0])
+        .into_iter()
+        .map(f32::from_bits)
+        .collect();
+    for index in 0..5 {
+        let base = index as f32;
+        let particle = &values[index * 12..index * 12 + 12];
+        let expected_position = [
+            base + 1.0 * seconds,
+            (base + 1.0) + -2.0 * seconds,
+            (base + 2.0) + 0.5 * seconds,
+        ];
+        assert_eq!(&particle[0..3], &expected_position, "particle {index}");
+        assert_eq!(&particle[4..7], &[1.0, -2.0, 0.5]);
+        assert_eq!(particle[8], (10.0 + base) * 0.5);
+    }
+}
+
+const SHADERS: &[&str] = &[
+    "struct Corner",
+    "{",
+    "    vector3_float32 place",
+    "    vector3_float32 tint",
+    "    uint32 layer",
+    "}",
+    "",
+    "struct Painted",
+    "{",
+    "    vector3_float32 tint",
+    "    vector4_float32 position",
+    "    uint32 layer",
+    "}",
+    "",
+    "vertex function Painted Place(Corner corner, float32 scale, vector2_float32 shift)",
+    "{",
+    "    let moved = corner.place.Scaled(scale)",
+    "    var depth = moved.z",
+    "    if (corner.layer > 2)",
+    "    {",
+    "        depth = 0.5",
+    "    }",
+    "    let position = vector4_float32{x: moved.x + shift.x, y: moved.y + shift.y, z: depth, w: 1.0}",
+    "    return Painted{tint: corner.tint, position: position, layer: corner.layer + 1}",
+    "}",
+    "",
+    "fragment function vector4_float32 Shade(Painted pixel, float32 brightness, boolean inverted)",
+    "{",
+    "    var color = pixel.tint.Scaled(brightness)",
+    "    if (inverted)",
+    "    {",
+    "        color = vector3_float32{x: 1.0, y: 1.0, z: 1.0} - color",
+    "    }",
+    "    var alpha = 1.0",
+    "    if (pixel.layer > 3)",
+    "    {",
+    "        alpha = 0.25",
+    "    }",
+    "    return vector4_float32{x: color.x, y: color.y, z: color.z, w: alpha * pixel.position.x / 640.0}",
+    "}",
+];
+
+fn vector_value(lanes: &[f32]) -> Value {
+    Value::Vector(lanes.iter().map(|lane| f64::from(*lane)).collect())
+}
+
+fn float_bits(lanes: &[f32]) -> Vec<u32> {
+    lanes.iter().map(|lane| lane.to_bits()).collect()
+}
+
+/// Биты ответа интерпретатора: числа и дорожки векторов по порядку.
+fn value_bits(value: &Value) -> Vec<u32> {
+    match value {
+        Value::Integer(number) => vec![*number as u32],
+        Value::Float(number) => vec![(*number as f32).to_bits()],
+        Value::Vector(lanes) => lanes.iter().map(|lane| (*lane as f32).to_bits()).collect(),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// Константы рисунка: значения по смещениям шейдера.
+fn shader_constants(program: &GpuProgram, shader: &str, values: &[Vec<u32>]) -> Vec<u8> {
+    let interface = program
+        .shaders
+        .iter()
+        .find(|interface| interface.name == shader)
+        .unwrap_or_else(|| panic!("no shader {shader}"));
+    let mut bytes = vec![0u8; interface.push_constant_size as usize];
+    for (offset, value) in interface.value_offsets.iter().zip(values) {
+        for (lane, word) in value.iter().enumerate() {
+            let start = *offset as usize + 4 * lane;
+            bytes[start..start + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// Вершинный и пиксельный шейдеры: входы — поля структуры, место на экране — встроенное
+/// значение, остальное — по местам; ответы совпадают с интерпретатором.
+#[test]
+fn shaders_match_the_processor() {
+    use gpu_code::simulator::ShaderCall;
+    let (module, program, simulator) = compile(SHADERS);
+    let vertex = &program.shaders[0];
+    assert_eq!(vertex.name, "game.Place");
+    let input_locations: Vec<Option<u32>> =
+        vertex.inputs.iter().map(|slot| slot.location).collect();
+    assert_eq!(input_locations, [Some(0), Some(1), Some(2)]);
+    let output_locations: Vec<(Option<u32>, &str)> = vertex
+        .outputs
+        .iter()
+        .map(|slot| (slot.location, slot.field.as_str()))
+        .collect();
+    assert_eq!(
+        output_locations,
+        [(Some(0), "tint"), (None, "position"), (Some(1), "layer")]
+    );
+    let fragment = &program.shaders[1];
+    let fragment_inputs: Vec<(Option<u32>, &str)> = fragment
+        .inputs
+        .iter()
+        .map(|slot| (slot.location, slot.field.as_str()))
+        .collect();
+    // Те же места, что у выходов вершинного шейдера: стадии стыкуются.
+    assert_eq!(fragment_inputs, output_locations);
+
+    let corners: &[([f32; 3], [f32; 3], u32)] = &[
+        ([1.0, 2.0, 3.0], [0.1, 0.2, 0.3], 0),
+        ([-0.5, 0.25, 0.75], [1.0, 0.5, 0.0], 3),
+        ([1e30, -1e-30, 0.0], [0.0, 0.0, 1.0], 7),
+    ];
+    let scale = 1.5f32;
+    let shift = [0.25f32, -4.0];
+    let push = shader_constants(
+        &program,
+        "game.Place",
+        &[vec![scale.to_bits()], float_bits(&shift)],
+    );
+    for (place, tint, layer) in corners {
+        let inputs = [float_bits(place), float_bits(tint), vec![*layer]];
+        let gpu = simulator
+            .run_shader(ShaderCall {
+                images: &[],
+                buffers: &[],
+                shader: "game.Place",
+                inputs: &inputs,
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(gpu.trap, None);
+        let expected = Machine::new(&module)
+            .call_by_name(
+                "game.Place",
+                vec![
+                    Value::Struct(vec![
+                        vector_value(place),
+                        vector_value(tint),
+                        Value::Integer(i128::from(*layer)),
+                    ]),
+                    Value::Float(f64::from(scale)),
+                    vector_value(&shift),
+                ],
+            )
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let Value::Struct(fields) = expected else {
+            panic!("not a struct: {expected:?}");
+        };
+        let expected: Vec<Vec<u32>> = fields.iter().map(value_bits).collect();
+        assert_eq!(gpu.outputs, expected, "corner {place:?}");
+
+        // Пиксель получает то же, что дала вершина.
+        for (brightness, inverted) in [(0.5f32, false), (2.0, true)] {
+            let push = shader_constants(
+                &program,
+                "game.Shade",
+                &[vec![brightness.to_bits()], vec![u32::from(inverted)]],
+            );
+            let pixel = simulator
+                .run_shader(ShaderCall {
+                    images: &[],
+                    buffers: &[],
+                    shader: "game.Shade",
+                    inputs: &gpu.outputs,
+                    push_constants: &push,
+                })
+                .unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(pixel.trap, None);
+            let expected = Machine::new(&module)
+                .call_by_name(
+                    "game.Shade",
+                    vec![
+                        Value::Struct(fields.clone()),
+                        Value::Float(f64::from(brightness)),
+                        Value::Boolean(inverted),
+                    ],
+                )
+                .unwrap_or_else(|error| panic!("{error:?}"));
+            assert_eq!(pixel.outputs, vec![value_bits(&expected)]);
+        }
+    }
+    // Ядро — не шейдер, шейдер — не ядро.
+    assert!(
+        simulator
+            .run_shader(ShaderCall {
+                images: &[],
+                buffers: &[],
+                shader: "game.Missing",
+                inputs: &[],
+                push_constants: &[],
+            })
+            .is_err()
+    );
+}
+
+/// Ловушка в шейдере (переполнение) записывается так же, как в ядре.
+#[test]
+fn shader_traps_are_recorded() {
+    use gpu_code::simulator::ShaderCall;
+    let (_, program, simulator) = compile(&[
+        "struct Vertex",
+        "{",
+        "    vector4_float32 position",
+        "    uint32 count",
+        "}",
+        "",
+        "vertex function Vertex Pass(Vertex vertex)",
+        "{",
+        "    return Vertex{position: vertex.position, count: vertex.count + 1}",
+        "}",
+    ]);
+    assert_eq!(program.shaders[0].push_constant_size, 0);
+    let run = |count: u32| {
+        simulator
+            .run_shader(ShaderCall {
+                images: &[],
+                buffers: &[],
+                shader: "game.Pass",
+                inputs: &[float_bits(&[0.0, 0.0, 0.0, 1.0]), vec![count]],
+                push_constants: &[],
+            })
+            .unwrap_or_else(|error| panic!("{error}"))
+    };
+    assert_eq!(run(41).outputs[1], vec![42]);
+    assert_eq!(run(41).trap, None);
+    let trap = run(u32::MAX).trap.expect("an overflow trap");
+    assert_eq!(trap.code, trap_codes::OVERFLOW);
+}
+
+/// `GpuAtomicArray`: неделимые операции видеокарты. Буфер счётчиков записываемый,
+/// `shared`-массив — только для чтения (исполнитель проверяет и это); итог не зависит от
+/// порядка потоков.
+#[test]
+fn atomic_arrays_count_on_the_gpu() {
+    let (_, program, simulator) = compile(&[
+        "kernel(64) function void Count(GpuThread thread, shared GpuArray<uint32> values, shared GpuAtomicArray<uint32> histogram, shared GpuAtomicArray<int32> extremes)",
+        "{",
+        "    let value = values[thread.index]",
+        "    histogram.WrappingAdd(value % 8, 1)",
+        "    let signed = int32.WrappingFrom(value) - 50",
+        "    extremes.Minimum(0, signed)",
+        "    extremes.Maximum(1, signed)",
+        "    if (extremes.CompareExchange(2, 0, 1) == 0)",
+        "    {",
+        "        extremes.WrappingAdd(3, 1)",
+        "    }",
+        "    extremes.WrappingSubtract(4, 2)",
+        "    extremes.Exchange(5, 9)",
+        "    if (thread.index == 0)",
+        "    {",
+        "        histogram.Store(8, 77)",
+        "    }",
+        "    histogram.Minimum(9, value)",
+        "    histogram.Maximum(10, value)",
+        "}",
+    ]);
+    let arrays = &program.kernels[0].arrays;
+    let flags: Vec<(bool, bool)> = arrays
+        .iter()
+        .map(|array| (array.is_written, array.is_atomic))
+        .collect();
+    assert_eq!(flags, [(false, false), (true, true), (true, true)]);
+    let count = 150u32;
+    let values: Vec<u32> = (0..count).map(|i| i * 7 % 101).collect();
+    let mut histogram = vec![0u32; 11];
+    histogram[9] = u32::MAX;
+    let mut buffers = vec![words(&values), words(&histogram), words(&[0; 6])];
+    let push = launch(&program, "game.Count", [count, 1, 1], &[]);
+    let trap = simulator
+        .run(Dispatch {
+            images: &[],
+            kernel: "game.Count",
+            threads: [count, 1, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(trap, None);
+    let histogram = read_words(&buffers[1]);
+    for bucket in 0..8 {
+        let expected = values.iter().filter(|value| **value % 8 == bucket).count() as u32;
+        assert_eq!(histogram[bucket as usize], expected, "bucket {bucket}");
+    }
+    assert_eq!(histogram[8], 77);
+    assert_eq!(histogram[9], *values.iter().min().unwrap());
+    assert_eq!(histogram[10], *values.iter().max().unwrap());
+    let extremes: Vec<i32> = read_words(&buffers[2])
+        .into_iter()
+        .map(|word| word as i32)
+        .collect();
+    let minimum = values.iter().map(|value| *value as i32 - 50).min().unwrap();
+    let maximum = values.iter().map(|value| *value as i32 - 50).max().unwrap();
+    assert_eq!(
+        extremes,
+        [minimum.min(0), maximum.max(0), 1, 1, -2 * count as i32, 9]
+    );
+
+    // Элемент за концом — ловушка, а не запись в чужую память.
+    let (_, program, simulator) = compile(&[
+        "kernel(8) function void Outside(GpuThread thread, shared GpuAtomicArray<uint32> counts)",
+        "{",
+        "    counts.WrappingAdd(thread.index, 1)",
+        "}",
+    ]);
+    let mut buffers = vec![words(&[0; 4])];
+    let push = launch(&program, "game.Outside", [6, 1, 1], &[]);
+    let trap = simulator
+        .run(Dispatch {
+            images: &[],
+            kernel: "game.Outside",
+            threads: [6, 1, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        trap,
+        Some(GpuTrap {
+            code: trap_codes::INDEX_OUT_OF_BOUNDS,
+            thread: 4
+        })
+    );
+    assert_eq!(read_words(&buffers[0]), [1, 1, 1, 1]);
+}
+
+const GROUP_SUMS: &[&str] = &[
+    "kernel(8) function void GroupSums(GpuThread thread, shared GpuArray<uint32> values, exclusive GpuArray<uint32> sums, uint32 rounds, uint32 quiet)",
+    "{",
+    "    if (thread.index == quiet)",
+    "    {",
+    "        return",
+    "    }",
+    "    let mine = values[thread.index]",
+    "    let all = thread.ShareWithGroup(mine)",
+    "    mutable uint32 total = 0",
+    "    for (let i in 0..all.Count())",
+    "    {",
+    "        total = total + all[i]",
+    "    }",
+    "    for (let round in 0..rounds)",
+    "    {",
+    "        let again = thread.ShareWithGroup(total + thread.localIndex)",
+    "        total = again[(thread.localIndex + 1) % again.Count()]",
+    "    }",
+    "    sums[thread.index] = total",
+    "}",
+];
+
+/// Ответ `GroupSums` по правилам `gpu-v1.md` (поток, который закончил, даёт ноль).
+fn group_sums(values: &[u32], rounds: u32, quiet: u32) -> Vec<u32> {
+    let count = values.len() as u32;
+    let mut sums = vec![0u32; values.len()];
+    for group in 0..count.div_ceil(8) {
+        let alive = |local: u32| {
+            let index = group * 8 + local;
+            index < count && index != quiet
+        };
+        let all: Vec<u32> = (0..8)
+            .map(|local| {
+                if alive(local) {
+                    values[(group * 8 + local) as usize]
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let mut totals = [all.iter().sum::<u32>(); 8];
+        for _ in 0..rounds {
+            let again: Vec<u32> = (0..8)
+                .map(|local| {
+                    if alive(local) {
+                        totals[local as usize] + local
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            for local in 0..8u32 {
+                if alive(local) {
+                    totals[local as usize] = again[((local + 1) % 8) as usize];
+                }
+            }
+        }
+        for local in 0..8u32 {
+            if alive(local) {
+                sums[(group * 8 + local) as usize] = totals[local as usize];
+            }
+        }
+    }
+    sums
+}
+
+/// Обмен внутри группы на видеокарте: общая память и барьеры; поток с `return` и лишние
+/// потоки последней группы ждут у барьеров (иначе исполнитель сообщит о зависании).
+#[test]
+fn groups_share_values_on_the_gpu() {
+    let (_, program, simulator) = compile(GROUP_SUMS);
+    assert_eq!(program.kernels[0].group_memory, 64);
+    for (count, rounds, quiet) in [(8u32, 0u32, 99u32), (20, 1, 3), (21, 3, 17), (5, 2, 0)] {
+        let values: Vec<u32> = (0..count).map(|i| i * 7 % 23 + 1).collect();
+        let mut buffers = vec![words(&values), words(&vec![0; count as usize])];
+        let push = launch(&program, "game.GroupSums", [count, 1, 1], &[rounds, quiet]);
+        let trap = simulator
+            .run(Dispatch {
+                images: &[],
+                kernel: "game.GroupSums",
+                threads: [count, 1, 1],
+                buffers: &mut buffers,
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        assert_eq!(
+            read_words(&buffers[1]),
+            group_sums(&values, rounds, quiet),
+            "{count} threads, {rounds} rounds, {quiet} quiet"
+        );
+    }
+}
+
+/// Исполнитель ловит гонки: без барьера перед записью обмена в цикле один поток пишет
+/// ячейку, которую другой ещё читает.
+#[test]
+fn the_simulator_finds_a_missing_barrier() {
+    let (_, program, _) = compile(GROUP_SUMS);
+    let mut barriers = Vec::new();
+    let mut position = 5;
+    while position < program.words.len() {
+        let count = (program.words[position] >> 16) as usize;
+        if program.words[position] & 0xFFFF == 224 {
+            barriers.push(position);
+        }
+        position += count;
+    }
+    // Барьеры: после первого обмена, перед и после обмена в цикле.
+    assert_eq!(barriers.len(), 3);
+    let mut changed = program.words.clone();
+    changed.drain(barriers[1]..barriers[1] + 4);
+    let simulator = Simulator::new(&changed).unwrap_or_else(|error| panic!("{error}"));
+    let values: Vec<u32> = (0..16).collect();
+    let mut buffers = vec![words(&values), words(&[0; 16])];
+    let push = launch(&program, "game.GroupSums", [16, 1, 1], &[2, 99]);
+    let error = simulator
+        .run(Dispatch {
+            images: &[],
+            kernel: "game.GroupSums",
+            threads: [16, 1, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .expect_err("a data race");
+    assert!(error.contains("data race"), "{error}");
+}
+
+const REDUCE: &[&str] = &[
+    "kernel(16) function void Reduce(GpuThread thread, shared GpuArray<float32> values, exclusive GpuArray<float32> partial, exclusive GpuArray<vector2_float32> spread, uint32 count)",
+    "{",
+    "    mutable float32 mine = 0.0",
+    "    if (thread.index < count)",
+    "    {",
+    "        mine = values[thread.index]",
+    "    }",
+    "    // Сумма группы деревом: шаг за шагом половина потоков прибавляет вторую половину.",
+    "    uint32 first = 0",
+    "    for (let step in first..4)",
+    "    {",
+    "        let all = thread.ShareWithGroup(mine)",
+    "        uint32 half = 8 >> step",
+    "        if (thread.localIndex < half)",
+    "        {",
+    "            mine = mine + all[thread.localIndex + half]",
+    "        }",
+    "    }",
+    "    let total = thread.ShareWithGroup(mine)",
+    "    let sum = total[0]",
+    "    // Общее для группы условие: обмен векторами внутри `if`.",
+    "    if (sum > 10.0)",
+    "    {",
+    "        let pairs = thread.ShareWithGroup(vector2_float32{x: mine, y: sum})",
+    "        spread[thread.index] = pairs[(thread.localIndex + 3) % pairs.Count()]",
+    "    }",
+    "    partial[thread.index] = sum",
+    "}",
+];
+
+/// Сумма группы деревом, обмен векторами в `if` с общим условием: исполнитель SPIR-V
+/// против расчёта на процессоре (те же сложения `float32` в том же порядке).
+#[test]
+fn groups_reduce_on_the_gpu() {
+    let (_, program, simulator) = compile(REDUCE);
+    for count in [16u32, 37, 5] {
+        let threads = count.div_ceil(16) * 16;
+        let values: Vec<f32> = (0..count).map(|i| (i as f32) * 0.37 - 1.5).collect();
+        let mut padded = values.clone();
+        padded.resize(threads as usize, 0.0);
+        let mut buffers = vec![
+            floats(&padded),
+            floats(&vec![0.0; threads as usize]),
+            floats(&vec![0.0; 2 * threads as usize]),
+        ];
+        let push = launch(&program, "game.Reduce", [threads, 1, 1], &[count]);
+        let trap = simulator
+            .run(Dispatch {
+                images: &[],
+                kernel: "game.Reduce",
+                threads: [threads, 1, 1],
+                buffers: &mut buffers,
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        let partial: Vec<f32> = read_words(&buffers[1])
+            .into_iter()
+            .map(f32::from_bits)
+            .collect();
+        let spread: Vec<f32> = read_words(&buffers[2])
+            .into_iter()
+            .map(f32::from_bits)
+            .collect();
+        for group in 0..(threads / 16) as usize {
+            let mut mine: Vec<f32> = (0..16)
+                .map(|local| {
+                    let index = group * 16 + local;
+                    if index < count as usize {
+                        values[index]
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            for step in 0..4 {
+                let all = mine.clone();
+                let half = 8 >> step;
+                for local in 0..half {
+                    mine[local] += all[local + half];
+                }
+            }
+            let sum = mine[0];
+            for local in 0..16 {
+                let index = group * 16 + local;
+                assert_eq!(partial[index].to_bits(), sum.to_bits(), "group {group}");
+                let (x, y) = if sum > 10.0 {
+                    (mine[(local + 3) % 16], sum)
+                } else {
+                    (0.0, 0.0)
+                };
+                assert_eq!(spread[2 * index].to_bits(), x.to_bits(), "group {group}, x");
+                assert_eq!(
+                    spread[2 * index + 1].to_bits(),
+                    y.to_bits(),
+                    "group {group}, y"
+                );
+            }
+        }
+    }
+}
+
+/// Итог группы пишет один поток: `sums[thread.groupIndex]` у потока 0 группы.
+#[test]
+fn group_leaders_write_group_results() {
+    let (_, program, simulator) = compile(&[
+        "kernel(4, 2) function void GroupTotals(GpuThread thread, shared GpuArray<uint32> values, exclusive GpuArray<uint32> sums)",
+        "{",
+        "    let all = thread.ShareWithGroup(values[thread.index])",
+        "    if (thread.localIndex == 0)",
+        "    {",
+        "        mutable uint32 total = 0",
+        "        for (let i in 0..all.Count())",
+        "        {",
+        "            total = total + all[i]",
+        "        }",
+        "        sums[thread.groupIndex] = total",
+        "    }",
+        "}",
+    ]);
+    // Сетка 8×4: группы 4×2 — 2×2 = 4 группы.
+    let (width, height) = (8u32, 4u32);
+    let values: Vec<u32> = (0..width * height).map(|i| i * 3 + 1).collect();
+    let mut buffers = vec![words(&values), words(&[0; 4])];
+    let push = launch(&program, "game.GroupTotals", [width, height, 1], &[]);
+    let trap = simulator
+        .run(Dispatch {
+            images: &[],
+            kernel: "game.GroupTotals",
+            threads: [width, height, 1],
+            buffers: &mut buffers,
+            push_constants: &push,
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(trap, None);
+    let mut expected = [0u32; 4];
+    for y in 0..height {
+        for x in 0..width {
+            let group = (x / 4) + (y / 2) * 2;
+            expected[group as usize] += values[(x + y * width) as usize];
+        }
+    }
+    assert_eq!(read_words(&buffers[1]), expected);
+}
+
+const TEXTURES: &[&str] = &[
+    "struct Painted",
+    "{",
+    "    vector4_float32 position",
+    "    vector2_float32 surface",
+    "}",
+    "",
+    "kernel(8, 8) function void Paint(GpuThread thread, exclusive GpuTexture image)",
+    "{",
+    "    let red = float32.NearestFrom(thread.x) / float32.NearestFrom(image.Width())",
+    "    let green = float32.NearestFrom(thread.y) / float32.NearestFrom(image.Height())",
+    "    image.Write(thread.x, thread.y, vector4_float32{x: red, y: green, z: 0.25, w: 1.0})",
+    "}",
+    "",
+    "kernel(8, 8) function void Smooth(GpuThread thread, shared GpuTexture source, exclusive GpuTexture target, float32 shift)",
+    "{",
+    "    let width = float32.NearestFrom(source.Width())",
+    "    let height = float32.NearestFrom(source.Height())",
+    "    let point = vector2_float32{x: (float32.NearestFrom(thread.x) + shift) / width, y: (float32.NearestFrom(thread.y) + 0.5) / height}",
+    "    let own = target.Read(thread.x, thread.y)",
+    "    target.Write(thread.x, thread.y, source.Sample(point) + own)",
+    "}",
+    "",
+    "kernel(4) function void Outside(GpuThread thread, shared GpuTexture source, exclusive GpuArray<float32> output)",
+    "{",
+    "    output[thread.index] = source.Read(thread.index, 0).x",
+    "}",
+    "",
+    "fragment function vector4_float32 Shade(Painted pixel, shared GpuTexture albedo, float32 brightness)",
+    "{",
+    "    return albedo.Sample(pixel.surface) * vector4_float32{x: brightness, y: brightness, z: brightness, w: 1.0} + albedo.Read(1, 0)",
+    "}",
+    "",
+    "function uint64 Whole(float32 value)",
+    "{",
+    "    return match (uint32.TryFrom(value.Round()))",
+    "    {",
+    "        Some(number) => uint64.From(number)",
+    "        None => 999",
+    "    }",
+    "}",
+    "",
+    "function uint64 Mix(uint64 start, vector4_float32 color)",
+    "{",
+    "    mutable uint64 total = start",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.x * 255.0))",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.y * 255.0))",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.z * 255.0))",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.w * 255.0))",
+    "    return total",
+    "}",
+    "",
+    "/// Два ядра на процессоре; ответ — байты обеих текстур, свёрнутые в одно число.",
+    "may_block function Result<uint64, GpuError> Run(uint32 width, uint32 height, float32 shift)",
+    "{",
+    "    var image = try Gpu.NewTexture(width, height, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0})",
+    "    var target = try Gpu.NewTexture(width, height, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.5})",
+    "    try Gpu.Run(Paint, width, height, image)",
+    "    try Gpu.Run(Smooth, width, height, image, target, shift)",
+    "    mutable uint64 total = 0",
+    "    for (let y in 0..height)",
+    "    {",
+    "        for (let x in 0..width)",
+    "        {",
+    "            total = Mix(total, image.Read(x, y))",
+    "        }",
+    "    }",
+    "    for (let y in 0..height)",
+    "    {",
+    "        for (let x in 0..width)",
+    "        {",
+    "            total = Mix(total, target.Read(x, y))",
+    "        }",
+    "    }",
+    "    return ok(total)",
+    "}",
+    "",
+    "may_block function uint64 OnProcessor(uint32 width, uint32 height, float32 shift)",
+    "{",
+    "    return match (Run(width, height, shift))",
+    "    {",
+    "        Ok(total) => total",
+    "        Error(_) => 0",
+    "    }",
+    "}",
+    "",
+    "/// То же, что пиксельный шейдер `Shade`, на процессоре: текстура после `Paint`.",
+    "may_block function Result<vector4_float32, GpuError> ShadeOnProcessor(uint32 width, uint32 height, vector2_float32 surface, float32 brightness)",
+    "{",
+    "    var image = try Gpu.NewTexture(width, height, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0})",
+    "    try Gpu.Run(Paint, width, height, image)",
+    "    return ok(image.Sample(surface) * vector4_float32{x: brightness, y: brightness, z: brightness, w: 1.0} + image.Read(1, 0))",
+    "}",
+    "",
+    "may_block function vector4_float32 ShadeColor(uint32 width, uint32 height, vector2_float32 surface, float32 brightness)",
+    "{",
+    "    return match (ShadeOnProcessor(width, height, surface, brightness))",
+    "    {",
+    "        Ok(color) => color",
+    "        Error(_) => vector4_float32{x: -1.0, y: -1.0, z: -1.0, w: -1.0}",
+    "    }",
+    "}",
+];
+
+/// Свёртка байтов, как у `Mix` в программе: каждый байт канала по очереди.
+fn mix_bytes(start: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(start, |total, byte| {
+        total.wrapping_mul(31).wrapping_add(u64::from(*byte))
+    })
+}
+
+fn texture_size(binding: u32, width: u32, height: u32) -> ImageSize {
+    ImageSize {
+        binding,
+        width,
+        height,
+    }
+}
+
+/// Текстуры в SPIR-V: ядро пишет свою точку картинки хранения, второе сглаженно читает
+/// картинку со сэмплером; байты те же, что у интерпретатора. Пиксельный шейдер читает
+/// текстуру так же, как процессор; точка за краем — ловушка.
+#[test]
+fn textures_match_the_processor() {
+    use gpu_code::simulator::ShaderCall;
+    let (module, program, simulator) = compile(TEXTURES);
+    let interface = |name: &str| {
+        program
+            .kernels
+            .iter()
+            .find(|kernel| kernel.name == name)
+            .unwrap_or_else(|| panic!("no kernel {name}"))
+            .clone()
+    };
+    let smooth = interface("game.Smooth");
+    let bindings: Vec<(u32, bool)> = smooth
+        .textures
+        .iter()
+        .map(|texture| (texture.binding, texture.is_written))
+        .collect();
+    assert_eq!(bindings, [(0, false), (1, true)]);
+    assert_eq!(smooth.value_offsets, [12]);
+    let outside = interface("game.Outside");
+    assert_eq!(outside.textures[0].binding, 0);
+    assert_eq!(outside.arrays[0].binding, 1);
+
+    for (width, height, shift) in [(1u32, 1u32, 0.0f32), (5, 3, 0.25), (13, 9, -2.6)] {
+        let count = (width * height) as usize;
+        let images = [texture_size(0, width, height)];
+        let mut buffers = vec![vec![0u8; count * 4]];
+        let push = launch(&program, "game.Paint", [width, height, 1], &[]);
+        let trap = simulator
+            .run(Dispatch {
+                kernel: "game.Paint",
+                threads: [width, height, 1],
+                buffers: &mut buffers,
+                images: &images,
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        let painted = buffers.remove(0);
+        let target: Vec<u8> = [0u8, 0, 0, 128].repeat(count);
+        let mut buffers = vec![painted.clone(), target];
+        let images = [
+            texture_size(0, width, height),
+            texture_size(1, width, height),
+        ];
+        let push = launch(
+            &program,
+            "game.Smooth",
+            [width, height, 1],
+            &[shift.to_bits()],
+        );
+        let trap = simulator
+            .run(Dispatch {
+                kernel: "game.Smooth",
+                threads: [width, height, 1],
+                buffers: &mut buffers,
+                images: &images,
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        let gpu_total = mix_bytes(mix_bytes(0, &painted), &buffers[1]);
+        let processor = Machine::new(&module)
+            .call_by_name(
+                "game.OnProcessor",
+                vec![
+                    Value::Integer(width.into()),
+                    Value::Integer(height.into()),
+                    Value::Float(f64::from(shift)),
+                ],
+            )
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        assert_eq!(
+            processor,
+            Value::Integer(gpu_total.into()),
+            "{width}×{height}, shift {shift}"
+        );
+
+        // Пиксельный шейдер над той же картинкой.
+        if width < 2 {
+            continue;
+        }
+        for (surface, brightness) in [([0.3f32, 0.6f32], 0.5f32), ([-1.7, 2.05], 2.0)] {
+            let push = shader_constants(&program, "game.Shade", &[vec![brightness.to_bits()]]);
+            let inputs = [float_bits(&[0.0, 0.0, 0.0, 1.0]), float_bits(&surface)];
+            let pixel = simulator
+                .run_shader(ShaderCall {
+                    shader: "game.Shade",
+                    inputs: &inputs,
+                    push_constants: &push,
+                    buffers: std::slice::from_ref(&painted),
+                    images: &[texture_size(0, width, height)],
+                })
+                .unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(pixel.trap, None);
+            let expected = Machine::new(&module)
+                .call_by_name(
+                    "game.ShadeColor",
+                    vec![
+                        Value::Integer(width.into()),
+                        Value::Integer(height.into()),
+                        vector_value(&surface),
+                        Value::Float(f64::from(brightness)),
+                    ],
+                )
+                .unwrap_or_else(|error| panic!("{error:?}"));
+            assert_eq!(pixel.outputs, vec![value_bits(&expected)], "{surface:?}");
+        }
+    }
+
+    // Поток 3 читает точку (3, 0) картинки шириной 3 — ловушка.
+    let mut buffers = vec![vec![7u8; 3 * 2 * 4], vec![0u8; 4 * 4]];
+    let push = launch(&program, "game.Outside", [4, 1, 1], &[]);
+    let trap = simulator
+        .run(Dispatch {
+            kernel: "game.Outside",
+            threads: [4, 1, 1],
+            buffers: &mut buffers,
+            images: &[texture_size(0, 3, 2)],
+            push_constants: &push,
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        trap,
+        Some(GpuTrap {
+            code: trap_codes::POINT_OUTSIDE_TEXTURE,
+            thread: 3
+        })
+    );
+    assert_eq!(read_words(&buffers[1])[0], (7.0f32 / 255.0).to_bits());
+}

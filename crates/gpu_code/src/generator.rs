@@ -1835,28 +1835,33 @@ impl<'m> Generator<'m> {
         }
     }
 
-    /// Ловушка: код и номер потока в буфер ловушек, отметка «была ловушка», выход из функции.
+    /// Ловушка: в буфер ловушек неделимым «минимумом» пишется `номер потока · 16 + код`
+    /// (начальное значение — `0xFFFFFFFF`): после запуска там ловушка потока с наименьшим
+    /// номером — на любой видеокарте, как бы потоки ни шли. Затем отметка «была ловушка»
+    /// и выход из функции.
     fn emit_trap(&mut self, state: &mut FunctionState, code: u32) {
         let uint = self.uint_type();
         let pointer_type = self.pointer_type(storage::STORAGE_BUFFER, uint);
         let code_id = self.uint_constant(code);
         let zero = self.uint_constant(0);
-        let one = self.uint_constant(1);
-        let code_pointer = self.new_id();
+        let four = self.uint_constant(4);
+        let device_scope = self.uint_constant(1);
+        let relaxed = self.uint_constant(0);
+        let record_pointer = self.new_id();
         instruction(
             &mut state.words,
             op::ACCESS_CHAIN,
-            &[pointer_type, code_pointer, self.trap_buffer, zero],
-        );
-        instruction(&mut state.words, op::STORE, &[code_pointer, code_id]);
-        let thread_pointer = self.new_id();
-        instruction(
-            &mut state.words,
-            op::ACCESS_CHAIN,
-            &[pointer_type, thread_pointer, self.trap_buffer, one],
+            &[pointer_type, record_pointer, self.trap_buffer, zero],
         );
         let index = self.emit(state, op::LOAD, uint, &[self.thread_index]);
-        instruction(&mut state.words, op::STORE, &[thread_pointer, index]);
+        let shifted = self.emit(state, op::SHIFT_LEFT_LOGICAL, uint, &[index, four]);
+        let key = self.emit(state, op::BITWISE_OR, uint, &[shifted, code_id]);
+        self.emit(
+            state,
+            op::ATOMIC_U_MIN,
+            uint,
+            &[record_pointer, device_scope, relaxed, key],
+        );
         let true_value = self.bool_constant(true);
         instruction(&mut state.words, op::STORE, &[self.trapped, true_value]);
         self.emit_leave(state);
