@@ -1,14 +1,19 @@
-//! Встраивание маленьких функций: вызов заменяется копией тела функции.
+//! Встраивание функций: вызов заменяется копией тела функции.
 //!
 //! Вызов стоит дорого не сам по себе, а тем, что за ним оптимизатор не видит: значения
 //! уходят в память, аргументы-структуры копируются, свёртка констант и повторные
 //! вычисления останавливаются на границе функции. После встраивания `position.Scaled(step)`
 //! превращается в несколько команд прямо в цикле.
 //!
-//! Встраиваются только «листья» — функции без вызовов, не длиннее
-//! `MAXIMUM_INLINED_INSTRUCTIONS` команд. Лист не может вызвать сам себя, поэтому
-//! бесконечного встраивания не бывает. Функция, в которую встроили все вызовы, сама
-//! становится листом и может встроиться на следующем круге.
+//! Что встраивается (функция не должна быть рекурсивной — ни прямо, ни через другие:
+//! это видно по графу вызовов, поэтому встраивание всегда кончается):
+//! - короткая функция (до `SMALL_FUNCTION` команд) — везде;
+//! - функция средней длины (до `LOOP_FUNCTION`) — если вызов стоит в цикле: там вызов
+//!   повторяется много раз, и выигрыш больше, чем рост кода;
+//! - функция с единственным местом вызова во всей программе (до `SINGLE_CALL_FUNCTION`) —
+//!   копия не раздувает код, она просто занимает место вызова.
+//!
+//! Вызывающая функция не растёт больше `MAXIMUM_CALLER` команд.
 //!
 //! Как устроено (вызов `v7 = call f(v1, v2)` в блоке `block3`):
 //! - команды после вызова и переход блока переезжают в новый блок-продолжение;
@@ -27,17 +32,49 @@ use intermediate_representation::{
     Terminator, ValueId, visit_operands_mut,
 };
 
-/// Длиннее — копия тела начинает раздувать код больше, чем экономит вызов.
-const MAXIMUM_INLINED_INSTRUCTIONS: usize = 40;
+/// Встраивается везде: копия почти не больше самого вызова с подготовкой аргументов.
+const SMALL_FUNCTION: usize = 40;
+/// Встраивается в циклах.
+const LOOP_FUNCTION: usize = 160;
+/// Встраивается, если это единственное место вызова.
+const SINGLE_CALL_FUNCTION: usize = 600;
+/// Больше вызывающая функция не растёт: длинное тело хуже для кэша команд и медленнее
+/// собирается.
+const MAXIMUM_CALLER: usize = 4000;
 
-/// Встраивает вызовы листьев во все функции. Возвращает номера изменённых функций.
+/// Встраивает вызовы во все функции. Возвращает номера изменённых функций.
 pub fn inline_small_functions(module: &mut Module) -> Vec<FunctionId> {
-    let candidates: HashMap<FunctionId, Function> = module
+    let callees: Vec<Vec<usize>> = module.functions.iter().map(called_functions).collect();
+    let recursive = in_cycles(&callees);
+    let mut call_sites = vec![0usize; module.functions.len()];
+    for called in &callees {
+        for callee in called {
+            call_sites[*callee] += 1;
+        }
+    }
+    let candidates: HashMap<FunctionId, Candidate> = module
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, function)| is_inlinable(function))
-        .map(|(index, function)| (FunctionId(index), function.clone()))
+        .filter(|(index, function)| !recursive[*index] && !function.blocks.is_empty())
+        .filter_map(|(index, function)| {
+            let size = instruction_count(function);
+            let limit = if call_sites[index] == 1 {
+                SINGLE_CALL_FUNCTION
+            } else {
+                LOOP_FUNCTION
+            };
+            (size <= limit).then(|| {
+                (
+                    FunctionId(index),
+                    Candidate {
+                        body: function.clone(),
+                        size,
+                        is_single_call: call_sites[index] == 1,
+                    },
+                )
+            })
+        })
         .collect();
     let mut changed = Vec::new();
     for (index, function) in module.functions.iter_mut().enumerate() {
@@ -46,7 +83,7 @@ pub fn inline_small_functions(module: &mut Module) -> Vec<FunctionId> {
         while let Some((block, position, callee)) =
             find_inlinable_call(function, caller, &candidates)
         {
-            inline_call(function, block, position, &candidates[&callee]);
+            inline_call(function, block, position, &candidates[&callee].body);
             is_changed = true;
         }
         if is_changed {
@@ -56,35 +93,140 @@ pub fn inline_small_functions(module: &mut Module) -> Vec<FunctionId> {
     changed
 }
 
-fn is_inlinable(function: &Function) -> bool {
-    let instruction_count: usize = function
+/// Функция, которую можно встроить: её тело на начало круга и длина.
+struct Candidate {
+    body: Function,
+    size: usize,
+    is_single_call: bool,
+}
+
+fn instruction_count(function: &Function) -> usize {
+    function
         .blocks
         .iter()
         .map(|block| block.instructions.len())
-        .sum();
-    let has_calls = function.blocks.iter().any(|block| {
-        block
-            .instructions
-            .iter()
-            .any(|instruction| matches!(instruction.operation, Operation::Call { .. }))
-    });
-    !function.blocks.is_empty() && !has_calls && instruction_count <= MAXIMUM_INLINED_INSTRUCTIONS
+        .sum()
 }
 
-/// Первый вызов листа: блок, место команды в нём и вызываемая функция.
+/// Номера всех вызванных функций (с повторами: каждое место вызова отдельно).
+fn called_functions(function: &Function) -> Vec<usize> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|instruction| match &instruction.operation {
+            Operation::Call { function, .. } => Some(function.0),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Какие узлы графа лежат на цикле (компонента сильной связности из нескольких узлов
+/// или петля). Алгоритм Тарьяна без рекурсии: граф бывает глубоким.
+pub(crate) fn in_cycles(successors: &[Vec<usize>]) -> Vec<bool> {
+    let count = successors.len();
+    let mut order = vec![usize::MAX; count];
+    let mut lowest = vec![0usize; count];
+    let mut on_stack = vec![false; count];
+    let mut stack = Vec::new();
+    let mut result = vec![false; count];
+    let mut next_order = 0;
+    for start in 0..count {
+        if order[start] != usize::MAX {
+            continue;
+        }
+        // Кадр обхода: узел и номер следующего соседа.
+        let mut frames = vec![(start, 0usize)];
+        order[start] = next_order;
+        lowest[start] = next_order;
+        next_order += 1;
+        stack.push(start);
+        on_stack[start] = true;
+        while let Some(&mut (node, ref mut next)) = frames.last_mut() {
+            if let Some(&neighbour) = successors[node].get(*next) {
+                *next += 1;
+                if neighbour == node {
+                    result[node] = true;
+                }
+                if order[neighbour] == usize::MAX {
+                    order[neighbour] = next_order;
+                    lowest[neighbour] = next_order;
+                    next_order += 1;
+                    stack.push(neighbour);
+                    on_stack[neighbour] = true;
+                    frames.push((neighbour, 0));
+                } else if on_stack[neighbour] {
+                    lowest[node] = lowest[node].min(order[neighbour]);
+                }
+                continue;
+            }
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                lowest[parent] = lowest[parent].min(lowest[node]);
+            }
+            if lowest[node] == order[node] {
+                let mut component = Vec::new();
+                while let Some(member) = stack.pop() {
+                    on_stack[member] = false;
+                    component.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                if component.len() > 1 {
+                    for member in component {
+                        result[member] = true;
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Блоки, лежащие в цикле функции.
+fn blocks_in_loops(function: &Function) -> Vec<bool> {
+    let successors: Vec<Vec<usize>> = function
+        .blocks
+        .iter()
+        .map(|block| {
+            block
+                .terminator
+                .targets()
+                .into_iter()
+                .map(|target| target.0)
+                .collect()
+        })
+        .collect();
+    in_cycles(&successors)
+}
+
+/// Первый вызов, который стоит встроить: блок, место команды в нём и вызываемая функция.
 fn find_inlinable_call(
     function: &Function,
     caller: FunctionId,
-    candidates: &HashMap<FunctionId, Function>,
+    candidates: &HashMap<FunctionId, Candidate>,
 ) -> Option<(usize, usize, FunctionId)> {
+    let caller_size = instruction_count(function);
+    let mut loops: Option<Vec<bool>> = None;
     for (block_index, block) in function.blocks.iter().enumerate() {
         for (position, instruction) in block.instructions.iter().enumerate() {
-            if let Operation::Call {
+            let Operation::Call {
                 function: callee, ..
             } = &instruction.operation
-                && *callee != caller
-                && candidates.contains_key(callee)
-            {
+            else {
+                continue;
+            };
+            let Some(candidate) = candidates.get(callee) else {
+                continue;
+            };
+            if *callee == caller || caller_size + candidate.size > MAXIMUM_CALLER {
+                continue;
+            }
+            let worth_it = candidate.size <= SMALL_FUNCTION
+                || candidate.is_single_call
+                || loops.get_or_insert_with(|| blocks_in_loops(function))[block_index];
+            if worth_it {
                 return Some((block_index, position, *callee));
             }
         }

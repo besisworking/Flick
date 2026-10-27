@@ -263,3 +263,90 @@ function Twice(v0: i32, v1: i32) -> i32
 "
     );
 }
+
+/// `name(x) = callee(x)`, или `x * 2`, если вызывать некого.
+fn forwarding(name: &str, callee: Option<usize>) -> Function {
+    let mut builder = FunctionBuilder::new(name.to_string(), vec![int32()], int32());
+    let value = builder.parameters()[0];
+    let result = match callee {
+        Some(callee) => builder.append(
+            Operation::Call {
+                function: intermediate_representation::FunctionId(callee),
+                arguments: vec![value],
+            },
+            int32(),
+        ),
+        None => {
+            let two = builder.append(Operation::Constant(Constant::Integer(2)), int32());
+            add_operation(&mut builder, BinaryOperator::Multiply, value, two)
+        }
+    };
+    builder.terminate(Terminator::Return(Some(result)));
+    builder.finish()
+}
+
+fn add_operation(
+    builder: &mut FunctionBuilder,
+    operator: BinaryOperator,
+    left: intermediate_representation::ValueId,
+    right: intermediate_representation::ValueId,
+) -> intermediate_representation::ValueId {
+    builder.append(
+        Operation::Binary {
+            operator,
+            mode: ArithmeticMode::Wrapping,
+            left,
+            right,
+        },
+        int32(),
+    )
+}
+
+fn calls_in(function: &Function) -> usize {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| matches!(instruction.operation, Operation::Call { .. }))
+        .count()
+}
+
+#[test]
+fn functions_with_calls_are_inlined_but_recursion_is_not() {
+    // 0: Twice — лист; 1: Forward → Twice; 2: Outer → Forward;
+    // 3: Ping → Pong, 4: Pong → Ping (рекурсия через друг друга); 5: Self → Self;
+    // 6: UsesPing → Ping.
+    let mut module = Module {
+        functions: vec![
+            forwarding("Twice", None),
+            forwarding("Forward", Some(0)),
+            forwarding("Outer", Some(1)),
+            forwarding("Ping", Some(4)),
+            forwarding("Pong", Some(3)),
+            forwarding("Self", Some(5)),
+            forwarding("UsesPing", Some(3)),
+        ],
+        structs: Vec::new(),
+        enums: Vec::new(),
+    };
+    crate::optimize_module(&mut module);
+    assert!(verify_module(&module).is_empty());
+    // Цепочка без рекурсии встроена целиком: в `Outer` не осталось вызовов.
+    assert_eq!(calls_in(&module.functions[2]), 0);
+    assert_eq!(calls_in(&module.functions[1]), 0);
+    // Рекурсивные функции остаются вызовами.
+    assert_eq!(calls_in(&module.functions[3]), 1);
+    assert_eq!(calls_in(&module.functions[4]), 1);
+    assert_eq!(calls_in(&module.functions[5]), 1);
+    assert_eq!(calls_in(&module.functions[6]), 1);
+}
+
+#[test]
+fn cycles_are_found_in_any_graph() {
+    // 0 → 1 → 2 → 0 — цикл; 3 → 3 — петля; 4 → 0 — вне цикла; 5 — одинокий.
+    let graph = vec![vec![1], vec![2], vec![0], vec![3], vec![0], Vec::new()];
+    assert_eq!(
+        crate::inlining::in_cycles(&graph),
+        vec![true, true, true, true, false, false]
+    );
+}
