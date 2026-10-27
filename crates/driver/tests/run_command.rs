@@ -199,6 +199,75 @@ fn tests_run_with_both_engines_and_report_failures() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// `flick test` выполняет проверки машинным кодом одним процессом `flick native-tests`:
+/// записи идут по порядку, вывод каждой проверки отдельно; остановка машинного кода
+/// завершает процесс посреди своей проверки (и `flick test` продолжает с новым процессом).
+#[test]
+fn native_tests_report_each_test_and_stop_where_it_stops() {
+    let folder: PathBuf =
+        std::env::temp_dir().join(format!("flick-native-tests-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("временная папка создаётся");
+    let file = folder.join("main.flick");
+    let text = [
+        "module game",
+        "",
+        "test First",
+        "{",
+        "    Console.PrintLine(\"один\")",
+        "}",
+        "",
+        "test Boom",
+        "{",
+        "    let values = [1, 2]",
+        "    let place = values.count",
+        "    Console.PrintLine(values[place])",
+        "}",
+        "",
+        "test Third",
+        "{",
+        "    Console.PrintLine(\"три\")",
+        "}",
+        "",
+    ]
+    .join("\n");
+    std::fs::write(&file, text).expect("файл программы пишется");
+    let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .arg("native-tests")
+        .arg(&file)
+        .args(["game.First", "game.Boom", "game.Third"])
+        .output()
+        .expect("flick запускается");
+    let records = standard_output(&output);
+    let mark = "\u{1e}flick-test ";
+    assert_eq!(output.status.code(), Some(101), "{records}");
+    assert!(
+        records.contains(&format!(
+            "{mark}start game.First\n{mark}output game.First 9\nодин\n"
+        )),
+        "{records:?}"
+    );
+    assert!(
+        records.ends_with(&format!("{mark}start game.Boom")),
+        "{records:?}"
+    );
+    // Без остановки — до конца (длина вывода — в байтах UTF-8).
+    let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .arg("native-tests")
+        .arg(&file)
+        .args(["game.First", "game.Third"])
+        .output()
+        .expect("flick запускается");
+    let records = standard_output(&output);
+    assert!(output.status.success(), "{records:?}");
+    assert!(
+        records.ends_with(&format!(
+            "{mark}start game.Third\n{mark}output game.Third 7\nтри"
+        )),
+        "{records:?}"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// Проверки стандартной библиотеки: интерпретатор и машинный код должны пройти их все.
 #[test]
 fn the_standard_library_passes_its_tests() {

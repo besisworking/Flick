@@ -26,6 +26,7 @@ use lowering::lower_program;
 use name_resolution::render_resolutions;
 use native_execution::{CompiledProgram, NativeValue, TRAP_EXIT_CODE};
 use source_files::SourceFile;
+use std::collections::HashMap;
 use type_checking::render_types;
 
 const USAGE: &str = "\
@@ -125,6 +126,9 @@ fn main() -> ExitCode {
                 }
             }
         }
+        [command, path, names @ ..] if command == "native-tests" => {
+            run_on_program(path, &ProgramOutput::NativeTests(names.to_vec()))
+        }
         [command, rest @ ..] if command == "run" => match parse_run_options(rest) {
             Some((path, run)) => run_on_program(path, &ProgramOutput::Run(run)),
             None => {
@@ -221,6 +225,9 @@ enum ProgramOutput {
     Benchmark {
         name_filter: Option<String>,
     },
+    /// Внутренняя команда `flick test`: выполнить названные проверки машинным кодом в этом
+    /// процессе и сообщить вывод каждой (`native-tests <путь> <имена>`).
+    NativeTests(Vec<String>),
 }
 
 /// `flick test [--interpreter] <путь> [часть имени]`.
@@ -253,6 +260,7 @@ impl ProgramOutput {
                 | ProgramOutput::Run(_)
                 | ProgramOutput::Test { .. }
                 | ProgramOutput::Benchmark { .. }
+                | ProgramOutput::NativeTests(_)
         )
     }
 }
@@ -300,7 +308,8 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         | ProgramOutput::Gpu { .. }
         | ProgramOutput::Run(_)
         | ProgramOutput::Test { .. }
-        | ProgramOutput::Benchmark { .. } => String::new(),
+        | ProgramOutput::Benchmark { .. }
+        | ProgramOutput::NativeTests(_) => String::new(),
         ProgramOutput::Names => render_resolutions(program, &program_files),
         ProgramOutput::Types => render_types(typed_program, program, &program_files),
     };
@@ -405,6 +414,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     }
     match output_kind {
         ProgramOutput::Run(options) => run_function(&module, options),
+        ProgramOutput::NativeTests(names) => run_native_tests(&module, names),
         ProgramOutput::Test {
             use_interpreter_only,
             name_filter,
@@ -744,11 +754,27 @@ fn run_tests(
 ) -> ExitCode {
     let mut report = String::new();
     let mut failed = 0;
+    // Сначала все проверки интерпретатором; затем те, что прошли, — машинным кодом одним
+    // процессом (разбор и перевод программы — один раз на все).
+    let mut interpreted = Vec::new();
     for test in tests {
-        let name = &module.functions[test.0].name;
         let mut machine = Machine::new(module);
         let outcome = machine.call(*test, Vec::new());
-        let expected_output = machine.output().to_string();
+        interpreted.push((outcome, machine.output().to_string()));
+    }
+    let native_outputs = if use_interpreter_only {
+        HashMap::new()
+    } else {
+        let passed: Vec<String> = tests
+            .iter()
+            .zip(&interpreted)
+            .filter(|(test, (outcome, _))| outcome.is_ok() && !tests_that_stop.contains(test))
+            .map(|(test, _)| module.functions[test.0].name.clone())
+            .collect();
+        native_test_outputs(path, &passed)
+    };
+    for (test, (outcome, expected_output)) in tests.iter().zip(interpreted) {
+        let name = &module.functions[test.0].name;
         let mut problems: Vec<String> = Vec::new();
         if tests_that_stop.contains(test) {
             // `test Name stops`: остановка — это успех, а несбывшееся ожидание — нет.
@@ -773,10 +799,15 @@ fn run_tests(
             if !matches!(trap, interpreter::Trap::ExpectationFailed) {
                 problems.push(format!("the test stopped: {trap}"));
             }
-        } else if !use_interpreter_only
-            && let Some(problem) = native_disagreement(path, name, &expected_output)
-        {
-            problems.push(problem);
+        } else if !use_interpreter_only {
+            match native_outputs.get(name) {
+                Some(Ok(actual_output)) if *actual_output == expected_output => {}
+                Some(Ok(actual_output)) => problems.push(format!(
+                    "machine code prints differently from the interpreter (a compiler bug):\ninterpreter:\n{expected_output}machine code:\n{actual_output}"
+                )),
+                Some(Err(problem)) => problems.push(problem.clone()),
+                None => problems.push("machine code did not run this test".to_string()),
+            }
         }
         if problems.is_empty() {
             report.push_str(&format!("test {name} ... ok\n"));
@@ -824,34 +855,152 @@ fn native_does_not_stop(path: &str, test_name: &str) -> Option<String> {
         .then(|| "the interpreter stops, but machine code does not (a compiler bug)".to_string())
 }
 
-/// Запускает проверку машинным кодом (`flick run` в отдельном процессе) и сравнивает с
-/// интерпретатором. `None` — ответы совпали.
-fn native_disagreement(path: &str, test_name: &str, expected_output: &str) -> Option<String> {
+/// Метка записей `native-tests`: символ-разделитель записей не встречается в обычном выводе.
+const NATIVE_TEST_MARK: &str = "\u{1e}flick-test ";
+
+/// Выполняет проверки машинным кодом в процессах `flick native-tests`: обычно в одном.
+/// Остановка машинного кода завершает процесс — тогда проверка, на которой он
+/// остановился, считается упавшей, а остальные идут в новом процессе. Ответ — вывод
+/// каждой проверки или описание беды.
+fn native_test_outputs(path: &str, names: &[String]) -> HashMap<String, Result<String, String>> {
+    let mut results = HashMap::new();
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
-        Err(error) => return Some(format!("cannot start machine code: {error}")),
+        Err(error) => {
+            for name in names {
+                results.insert(
+                    name.clone(),
+                    Err(format!("cannot start machine code: {error}")),
+                );
+            }
+            return results;
+        }
     };
-    let output = match std::process::Command::new(executable)
-        .args(["run", path, test_name])
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) => return Some(format!("cannot start machine code: {error}")),
-    };
-    let actual_output = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() {
-        let reason = String::from_utf8_lossy(&output.stderr);
-        return Some(format!(
-            "the interpreter passes, but machine code fails (a compiler bug):\n{}{}",
-            actual_output,
-            reason.trim_end()
-        ));
+    let mut remaining: &[String] = names;
+    while !remaining.is_empty() {
+        let output = match std::process::Command::new(&executable)
+            .arg("native-tests")
+            .arg(path)
+            .args(remaining)
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) => {
+                for name in remaining {
+                    results.insert(
+                        name.clone(),
+                        Err(format!("cannot start machine code: {error}")),
+                    );
+                }
+                return results;
+            }
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr)
+            .trim_end()
+            .to_string();
+        let finished = parse_native_records(&stdout, &mut results);
+        if output.status.success() && finished == remaining.len() {
+            break;
+        }
+        // Остановился на проверке номер `finished` (или не начал ни одной).
+        if let Some(stopped) = remaining.get(finished) {
+            results.insert(
+                stopped.clone(),
+                Err(format!(
+                    "the interpreter passes, but machine code fails (a compiler bug):\n{stderr}"
+                )),
+            );
+        }
+        if finished == 0 && !output.status.success() && stderr.starts_with("error") {
+            // Программа не перевелась в машинный код — дальше пробовать нечего.
+            for name in remaining {
+                results
+                    .entry(name.clone())
+                    .or_insert_with(|| Err(format!("machine code cannot run: {stderr}")));
+            }
+            break;
+        }
+        remaining = &remaining[(finished + 1).min(remaining.len())..];
     }
-    (actual_output != expected_output).then(|| {
-        format!(
-            "machine code prints differently from the interpreter (a compiler bug):\ninterpreter:\n{expected_output}machine code:\n{actual_output}"
-        )
-    })
+    results
+}
+
+/// Разбирает записи `native-tests`; ответ — сколько проверок закончилось.
+fn parse_native_records(
+    stdout: &str,
+    results: &mut HashMap<String, Result<String, String>>,
+) -> usize {
+    let mut finished = 0;
+    let mut rest = stdout;
+    while let Some(start) = rest.find(NATIVE_TEST_MARK) {
+        rest = &rest[start + NATIVE_TEST_MARK.len()..];
+        let Some((header, after)) = rest.split_once('\n') else {
+            break;
+        };
+        let mut words = header.splitn(3, ' ');
+        let (Some(kind), Some(name)) = (words.next(), words.next()) else {
+            break;
+        };
+        match kind {
+            "output" => {
+                let Some(length) = words.next().and_then(|length| length.parse::<usize>().ok())
+                else {
+                    break;
+                };
+                let Some(text) = after.get(..length) else {
+                    break;
+                };
+                results.insert(name.to_string(), Ok(text.to_string()));
+                finished += 1;
+                rest = &after[length..];
+            }
+            "error" => {
+                let message = words.next().unwrap_or_default();
+                results.insert(
+                    name.to_string(),
+                    Err(format!("machine code cannot run this test: {message}")),
+                );
+                finished += 1;
+                rest = after;
+            }
+            _ => rest = after,
+        }
+    }
+    finished
+}
+
+/// `flick native-tests <путь> <имена>`: проверки машинным кодом по очереди. Перед каждой —
+/// запись о начале, после — её вывод (длина в байтах и сам вывод); остановка машинного
+/// кода завершает процесс посреди проверки, и `flick test` это видит.
+fn run_native_tests(module: &Module, names: &[String]) -> ExitCode {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout();
+    for name in names {
+        let _ = writeln!(stdout, "{NATIVE_TEST_MARK}start {name}");
+        let _ = stdout.flush();
+        let Some(function) = module.function_by_name(name) else {
+            let _ = writeln!(
+                stdout,
+                "{NATIVE_TEST_MARK}error {name} there is no such test"
+            );
+            continue;
+        };
+        let record = match CompiledProgram::compile(module, function)
+            .and_then(|program| program.run_capturing_output(&[]))
+        {
+            Ok((_, output)) => {
+                format!("{NATIVE_TEST_MARK}output {name} {}\n{output}", output.len())
+            }
+            Err(error) => {
+                let message = error.to_string().replace('\n', " ");
+                format!("{NATIVE_TEST_MARK}error {name} {message}\n")
+            }
+        };
+        let _ = stdout.write_all(record.as_bytes());
+        let _ = stdout.flush();
+    }
+    ExitCode::SUCCESS
 }
 
 /// `flick run [--interpreter] [--time] [--repeat N] <путь> <функция> [аргументы]`.
