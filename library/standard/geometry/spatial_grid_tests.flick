@@ -1,0 +1,150 @@
+module standard.geometry
+
+import standard.collections.FixedList
+
+/// Коробка-кубик со стороной 1 с углом в точке.
+function Box UnitBoxAt(float32 x, float32 y, float32 z)
+{
+    let corner = vector3_float32{x: x, y: y, z: z}
+    return Box{lowest: corner, highest: corner + vector3_float32.Filled(1.0)}
+}
+
+/// Сетка и список найденного.
+struct GridBench
+{
+    SpatialGrid grid
+    FixedList<uint32> found
+}
+
+function Result<GridBench, MemoryError> NewGridBench(shared Region frame)
+{
+    let grid = try SpatialGrid.Create(frame, 100, 400, 2.0)
+    let found = try FixedList.Create(frame, 100, uint32.From(0))
+    return ok(GridBench{grid: grid, found: found})
+}
+
+/// Сумма номеров найденного (каждый номер — своя степень двойки: видно, кто найден).
+function uint64 FoundMask(FixedList<uint32> found)
+{
+    mutable uint64 mask = 0
+    for (let object in found.Items())
+    {
+        mask = mask | uint64.From(1) << object
+    }
+    return mask
+}
+
+test SpatialGridFindsTouchingObjects
+{
+    region frame capacity 64 * 1024
+    {
+        match (NewGridBench(frame))
+        {
+            Ok(created) =>
+            {
+                var bench = created
+                Test.Expect(bench.grid.Insert(0, UnitBoxAt(0.0, 0.0, 0.0)))
+                Test.Expect(bench.grid.Insert(1, UnitBoxAt(1.5, 0.0, 0.0)))
+                Test.Expect(bench.grid.Insert(2, UnitBoxAt(10.0, 10.0, 10.0)))
+                // На границе ячеек (2.0): объект в двух ячейках, найдётся один раз.
+                Test.Expect(bench.grid.Insert(3, UnitBoxAt(1.6, 1.6, 1.6)))
+                Test.Expect(bench.grid.Insert(4, UnitBoxAt(-5.5, 0.0, -0.5)))
+                Test.Expect(bench.grid.Query(UnitBoxAt(0.8, 0.5, 0.5), bench.found))
+                Test.ExpectEqual(FoundMask(bench.found), 1 | 2)
+                bench.found.Clear()
+                Test.Expect(bench.grid.Query(UnitBoxAt(2.2, 2.2, 2.2), bench.found))
+                Test.ExpectEqual(FoundMask(bench.found), 8)
+                Test.ExpectEqual(bench.found.Count(), 1)
+                bench.found.Clear()
+                Test.Expect(bench.grid.Query(UnitBoxAt(-5.0, 0.2, 0.0), bench.found))
+                Test.ExpectEqual(FoundMask(bench.found), 16)
+                bench.found.Clear()
+                Test.Expect(bench.grid.Query(UnitBoxAt(50.0, 50.0, 50.0), bench.found))
+                Test.Expect(bench.found.IsEmpty())
+                // Новый кадр: старые объекты ушли.
+                bench.grid.Clear()
+                Test.ExpectEqual(bench.grid.EntryCount(), 0)
+                Test.Expect(bench.grid.Insert(2, UnitBoxAt(0.0, 0.0, 0.0)))
+                bench.found.Clear()
+                Test.Expect(bench.grid.Query(UnitBoxAt(0.5, 0.5, 0.5), bench.found))
+                Test.ExpectEqual(FoundMask(bench.found), 4)
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test SpatialGridRefusesWhatDoesNotFit
+{
+    region frame capacity 64 * 1024
+    {
+        match (NewGridBench(frame))
+        {
+            Ok(created) =>
+            {
+                var bench = created
+                // Номер вне сетки и коробка на тысячи ячеек.
+                Test.Expect(!bench.grid.Insert(100, UnitBoxAt(0.0, 0.0, 0.0)))
+                let huge = Box{
+                    lowest: vector3_float32.Filled(-100.0),
+                    highest: vector3_float32.Filled(100.0)
+                }
+                Test.Expect(!bench.grid.Insert(5, huge))
+                Test.Expect(!bench.grid.Query(huge, bench.found))
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+/// Сетка находит то же, что перебор всех объектов.
+test SpatialGridAgreesWithCheckingEveryObject
+{
+    region frame capacity 256 * 1024
+    {
+        match (NewGridBench(frame))
+        {
+            Ok(created) =>
+            {
+                var bench = created
+                Box blank = UnitBoxAt(0.0, 0.0, 0.0)
+                var placed = match (frame.NewArray(60, blank))
+                {
+                    Ok(array) => array
+                    Error(_) => return
+                }
+                mutable uint32 seed = 99
+                for (let object in 0..60)
+                {
+                    seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
+                    let x = float32.NearestFrom(seed >> 24) / 16.0
+                    seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
+                    let y = float32.NearestFrom(seed >> 24) / 16.0
+                    placed[object] = UnitBoxAt(x, y, 0.0)
+                    Test.Expect(bench.grid.Insert(uint32.WrappingFrom(object), placed[object]))
+                }
+                for (let probe in 0..60)
+                {
+                    bench.found.Clear()
+                    Test.Expect(bench.grid.Query(placed[probe], bench.found))
+                    mutable uint64 expected = 0
+                    mutable index expectedCount = 0
+                    for (let object in 0..60)
+                    {
+                        if (placed[object].Overlaps(placed[probe]))
+                        {
+                            expectedCount = expectedCount + 1
+                            if (object < 64)
+                            {
+                                expected = expected | uint64.From(1) << object
+                            }
+                        }
+                    }
+                    Test.ExpectEqual(bench.found.Count(), expectedCount)
+                    Test.ExpectEqual(FoundMask(bench.found), expected)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

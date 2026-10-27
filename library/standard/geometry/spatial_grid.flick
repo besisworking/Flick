@@ -1,0 +1,231 @@
+module standard.geometry
+
+import standard.collections.FixedList
+
+/// Сетка для быстрого поиска соседей: какие объекты могут касаться этой коробки. Мир
+/// делится на кубы-ячейки со стороной `cellSize`; объект записывается во все ячейки,
+/// которые задевает его коробка; запрос смотрит только свои ячейки. Вместо проверки всех
+/// пар (n² — 10 000 объектов дают 50 миллионов пар) — несколько ячеек на объект.
+///
+/// Ячейки не хранятся все: номер ячейки смешивается в номер корзины (хеш), поэтому мир
+/// не ограничен. Объекты из других ячеек той же корзины отсеиваются проверкой коробок.
+/// Обычный порядок кадра: `Clear()`, `Insert` всех движущихся объектов, `Query`.
+public struct SpatialGrid
+{
+    float32 cellSize
+    /// Первая запись корзины (номер + 1; 0 — пусто) и следующая запись той же корзины.
+    Array<uint32> bucketHeads
+    Array<uint32> entryNext
+    Array<uint32> entryObjects
+    index entryCount
+    /// Коробка каждого объекта (по номеру объекта).
+    Array<Box> boxes
+    /// Номер запроса, в котором объект уже выдан: каждый объект — один раз за запрос.
+    Array<uint32> stamps
+    uint32 queryStamp
+}
+
+/// Сколько ячеек может задеть один объект: больше — объект слишком велик для такой сетки.
+constant index MaximumCellsPerObject = 64
+
+extend SpatialGrid
+{
+    /// Сетка для объектов с номерами `0..objectCapacity` и до `entryCapacity` записей
+    /// (объект в нескольких ячейках — несколько записей) в регионе `frame`. Сторона
+    /// ячейки — примерно размер типичного объекта.
+    public function Result<SpatialGrid, MemoryError> Create(
+        shared Region frame,
+        index objectCapacity,
+        index entryCapacity,
+        float32 cellSize
+    )
+    {
+        // Корзин — степень двойки, вдвое больше записей: цепочки короткие.
+        mutable index buckets = 16
+        while (buckets < entryCapacity * 2) maximum_iterations 64
+        {
+            buckets = buckets * 2
+        }
+        uint32 zero = 0
+        let empty = Box{
+            lowest: vector3_float32.Filled(0.0),
+            highest: vector3_float32.Filled(0.0)
+        }
+        return ok(SpatialGrid{
+            cellSize: cellSize,
+            bucketHeads: try frame.NewArray(buckets, zero),
+            entryNext: try frame.NewArray(entryCapacity, zero),
+            entryObjects: try frame.NewArray(entryCapacity, zero),
+            entryCount: 0,
+            boxes: try frame.NewArray(objectCapacity, empty),
+            stamps: try frame.NewArray(objectCapacity, zero),
+            queryStamp: 0
+        })
+    }
+
+    /// Убирает все объекты (память не освобождается — сетка готова к следующему кадру).
+    public realtime function void Clear(exclusive this)
+    {
+        for (let bucket in 0..this.bucketHeads.count)
+        {
+            this.bucketHeads[bucket] = 0
+        }
+        this.entryCount = 0
+    }
+
+    /// Сколько записей занято.
+    public realtime function index EntryCount(this)
+    {
+        return this.entryCount
+    }
+
+    /// Записывает объект `object` с коробкой `box`. `false` — номер вне сетки, коробка
+    /// задевает больше `MaximumCellsPerObject` ячеек или записи кончились (тогда объект
+    /// записан не во все ячейки и запросы могут его не найти).
+    public realtime function boolean Insert(exclusive this, uint32 object, Box box)
+    {
+        let slot = index.From(object)
+        if (slot >= this.boxes.count)
+        {
+            return false
+        }
+        this.boxes[slot] = box
+        let low = this.CellOf(box.lowest)
+        let high = this.CellOf(box.highest)
+        if (CellCount(low, high) > MaximumCellsPerObject)
+        {
+            return false
+        }
+        for (let x in low.x..high.x + 1)
+        {
+            for (let y in low.y..high.y + 1)
+            {
+                for (let z in low.z..high.z + 1)
+                {
+                    if (this.entryCount == this.entryNext.count)
+                    {
+                        return false
+                    }
+                    let bucket = this.BucketOf(x, y, z)
+                    let entry = this.entryCount
+                    this.entryObjects[entry] = object
+                    this.entryNext[entry] = this.bucketHeads[bucket]
+                    this.bucketHeads[bucket] = uint32.WrappingFrom(entry + 1)
+                    this.entryCount = entry + 1
+                }
+            }
+        }
+        return true
+    }
+
+    /// Объекты, коробки которых пересекаются с `box`, — в `found` (каждый один раз).
+    /// `false` — `found` заполнился раньше, чем кончились найденные, или коробка
+    /// запроса задевает слишком много ячеек.
+    public realtime function boolean Query(
+        exclusive this,
+        Box box,
+        exclusive FixedList<uint32> found
+    )
+    {
+        this.queryStamp = this.queryStamp + 1
+        if (this.queryStamp == 0)
+        {
+            // Номер запроса обошёл круг: старые отметки могут совпасть — стираем.
+            for (let slot in 0..this.stamps.count)
+            {
+                this.stamps[slot] = 0
+            }
+            this.queryStamp = 1
+        }
+        let low = this.CellOf(box.lowest)
+        let high = this.CellOf(box.highest)
+        if (CellCount(low, high) > MaximumCellsPerObject)
+        {
+            return false
+        }
+        for (let x in low.x..high.x + 1)
+        {
+            for (let y in low.y..high.y + 1)
+            {
+                for (let z in low.z..high.z + 1)
+                {
+                    let bucket = this.BucketOf(x, y, z)
+                    mutable index next = index.From(this.bucketHeads[bucket])
+                    while (next != 0) maximum_iterations this.entryNext.count
+                    {
+                        let entry = next - 1
+                        next = index.From(this.entryNext[entry])
+                        let object = this.entryObjects[entry]
+                        let slot = index.From(object)
+                        if (this.stamps[slot] != this.queryStamp &&
+                            this.boxes[slot].Overlaps(box))
+                        {
+                            this.stamps[slot] = this.queryStamp
+                            if (!found.Add(object))
+                            {
+                                return false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    /// Ячейка точки: целые координаты `⌊точка / cellSize⌋` (дальше ±10⁹ ячеек —
+    /// на границе).
+    realtime function Cell CellOf(this, vector3_float32 point)
+    {
+        let scaled = point.Scaled(1.0 / this.cellSize)
+        return Cell{
+            x: CellCoordinate(scaled.x),
+            y: CellCoordinate(scaled.y),
+            z: CellCoordinate(scaled.z)
+        }
+    }
+
+    /// Корзина ячейки: координаты, перемешанные большими простыми числами.
+    realtime function index BucketOf(this, int32 x, int32 y, int32 z)
+    {
+        let mixed = uint32.WrappingFrom(x).WrappingMultiply(73856093) ^
+            uint32.WrappingFrom(y).WrappingMultiply(19349663) ^
+            uint32.WrappingFrom(z).WrappingMultiply(83492791)
+        return index.From(mixed) & (this.bucketHeads.count - 1)
+    }
+}
+
+/// Целые координаты ячейки.
+struct Cell
+{
+    int32 x
+    int32 y
+    int32 z
+}
+
+realtime function int32 CellCoordinate(float32 scaled)
+{
+    return match (int32.TryFrom(scaled.Floor()))
+    {
+        Some(value) => value.Minimum(1000000000).Maximum(-1000000000)
+        None => match (scaled > 0.0)
+        {
+            true => 1000000000
+            false => -1000000000
+        }
+    }
+}
+
+/// Сколько ячеек между двумя углами (включительно); очень много — `MaximumCellsPerObject + 1`.
+realtime function index CellCount(Cell low, Cell high)
+{
+    let width = int64.From(high.x) - int64.From(low.x) + 1
+    let depth = int64.From(high.y) - int64.From(low.y) + 1
+    let length = int64.From(high.z) - int64.From(low.z) + 1
+    let limit = int64.TryFrom(MaximumCellsPerObject).Or(64)
+    if (width > limit || depth > limit || length > limit || width * depth * length > limit)
+    {
+        return MaximumCellsPerObject + 1
+    }
+    return index.TryFrom(width * depth * length).Or(MaximumCellsPerObject + 1)
+}

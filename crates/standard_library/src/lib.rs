@@ -109,6 +109,10 @@ pub const FILES: &[LibraryFile] = &[
         name: "<standard>/geometry/frustum.flick",
         text: include_str!("../../../library/standard/geometry/frustum.flick"),
     },
+    LibraryFile {
+        name: "<standard>/geometry/spatial_grid.flick",
+        text: include_str!("../../../library/standard/geometry/spatial_grid.flick"),
+    },
 ];
 
 /// Имя модуля файла: слова после `module` в первой непустой строке.
