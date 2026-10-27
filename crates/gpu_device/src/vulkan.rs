@@ -93,6 +93,8 @@ pub const FORMAT_D32_FLOAT: u32 = 126;
 
 pub const IMAGE_USAGE_TRANSFER_SOURCE: u32 = 0x1;
 pub const IMAGE_USAGE_TRANSFER_DESTINATION: u32 = 0x2;
+pub const IMAGE_USAGE_SAMPLED: u32 = 0x4;
+pub const IMAGE_USAGE_STORAGE: u32 = 0x8;
 pub const IMAGE_USAGE_COLOR_ATTACHMENT: u32 = 0x10;
 pub const IMAGE_USAGE_DEPTH_ATTACHMENT: u32 = 0x20;
 
@@ -100,7 +102,9 @@ pub const ASPECT_COLOR: u32 = 0x1;
 pub const ASPECT_DEPTH: u32 = 0x2;
 
 pub const LAYOUT_UNDEFINED: u32 = 0;
+pub const LAYOUT_GENERAL: u32 = 1;
 pub const LAYOUT_COLOR_ATTACHMENT: u32 = 2;
+pub const LAYOUT_SHADER_READ_ONLY: u32 = 5;
 pub const LAYOUT_DEPTH_ATTACHMENT: u32 = 3;
 pub const LAYOUT_TRANSFER_SOURCE: u32 = 6;
 pub const LAYOUT_TRANSFER_DESTINATION: u32 = 7;
@@ -117,6 +121,7 @@ pub const PIPELINE_STAGE_TRANSFER: u32 = 0x1000;
 pub const PIPELINE_STAGE_HOST: u32 = 0x4000;
 pub const PIPELINE_STAGE_ALL_COMMANDS: u32 = 0x10000;
 
+pub const ACCESS_SHADER_READ: u32 = 0x20;
 pub const ACCESS_SHADER_WRITE: u32 = 0x40;
 pub const ACCESS_COLOR_READ: u32 = 0x80;
 pub const ACCESS_COLOR_WRITE: u32 = 0x100;
@@ -140,6 +145,9 @@ pub const COLOR_WRITE_ALL: u32 = 0xF;
 pub const BLEND_OPERATION_ADD: u32 = 0;
 pub const VERTEX_INPUT_RATE_VERTEX: u32 = 0;
 pub const POLYGON_MODE_FILL: u32 = 0;
+pub const FILTER_LINEAR: u32 = 1;
+pub const MIPMAP_NEAREST: u32 = 0;
+pub const ADDRESS_REPEAT: u32 = 0;
 
 /// Номера полей `VkPhysicalDeviceFeatures` (55 чисел `VkBool32`).
 pub const FEATURE_COUNT: usize = 55;
@@ -764,6 +772,28 @@ pub struct ImageMemoryBarrier {
 }
 
 #[repr(C)]
+pub struct SamplerCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub magFilter: u32,
+    pub minFilter: u32,
+    pub mipmapMode: u32,
+    pub addressModeU: u32,
+    pub addressModeV: u32,
+    pub addressModeW: u32,
+    pub mipLodBias: f32,
+    pub anisotropyEnable: u32,
+    pub maxAnisotropy: f32,
+    pub compareEnable: u32,
+    pub compareOp: u32,
+    pub minLod: f32,
+    pub maxLod: f32,
+    pub borderColor: u32,
+    pub unnormalizedCoordinates: u32,
+}
+
+#[repr(C)]
 pub struct MemoryBarrier {
     pub sType: u32,
     pub pNext: *const c_void,
@@ -850,6 +880,8 @@ vulkan_functions! {
     DestroyFence: fn(Handle, NonDispatchable, *const c_void);
     WaitForFences: fn(Handle, u32, *const NonDispatchable, u32, u64) -> VkResult;
     QueueSubmit: fn(Handle, u32, *const SubmitInfo, NonDispatchable) -> VkResult;
+    CreateSampler: fn(Handle, *const SamplerCreateInfo, *const c_void, *mut NonDispatchable) -> VkResult;
+    DestroySampler: fn(Handle, NonDispatchable, *const c_void);
     CreateImage: fn(Handle, *const ImageCreateInfo, *const c_void, *mut NonDispatchable) -> VkResult;
     DestroyImage: fn(Handle, NonDispatchable, *const c_void);
     GetImageMemoryRequirements: fn(Handle, NonDispatchable, *mut MemoryRequirements);

@@ -436,7 +436,10 @@ fn on_the_card(program: &GpuProgram, scene: &Scene) -> Option<Vec<Point>> {
     )
 }
 
-/// Сравнение с допусками: цвет — до `color_steps` ступеней, глубина — до 2 миллионных;
+/// Допуск глубины в миллионных.
+const DEPTH_TOLERANCE: u32 = 200;
+
+/// Сравнение с допусками: цвет — до `color_steps` ступеней, глубина — до `DEPTH_TOLERANCE`;
 /// иначе точка должна лежать на границе (у эталона рядом есть точка другого цвета), и таких
 /// точек не больше `edge_limit`.
 fn compare(
@@ -453,8 +456,20 @@ fn compare(
             .iter()
             .zip(&right.color)
             .all(|(a, b)| a.abs_diff(*b) <= color_steps)
-            && left.depth.abs_diff(right.depth) <= 2
     };
+    // Глубина — там, где цвет совпал (та же поверхность): видеокарта округляет вершины до
+    // 1/256 точки, поэтому плоскость глубины чуть сдвинута — до наклона на 1/256 точки.
+    let mut depth_difference = 0;
+    for (left, right) in expected.iter().zip(actual) {
+        if close(left, right) {
+            depth_difference = depth_difference.max(left.depth.abs_diff(right.depth));
+        }
+    }
+    eprintln!("depth differs by up to {depth_difference} millionths");
+    assert!(
+        depth_difference <= DEPTH_TOLERANCE,
+        "the depth differs by {depth_difference} millionths (limit {DEPTH_TOLERANCE})"
+    );
     let mut edge_points = Vec::new();
     let mut wrong = Vec::new();
     for y in 0..height {
