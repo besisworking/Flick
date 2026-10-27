@@ -82,6 +82,58 @@ pub const BIND_POINT_COMPUTE: u32 = 1;
 pub const COMMAND_BUFFER_PRIMARY: u32 = 0;
 pub const COMMAND_BUFFER_ONE_TIME_SUBMIT: u32 = 0x1;
 
+pub const FORMAT_R32_UINT: u32 = 98;
+pub const FORMAT_R32_SINT: u32 = 99;
+pub const FORMAT_R32_FLOAT: u32 = 100;
+pub const FORMAT_R32G32_FLOAT: u32 = 103;
+pub const FORMAT_R32G32B32_FLOAT: u32 = 106;
+pub const FORMAT_R32G32B32A32_FLOAT: u32 = 109;
+pub const FORMAT_R8G8B8A8_UNORM: u32 = 37;
+pub const FORMAT_D32_FLOAT: u32 = 126;
+
+pub const IMAGE_USAGE_TRANSFER_SOURCE: u32 = 0x1;
+pub const IMAGE_USAGE_TRANSFER_DESTINATION: u32 = 0x2;
+pub const IMAGE_USAGE_COLOR_ATTACHMENT: u32 = 0x10;
+pub const IMAGE_USAGE_DEPTH_ATTACHMENT: u32 = 0x20;
+
+pub const ASPECT_COLOR: u32 = 0x1;
+pub const ASPECT_DEPTH: u32 = 0x2;
+
+pub const LAYOUT_UNDEFINED: u32 = 0;
+pub const LAYOUT_TRANSFER_SOURCE: u32 = 6;
+pub const LAYOUT_TRANSFER_DESTINATION: u32 = 7;
+
+pub const STAGE_TOP_OF_PIPE: u32 = 0x1;
+pub const STAGE_EARLY_FRAGMENT_TESTS: u32 = 0x100;
+pub const STAGE_LATE_FRAGMENT_TESTS: u32 = 0x200;
+pub const STAGE_COLOR_ATTACHMENT_OUTPUT: u32 = 0x400;
+pub const STAGE_COMPUTE_SHADER: u32 = 0x800;
+pub const STAGE_TRANSFER: u32 = 0x1000;
+pub const STAGE_HOST: u32 = 0x4000;
+
+pub const ACCESS_SHADER_WRITE: u32 = 0x40;
+pub const ACCESS_COLOR_READ: u32 = 0x80;
+pub const ACCESS_COLOR_WRITE: u32 = 0x100;
+pub const ACCESS_DEPTH_READ: u32 = 0x200;
+pub const ACCESS_DEPTH_WRITE: u32 = 0x400;
+pub const ACCESS_TRANSFER_READ: u32 = 0x800;
+pub const ACCESS_TRANSFER_WRITE: u32 = 0x1000;
+pub const ACCESS_HOST_READ: u32 = 0x2000;
+
+pub const SUBPASS_EXTERNAL: u32 = !0;
+
+pub const BLEND_ZERO: u32 = 0;
+pub const BLEND_ONE: u32 = 1;
+pub const BLEND_SOURCE_ALPHA: u32 = 6;
+pub const BLEND_ONE_MINUS_SOURCE_ALPHA: u32 = 7;
+
+pub const COMPARE_LESS: u32 = 1;
+pub const COMPARE_ALWAYS: u32 = 7;
+pub const CULL_NONE: u32 = 0;
+pub const CULL_BACK: u32 = 2;
+pub const FRONT_COUNTER_CLOCKWISE: u32 = 0;
+pub const TOPOLOGY_TRIANGLE_LIST: u32 = 3;
+
 pub const DEVICE_TYPE_NAMES: [&str; 5] = ["other", "integrated", "discrete", "virtual", "cpu"];
 
 #[repr(C)]
@@ -364,6 +416,337 @@ pub struct FenceCreateInfo {
     pub flags: u32,
 }
 
+#[repr(C)]
+pub struct ImageCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub imageType: u32,
+    pub format: u32,
+    pub extent: Extent3D,
+    pub mipLevels: u32,
+    pub arrayLayers: u32,
+    pub samples: u32,
+    pub tiling: u32,
+    pub usage: u32,
+    pub sharingMode: u32,
+    pub queueFamilyIndexCount: u32,
+    pub pQueueFamilyIndices: *const u32,
+    pub initialLayout: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageSubresourceRange {
+    pub aspectMask: u32,
+    pub baseMipLevel: u32,
+    pub levelCount: u32,
+    pub baseArrayLayer: u32,
+    pub layerCount: u32,
+}
+
+#[repr(C)]
+pub struct ImageViewCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub image: NonDispatchable,
+    pub viewType: u32,
+    pub format: u32,
+    pub components: [u32; 4],
+    pub subresourceRange: ImageSubresourceRange,
+}
+
+#[repr(C)]
+pub struct AttachmentDescription {
+    pub flags: u32,
+    pub format: u32,
+    pub samples: u32,
+    pub loadOp: u32,
+    pub storeOp: u32,
+    pub stencilLoadOp: u32,
+    pub stencilStoreOp: u32,
+    pub initialLayout: u32,
+    pub finalLayout: u32,
+}
+
+#[repr(C)]
+pub struct AttachmentReference {
+    pub attachment: u32,
+    pub layout: u32,
+}
+
+#[repr(C)]
+pub struct SubpassDescription {
+    pub flags: u32,
+    pub pipelineBindPoint: u32,
+    pub inputAttachmentCount: u32,
+    pub pInputAttachments: *const AttachmentReference,
+    pub colorAttachmentCount: u32,
+    pub pColorAttachments: *const AttachmentReference,
+    pub pResolveAttachments: *const AttachmentReference,
+    pub pDepthStencilAttachment: *const AttachmentReference,
+    pub preserveAttachmentCount: u32,
+    pub pPreserveAttachments: *const u32,
+}
+
+#[repr(C)]
+pub struct SubpassDependency {
+    pub srcSubpass: u32,
+    pub dstSubpass: u32,
+    pub srcStageMask: u32,
+    pub dstStageMask: u32,
+    pub srcAccessMask: u32,
+    pub dstAccessMask: u32,
+    pub dependencyFlags: u32,
+}
+
+#[repr(C)]
+pub struct RenderPassCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub attachmentCount: u32,
+    pub pAttachments: *const AttachmentDescription,
+    pub subpassCount: u32,
+    pub pSubpasses: *const SubpassDescription,
+    pub dependencyCount: u32,
+    pub pDependencies: *const SubpassDependency,
+}
+
+#[repr(C)]
+pub struct FramebufferCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub renderPass: NonDispatchable,
+    pub attachmentCount: u32,
+    pub pAttachments: *const NonDispatchable,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+}
+
+#[repr(C)]
+pub struct VertexInputBindingDescription {
+    pub binding: u32,
+    pub stride: u32,
+    pub inputRate: u32,
+}
+
+#[repr(C)]
+pub struct VertexInputAttributeDescription {
+    pub location: u32,
+    pub binding: u32,
+    pub format: u32,
+    pub offset: u32,
+}
+
+#[repr(C)]
+pub struct PipelineVertexInputStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub vertexBindingDescriptionCount: u32,
+    pub pVertexBindingDescriptions: *const VertexInputBindingDescription,
+    pub vertexAttributeDescriptionCount: u32,
+    pub pVertexAttributeDescriptions: *const VertexInputAttributeDescription,
+}
+
+#[repr(C)]
+pub struct PipelineInputAssemblyStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub topology: u32,
+    pub primitiveRestartEnable: u32,
+}
+
+#[repr(C)]
+pub struct Viewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub minDepth: f32,
+    pub maxDepth: f32,
+}
+
+#[repr(C)]
+pub struct Rect2D {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[repr(C)]
+pub struct PipelineViewportStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub viewportCount: u32,
+    pub pViewports: *const Viewport,
+    pub scissorCount: u32,
+    pub pScissors: *const Rect2D,
+}
+
+#[repr(C)]
+pub struct PipelineRasterizationStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub depthClampEnable: u32,
+    pub rasterizerDiscardEnable: u32,
+    pub polygonMode: u32,
+    pub cullMode: u32,
+    pub frontFace: u32,
+    pub depthBiasEnable: u32,
+    pub depthBiasConstantFactor: f32,
+    pub depthBiasClamp: f32,
+    pub depthBiasSlopeFactor: f32,
+    pub lineWidth: f32,
+}
+
+#[repr(C)]
+pub struct PipelineMultisampleStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub rasterizationSamples: u32,
+    pub sampleShadingEnable: u32,
+    pub minSampleShading: f32,
+    pub pSampleMask: *const u32,
+    pub alphaToCoverageEnable: u32,
+    pub alphaToOneEnable: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct StencilOpState {
+    pub failOp: u32,
+    pub passOp: u32,
+    pub depthFailOp: u32,
+    pub compareOp: u32,
+    pub compareMask: u32,
+    pub writeMask: u32,
+    pub reference: u32,
+}
+
+#[repr(C)]
+pub struct PipelineDepthStencilStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub depthTestEnable: u32,
+    pub depthWriteEnable: u32,
+    pub depthCompareOp: u32,
+    pub depthBoundsTestEnable: u32,
+    pub stencilTestEnable: u32,
+    pub front: StencilOpState,
+    pub back: StencilOpState,
+    pub minDepthBounds: f32,
+    pub maxDepthBounds: f32,
+}
+
+#[repr(C)]
+pub struct PipelineColorBlendAttachmentState {
+    pub blendEnable: u32,
+    pub srcColorBlendFactor: u32,
+    pub dstColorBlendFactor: u32,
+    pub colorBlendOp: u32,
+    pub srcAlphaBlendFactor: u32,
+    pub dstAlphaBlendFactor: u32,
+    pub alphaBlendOp: u32,
+    pub colorWriteMask: u32,
+}
+
+#[repr(C)]
+pub struct PipelineColorBlendStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub logicOpEnable: u32,
+    pub logicOp: u32,
+    pub attachmentCount: u32,
+    pub pAttachments: *const PipelineColorBlendAttachmentState,
+    pub blendConstants: [f32; 4],
+}
+
+#[repr(C)]
+pub struct GraphicsPipelineCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub stageCount: u32,
+    pub pStages: *const PipelineShaderStageCreateInfo,
+    pub pVertexInputState: *const PipelineVertexInputStateCreateInfo,
+    pub pInputAssemblyState: *const PipelineInputAssemblyStateCreateInfo,
+    pub pTessellationState: *const c_void,
+    pub pViewportState: *const PipelineViewportStateCreateInfo,
+    pub pRasterizationState: *const PipelineRasterizationStateCreateInfo,
+    pub pMultisampleState: *const PipelineMultisampleStateCreateInfo,
+    pub pDepthStencilState: *const PipelineDepthStencilStateCreateInfo,
+    pub pColorBlendState: *const PipelineColorBlendStateCreateInfo,
+    pub pDynamicState: *const c_void,
+    pub layout: NonDispatchable,
+    pub renderPass: NonDispatchable,
+    pub subpass: u32,
+    pub basePipelineHandle: NonDispatchable,
+    pub basePipelineIndex: i32,
+}
+
+#[repr(C)]
+pub struct RenderPassBeginInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub renderPass: NonDispatchable,
+    pub framebuffer: NonDispatchable,
+    pub renderArea: Rect2D,
+    pub clearValueCount: u32,
+    pub pClearValues: *const c_void,
+}
+
+#[repr(C)]
+pub struct ImageSubresourceLayers {
+    pub aspectMask: u32,
+    pub mipLevel: u32,
+    pub baseArrayLayer: u32,
+    pub layerCount: u32,
+}
+
+#[repr(C)]
+pub struct BufferImageCopy {
+    pub bufferOffset: u64,
+    pub bufferRowLength: u32,
+    pub bufferImageHeight: u32,
+    pub imageSubresource: ImageSubresourceLayers,
+    pub imageOffset: [i32; 3],
+    pub imageExtent: Extent3D,
+}
+
+#[repr(C)]
+pub struct ImageMemoryBarrier {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub srcAccessMask: u32,
+    pub dstAccessMask: u32,
+    pub oldLayout: u32,
+    pub newLayout: u32,
+    pub srcQueueFamilyIndex: u32,
+    pub dstQueueFamilyIndex: u32,
+    pub image: NonDispatchable,
+    pub subresourceRange: ImageSubresourceRange,
+}
+
+#[repr(C)]
+pub struct MemoryBarrier {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub srcAccessMask: u32,
+    pub dstAccessMask: u32,
+}
+
 /// Таблица функций Vulkan, взятых у драйвера по именам.
 macro_rules! vulkan_functions {
     ($($name:ident : fn($($argument:ty),*) $(-> $result:ty)?;)*) => {
@@ -442,4 +825,22 @@ vulkan_functions! {
     DestroyFence: fn(Handle, NonDispatchable, *const c_void);
     WaitForFences: fn(Handle, u32, *const NonDispatchable, u32, u64) -> VkResult;
     QueueSubmit: fn(Handle, u32, *const SubmitInfo, NonDispatchable) -> VkResult;
+    CreateImage: fn(Handle, *const ImageCreateInfo, *const c_void, *mut NonDispatchable) -> VkResult;
+    DestroyImage: fn(Handle, NonDispatchable, *const c_void);
+    GetImageMemoryRequirements: fn(Handle, NonDispatchable, *mut MemoryRequirements);
+    BindImageMemory: fn(Handle, NonDispatchable, NonDispatchable, u64) -> VkResult;
+    CreateImageView: fn(Handle, *const ImageViewCreateInfo, *const c_void, *mut NonDispatchable) -> VkResult;
+    DestroyImageView: fn(Handle, NonDispatchable, *const c_void);
+    CreateRenderPass: fn(Handle, *const RenderPassCreateInfo, *const c_void, *mut NonDispatchable) -> VkResult;
+    DestroyRenderPass: fn(Handle, NonDispatchable, *const c_void);
+    CreateFramebuffer: fn(Handle, *const FramebufferCreateInfo, *const c_void, *mut NonDispatchable) -> VkResult;
+    DestroyFramebuffer: fn(Handle, NonDispatchable, *const c_void);
+    CreateGraphicsPipelines: fn(Handle, NonDispatchable, u32, *const GraphicsPipelineCreateInfo, *const c_void, *mut NonDispatchable) -> VkResult;
+    CmdBeginRenderPass: fn(Handle, *const RenderPassBeginInfo, u32);
+    CmdEndRenderPass: fn(Handle);
+    CmdBindVertexBuffers: fn(Handle, u32, u32, *const NonDispatchable, *const u64);
+    CmdDraw: fn(Handle, u32, u32, u32, u32);
+    CmdCopyBufferToImage: fn(Handle, NonDispatchable, NonDispatchable, u32, u32, *const BufferImageCopy);
+    CmdCopyImageToBuffer: fn(Handle, NonDispatchable, u32, NonDispatchable, u32, *const BufferImageCopy);
+    CmdPipelineBarrier: fn(Handle, u32, u32, u32, u32, *const MemoryBarrier, u32, *const c_void, u32, *const ImageMemoryBarrier);
 }

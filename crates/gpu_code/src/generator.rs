@@ -11,8 +11,8 @@ use intermediate_representation::{
 
 use crate::spirv::{built_in, decoration, glsl, image, instruction, op, storage, string_words};
 use crate::{
-    ArrayBinding, GpuProgram, KernelInterface, ShaderInterface, ShaderSlot, TextureBinding,
-    trap_codes,
+    ArrayBinding, GpuProgram, KernelInterface, SHADER_PUSH_HALF, ShaderInterface, ShaderSlot,
+    TextureBinding, trap_codes,
 };
 
 /// Тип SPIR-V (ключ, чтобы не объявлять один тип дважды).
@@ -1080,13 +1080,14 @@ impl<'m> Generator<'m> {
         &mut self,
         block_index: usize,
         prefix: &[u32],
+        start: u64,
         values: &[IrType],
         name: &str,
     ) -> Result<(Option<u32>, Vec<u32>, u64)> {
         let uint = self.uint_type();
         let mut members: Vec<u32> = prefix.iter().map(|_| uint).collect();
         let mut offsets: Vec<u32> = prefix.to_vec();
-        let mut end = prefix.last().map_or(0, |last| u64::from(*last) + 4);
+        let mut end = prefix.last().map_or(start, |last| u64::from(*last) + 4);
         let mut value_offsets = Vec::new();
         for value_type in values {
             let stored = if *value_type == IrType::Boolean {
@@ -1235,15 +1236,34 @@ impl<'m> Generator<'m> {
         if !textures.is_empty() {
             self.segment_bindings.insert(shader, (bindings, Vec::new()));
         }
+        // Константы рисунка: вершинного шейдера — байты 0…63, пиксельного — 64…127, чтобы
+        // оба жили в одном конвейере (128 байтов Vulkan гарантирует на любой видеокарте).
+        let start = match stage {
+            ShaderStage::Vertex => 0,
+            ShaderStage::Fragment => SHADER_PUSH_HALF,
+        };
         let (push_variable, value_offsets, end) =
-            self.push_block(block_index, &[], &values, &name)?;
+            self.push_block(block_index, &[], start, &values, &name)?;
+        if end > start + SHADER_PUSH_HALF {
+            return Err(format!(
+                "`{name}`: the values of a shader take {} bytes, more than {SHADER_PUSH_HALF}",
+                end - start
+            ));
+        }
 
         let is_vertex = stage == ShaderStage::Vertex;
         let mut interface = Vec::new();
         let mut inputs = Vec::new();
         let mut input_variables = Vec::new();
         let mut next_location = 0;
-        for (field, field_type) in module.structs[input_struct.0].fields.clone() {
+        let input_offsets = self.layout.structs[input_struct.0].field_offsets.clone();
+        let input_stride = self.layout.layout_of(&IrType::Struct(input_struct)).size as u32;
+        for (field_number, (field, field_type)) in module.structs[input_struct.0]
+            .fields
+            .clone()
+            .into_iter()
+            .enumerate()
+        {
             let is_position = !is_vertex && field == "position";
             let location = if is_position {
                 None
@@ -1264,6 +1284,7 @@ impl<'m> Generator<'m> {
                 location,
                 field,
                 value_type: field_type,
+                offset: input_offsets.get(field_number).copied().unwrap_or(0) as u32,
             });
         }
         let mut outputs = Vec::new();
@@ -1291,6 +1312,7 @@ impl<'m> Generator<'m> {
                         location,
                         field,
                         value_type: field_type,
+                        offset: 0,
                     });
                 }
             }
@@ -1304,6 +1326,7 @@ impl<'m> Generator<'m> {
                     location: Some(0),
                     field: "color".to_string(),
                     value_type: color,
+                    offset: 0,
                 });
             }
             _ => {
@@ -1393,6 +1416,7 @@ impl<'m> Generator<'m> {
             textures,
             push_constant_size: (end.div_ceil(4) * 4) as u32,
             value_offsets,
+            input_stride,
         })
     }
 
