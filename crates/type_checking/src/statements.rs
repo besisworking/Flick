@@ -572,10 +572,14 @@ impl Checker<'_> {
         expected: Option<&Type>,
         as_statement: bool,
     ) -> Type {
-        let scrutinee_type = self.check_expression(&match_expression.scrutinee, None);
+        let scrutinee_types: Vec<Type> = match_expression
+            .scrutinees
+            .iter()
+            .map(|scrutinee| self.check_expression(scrutinee, None))
+            .collect();
         let mut result_type: Option<Type> = expected.cloned();
         for arm in &match_expression.arms {
-            self.check_pattern(&arm.pattern, &scrutinee_type);
+            self.check_arm_pattern(&arm.pattern, &scrutinee_types);
             match &arm.body {
                 MatchArmBody::Expression(expression) if as_statement => {
                     self.check_discarded_expression(expression);
@@ -605,7 +609,7 @@ impl Checker<'_> {
                 }
             }
         }
-        self.check_exhaustive(match_expression, &scrutinee_type);
+        self.check_exhaustive(match_expression, &scrutinee_types);
         if as_statement {
             Type::void()
         } else {
@@ -613,10 +617,62 @@ impl Checker<'_> {
         }
     }
 
+    /// Шаблон ветки: при одном разбираемом значении — обычный шаблон, при нескольких —
+    /// набор `(шаблон, шаблон)` по одному на значение или `_` для всех сразу.
+    fn check_arm_pattern(&mut self, pattern: &Pattern, scrutinee_types: &[Type]) {
+        if let [single] = scrutinee_types {
+            self.check_pattern(pattern, single);
+            return;
+        }
+        match &pattern.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Tuple(parts) if parts.len() == scrutinee_types.len() => {
+                for (part, part_type) in parts.iter().zip(scrutinee_types) {
+                    self.check_pattern(part, part_type);
+                }
+            }
+            PatternKind::Tuple(parts) => {
+                self.error(
+                    pattern.span,
+                    format!(
+                        "`match` takes {} values, but the pattern has {}",
+                        scrutinee_types.len(),
+                        parts.len()
+                    ),
+                    None,
+                );
+                for part in parts {
+                    self.check_pattern(part, &Type::Error);
+                }
+            }
+            _ => self.error(
+                pattern.span,
+                format!(
+                    "`match` takes {} values: write a pattern for each in parentheses",
+                    scrutinee_types.len()
+                ),
+                Some(
+                    "for example `(Ok(level), _) => ...`, or `_ => ...` for everything".to_string(),
+                ),
+            ),
+        }
+    }
+
     /// Проверяет шаблон против типа разбираемого значения и даёт типы переменным шаблона.
     fn check_pattern(&mut self, pattern: &Pattern, expected: &Type) {
         match &pattern.kind {
             PatternKind::Wildcard => {}
+            PatternKind::Tuple(parts) => {
+                self.error(
+                    pattern.span,
+                    "a set of patterns `(..., ...)` stands only for a whole arm of a `match` with several values"
+                        .to_string(),
+                    Some("`match (first, second)` takes such arms".to_string()),
+                );
+                for part in parts {
+                    self.check_pattern(part, &Type::Error);
+                }
+            }
             PatternKind::Literal(expression) => {
                 self.check_expression_against(expression, expected);
             }

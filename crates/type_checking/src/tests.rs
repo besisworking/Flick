@@ -3129,3 +3129,93 @@ fn drawing_names_two_matching_shaders() {
         ]
     );
 }
+
+#[test]
+fn several_values_are_matched_together() {
+    let analysis = analyze_one(&[
+        KEYS,
+        "function int32 Test(Key key, boolean flag, Option<int32> maybe)",
+        "{",
+        "    let complete = match (key, flag, maybe)",
+        "    {",
+        "        (Jump, true, Some(count)) => count",
+        "        (Jump, _, _) => 1",
+        "        (Fire, false, None) => 2",
+        "        (Other(code), _, _) => int32.WrappingFrom(code)",
+        "        (_, _, _) => 3",
+        "    }",
+        "    let missing = match (key, flag)",
+        "    {",
+        "        (Jump, _) => 1",
+        "        (Fire, true) => 2",
+        "        (Other(_), _) => 3",
+        "    }",
+        "    let counted = match (key, flag)",
+        "    {",
+        "        (Jump, true, _) => 1",
+        "        Jump => 2",
+        "        _ => 3",
+        "    }",
+        "    let nested = match (maybe)",
+        "    {",
+        "        Some((value, other)) => 1",
+        "        _ => 2",
+        "    }",
+        "    let late = match (flag, flag)",
+        "    {",
+        "        (true, _) => 1",
+        "        (false, _) => 2",
+        "        _ => 3",
+        "    }",
+        "    return complete + missing + counted + nested + late",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages_with_help(),
+        vec![
+            "error: `match` does not handle every combination of its values, for example \
+             `(Fire, false)` (help: add the missing combinations, or `_ => ...` for all the rest)",
+            "error: `match` takes 2 values, but the pattern has 3",
+            "error: `match` takes 2 values: write a pattern for each in parentheses \
+             (help: for example `(Ok(level), _) => ...`, or `_ => ...` for everything)",
+            "error: a set of patterns `(..., ...)` stands only for a whole arm of a `match` \
+             with several values (help: `match (first, second)` takes such arms)",
+            "warning: this arm is never reached \
+             (help: every combination is already handled above)",
+        ]
+    );
+}
+
+#[test]
+fn resources_are_matched_on_their_own() {
+    let analysis = analyze_one(&[
+        "resource struct File",
+        "{",
+        "    int32 number",
+        "}",
+        "",
+        "extend File",
+        "{",
+        "    function void Close(owned this)",
+        "    {",
+        "    }",
+        "}",
+        "",
+        "function int32 Test(owned File file, boolean flag)",
+        "{",
+        "    let result = match (file, flag)",
+        "    {",
+        "        _ => 1",
+        "    }",
+        "    file.Close()",
+        "    return result",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages_with_help(),
+        vec![
+            "error: a `match` with several values cannot take a resource \
+             (help: match the resource on its own: `match (resource) { ... }`)",
+        ]
+    );
+}

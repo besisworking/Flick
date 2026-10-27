@@ -713,7 +713,9 @@ impl BinaryOperator {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchExpression {
-    pub scrutinee: Box<Expression>,
+    /// Разбираемые значения: обычно одно, `match (first, second)` — несколько. Тогда шаблон
+    /// ветки — набор `(шаблон, шаблон)` или `_`.
+    pub scrutinees: Vec<Expression>,
     pub arms: Vec<MatchArm>,
 }
 
@@ -747,4 +749,7 @@ pub enum PatternKind {
     Name(Path),
     /// Имя с данными в скобках: `KeyPressed(keyCode)`.
     Constructor { path: Path, arguments: Vec<Pattern> },
+    /// Шаблоны нескольких разбираемых значений: `(Ok(level), Some(player))`. Только
+    /// целиком в ветке `match` с несколькими значениями.
+    Tuple(Vec<Pattern>),
 }

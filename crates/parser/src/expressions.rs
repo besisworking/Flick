@@ -449,10 +449,14 @@ impl Parser<'_> {
             return Err(self.error_expected("`(` after `match`"));
         }
         self.advance();
-        let scrutinee = self.with_newlines_ignored(|parser| {
-            let scrutinee = parser.parse_expression()?;
-            parser.expect(TokenKind::RightParenthesis, "`)`")?;
-            Ok(scrutinee)
+        // `match (value)` или несколько значений: `match (level, player)`.
+        let scrutinees = self.with_newlines_ignored(|parser| {
+            let mut scrutinees = vec![parser.parse_expression()?];
+            while parser.eat(TokenKind::Comma).is_some() {
+                scrutinees.push(parser.parse_expression()?);
+            }
+            parser.expect(TokenKind::RightParenthesis, "`,` or `)`")?;
+            Ok(scrutinees)
         })?;
 
         self.skip_line_breaks();
@@ -479,10 +483,7 @@ impl Parser<'_> {
         };
 
         Ok(Expression {
-            kind: ExpressionKind::Match(MatchExpression {
-                scrutinee: Box::new(scrutinee),
-                arms,
-            }),
+            kind: ExpressionKind::Match(MatchExpression { scrutinees, arms }),
             span: Span::new(match_token.span.start, end),
         })
     }
@@ -589,6 +590,20 @@ impl Parser<'_> {
                 };
                 Ok(Pattern {
                     kind: PatternKind::Literal(Box::new(negated)),
+                    span,
+                })
+            }
+            // Шаблоны нескольких значений: `(Ok(level), _)`.
+            TokenKind::LeftParenthesis => {
+                let (parts, span) = self.parse_bracketed(
+                    TokenKind::LeftParenthesis,
+                    "`(`",
+                    TokenKind::RightParenthesis,
+                    "`)`",
+                    Self::parse_pattern,
+                )?;
+                Ok(Pattern {
+                    kind: PatternKind::Tuple(parts),
                     span,
                 })
             }

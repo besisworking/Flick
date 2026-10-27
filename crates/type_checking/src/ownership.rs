@@ -759,7 +759,10 @@ impl Checker<'_> {
     /// владельцами); разбор одолженного — одалживает (переменные шаблона тоже одолжены).
     /// Временное значение (`match (Load())`) разбор забирает всегда.
     fn walk_match(&mut self, walk: &mut Walk, match_expression: &MatchExpression, span: Span) {
-        let scrutinee = &match_expression.scrutinee;
+        let [scrutinee] = match_expression.scrutinees.as_slice() else {
+            self.walk_match_of_several(walk, match_expression);
+            return;
+        };
         let lends = self.holds_resource(scrutinee) && self.is_lent_place(walk, scrutinee);
         let takes = !lends
             && (!is_place(scrutinee)
@@ -790,6 +793,46 @@ impl Checker<'_> {
             walk.state = start.clone();
             walk.scopes.push(Vec::new());
             self.bind_pattern(walk, &arm.pattern, lends);
+            let body_span = match &arm.body {
+                MatchArmBody::Expression(value) => {
+                    self.walk_expression(walk, value, true);
+                    value.span
+                }
+                MatchArmBody::Block(block) => {
+                    self.walk_block(walk, block);
+                    block.span
+                }
+            };
+            let depth = walk.scopes.len() - 1;
+            let owners = self.owners_to_clean(walk, depth, body_span);
+            if walk.state.is_some() {
+                self.record_cleanup(walk, CleanupPlace::ArmEnd, body_span, owners);
+            }
+            walk.scopes.pop();
+            after = merge(&after, &walk.state);
+        }
+        walk.state = after;
+    }
+
+    /// `match (first, second)`: значения только читаются. Ресурс разбирается своим `match`
+    /// (его части под `_` освобождаются по правилам одного значения).
+    fn walk_match_of_several(&mut self, walk: &mut Walk, match_expression: &MatchExpression) {
+        for scrutinee in &match_expression.scrutinees {
+            if self.holds_resource(scrutinee) {
+                self.error(
+                    scrutinee.span,
+                    "a `match` with several values cannot take a resource".to_string(),
+                    Some("match the resource on its own: `match (resource) { ... }`".to_string()),
+                );
+            }
+            self.walk_expression(walk, scrutinee, false);
+        }
+        let start = walk.state.clone();
+        let mut after: State = None;
+        for arm in &match_expression.arms {
+            walk.state = start.clone();
+            walk.scopes.push(Vec::new());
+            self.bind_pattern(walk, &arm.pattern, false);
             let body_span = match &arm.body {
                 MatchArmBody::Expression(value) => {
                     self.walk_expression(walk, value, true);
@@ -842,7 +885,7 @@ impl Checker<'_> {
                     }
                 }
             }
-            PatternKind::Constructor { arguments, .. } => {
+            PatternKind::Constructor { arguments, .. } | PatternKind::Tuple(arguments) => {
                 for argument in arguments {
                     self.bind_pattern(walk, argument, lends);
                 }

@@ -20,8 +20,13 @@ impl Lowerer<'_> {
         span: Span,
         as_statement: bool,
     ) -> LoweringResult<ValueId> {
-        let scrutinee = self.lower_expression(state, &match_expression.scrutinee)?;
-        let scrutinee_type = self.expression_type(state, &match_expression.scrutinee);
+        // Значения вычисляются по порядку записи, один раз.
+        let mut scrutinees = Vec::new();
+        let mut scrutinee_types = Vec::new();
+        for scrutinee in &match_expression.scrutinees {
+            scrutinees.push(self.lower_expression(state, scrutinee)?);
+            scrutinee_types.push(self.expression_type(state, scrutinee));
+        }
 
         let result_type = if as_statement {
             IrType::Unit
@@ -45,11 +50,10 @@ impl Lowerer<'_> {
         for arm in &match_expression.arms {
             // Сначала только проверка (без привязок): подходит ли ветка. Затем — развилка,
             // и уже в ветке достаются данные и привязываются переменные.
-            let matches =
-                self.pattern_condition(state, &arm.pattern, scrutinee, &scrutinee_type)?;
+            let matches = self.arm_condition(state, &arm.pattern, &scrutinees, &scrutinee_types)?;
             self.chain_case(state, &mut chain, matches);
             let outer_parts = state.wildcard_parts.replace(Vec::new());
-            let bound = self.bind_pattern(state, &arm.pattern, scrutinee, &scrutinee_type);
+            let bound = self.bind_arm(state, &arm.pattern, &scrutinees, &scrutinee_types);
             let parts = std::mem::replace(&mut state.wildcard_parts, outer_parts);
             bound?;
             if consuming {
@@ -87,6 +91,59 @@ impl Lowerer<'_> {
                 .builder
                 .append(Operation::Constant(Constant::Unit), IrType::Unit),
         })
+    }
+
+    /// Подходит ли ветка: шаблон одного значения или набор шаблонов нескольких — все части
+    /// по очереди (следующая проверяется, только если подошли предыдущие).
+    fn arm_condition(
+        &mut self,
+        state: &mut FunctionState,
+        pattern: &Pattern,
+        values: &[ValueId],
+        types: &[Type],
+    ) -> LoweringResult<ValueId> {
+        if let ([value], [value_type]) = (values, types) {
+            return self.pattern_condition(state, pattern, *value, value_type);
+        }
+        let PatternKind::Tuple(parts) = &pattern.kind else {
+            // `_` — все значения сразу.
+            return Ok(self.constant(state, Constant::Boolean(true), IrType::Boolean));
+        };
+        let mut result: Option<ValueId> = None;
+        for ((part, value), value_type) in parts.iter().zip(values).zip(types) {
+            if is_irrefutable(part) {
+                continue;
+            }
+            result = Some(match result {
+                None => self.pattern_condition(state, part, *value, value_type)?,
+                Some(previous) => self.and_then(state, previous, &mut |lowerer, state| {
+                    lowerer.pattern_condition(state, part, *value, value_type)
+                })?,
+            });
+        }
+        Ok(match result {
+            Some(result) => result,
+            None => self.constant(state, Constant::Boolean(true), IrType::Boolean),
+        })
+    }
+
+    /// Привязывает переменные подошедшей ветки.
+    fn bind_arm(
+        &mut self,
+        state: &mut FunctionState,
+        pattern: &Pattern,
+        values: &[ValueId],
+        types: &[Type],
+    ) -> LoweringResult<()> {
+        if let ([value], [value_type]) = (values, types) {
+            return self.bind_pattern(state, pattern, *value, value_type);
+        }
+        if let PatternKind::Tuple(parts) = &pattern.kind {
+            for ((part, value), value_type) in parts.iter().zip(values).zip(types) {
+                self.bind_pattern(state, part, *value, value_type)?;
+            }
+        }
+        Ok(())
     }
 
     /// Подходит ли значение к шаблону (`boolean`). Данные варианта достаются только
@@ -179,6 +236,10 @@ impl Lowerer<'_> {
                     Ok(result.unwrap_or(is_variant))
                 })
             }
+            // Набор шаблонов бывает только целой веткой (проверено при проверке типов).
+            PatternKind::Tuple(_) => {
+                unsupported(pattern.span, "a set of patterns inside a pattern")
+            }
         }
     }
 
@@ -236,6 +297,9 @@ impl Lowerer<'_> {
                     self.bind_pattern(state, argument, field_value, field_type)?;
                 }
                 Ok(())
+            }
+            PatternKind::Tuple(_) => {
+                unsupported(pattern.span, "a set of patterns inside a pattern")
             }
         }
     }

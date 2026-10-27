@@ -99,6 +99,143 @@ impl Checker<'_> {
     pub(crate) fn check_exhaustive(
         &mut self,
         match_expression: &MatchExpression,
+        scrutinee_types: &[Type],
+    ) {
+        match scrutinee_types {
+            [single] => self.check_exhaustive_single(match_expression, single),
+            several => self.check_exhaustive_several(match_expression, several),
+        }
+    }
+
+    /// Несколько значений: строки матрицы — наборы шаблонов веток (`_` — «любое» во всех
+    /// столбцах), полнота — те же `rows_cover`, что и для данных вариантов.
+    fn check_exhaustive_several(&mut self, match_expression: &MatchExpression, types: &[Type]) {
+        if types.iter().any(Type::is_error) {
+            return;
+        }
+        let mut rows: Vec<Vec<Option<&Pattern>>> = Vec::new();
+        let mut has_catch_all = false;
+        for arm in &match_expression.arms {
+            if has_catch_all {
+                self.warning(
+                    arm.pattern.span,
+                    "this arm is never reached".to_string(),
+                    Some("an earlier arm already matches every value".to_string()),
+                );
+                continue;
+            }
+            let row: Vec<Option<&Pattern>> = match &arm.pattern.kind {
+                PatternKind::Tuple(parts) if parts.len() == types.len() => {
+                    parts.iter().map(Some).collect()
+                }
+                PatternKind::Wildcard => vec![None; types.len()],
+                // Неверный шаблон уже отмечен при проверке типов.
+                _ => return,
+            };
+            let is_catch_all = row
+                .iter()
+                .all(|part| part.is_none_or(|pattern| self.is_irrefutable(pattern)));
+            if is_catch_all && !rows.is_empty() && self.rows_cover(rows.clone(), types, 0) {
+                self.warning(
+                    arm.pattern.span,
+                    "this arm is never reached".to_string(),
+                    Some("every combination is already handled above".to_string()),
+                );
+            }
+            has_catch_all |= is_catch_all;
+            rows.push(row);
+        }
+        if !has_catch_all && let Some(example) = self.missing_example(rows, types, 0) {
+            let first = match_expression.scrutinees.first().map(|value| value.span);
+            let last = match_expression.scrutinees.last().map(|value| value.span);
+            if let (Some(first), Some(last)) = (first, last) {
+                self.error(
+                    first.join(last),
+                    format!(
+                        "`match` does not handle every combination of its values, for example `({})`",
+                        example.join(", ")
+                    ),
+                    Some("add the missing combinations, or `_ => ...` for all the rest".to_string()),
+                );
+            }
+        }
+    }
+
+    /// Пример набора значений, который строки не покрывают (по шаблону на столбец), или
+    /// `None`, если покрыто всё. Тот же разбор, что у `rows_cover`.
+    fn missing_example(
+        &self,
+        rows: Vec<Vec<Option<&Pattern>>>,
+        types: &[Type],
+        depth: usize,
+    ) -> Option<Vec<String>> {
+        if rows.is_empty() {
+            return Some(vec!["_".to_string(); types.len()]);
+        }
+        let (first_type, rest) = types.split_first()?;
+        if depth > 64 {
+            return None;
+        }
+        let underlying = self.underlying(first_type);
+        if let Type::Named { symbol, arguments } = &underlying
+            && let Some(variants) = self.enum_variants.get(symbol).cloned()
+        {
+            for variant in &variants {
+                let (specialized, mut field_types) =
+                    self.specialize_for_variant(&rows, *symbol, arguments, variant, &variants);
+                let count = field_types.len();
+                field_types.extend(rest.iter().cloned());
+                if let Some(example) = self.missing_example(specialized, &field_types, depth + 1) {
+                    let (fields, others) = example.split_at(count);
+                    let head = if count == 0 {
+                        variant.name.clone()
+                    } else {
+                        format!("{}({})", variant.name, fields.join(", "))
+                    };
+                    let mut result = vec![head];
+                    result.extend(others.iter().cloned());
+                    return Some(result);
+                }
+            }
+            return None;
+        }
+        if underlying == Type::Primitive(Primitive::Boolean) {
+            for value in [true, false] {
+                let specialized: Vec<Vec<Option<&Pattern>>> = rows
+                    .iter()
+                    .filter(|row| match row[0] {
+                        None => true,
+                        Some(pattern) if self.is_irrefutable(pattern) => true,
+                        Some(pattern) => matches!(
+                            &pattern.kind,
+                            PatternKind::Literal(literal)
+                                if literal.kind == ExpressionKind::BooleanLiteral(value)
+                        ),
+                    })
+                    .map(|row| row[1..].to_vec())
+                    .collect();
+                if let Some(example) = self.missing_example(specialized, rest, depth + 1) {
+                    let mut result = vec![value.to_string()];
+                    result.extend(example);
+                    return Some(result);
+                }
+            }
+            return None;
+        }
+        let specialized: Vec<Vec<Option<&Pattern>>> = rows
+            .iter()
+            .filter(|row| row[0].is_none_or(|pattern| self.is_irrefutable(pattern)))
+            .map(|row| row[1..].to_vec())
+            .collect();
+        let example = self.missing_example(specialized, rest, depth + 1)?;
+        let mut result = vec!["_".to_string()];
+        result.extend(example);
+        Some(result)
+    }
+
+    fn check_exhaustive_single(
+        &mut self,
+        match_expression: &MatchExpression,
         scrutinee_type: &Type,
     ) {
         if scrutinee_type.is_error() {
@@ -167,7 +304,9 @@ impl Checker<'_> {
             return;
         }
 
-        let span = match_expression.scrutinee.span;
+        let Some(span) = match_expression.scrutinees.first().map(|value| value.span) else {
+            return;
+        };
         if let Some(variants) = variants {
             // Вариант обработан, если ветки покрывают все его значения — с учётом вложенных
             // шаблонов: `Error(TimedOut)` покрывает `Error`, если у `WaitError` один вариант.

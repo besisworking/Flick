@@ -297,7 +297,9 @@ impl Walker<'_> {
                 }
             }
             ExpressionKind::Match(match_expression) => {
-                self.expression(&match_expression.scrutinee);
+                for scrutinee in &match_expression.scrutinees {
+                    self.expression(scrutinee);
+                }
                 for arm in &match_expression.arms {
                     match &arm.body {
                         MatchArmBody::Expression(value) => self.expression(value),

@@ -446,7 +446,10 @@ impl Checker<'_> {
                 .iter()
                 .any(|element| self.contains_share_in_expression(element)),
             ExpressionKind::Match(match_expression) => {
-                self.contains_share_in_expression(&match_expression.scrutinee)
+                match_expression
+                    .scrutinees
+                    .iter()
+                    .any(|scrutinee| self.contains_share_in_expression(scrutinee))
                     || match_expression.arms.iter().any(|arm| match &arm.body {
                         MatchArmBody::Expression(value) => self.contains_share_in_expression(value),
                         MatchArmBody::Block(block) => self.contains_share_in_block(block),

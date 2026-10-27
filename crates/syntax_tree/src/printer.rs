@@ -177,6 +177,10 @@ fn render_pattern(pattern: &Pattern) -> String {
             let rendered: Vec<String> = arguments.iter().map(render_pattern).collect();
             format!("{}({})", path.to_dotted_string(), rendered.join(", "))
         }
+        PatternKind::Tuple(parts) => {
+            let rendered: Vec<String> = parts.iter().map(render_pattern).collect();
+            format!("({})", rendered.join(", "))
+        }
     }
 }
 
@@ -196,9 +200,19 @@ fn render_match_inline(match_expression: &MatchExpression) -> String {
         .collect();
     format!(
         "match ({}) {{ {} }}",
-        render_top_level(&match_expression.scrutinee),
+        render_scrutinees(match_expression),
         arms.join("; ")
     )
+}
+
+/// Разбираемые значения через запятую.
+fn render_scrutinees(match_expression: &MatchExpression) -> String {
+    let rendered: Vec<String> = match_expression
+        .scrutinees
+        .iter()
+        .map(render_top_level)
+        .collect();
+    rendered.join(", ")
 }
 
 #[derive(Default)]
@@ -525,7 +539,7 @@ impl Printer {
 
         self.line(&format!(
             "{prefix}match ({})",
-            render_top_level(&match_expression.scrutinee)
+            render_scrutinees(match_expression)
         ));
         self.indented(|printer| {
             for arm in &match_expression.arms {

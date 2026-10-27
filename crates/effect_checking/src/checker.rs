@@ -608,7 +608,9 @@ impl<'a> EffectChecker<'a> {
                 }
             }
             ExpressionKind::Match(match_expression) => {
-                self.walk_expression(&match_expression.scrutinee, context);
+                for scrutinee in &match_expression.scrutinees {
+                    self.walk_expression(scrutinee, context);
+                }
                 for arm in &match_expression.arms {
                     match &arm.body {
                         MatchArmBody::Expression(expression) => {

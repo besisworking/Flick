@@ -503,7 +503,9 @@ impl EffectChecker<'_> {
                 }
             }
             ExpressionKind::Match(match_expression) => {
-                self.gpu_expression(file, &match_expression.scrutinee, walk, name, found);
+                for scrutinee in &match_expression.scrutinees {
+                    self.gpu_expression(file, scrutinee, walk, name, found);
+                }
                 for arm in &match_expression.arms {
                     match &arm.body {
                         MatchArmBody::Expression(value) => {

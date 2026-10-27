@@ -892,6 +892,89 @@ fn option_and_result_methods_match_the_interpreter() {
 }
 
 #[test]
+fn several_values_match_together() {
+    let module = compile_one(&[
+        "enum Mode",
+        "{",
+        "    Menu",
+        "    Playing",
+        "    Paused",
+        "}",
+        "",
+        "function Mode ModeOf(int32 number)",
+        "{",
+        "    return match (number % 3)",
+        "    {",
+        "        0 => Mode.Menu",
+        "        1 => Mode.Playing",
+        "        _ => Mode.Paused",
+        "    }",
+        "}",
+        "",
+        "function Option<int32> Maybe(int32 number)",
+        "{",
+        "    if (number > 0)",
+        "    {",
+        "        return Option.Some(number)",
+        "    }",
+        "    return Option.None",
+        "}",
+        "",
+        "function int32 Step(int32 mode, int32 key, int32 extra)",
+        "{",
+        "    return match (ModeOf(mode), key % 4, Maybe(extra), extra % 2 == 0)",
+        "    {",
+        "        (Menu, 0, _, _) => 10",
+        "        (Playing, 1, Some(value), true) => 20 + value",
+        "        (Playing, 1, Some(value), false) => 30 + value",
+        "        (Paused, _, None, _) => 40",
+        "        (current, 3, _, flag) => match (current, flag)",
+        "        {",
+        "            (Menu, true) => 50",
+        "            (_, false) => 60",
+        "            _ => 70",
+        "        }",
+        "        _ => 80",
+        "    }",
+        "}",
+    ]);
+    let mut inputs = Vec::new();
+    for mode in 0..3 {
+        for key in 0..4 {
+            for extra in [-2, 0, 3, 4] {
+                inputs.push(vec![
+                    Value::Integer(mode),
+                    Value::Integer(key),
+                    Value::Integer(extra),
+                ]);
+            }
+        }
+    }
+    assert_eq!(assert_agreement(&module, "game.Step", &inputs), 48);
+    let step = module.function_by_name("game.Step").expect("Step");
+    let answer = |mode: i128, key: i128, extra: i128| {
+        Machine::new(&module)
+            .call(
+                step,
+                vec![
+                    Value::Integer(mode),
+                    Value::Integer(key),
+                    Value::Integer(extra),
+                ],
+            )
+            .expect("Step")
+    };
+    assert_eq!(answer(0, 0, 0), Value::Integer(10));
+    assert_eq!(answer(1, 1, 4), Value::Integer(24));
+    assert_eq!(answer(1, 1, 3), Value::Integer(33));
+    assert_eq!(answer(2, 2, 0), Value::Integer(40));
+    assert_eq!(answer(0, 3, 4), Value::Integer(50));
+    assert_eq!(answer(1, 3, 3), Value::Integer(60));
+    assert_eq!(answer(2, 3, 4), Value::Integer(70));
+    assert_eq!(answer(2, 2, 4), Value::Integer(80));
+}
+
+#[test]
 fn floats_convert_to_narrow_integers() {
     let module = compile_one(&[
         "function int8 ToInt8(float32 value) { return int8.TryFrom(value).Or(99) }",

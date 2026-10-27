@@ -1294,3 +1294,13 @@ fn register_words_are_ordinary_names_elsewhere() {
         vec!["expected `at` and the register offset, found number `0x04`".to_string()]
     );
 }
+
+#[test]
+fn match_takes_several_values_and_sets_of_patterns() {
+    let printed = tree(&function_with_initializer(
+        "match (level, player)\n    {\n        (Ok(map), Some(_)) => 1\n        (_, None) => 2\n        _ => 3\n    }",
+    ));
+    assert!(printed.contains("match (level, player)"), "{printed}");
+    assert!(printed.contains("(Ok(map), Some(_)) => 1"), "{printed}");
+    assert!(printed.contains("(_, None) => 2"), "{printed}");
+}

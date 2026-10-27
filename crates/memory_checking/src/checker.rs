@@ -940,11 +940,27 @@ impl<'a> FunctionChecker<'a> {
         match_expression: &MatchExpression,
         regions: &mut Vec<SymbolId>,
     ) -> BTreeSet<Origin> {
-        let partition_parent = self.partition_call_parent(&match_expression.scrutinee);
-        let scrutinee = self.origins_of(&match_expression.scrutinee, regions);
+        let partition_parent = match match_expression.scrutinees.as_slice() {
+            [single] => self.partition_call_parent(single),
+            _ => None,
+        };
+        let scrutinees: Vec<BTreeSet<Origin>> = match_expression
+            .scrutinees
+            .iter()
+            .map(|scrutinee| self.origins_of(scrutinee, regions))
+            .collect();
         let mut origins = BTreeSet::new();
         for arm in &match_expression.arms {
-            self.bind_pattern(&arm.pattern, &scrutinee, regions);
+            match (&arm.pattern.kind, scrutinees.as_slice()) {
+                (_, [single]) => self.bind_pattern(&arm.pattern, single, regions),
+                // Несколько значений: каждая часть шаблона — из своего значения.
+                (PatternKind::Tuple(parts), several) => {
+                    for (part, part_origins) in parts.iter().zip(several) {
+                        self.bind_pattern(part, part_origins, regions);
+                    }
+                }
+                _ => {}
+            }
             // `Ok(part)` у `frame.NewPartition(n)`: переменная — новый раздел региона.
             if let Some(parent) = partition_parent {
                 for symbol in self.pattern_symbols(&arm.pattern) {
@@ -979,7 +995,7 @@ impl<'a> FunctionChecker<'a> {
                 .and_then(|last| self.declared_at(last.span))
                 .into_iter()
                 .collect(),
-            PatternKind::Constructor { arguments, .. } => arguments
+            PatternKind::Constructor { arguments, .. } | PatternKind::Tuple(arguments) => arguments
                 .iter()
                 .flat_map(|argument| self.pattern_symbols(argument))
                 .collect(),
@@ -1003,7 +1019,7 @@ impl<'a> FunctionChecker<'a> {
                     self.add_origins(symbol, origins);
                 }
             }
-            PatternKind::Constructor { arguments, .. } => {
+            PatternKind::Constructor { arguments, .. } | PatternKind::Tuple(arguments) => {
                 for argument in arguments {
                     self.bind_pattern(argument, origins, regions);
                 }

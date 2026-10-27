@@ -495,7 +495,9 @@ impl Resolver<'_> {
     // ----- match -----
 
     fn resolve_match(&mut self, match_expression: &MatchExpression) {
-        self.resolve_expression(&match_expression.scrutinee);
+        for scrutinee in &match_expression.scrutinees {
+            self.resolve_expression(scrutinee);
+        }
         for arm in &match_expression.arms {
             // Переменные шаблона видны только в своей ветке.
             self.push_scope();
@@ -540,6 +542,11 @@ impl Resolver<'_> {
                 }
                 for argument in arguments {
                     self.resolve_pattern(argument);
+                }
+            }
+            PatternKind::Tuple(parts) => {
+                for part in parts {
+                    self.resolve_pattern(part);
                 }
             }
         }
