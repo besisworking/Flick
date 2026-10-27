@@ -561,3 +561,35 @@ fn partitions_and_disjoint_slices_follow_rule_c() {
         ]
     );
 }
+
+#[test]
+fn a_copy_of_plain_elements_outlives_its_source() {
+    assert_eq!(
+        messages(&[
+            "function Result<Array<uint8>, MemoryError> Plain(shared Region frame)",
+            "{",
+            "    region scratch capacity 1024",
+            "    {",
+            "        uint8 zero = 0",
+            "        let work = try scratch.NewArray(16, zero)",
+            "        return frame.CopyOf(work[0..4])",
+            "    }",
+            "}",
+            "",
+            "function Result<Array<Array<uint8>>, MemoryError> Nested(shared Region frame)",
+            "{",
+            "    region scratch capacity 1024",
+            "    {",
+            "        uint8 zero = 0",
+            "        let inner = try scratch.NewArray(4, zero)",
+            "        let outer = try scratch.NewArray(2, inner)",
+            "        return frame.CopyOf(outer)",
+            "    }",
+            "}",
+        ]),
+        vec![
+            "20: data of region `scratch` cannot be returned: the region ends with its block",
+            "20: data of region `scratch` cannot be stored in data of region `frame`: it would outlive its region",
+        ]
+    );
+}
