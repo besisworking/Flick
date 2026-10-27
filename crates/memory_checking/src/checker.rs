@@ -1070,6 +1070,20 @@ impl<'a> FunctionChecker<'a> {
             let mut result = origins;
             for argument in arguments {
                 let source = self.origins_of(&argument.value, regions);
+                // Элементы без ссылок (числа, структуры из чисел): копия ни от чего не
+                // зависит — источник может жить меньше копии.
+                let elements_refer = self
+                    .expression_type(&argument.value)
+                    .and_then(|array| match array {
+                        Type::Named { arguments, .. } => arguments.first().cloned(),
+                        _ => None,
+                    })
+                    .is_none_or(|element| {
+                        self.carries_data_of_kind(&element, &mut HashSet::new(), true)
+                    });
+                if !elements_refer {
+                    continue;
+                }
                 for origin in &source {
                     let nested_is_frozen = *origin == Origin::Frozen;
                     if !nested_is_frozen {

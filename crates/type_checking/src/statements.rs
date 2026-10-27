@@ -865,8 +865,23 @@ fn is_untyped_range(expression: &Expression) -> bool {
     }
 }
 
-/// Стоит ли имя `name` номером массива где-то в блоке: `values[name]` или граница среза
-/// `values[name..end]`.
+/// Встречается ли имя в арифметике выражения (без вызовов): `name`, `start + name`,
+/// `(name * 2) % count`.
+fn mentions_in_arithmetic(expression: &Expression, name: &str) -> bool {
+    match &expression.kind {
+        ExpressionKind::Name(found) => found.text == name,
+        ExpressionKind::Parenthesized(inner) | ExpressionKind::Unary { operand: inner, .. } => {
+            mentions_in_arithmetic(inner, name)
+        }
+        ExpressionKind::Binary { left, right, .. } => {
+            mentions_in_arithmetic(left, name) || mentions_in_arithmetic(right, name)
+        }
+        _ => false,
+    }
+}
+
+/// Стоит ли имя `name` в номере массива где-то в блоке: `values[name]`, `values[start + name]`
+/// или граница среза `values[name..end]`.
 fn block_uses_as_index(block: &Block, name: &str) -> bool {
     block.statements.iter().any(|statement| {
         crate::group_sharing::statement_blocks(statement)
@@ -879,7 +894,6 @@ fn block_uses_as_index(block: &Block, name: &str) -> bool {
 }
 
 fn expression_uses_as_index(expression: &Expression, name: &str) -> bool {
-    let is_name = |candidate: &Expression| matches!(&candidate.kind, ExpressionKind::Name(found) if found.text == name);
     match &expression.kind {
         ExpressionKind::Index { object, index } => {
             let direct = match &index.kind {
@@ -887,8 +901,8 @@ fn expression_uses_as_index(expression: &Expression, name: &str) -> bool {
                     operator: syntax_tree::BinaryOperator::Range,
                     left,
                     right,
-                } => is_name(left) || is_name(right),
-                _ => is_name(index),
+                } => mentions_in_arithmetic(left, name) || mentions_in_arithmetic(right, name),
+                _ => mentions_in_arithmetic(index, name),
             };
             direct
                 || expression_uses_as_index(object, name)

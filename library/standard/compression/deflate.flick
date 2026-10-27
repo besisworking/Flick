@@ -1,0 +1,890 @@
+module standard.compression
+
+/// Сколько символов (байтов и повторов) копится в одном блоке; затем для блока строятся
+/// свои коды Хаффмана.
+constant index BlockTokens = 16384
+/// Окно повторов DEFLATE: расстояние назад не больше 32 КБ.
+constant index WindowSize = 32768
+constant index HashSize = 32768
+constant index ShortestMatch = 3
+constant index LongestMatch = 258
+/// Сколько прежних мест с тем же началом проверяется: больше — сжатие лучше, но медленнее.
+constant index ChainLimit = 128
+/// Повтор не короче этого берётся сразу, без проверки следующего места.
+constant index GoodEnoughMatch = 32
+/// Символы алфавита байтов и повторов, которые встречаются в потоке (286 и 287 — нет).
+constant index UsedLiteralSymbols = 286
+constant uint32 EndOfBlock = 256
+
+/// Биты потока: младший бит байта — первый.
+struct BitWriter
+{
+    Array<uint8> bytes
+    index written
+    uint64 pending
+    uint32 bitCount
+}
+
+extend BitWriter
+{
+    /// `count` младших битов `value` (не больше 16).
+    function void Put(exclusive this, uint32 value, uint32 count)
+    {
+        this.pending = this.pending | uint64.From(value) << this.bitCount
+        this.bitCount = this.bitCount + count
+        while (this.bitCount >= 8)
+        {
+            this.bytes[this.written] = uint8.WrappingFrom(this.pending)
+            this.written = this.written + 1
+            this.pending = this.pending >> 8
+            this.bitCount = this.bitCount - 8
+        }
+    }
+
+    /// Дописывает нули до границы байта.
+    function void AlignToByte(exclusive this)
+    {
+        if (this.bitCount > 0)
+        {
+            this.Put(0, 8 - this.bitCount)
+        }
+    }
+}
+
+/// Найденный повтор: длина 0 — повтора нет.
+struct Match
+{
+    index length
+    index distance
+}
+
+/// Всё, что нужно для сжатия: поиск повторов, символы текущего блока и коды.
+struct Deflater
+{
+    Array<uint8> input
+    BitWriter writer
+    /// Последнее место (номер + 1) с таким началом из трёх байтов; 0 — не было.
+    Array<uint32> head
+    /// Предыдущее место с тем же началом для места `p` — в `previous[p % WindowSize]`.
+    Array<uint32> previous
+    /// Символы блока: длина повтора (0 — байт) и байт или расстояние.
+    Array<uint16> tokenLengths
+    Array<uint16> tokenValues
+    index tokenCount
+    /// Откуда начался блок во входе (для несжатой записи).
+    index blockStart
+    Array<uint32> literalFrequencies
+    Array<uint32> distanceFrequencies
+    Array<uint8> literalLengths
+    Array<uint8> distanceLengths
+    Array<uint16> literalCodes
+    Array<uint16> distanceCodes
+    /// Длины кодов подряд и их запись повторами (символы 0…18 и добавочные биты).
+    Array<uint8> codeLengthSequence
+    Array<uint8> runSymbols
+    Array<uint8> runExtras
+    Array<uint32> codeLengthFrequencies
+    Array<uint8> codeLengthLengths
+    Array<uint16> codeLengthCodes
+    /// Рабочие массивы построения кода Хаффмана.
+    Array<uint64> weights
+    Array<uint16> parents
+    Array<uint8> alive
+    Array<uint16> nextCode
+}
+
+/// Сжимает в формат zlib (RFC 1950: заголовок, поток DEFLATE, сумма Adler-32). Результат —
+/// в регионе `frame`, ровно своей длины; рабочие таблицы (около 400 КБ) живут только во
+/// время сжатия. Распаковка — `InflateZlib`.
+public function Result<Array<uint8>, MemoryError> DeflateZlib(
+    shared Region frame,
+    shared Array<uint8> data
+)
+{
+    region scratch capacity WorkingBytes(data.count)
+    {
+        var deflater = try NewDeflater(scratch, data, 2)
+        // 0x78 0x9C: окно 32 КБ, обычный уровень сжатия; число делится на 31.
+        deflater.writer.Put(0x78, 8)
+        deflater.writer.Put(0x9C, 8)
+        CompressAll(deflater)
+        deflater.writer.AlignToByte()
+        let checksum = Adler32(data)
+        deflater.writer.Put(checksum >> 24, 8)
+        deflater.writer.Put(checksum >> 16 & 0xFF, 8)
+        deflater.writer.Put(checksum >> 8 & 0xFF, 8)
+        deflater.writer.Put(checksum & 0xFF, 8)
+        let written = deflater.writer.written
+        return frame.CopyOf(deflater.writer.bytes[0..written])
+    }
+}
+
+/// Сжимает в поток DEFLATE без обёртки zlib (RFC 1951). Распаковка — `InflateRaw`.
+public function Result<Array<uint8>, MemoryError> DeflateRaw(
+    shared Region frame,
+    shared Array<uint8> data
+)
+{
+    region scratch capacity WorkingBytes(data.count)
+    {
+        var deflater = try NewDeflater(scratch, data, 0)
+        CompressAll(deflater)
+        deflater.writer.AlignToByte()
+        let written = deflater.writer.written
+        return frame.CopyOf(deflater.writer.bytes[0..written])
+    }
+}
+
+/// Память для сжатия: таблицы и выход с запасом на несжатые блоки.
+function index WorkingBytes(index inputBytes)
+{
+    return OutputCapacity(inputBytes) + 400 * 1024
+}
+
+/// Худший случай — несжатые блоки: по 5 байтов на каждые 65535 байтов и на каждый блок.
+function index OutputCapacity(index inputBytes)
+{
+    return inputBytes + inputBytes / 1024 + 256
+}
+
+function Result<Deflater, MemoryError> NewDeflater(
+    shared Region scratch,
+    Array<uint8> data,
+    index headerBytes
+)
+{
+    uint8 zero8 = 0
+    uint16 zero16 = 0
+    uint32 zero32 = 0
+    uint64 zero64 = 0
+    let bytes = try scratch.NewArray(OutputCapacity(data.count) + headerBytes + 4, zero8)
+    return ok(Deflater{
+        input: data,
+        writer: BitWriter{bytes: bytes, written: 0, pending: 0, bitCount: 0},
+        head: try scratch.NewArray(HashSize, zero32),
+        previous: try scratch.NewArray(WindowSize, zero32),
+        tokenLengths: try scratch.NewArray(BlockTokens, zero16),
+        tokenValues: try scratch.NewArray(BlockTokens, zero16),
+        tokenCount: 0,
+        blockStart: 0,
+        literalFrequencies: try scratch.NewArray(LiteralSymbols, zero32),
+        distanceFrequencies: try scratch.NewArray(DistanceSymbols, zero32),
+        literalLengths: try scratch.NewArray(LiteralSymbols, zero8),
+        distanceLengths: try scratch.NewArray(DistanceSymbols, zero8),
+        literalCodes: try scratch.NewArray(LiteralSymbols, zero16),
+        distanceCodes: try scratch.NewArray(DistanceSymbols, zero16),
+        codeLengthSequence: try scratch.NewArray(LiteralSymbols + DistanceSymbols, zero8),
+        runSymbols: try scratch.NewArray(LiteralSymbols + DistanceSymbols, zero8),
+        runExtras: try scratch.NewArray(LiteralSymbols + DistanceSymbols, zero8),
+        codeLengthFrequencies: try scratch.NewArray(CodeLengthSymbols, zero32),
+        codeLengthLengths: try scratch.NewArray(CodeLengthSymbols, zero8),
+        codeLengthCodes: try scratch.NewArray(CodeLengthSymbols, zero16),
+        weights: try scratch.NewArray(LiteralSymbols * 2, zero64),
+        parents: try scratch.NewArray(LiteralSymbols * 2, zero16),
+        alive: try scratch.NewArray(LiteralSymbols * 2, zero8),
+        nextCode: try scratch.NewArray(LengthSlots, zero16)
+    })
+}
+
+/// Весь вход: повторы с «ленивым» выбором (если со следующего байта повтор длиннее,
+/// текущий байт идёт как есть), блоки по `BlockTokens` символов.
+function void CompressAll(exclusive Deflater deflater)
+{
+    let count = deflater.input.count
+    mutable index position = 0
+    while (position < count)
+    {
+        let found = FindMatch(deflater, position)
+        InsertPosition(deflater, position)
+        if (found.length >= ShortestMatch && found.length < GoodEnoughMatch &&
+            position + 1 < count)
+        {
+            let later = FindMatch(deflater, position + 1)
+            if (later.length > found.length)
+            {
+                let byte = deflater.input[position]
+                AddLiteral(deflater, byte)
+                position = position + 1
+                if (deflater.tokenCount == BlockTokens)
+                {
+                    FlushBlock(deflater, position, false)
+                }
+                continue
+            }
+        }
+        if (found.length >= ShortestMatch)
+        {
+            AddMatch(deflater, found)
+            for (let covered in position + 1..position + found.length)
+            {
+                InsertPosition(deflater, covered)
+            }
+            position = position + found.length
+        }
+        else
+        {
+            let byte = deflater.input[position]
+            AddLiteral(deflater, byte)
+            position = position + 1
+        }
+        if (deflater.tokenCount == BlockTokens)
+        {
+            FlushBlock(deflater, position, false)
+        }
+    }
+    FlushBlock(deflater, count, true)
+}
+
+/// Начало из трёх байтов места `position` — номер в таблице `head`.
+function index HashAt(Array<uint8> input, index position)
+{
+    let mixed = uint32.From(input[position]) << 10 ^ uint32.From(input[position + 1]) << 5 ^
+        uint32.From(input[position + 2])
+    return index.From(mixed) & (HashSize - 1)
+}
+
+/// Запоминает место для будущих повторов (если с него помещаются три байта).
+function void InsertPosition(exclusive Deflater deflater, index position)
+{
+    if (position + ShortestMatch > deflater.input.count)
+    {
+        return
+    }
+    let hash = HashAt(deflater.input, position)
+    deflater.previous[position & (WindowSize - 1)] = deflater.head[hash]
+    deflater.head[hash] = uint32.WrappingFrom(position + 1)
+}
+
+/// Самый длинный повтор для места `position` среди прежних мест с тем же началом.
+function Match FindMatch(Deflater deflater, index position)
+{
+    var best = Match{length: 0, distance: 0}
+    let input = deflater.input
+    if (position + ShortestMatch > input.count)
+    {
+        return best
+    }
+    let limit = (input.count - position).Minimum(LongestMatch)
+    mutable index candidate = index.From(deflater.head[HashAt(input, position)])
+    mutable index steps = 0
+    while (candidate != 0 && steps < ChainLimit)
+    {
+        let start = candidate - 1
+        if (start >= position || position - start > WindowSize)
+        {
+            break
+        }
+        // Сначала байт, на котором кончился лучший повтор: обычно отсекает сразу.
+        if (input[start + best.length.Minimum(limit - 1)] ==
+            input[position + best.length.Minimum(limit - 1)])
+        {
+            mutable index length = 0
+            while (length < limit && input[start + length] == input[position + length])
+            {
+                length = length + 1
+            }
+            if (length > best.length)
+            {
+                best = Match{length: length, distance: position - start}
+                if (length == limit)
+                {
+                    break
+                }
+            }
+        }
+        let next = index.From(deflater.previous[start & (WindowSize - 1)])
+        // Место окна перезаписано более новым: цепочка дальше не наша.
+        if (next >= candidate)
+        {
+            break
+        }
+        candidate = next
+        steps = steps + 1
+    }
+    return best
+}
+
+function void AddLiteral(exclusive Deflater deflater, uint8 byte)
+{
+    let token = deflater.tokenCount
+    deflater.tokenLengths[token] = 0
+    deflater.tokenValues[token] = uint16.From(byte)
+    deflater.tokenCount = token + 1
+    let symbol = index.From(byte)
+    deflater.literalFrequencies[symbol] = deflater.literalFrequencies[symbol] + 1
+}
+
+function void AddMatch(exclusive Deflater deflater, Match found)
+{
+    let token = deflater.tokenCount
+    deflater.tokenLengths[token] = uint16.WrappingFrom(found.length)
+    deflater.tokenValues[token] = uint16.WrappingFrom(found.distance)
+    deflater.tokenCount = token + 1
+    let symbol = index.From(LengthSymbol(found.length))
+    deflater.literalFrequencies[symbol] = deflater.literalFrequencies[symbol] + 1
+    let code = index.From(DistanceCode(found.distance))
+    deflater.distanceFrequencies[code] = deflater.distanceFrequencies[code] + 1
+}
+
+/// Символ 257…285 длины повтора.
+function uint32 LengthSymbol(index length)
+{
+    mutable index slot = LengthBase.count - 1
+    while (index.From(LengthBase[slot]) > length)
+    {
+        slot = slot - 1
+    }
+    return 257 + uint32.WrappingFrom(slot)
+}
+
+/// Код 0…29 расстояния.
+function uint32 DistanceCode(index distance)
+{
+    mutable index code = DistanceBase.count - 1
+    while (index.From(DistanceBase[code]) > distance)
+    {
+        code = code - 1
+    }
+    return uint32.WrappingFrom(code)
+}
+
+/// Записывает накопленный блок — самым коротким способом из трёх: своими кодами,
+/// постоянными кодами или как есть.
+function void FlushBlock(exclusive Deflater deflater, index blockEnd, boolean isFinal)
+{
+    deflater.literalFrequencies[index.From(EndOfBlock)] = 1
+    // Свои коды: длины по частотам (не длиннее 15 битов) и запись длин повторами.
+    BuildLengths(
+        deflater.literalFrequencies,
+        deflater.literalLengths,
+        15,
+        deflater.weights,
+        deflater.parents,
+        deflater.alive
+    )
+    BuildLengths(
+        deflater.distanceFrequencies,
+        deflater.distanceLengths,
+        15,
+        deflater.weights,
+        deflater.parents,
+        deflater.alive
+    )
+    let literalCount = UsedCount(deflater.literalLengths, 257)
+    let distanceCount = UsedCount(deflater.distanceLengths, 1)
+    let runCount = PrepareCodeLengths(deflater, literalCount, distanceCount)
+    BuildLengths(
+        deflater.codeLengthFrequencies,
+        deflater.codeLengthLengths,
+        7,
+        deflater.weights,
+        deflater.parents,
+        deflater.alive
+    )
+    mutable index orderCount = CodeLengthSymbols
+    while (orderCount > 4 &&
+        deflater.codeLengthLengths[index.From(CodeLengthOrder[orderCount - 1])] == 0)
+    {
+        orderCount = orderCount - 1
+    }
+
+    // Размеры в битах.
+    let extraBits = ExtraBits(deflater.literalFrequencies, deflater.distanceFrequencies)
+    mutable uint64 dynamicBits = 3 + 14 + 3 * uint64.From(orderCount) + extraBits
+    dynamicBits = dynamicBits +
+        Cost(deflater.literalFrequencies, deflater.literalLengths) +
+        Cost(deflater.distanceFrequencies, deflater.distanceLengths) +
+        Cost(deflater.codeLengthFrequencies, deflater.codeLengthLengths)
+    for (let run in 0..runCount)
+    {
+        dynamicBits = dynamicBits + uint64.From(RunExtraBits(deflater.runSymbols[run]))
+    }
+    mutable uint64 fixedBits = 3 + extraBits
+    for (let symbol in 0..UsedLiteralSymbols)
+    {
+        fixedBits = fixedBits +
+            uint64.From(deflater.literalFrequencies[symbol]) *
+            uint64.From(FixedLiteralLength(symbol))
+    }
+    for (let code in 0..DistanceSymbols)
+    {
+        fixedBits = fixedBits + uint64.From(deflater.distanceFrequencies[code]) * 5
+    }
+    let rawBytes = blockEnd - deflater.blockStart
+    let storedBits = uint64.From(rawBytes) * 8 + uint64.From(rawBytes / 65535 + 1) * 42
+
+    let finalBit = match (isFinal)
+    {
+        true => uint32.From(1)
+        false => uint32.From(0)
+    }
+    if (storedBits <= dynamicBits && storedBits <= fixedBits)
+    {
+        WriteStored(deflater, blockEnd, isFinal)
+    }
+    else if (fixedBits <= dynamicBits)
+    {
+        deflater.writer.Put(finalBit | 2, 3)
+        SetFixedLengths(deflater.literalLengths, deflater.distanceLengths)
+        BuildCodes(deflater.literalLengths, deflater.literalCodes, deflater.nextCode)
+        BuildCodes(deflater.distanceLengths, deflater.distanceCodes, deflater.nextCode)
+        WriteTokens(deflater)
+    }
+    else
+    {
+        deflater.writer.Put(finalBit | 4, 3)
+        BuildCodes(deflater.literalLengths, deflater.literalCodes, deflater.nextCode)
+        BuildCodes(deflater.distanceLengths, deflater.distanceCodes, deflater.nextCode)
+        BuildCodes(deflater.codeLengthLengths, deflater.codeLengthCodes, deflater.nextCode)
+        deflater.writer.Put(uint32.WrappingFrom(literalCount - 257), 5)
+        deflater.writer.Put(uint32.WrappingFrom(distanceCount - 1), 5)
+        deflater.writer.Put(uint32.WrappingFrom(orderCount - 4), 4)
+        for (let place in 0..orderCount)
+        {
+            let symbol = index.From(CodeLengthOrder[place])
+            let length = uint32.From(deflater.codeLengthLengths[symbol])
+            deflater.writer.Put(length, 3)
+        }
+        for (let run in 0..runCount)
+        {
+            let symbol = index.From(deflater.runSymbols[run])
+            let code = uint32.From(deflater.codeLengthCodes[symbol])
+            let length = uint32.From(deflater.codeLengthLengths[symbol])
+            deflater.writer.Put(code, length)
+            let extra = RunExtraBits(deflater.runSymbols[run])
+            if (extra > 0)
+            {
+                deflater.writer.Put(uint32.From(deflater.runExtras[run]), extra)
+            }
+        }
+        WriteTokens(deflater)
+    }
+
+    // Следующий блок — с чистого листа.
+    deflater.tokenCount = 0
+    deflater.blockStart = blockEnd
+    for (let symbol in 0..LiteralSymbols)
+    {
+        deflater.literalFrequencies[symbol] = 0
+    }
+    for (let code in 0..DistanceSymbols)
+    {
+        deflater.distanceFrequencies[code] = 0
+    }
+}
+
+/// Сколько символов записывать: до последнего с кодом, но не меньше `minimum`.
+function index UsedCount(Array<uint8> lengths, index minimum)
+{
+    mutable index count = lengths.count
+    while (count > minimum && lengths[count - 1] == 0)
+    {
+        count = count - 1
+    }
+    return count
+}
+
+/// Длины кодов байтов и повторов, затем расстояний — одной строкой, записанной повторами
+/// (16 — повтор прежней длины 3…6 раз, 17 — нули 3…10 раз, 18 — нули 11…138 раз).
+/// Частоты символов этой записи — в `codeLengthFrequencies`. Ответ — число записей.
+function index PrepareCodeLengths(
+    exclusive Deflater deflater,
+    index literalCount,
+    index distanceCount
+)
+{
+    let total = literalCount + distanceCount
+    for (let place in 0..literalCount)
+    {
+        deflater.codeLengthSequence[place] = deflater.literalLengths[place]
+    }
+    for (let place in 0..distanceCount)
+    {
+        deflater.codeLengthSequence[literalCount + place] = deflater.distanceLengths[place]
+    }
+    for (let symbol in 0..CodeLengthSymbols)
+    {
+        deflater.codeLengthFrequencies[symbol] = 0
+    }
+    mutable index runs = 0
+    mutable index place = 0
+    while (place < total)
+    {
+        let length = deflater.codeLengthSequence[place]
+        mutable index run = 1
+        while (place + run < total && deflater.codeLengthSequence[place + run] == length)
+        {
+            run = run + 1
+        }
+        mutable index remaining = run
+        if (length == 0)
+        {
+            while (remaining >= 11)
+            {
+                let taken = remaining.Minimum(138)
+                runs = AddRun(deflater, runs, 18, taken - 11)
+                remaining = remaining - taken
+            }
+            if (remaining >= 3)
+            {
+                runs = AddRun(deflater, runs, 17, remaining - 3)
+                remaining = 0
+            }
+        }
+        else
+        {
+            runs = AddRun(deflater, runs, length, 0)
+            remaining = remaining - 1
+            while (remaining >= 3)
+            {
+                let taken = remaining.Minimum(6)
+                runs = AddRun(deflater, runs, 16, taken - 3)
+                remaining = remaining - taken
+            }
+        }
+        while (remaining > 0)
+        {
+            runs = AddRun(deflater, runs, length, 0)
+            remaining = remaining - 1
+        }
+        place = place + run
+    }
+    return runs
+}
+
+function index AddRun(exclusive Deflater deflater, index runs, uint8 symbol, index extra)
+{
+    deflater.runSymbols[runs] = symbol
+    deflater.runExtras[runs] = uint8.WrappingFrom(extra)
+    let slot = index.From(symbol)
+    deflater.codeLengthFrequencies[slot] = deflater.codeLengthFrequencies[slot] + 1
+    return runs + 1
+}
+
+/// Добавочные биты записи длин кодов.
+function uint32 RunExtraBits(uint8 symbol)
+{
+    return match (symbol)
+    {
+        16 => 2
+        17 => 3
+        18 => 7
+        _ => 0
+    }
+}
+
+/// Добавочные биты всех повторов блока (одинаковы при любых кодах).
+function uint64 ExtraBits(Array<uint32> literalFrequencies, Array<uint32> distanceFrequencies)
+{
+    mutable uint64 total = 0
+    for (let slot in 0..LengthExtra.count)
+    {
+        total = total +
+            uint64.From(literalFrequencies[257 + slot]) * uint64.From(LengthExtra[slot])
+    }
+    for (let code in 0..DistanceExtra.count)
+    {
+        total = total + uint64.From(distanceFrequencies[code]) * uint64.From(DistanceExtra[code])
+    }
+    return total
+}
+
+/// Биты символов при данных длинах кодов.
+function uint64 Cost(Array<uint32> frequencies, Array<uint8> lengths)
+{
+    mutable uint64 total = 0
+    for (let symbol in 0..frequencies.count)
+    {
+        total = total + uint64.From(frequencies[symbol]) * uint64.From(lengths[symbol])
+    }
+    return total
+}
+
+/// Длина постоянного кода байта или повтора (RFC 1951, 3.2.6).
+function uint8 FixedLiteralLength(index symbol)
+{
+    if (symbol < 144)
+    {
+        return 8
+    }
+    if (symbol < 256)
+    {
+        return 9
+    }
+    if (symbol < 280)
+    {
+        return 7
+    }
+    return 8
+}
+
+function void SetFixedLengths(
+    exclusive Array<uint8> literalLengths,
+    exclusive Array<uint8> distanceLengths
+)
+{
+    for (let symbol in 0..literalLengths.count)
+    {
+        literalLengths[symbol] = FixedLiteralLength(symbol)
+    }
+    for (let code in 0..distanceLengths.count)
+    {
+        distanceLengths[code] = 5
+    }
+}
+
+/// Символы блока и его конец.
+function void WriteTokens(exclusive Deflater deflater)
+{
+    for (let token in 0..deflater.tokenCount)
+    {
+        let length = index.From(deflater.tokenLengths[token])
+        let value = deflater.tokenValues[token]
+        if (length == 0)
+        {
+            WriteSymbol(deflater, index.From(value))
+            continue
+        }
+        let symbol = LengthSymbol(length)
+        WriteSymbol(deflater, index.From(symbol))
+        let slot = index.From(symbol - 257)
+        let lengthExtra = uint32.From(LengthExtra[slot])
+        if (lengthExtra > 0)
+        {
+            deflater.writer.Put(
+                uint32.WrappingFrom(length) - uint32.From(LengthBase[slot]),
+                lengthExtra
+            )
+        }
+        let distance = index.From(value)
+        let code = index.From(DistanceCode(distance))
+        let distanceCode = uint32.From(deflater.distanceCodes[code])
+        let distanceLength = uint32.From(deflater.distanceLengths[code])
+        deflater.writer.Put(distanceCode, distanceLength)
+        let distanceExtra = uint32.From(DistanceExtra[code])
+        if (distanceExtra > 0)
+        {
+            deflater.writer.Put(
+                uint32.WrappingFrom(distance) - uint32.From(DistanceBase[code]),
+                distanceExtra
+            )
+        }
+    }
+    WriteSymbol(deflater, index.From(EndOfBlock))
+}
+
+function void WriteSymbol(exclusive Deflater deflater, index symbol)
+{
+    let code = uint32.From(deflater.literalCodes[symbol])
+    let length = uint32.From(deflater.literalLengths[symbol])
+    deflater.writer.Put(code, length)
+}
+
+/// Блок как есть: куски до 65535 байтов, каждый — с длиной и её дополнением.
+function void WriteStored(exclusive Deflater deflater, index blockEnd, boolean isFinal)
+{
+    mutable index start = deflater.blockStart
+    while (true)
+    {
+        let size = (blockEnd - start).Minimum(65535)
+        let isLast = start + size == blockEnd
+        mutable uint32 header = 0
+        if (isFinal && isLast)
+        {
+            header = 1
+        }
+        deflater.writer.Put(header, 3)
+        deflater.writer.AlignToByte()
+        let size32 = uint32.WrappingFrom(size)
+        deflater.writer.Put(size32, 16)
+        deflater.writer.Put(~size32 & 0xFFFF, 16)
+        for (let place in start..start + size)
+        {
+            let byte = uint32.From(deflater.input[place])
+            deflater.writer.Put(byte, 8)
+        }
+        start = start + size
+        if (isLast)
+        {
+            return
+        }
+    }
+}
+
+/// Длины кода Хаффмана по частотам, не длиннее `limit` битов. Код всегда полный: даже
+/// у одного символа (ему в пару — символ с другим номером), чтобы любой распаковщик
+/// принял его. Символы без частоты кода не получают.
+function void BuildLengths(
+    Array<uint32> frequencies,
+    exclusive Array<uint8> lengths,
+    uint32 limit,
+    exclusive Array<uint64> weights,
+    exclusive Array<uint16> parents,
+    exclusive Array<uint8> alive
+)
+{
+    let symbols = frequencies.count
+    mutable index used = 0
+    for (let symbol in 0..symbols)
+    {
+        lengths[symbol] = 0
+        weights[symbol] = uint64.From(frequencies[symbol])
+        parents[symbol] = 0
+        alive[symbol] = 0
+        if (frequencies[symbol] > 0)
+        {
+            alive[symbol] = 1
+            used = used + 1
+        }
+    }
+    if (used < 2)
+    {
+        // Ноль или один символ: два кода длины 1 (найденный и ещё один).
+        mutable index marked = 0
+        for (let symbol in 0..symbols)
+        {
+            if (marked < 2 && (frequencies[symbol] > 0 || marked + used < 2))
+            {
+                lengths[symbol] = 1
+                marked = marked + 1
+            }
+        }
+        return
+    }
+    // Дерево: дважды берётся наименьший вес из живых узлов.
+    mutable index nodeCount = symbols
+    for (let _ in 1..used)
+    {
+        let first = Lightest(weights, alive, nodeCount)
+        alive[first] = 0
+        let second = Lightest(weights, alive, nodeCount)
+        alive[second] = 0
+        weights[nodeCount] = weights[first] + weights[second]
+        alive[nodeCount] = 1
+        parents[first] = uint16.WrappingFrom(nodeCount)
+        parents[second] = uint16.WrappingFrom(nodeCount)
+        nodeCount = nodeCount + 1
+    }
+    let root = nodeCount - 1
+    // Глубина листа — длина кода; длиннее предела — укорачивается до предела.
+    for (let symbol in 0..symbols)
+    {
+        if (frequencies[symbol] > 0)
+        {
+            mutable index node = symbol
+            mutable uint32 depth = 0
+            while (node != root)
+            {
+                node = index.From(parents[node])
+                depth = depth + 1
+            }
+            lengths[symbol] = uint8.WrappingFrom(depth.Minimum(limit))
+        }
+    }
+    LimitLengths(lengths, limit)
+}
+
+/// Номер живого узла с наименьшим весом (при равенстве — меньший номер).
+function index Lightest(Array<uint64> weights, Array<uint8> alive, index nodeCount)
+{
+    mutable index best = nodeCount
+    for (let node in 0..nodeCount)
+    {
+        if (alive[node] == 1 && (best == nodeCount || weights[node] < weights[best]))
+        {
+            best = node
+        }
+    }
+    return best
+}
+
+/// Делает код с длинами не длиннее `limit` полным: сумма Крафта `Σ 2^(limit − длина)`
+/// ровно `2^limit`. Лишнее — удлинением самых длинных кодов короче предела, недостающее —
+/// укорочением самых длинных.
+function void LimitLengths(exclusive Array<uint8> lengths, uint32 limit)
+{
+    let target = uint64.From(1) << limit
+    mutable uint64 sum = 0
+    for (let length in lengths)
+    {
+        if (length > 0)
+        {
+            sum = sum + (uint64.From(1) << (limit - uint32.From(length)))
+        }
+    }
+    while (sum > target)
+    {
+        let symbol = LongestBelow(lengths, uint8.WrappingFrom(limit))
+        let length = uint32.From(lengths[symbol])
+        lengths[symbol] = lengths[symbol] + 1
+        sum = sum - (uint64.From(1) << (limit - length - 1))
+    }
+    while (sum < target)
+    {
+        let symbol = LongestBelow(lengths, uint8.WrappingFrom(limit + 1))
+        let length = uint32.From(lengths[symbol])
+        lengths[symbol] = lengths[symbol] - 1
+        sum = sum + (uint64.From(1) << (limit - length))
+    }
+}
+
+/// Символ с самым длинным кодом короче `bound` (из последних с такой длиной).
+function index LongestBelow(Array<uint8> lengths, uint8 bound)
+{
+    mutable index best = 0
+    mutable uint8 bestLength = 0
+    for (let symbol in 0..lengths.count)
+    {
+        let length = lengths[symbol]
+        if (length > 0 && length < bound && length >= bestLength)
+        {
+            best = symbol
+            bestLength = length
+        }
+    }
+    return best
+}
+
+/// Канонические коды по длинам (RFC 1951, 3.2.2), записанные задом наперёд: поток
+/// пишется с младшего бита, а код — со старшего.
+function void BuildCodes(
+    Array<uint8> lengths,
+    exclusive Array<uint16> codes,
+    exclusive Array<uint16> nextCode
+)
+{
+    for (let slot in 0..nextCode.count)
+    {
+        nextCode[slot] = 0
+    }
+    for (let length in lengths)
+    {
+        let slot = index.From(length)
+        nextCode[slot] = nextCode[slot] + 1
+    }
+    mutable uint32 code = 0
+    mutable uint32 shorter = 0
+    for (let slot in 1..nextCode.count)
+    {
+        code = (code + shorter) << 1
+        shorter = uint32.From(nextCode[slot])
+        nextCode[slot] = uint16.WrappingFrom(code)
+    }
+    for (let symbol in 0..lengths.count)
+    {
+        let length = uint32.From(lengths[symbol])
+        codes[symbol] = 0
+        if (length > 0)
+        {
+            let slot = index.From(length)
+            let assigned = uint32.From(nextCode[slot])
+            nextCode[slot] = nextCode[slot] + 1
+            mutable uint32 reversed = 0
+            for (let bitNumber in 0..length)
+            {
+                reversed = reversed << 1 | (assigned >> bitNumber & 1)
+            }
+            codes[symbol] = uint16.WrappingFrom(reversed)
+        }
+    }
+}

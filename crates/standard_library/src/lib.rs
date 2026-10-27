@@ -90,6 +90,10 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/compression/inflate.flick"),
     },
     LibraryFile {
+        name: "<standard>/compression/deflate.flick",
+        text: include_str!("../../../library/standard/compression/deflate.flick"),
+    },
+    LibraryFile {
         name: "<standard>/image/png.flick",
         text: include_str!("../../../library/standard/image/png.flick"),
     },
