@@ -214,11 +214,20 @@ impl Checker<'_> {
             StatementKind::Expression(expression) => self.check_discarded_expression(expression),
             StatementKind::If(if_statement) => self.check_if(if_statement),
             StatementKind::For(for_statement) => {
-                let hint = for_statement
-                    .variable
-                    .declared_type
-                    .as_ref()
-                    .map(|declared| Type::Range(Box::new(self.lower_type(declared))));
+                // Тип счётчика: объявленный; или `index`, если диапазон из двух чисел без типа,
+                // а счётчик в теле стоит номером массива (`values[place]`); иначе — как у чисел.
+                let hint = match &for_statement.variable.declared_type {
+                    Some(declared) => Some(Type::Range(Box::new(self.lower_type(declared)))),
+                    None if is_untyped_range(&for_statement.iterable)
+                        && block_uses_as_index(
+                            &for_statement.body,
+                            &for_statement.variable.name.text,
+                        ) =>
+                    {
+                        Some(Type::Range(Box::new(Type::index())))
+                    }
+                    None => None,
+                };
                 let iterable_type = self.check_expression(&for_statement.iterable, hint.as_ref());
                 let variable = &for_statement.variable;
                 let element_type = if iterable_type.is_error() {
@@ -825,5 +834,101 @@ fn access_for_passing(passing: Option<PassingMode>, reason: ReadOnlyReason) -> A
     match passing {
         Some(PassingMode::Exclusive | PassingMode::Owned) => Access::Changeable,
         Some(PassingMode::Shared) | None => Access::ReadOnly(reason),
+    }
+}
+
+// ----- Тип счётчика цикла по числовому диапазону -----
+
+/// Число без типа: `5`, `-1`, `(3)`.
+fn is_untyped_number(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::IntegerLiteral(_) => true,
+        ExpressionKind::Parenthesized(inner) => is_untyped_number(inner),
+        ExpressionKind::Unary {
+            operator: syntax_tree::UnaryOperator::Negate,
+            operand,
+        } => is_untyped_number(operand),
+        _ => false,
+    }
+}
+
+/// `0..5`: обе границы — числа без типа.
+fn is_untyped_range(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::Binary {
+            operator: syntax_tree::BinaryOperator::Range,
+            left,
+            right,
+        } => is_untyped_number(left) && is_untyped_number(right),
+        ExpressionKind::Parenthesized(inner) => is_untyped_range(inner),
+        _ => false,
+    }
+}
+
+/// Стоит ли имя `name` номером массива где-то в блоке: `values[name]` или граница среза
+/// `values[name..end]`.
+fn block_uses_as_index(block: &Block, name: &str) -> bool {
+    block.statements.iter().any(|statement| {
+        crate::group_sharing::statement_blocks(statement)
+            .iter()
+            .any(|inner| block_uses_as_index(inner, name))
+            || crate::group_sharing::statement_expressions(statement)
+                .iter()
+                .any(|expression| expression_uses_as_index(expression, name))
+    })
+}
+
+fn expression_uses_as_index(expression: &Expression, name: &str) -> bool {
+    let is_name = |candidate: &Expression| matches!(&candidate.kind, ExpressionKind::Name(found) if found.text == name);
+    match &expression.kind {
+        ExpressionKind::Index { object, index } => {
+            let direct = match &index.kind {
+                ExpressionKind::Binary {
+                    operator: syntax_tree::BinaryOperator::Range,
+                    left,
+                    right,
+                } => is_name(left) || is_name(right),
+                _ => is_name(index),
+            };
+            direct
+                || expression_uses_as_index(object, name)
+                || expression_uses_as_index(index, name)
+        }
+        ExpressionKind::Member { object, .. } => expression_uses_as_index(object, name),
+        ExpressionKind::Call {
+            callee, arguments, ..
+        } => {
+            expression_uses_as_index(callee, name)
+                || arguments
+                    .iter()
+                    .any(|argument| expression_uses_as_index(&argument.value, name))
+        }
+        ExpressionKind::Unary { operand, .. } => expression_uses_as_index(operand, name),
+        ExpressionKind::Binary { left, right, .. } => {
+            expression_uses_as_index(left, name) || expression_uses_as_index(right, name)
+        }
+        ExpressionKind::Try(inner)
+        | ExpressionKind::Parenthesized(inner)
+        | ExpressionKind::Failure(inner) => expression_uses_as_index(inner, name),
+        ExpressionKind::Success(inner) => inner
+            .as_ref()
+            .is_some_and(|inner| expression_uses_as_index(inner, name)),
+        ExpressionKind::ValueLiteral { fields, .. } => fields
+            .iter()
+            .any(|field| expression_uses_as_index(&field.value, name)),
+        ExpressionKind::ArrayLiteral(elements) => elements
+            .iter()
+            .any(|element| expression_uses_as_index(element, name)),
+        ExpressionKind::Match(match_expression) => {
+            match_expression
+                .scrutinees
+                .iter()
+                .any(|scrutinee| expression_uses_as_index(scrutinee, name))
+                || match_expression.arms.iter().any(|arm| match &arm.body {
+                    MatchArmBody::Expression(value) => expression_uses_as_index(value, name),
+                    MatchArmBody::Block(block) => block_uses_as_index(block, name),
+                })
+        }
+        _ => false,
     }
 }

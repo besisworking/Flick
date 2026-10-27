@@ -461,7 +461,7 @@ impl Checker<'_> {
 }
 
 /// Вложенные блоки команды.
-fn statement_blocks(statement: &Statement) -> Vec<&Block> {
+pub(crate) fn statement_blocks(statement: &Statement) -> Vec<&Block> {
     match &statement.kind {
         StatementKind::If(if_statement) => {
             let mut blocks = Vec::new();
@@ -492,7 +492,7 @@ fn statement_blocks(statement: &Statement) -> Vec<&Block> {
 }
 
 /// Выражения самой команды (без вложенных блоков).
-fn statement_expressions(statement: &Statement) -> Vec<&Expression> {
+pub(crate) fn statement_expressions(statement: &Statement) -> Vec<&Expression> {
     match &statement.kind {
         StatementKind::VariableDeclaration(variable) => vec![&variable.initializer],
         StatementKind::Assignment { target, value } => vec![target, value],

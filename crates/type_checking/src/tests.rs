@@ -3219,3 +3219,38 @@ fn resources_are_matched_on_their_own() {
         ]
     );
 }
+
+#[test]
+fn a_counter_used_as_an_index_counts_in_index() {
+    let analysis = analyze_statements(
+        "Array<int64> values",
+        &[
+            "mutable int64 total = 0",
+            "for (let place in 0..3)",
+            "{",
+            "    total = total + values[place]",
+            "}",
+            "for (let start in 1..2)",
+            "{",
+            "    let part = values[start..3]",
+            "}",
+            "mutable int32 sum = 0",
+            "for (let step in 0..4)",
+            "{",
+            "    sum = sum + step",
+            "}",
+            "let first = 0",
+            "for (let other in first..4)",
+            "{",
+            "    sum = sum + other",
+            "}",
+        ],
+    );
+    analysis.assert_clean();
+    analysis.assert_type("place", "index");
+    analysis.assert_type("start", "index");
+    // Счётчик не номер массива — тип чисел по умолчанию.
+    analysis.assert_type("step", "int32");
+    // Граница с типом задаёт тип сама.
+    analysis.assert_type("other", "int32");
+}
