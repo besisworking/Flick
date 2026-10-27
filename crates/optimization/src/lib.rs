@@ -11,6 +11,7 @@
 //! 4. **Повторные вычисления**: второе такое же вычисление берёт ответ первого.
 //!    Повторные чтения памяти (`repeated_loads`) — тоже, если память между ними не могла
 //!    измениться (это решают типы адресов).
+//!    Неизменное в цикле (`loop_invariants`) считается один раз перед циклом.
 //! 5. **Удаление неиспользуемых значений.** Перед ним — поля составных значений без
 //!    лишних копий (`aggregate_fields`): `field (make S {a, b}).1` → `b`.
 //! 6. **Упрощение графа блоков.**
@@ -32,6 +33,7 @@ mod bounds_checks;
 mod constant_folding;
 mod dead_code;
 mod inlining;
+mod loop_invariants;
 mod loop_rotation;
 mod memory_to_registers;
 mod repeated_computations;
@@ -47,6 +49,7 @@ pub use bounds_checks::remove_proven_bounds_checks;
 pub use constant_folding::fold_constants;
 pub use dead_code::remove_dead_code;
 pub use inlining::inline_small_functions;
+pub use loop_invariants::hoist_loop_invariants;
 pub use loop_rotation::rotate_loops;
 pub use memory_to_registers::promote_memory_to_registers;
 pub use repeated_computations::remove_repeated_computations;
@@ -144,6 +147,7 @@ fn simplify_repeatedly(function: &mut Function, types: TypeTable) {
         is_changed |= simplify_aggregate_fields(function);
         is_changed |= remove_repeated_loads(function, types);
         is_changed |= remove_repeated_computations(function);
+        is_changed |= hoist_loop_invariants(function, types);
         is_changed |= remove_dead_code(function);
         let block_count = function.blocks.len();
         simplify_control_flow(function);

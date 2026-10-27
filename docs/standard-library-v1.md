@@ -176,6 +176,37 @@ for (let model in models.Items())
 Проверки видимости осторожные: у угла пирамиды фигура, которая чуть снаружи, может
 получить «да» (её просто нарисуют), но видимая никогда не получит «нет».
 
+### `SpatialGrid` — поиск соседей
+
+Кто может касаться этой коробки — без перебора всех пар (10 000 объектов — 50 миллионов
+пар; с сеткой — несколько ячеек на объект). Мир делится на кубы со стороной `cellSize`;
+ячейки не хранятся все — номер ячейки перемешивается в номер корзины, поэтому мир не
+ограничен.
+
+| Метод | Что делает |
+|---|---|
+| `SpatialGrid.Create(frame, objectCapacity, entryCapacity, cellSize)` | `Result<SpatialGrid, MemoryError>`: объекты с номерами `0..objectCapacity`, записей — `entryCapacity` (объект на границе ячеек — несколько записей) |
+| `grid.Insert(object, box)` | `boolean`: `false` — номер вне сетки, коробка задевает больше 64 ячеек или записи кончились |
+| `grid.Query(box, found)` | объекты, чьи коробки пересекаются с `box`, — в `FixedList<uint32>`, каждый один раз |
+| `grid.Clear()`, `grid.EntryCount()` | новый кадр: всё убрать, память остаётся |
+
+```flick
+grid.Clear()
+for (let place in 0..bodies.count)
+{
+    let _ = grid.Insert(uint32.WrappingFrom(place), bodies[place].box)
+}
+found.Clear()
+let _ = grid.Query(player.box, found)
+for (let other in found.Items())
+{
+    // точная проверка и ответ на столкновение
+}
+```
+
+Сторона ячейки — примерно размер типичного объекта. Все методы, кроме `Create`, —
+`realtime`. Проверено против перебора всех объектов.
+
 ## `standard.compression`
 
 Распаковка DEFLATE (RFC 1951) — то, чем сжаты PNG, zip и gzip:

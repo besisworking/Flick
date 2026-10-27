@@ -68,7 +68,7 @@ impl TypeTable<'_> {
 
 /// Что известно об адресе: откуда он взят.
 #[derive(Clone)]
-enum Place {
+pub(crate) enum Place {
     /// Поле `field` структуры `structure`; тип поля — `field_type`.
     Field {
         structure: IrType,
@@ -82,7 +82,7 @@ enum Place {
 }
 
 /// Могут ли два адреса указывать на пересекающуюся память.
-fn may_overlap(types: TypeTable, first: &Place, second: &Place) -> bool {
+pub(crate) fn may_overlap(types: TypeTable, first: &Place, second: &Place) -> bool {
     match (first, second) {
         (
             Place::Field {
@@ -133,13 +133,13 @@ fn may_overlap(types: TypeTable, first: &Place, second: &Place) -> bool {
 }
 
 /// Как команда меняет память.
-enum Write {
+pub(crate) enum Write {
     Nothing,
     To(ValueId),
     Anything,
 }
 
-fn write_of(operation: &Operation) -> Write {
+pub(crate) fn write_of(operation: &Operation) -> Write {
     match operation {
         Operation::Store { pointer, .. } => Write::To(*pointer),
         Operation::Constant(_)
@@ -187,7 +187,7 @@ fn write_of(operation: &Operation) -> Write {
 }
 
 /// Функция с памятью «под другим типом» или железом: здесь типы ничего не обещают.
-fn has_untyped_memory(function: &Function) -> bool {
+pub(crate) fn has_untyped_memory(function: &Function) -> bool {
     function
         .blocks
         .iter()
@@ -355,7 +355,7 @@ fn step(
 }
 
 /// Откуда взят каждый адрес функции.
-fn places_of(function: &Function) -> HashMap<ValueId, Place> {
+pub(crate) fn places_of(function: &Function) -> HashMap<ValueId, Place> {
     let mut places = HashMap::new();
     let pointee = |value: ValueId| match &function.value_types[value.0] {
         IrType::Pointer(inner) => Some((**inner).clone()),

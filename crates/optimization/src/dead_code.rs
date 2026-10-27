@@ -39,7 +39,7 @@ pub fn remove_dead_code(function: &mut Function) -> bool {
 }
 
 /// Можно ли выбросить команду, если её результат не нужен.
-fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
+pub(crate) fn is_removable(operation: &Operation, value_types: &[IrType]) -> bool {
     let is_integer = |value: &ValueId| matches!(value_types[value.0], IrType::Integer(_));
     match operation {
         Operation::Constant(_)

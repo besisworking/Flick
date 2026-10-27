@@ -1,0 +1,211 @@
+//! Вынос неизменного из циклов: команда, ответ которой одинаков на каждом шаге, считается
+//! один раз перед циклом.
+//!
+//! Цикл — блоки, из которых по обратному переходу возвращаются в его начало (начало
+//! доминирует над ними). Выносится в блок перед циклом — единственный вход в начало
+//! снаружи, безусловный переход (после поворота циклов он есть почти всегда); если его нет,
+//! цикл не трогается.
+//!
+//! Что выносится:
+//! - вычисления без действий и без остановки программы (`dead_code::is_removable`, кроме
+//!   выделения места, чтения, данных варианта и доказанного адреса элемента — они верны
+//!   только после своей проверки),
+//!   все операнды которых вычислены вне цикла. Такую команду
+//!   можно выполнить и тогда, когда в цикле она не выполнилась бы (ветка не пошла):
+//!   ответ просто не понадобится. Проверяемое сложение или деление могут остановить
+//!   программу — их не трогаем;
+//! - чтения памяти по годному адресу (параметр, место в стеке, их поля — такой адрес
+//!   всегда можно читать), если в цикле нет вызовов и записей «куда угодно», а ни одна
+//!   запись цикла не может изменить прочитанное (по типам адресов, как в `repeated_loads`).
+//!
+//! Блок перед циклом выполняется, только когда цикл начинается, поэтому лишней работы
+//! в обход цикла нет.
+
+use std::collections::{HashMap, HashSet};
+
+use intermediate_representation::{Function, Operation, Terminator, ValueId};
+
+use crate::dead_code::is_removable;
+use crate::repeated_loads::{
+    Place, TypeTable, Write, has_untyped_memory, may_overlap, places_of, write_of,
+};
+
+/// Выносит неизменное из всех циклов. Ответ — изменилось ли что-то.
+pub fn hoist_loop_invariants(function: &mut Function, types: TypeTable) -> bool {
+    if function.blocks.len() < 2 {
+        return false;
+    }
+    let untyped_memory = has_untyped_memory(function);
+    let mut is_changed = false;
+    // Сначала маленькие (внутренние) циклы: вынесенное из них может уйти и из внешних.
+    let mut loops = find_loops(function);
+    loops.sort_by_key(|(_, blocks)| blocks.len());
+    for (header, blocks) in loops {
+        is_changed |= hoist_from_loop(function, types, header, &blocks, untyped_memory);
+    }
+    is_changed
+}
+
+/// Циклы: начало и все блоки цикла.
+fn find_loops(function: &Function) -> Vec<(usize, HashSet<usize>)> {
+    let predecessors = function.predecessors();
+    let dominators = function.immediate_dominators();
+    let dominates = |dominator: usize, block: usize| {
+        let mut current = Some(block);
+        for _ in 0..=dominators.len() {
+            match current {
+                Some(candidate) if candidate == dominator => return true,
+                Some(candidate) => current = dominators[candidate].map(|parent| parent.0),
+                None => return false,
+            }
+        }
+        false
+    };
+    let mut loops: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for (latch, block) in function.blocks.iter().enumerate() {
+        // Недостижимый блок доминаторов не имеет — пропускаем.
+        if latch != 0 && dominators[latch].is_none() {
+            continue;
+        }
+        for target in block.terminator.targets() {
+            let header = target.0;
+            if !dominates(header, latch) {
+                continue;
+            }
+            let body = loops
+                .entry(header)
+                .or_insert_with(|| HashSet::from([header]));
+            let mut pending = vec![latch];
+            while let Some(current) = pending.pop() {
+                if body.insert(current) {
+                    pending.extend(predecessors[current].iter().map(|block| block.0));
+                }
+            }
+        }
+    }
+    loops.into_iter().collect()
+}
+
+fn hoist_from_loop(
+    function: &mut Function,
+    types: TypeTable,
+    header: usize,
+    blocks: &HashSet<usize>,
+    untyped_memory: bool,
+) -> bool {
+    let predecessors = function.predecessors();
+    let outside: Vec<usize> = predecessors[header]
+        .iter()
+        .map(|block| block.0)
+        .filter(|block| !blocks.contains(block))
+        .collect();
+    let [preheader] = outside.as_slice() else {
+        return false;
+    };
+    let preheader = *preheader;
+    if !matches!(
+        function.blocks[preheader].terminator,
+        Terminator::Jump { target, .. } if target.0 == header
+    ) {
+        return false;
+    }
+
+    let mut ordered: Vec<usize> = blocks.iter().copied().collect();
+    ordered.sort_unstable();
+    let mut defined_inside: HashSet<ValueId> = HashSet::new();
+    for &block in &ordered {
+        defined_inside.extend(function.blocks[block].parameters.iter().copied());
+        defined_inside.extend(
+            function.blocks[block]
+                .instructions
+                .iter()
+                .map(|instruction| instruction.result),
+        );
+    }
+
+    // Записи цикла: можно ли выносить чтения.
+    let places = places_of(function);
+    let mut writes_anything = untyped_memory;
+    let mut written: Vec<Place> = Vec::new();
+    for &block in &ordered {
+        for instruction in &function.blocks[block].instructions {
+            match write_of(&instruction.operation) {
+                Write::Nothing => {}
+                Write::Anything => writes_anything = true,
+                Write::To(pointer) => match places.get(&pointer) {
+                    Some(place) => written.push(place.clone()),
+                    None => writes_anything = true,
+                },
+            }
+        }
+    }
+    let valid_pointers = valid_pointers(function);
+
+    let mut hoisted = Vec::new();
+    let mut is_changed = true;
+    while is_changed {
+        is_changed = false;
+        for &block in &ordered {
+            let mut position = 0;
+            while position < function.blocks[block].instructions.len() {
+                let instruction = &function.blocks[block].instructions[position];
+                let mut operands_outside = true;
+                let mut operation = instruction.operation.clone();
+                intermediate_representation::visit_operands_mut(&mut operation, |operand| {
+                    if defined_inside.contains(operand) {
+                        operands_outside = false;
+                    }
+                });
+                let movable = operands_outside
+                    && match &instruction.operation {
+                        // Данные варианта берутся только после проверки варианта.
+                        // Доказанный адрес элемента верен только под своим условием.
+                        Operation::StackSlot { .. }
+                        | Operation::ExtractVariantField { .. }
+                        | Operation::ArrayElementAddressInside { .. } => false,
+                        Operation::Load { pointer } => {
+                            !writes_anything
+                                && valid_pointers.contains(pointer)
+                                && places.get(pointer).is_some_and(|place| {
+                                    !written.iter().any(|other| may_overlap(types, place, other))
+                                })
+                        }
+                        operation => is_removable(operation, &function.value_types),
+                    };
+                if movable {
+                    let instruction = function.blocks[block].instructions.remove(position);
+                    defined_inside.remove(&instruction.result);
+                    hoisted.push(instruction);
+                    is_changed = true;
+                } else {
+                    position += 1;
+                }
+            }
+        }
+    }
+    let moved = !hoisted.is_empty();
+    function.blocks[preheader].instructions.extend(hoisted);
+    moved
+}
+
+/// Адреса, которые всегда можно читать: параметры функции, места в стеке и их поля.
+fn valid_pointers(function: &Function) -> HashSet<ValueId> {
+    let mut valid: HashSet<ValueId> = function.blocks[0].parameters.iter().copied().collect();
+    let mut is_changed = true;
+    while is_changed {
+        is_changed = false;
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                let is_valid = match &instruction.operation {
+                    Operation::StackSlot { .. } => true,
+                    Operation::FieldAddress { pointer, .. } => valid.contains(pointer),
+                    _ => false,
+                };
+                if is_valid && valid.insert(instruction.result) {
+                    is_changed = true;
+                }
+            }
+        }
+    }
+    valid
+}

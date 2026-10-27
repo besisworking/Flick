@@ -1110,6 +1110,168 @@ fn repeated_loads_see_every_write_that_may_change_them() {
     assert_eq!(call("game.Bags", 1), Value::Integer(3000 + 400 + 16));
 }
 
+/// Сколько чтений памяти стоит в блоках, лежащих в цикле (блок достижим из самого себя).
+fn loads_in_loops(module: &Module, name: &str) -> usize {
+    let id = module.function_by_name(name).expect(name);
+    let function = &module.functions[id.0];
+    let successors: Vec<Vec<usize>> = function
+        .blocks
+        .iter()
+        .map(|block| {
+            block
+                .terminator
+                .targets()
+                .iter()
+                .map(|target| target.0)
+                .collect()
+        })
+        .collect();
+    let in_loop = |start: usize| {
+        let mut seen = vec![false; successors.len()];
+        let mut pending = successors[start].clone();
+        while let Some(block) = pending.pop() {
+            if block == start {
+                return true;
+            }
+            if !seen[block] {
+                seen[block] = true;
+                pending.extend(successors[block].iter().copied());
+            }
+        }
+        false
+    };
+    function
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| in_loop(*index))
+        .flat_map(|(_, block)| &block.instructions)
+        .filter(|instruction| {
+            matches!(
+                instruction.operation,
+                intermediate_representation::Operation::Load { .. }
+            )
+        })
+        .count()
+}
+
+#[test]
+fn loop_invariants_move_out_only_when_safe() {
+    let module = compile_one(&[
+        "struct Bag",
+        "{",
+        "    Array<int64> items",
+        "    int64 bonus",
+        "}",
+        "",
+        "extend Bag",
+        "{",
+        "    function void Raise(exclusive this)",
+        "    {",
+        "        for (let place in 0..this.items.count)",
+        "        {",
+        "            this.items[place] = this.items[place] + this.bonus",
+        "        }",
+        "    }",
+        "",
+        "    function void RaiseGrowing(exclusive this)",
+        "    {",
+        "        for (let place in 0..this.items.count)",
+        "        {",
+        "            this.items[place] = this.items[place] + this.bonus",
+        "            this.bonus = this.bonus + 1",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "function int64 Bags(int64 seed)",
+        "{",
+        "    region frame capacity 1024",
+        "    {",
+        "        var items = match (frame.NewArray(3, seed))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1",
+        "        }",
+        "        var bag = Bag{items: items, bonus: 2}",
+        "        bag.Raise()",
+        "        bag.RaiseGrowing()",
+        "        return bag.items[0] * 10000 + bag.items[1] * 100 + bag.items[2] + bag.bonus",
+        "    }",
+        "}",
+        "",
+        "function int64 GuardedDivision(int64 total, int64 divisor)",
+        "{",
+        "    mutable int64 sum = 0",
+        "    for (let step in 0..4)",
+        "    {",
+        "        if (divisor != 0)",
+        "        {",
+        "            sum = sum + total / divisor",
+        "        }",
+        "        sum = sum + int64.From(step)",
+        "    }",
+        "    return sum",
+        "}",
+        "",
+        "function Option<int64> Maybe(int64 value)",
+        "{",
+        "    if (value > 0)",
+        "    {",
+        "        return Option.Some(value)",
+        "    }",
+        "    return Option.None",
+        "}",
+        "",
+        "function int64 GuardedVariant(int64 value)",
+        "{",
+        "    let found = Maybe(value)",
+        "    mutable int64 sum = 0",
+        "    for (let step in 0..3)",
+        "    {",
+        "        match (found)",
+        "        {",
+        "            Some(inner) => sum = sum + inner",
+        "            None => sum = sum - 1",
+        "        }",
+        "    }",
+        "    return sum",
+        "}",
+    ]);
+    // `this.bonus` читается перед циклом; в цикле — только элемент.
+    assert_eq!(loads_in_loops(&module, "game.Bag.Raise"), 1);
+    // Поле меняется в цикле — читается на каждом шаге (или берётся записанное).
+    assert!(loads_in_loops(&module, "game.Bag.RaiseGrowing") >= 1);
+    let seeds = integers(&[0, 1, 5, -4]);
+    assert_eq!(assert_agreement(&module, "game.Bags", &seeds), 4);
+    assert_eq!(
+        assert_agreement(&module, "game.GuardedDivision", &integer_pairs(&[0, 7, -3])),
+        9
+    );
+    assert_eq!(assert_agreement(&module, "game.GuardedVariant", &seeds), 4);
+    let call = |name: &str, arguments: Vec<Value>| {
+        let function = module.function_by_name(name).expect(name);
+        Machine::new(&module).call(function, arguments).expect(name)
+    };
+    // 1 + 2 = 3 у всех, затем +2, +3, +4; bonus 5.
+    assert_eq!(
+        call("game.Bags", vec![Value::Integer(1)]),
+        Value::Integer(5 * 10000 + 6 * 100 + 7 + 5)
+    );
+    // Деление на ноль не выполняется: оно под условием.
+    assert_eq!(
+        call(
+            "game.GuardedDivision",
+            vec![Value::Integer(7), Value::Integer(0)]
+        ),
+        Value::Integer(6)
+    );
+    assert_eq!(
+        call("game.GuardedVariant", vec![Value::Integer(-1)]),
+        Value::Integer(-3)
+    );
+}
+
 #[test]
 fn several_values_match_together() {
     let module = compile_one(&[
