@@ -241,8 +241,8 @@ impl<'m> Generator<'m> {
         // Shader; модель памяти Logical GLSL450; набор математики GLSL.std.450.
         instruction(&mut generator.capabilities, op::CAPABILITY, &[1]);
         // Дробные — строго по IEEE 754, как на процессоре: без этого режима Vulkan разрешает
-        // драйверу не различать `±0` и не сохранять NaN и бесконечности (драйвер NVIDIA
-        // так и делает). Режим ставится каждой точке входа (`SignedZeroInfNanPreserve 32`).
+        // драйверу не различать `±0` и не сохранять NaN и бесконечности. Режим ставится
+        // каждой точке входа (`SignedZeroInfNanPreserve 32`).
         instruction(
             &mut generator.capabilities,
             op::CAPABILITY,

@@ -561,11 +561,20 @@ impl<'d> Run<'d> {
         let device = self.device.device;
         // Буферы массивов (по привязкам), картинки текстур и буфер ловушек.
         let mut array_buffers = Vec::new();
+        let mut array_lengths = Vec::new();
         for array in &kernel.arrays {
             let Some(bytes) = dispatch.buffers.get(array.binding as usize) else {
                 return Err(format!("no bytes for binding {}", array.binding));
             };
+            if bytes.is_empty() {
+                // Пустого буфера в Vulkan нет, а длину массива ядро берёт из привязки.
+                return Err(format!(
+                    "the array at binding {} is empty: the video card has no empty buffers",
+                    array.binding
+                ));
+            }
             array_buffers.push((array.binding, self.buffer(bytes)?));
+            array_lengths.push(bytes.len() as u64);
         }
         let textures = self.textures(&kernel.textures, dispatch.images, dispatch.buffers)?;
         let trap_buffer = self.buffer(&gpu_code::NO_TRAP)?;
@@ -648,11 +657,13 @@ impl<'d> Run<'d> {
         // Наборы привязок.
         let sets = self.descriptor_sets(&set_layouts, &bindings)?;
         let mut buffer_infos = Vec::new();
-        for &(_, buffer) in &array_buffers {
+        // Привязывается ровно столько байтов, сколько в массиве: по длине привязки ядро
+        // узнаёт `Count()` (`OpArrayLength`), а сам буфер округлён до 16 байтов.
+        for (position, &(_, buffer)) in array_buffers.iter().enumerate() {
             buffer_infos.push(vulkan::DescriptorBufferInfo {
                 buffer: self.buffers[buffer].buffer,
                 offset: 0,
-                range: vulkan::WHOLE_SIZE,
+                range: array_lengths[position],
             });
         }
         buffer_infos.push(vulkan::DescriptorBufferInfo {
