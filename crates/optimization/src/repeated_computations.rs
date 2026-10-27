@@ -103,7 +103,9 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::Math { .. }
         | Operation::MakeVector { .. }
         | Operation::VectorLane { .. }
-        | Operation::ReplaceVectorLane { .. } => true,
+        | Operation::ReplaceVectorLane { .. }
+        // Адрес доказанного элемента ничего не проверяет: зависит только от операндов.
+        | Operation::ArrayElementAddressInside { .. } => true,
         // Память, вызовы и новые места памяти — не только значения. Число элементов и адрес
         // элемента пока тоже не повторяются: размер массива может стать изменяемым.
         Operation::StackSlot { .. }
@@ -114,7 +116,6 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::TextPart { .. }
         | Operation::ArrayCount { .. }
         | Operation::ArrayElementAddress { .. }
-        | Operation::ArrayElementAddressInside { .. }
         | Operation::ArraySlice { .. }
         | Operation::ConstantArray { .. }
         | Operation::RegionCopyArray { .. }

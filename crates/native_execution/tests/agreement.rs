@@ -1007,6 +1007,110 @@ fn bounds_checks_are_removed_only_where_proven() {
 }
 
 #[test]
+fn repeated_loads_see_every_write_that_may_change_them() {
+    let module = compile_one(&[
+        "struct Pair",
+        "{",
+        "    int64 first",
+        "    int64 second",
+        "}",
+        "",
+        "struct Bag",
+        "{",
+        "    Array<int64> items",
+        "    int64 bonus",
+        "}",
+        "",
+        "extend Bag",
+        "{",
+        "    function void Raise(exclusive this)",
+        "    {",
+        "        for (let place in 0..this.items.count)",
+        "        {",
+        "            this.items[place] = this.items[place] + this.bonus",
+        "        }",
+        "    }",
+        "",
+        "    function void Grow(exclusive this)",
+        "    {",
+        "        this.bonus = this.bonus + 1",
+        "    }",
+        "",
+        "    function int64 RaiseTwice(exclusive this)",
+        "    {",
+        "        this.Raise()",
+        "        let before = this.bonus",
+        "        this.Grow()",
+        "        this.Raise()",
+        "        return before * 1000 + this.bonus * 100 + this.items[0] + this.items[1]",
+        "    }",
+        "}",
+        "",
+        "function int64 Fields(exclusive Pair pair, int64 value)",
+        "{",
+        "    pair.first = value",
+        "    pair.second = value * 2",
+        "    let first = pair.first",
+        "    pair.first = first + pair.second",
+        "    return pair.first * 10 + pair.second",
+        "}",
+        "",
+        "function int64 WholeElements(int64 seed)",
+        "{",
+        "    region frame capacity 1024",
+        "    {",
+        "        var pairs = match (frame.NewArray(3, Pair{first: seed, second: 0}))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1",
+        "        }",
+        "        mutable int64 total = 0",
+        "        for (exclusive Pair pair in pairs)",
+        "        {",
+        "            pair.second = pair.first + 1",
+        "            pairs[0] = Pair{first: total, second: 7}",
+        "            total = total + pair.first * 10 + pair.second",
+        "        }",
+        "        var pair = Pair{first: 1, second: 2}",
+        "        return total * 1000 + Fields(pair, seed)",
+        "    }",
+        "    return -2",
+        "}",
+        "",
+        "function int64 Bags(int64 seed)",
+        "{",
+        "    region frame capacity 1024",
+        "    {",
+        "        var items = match (frame.NewArray(2, seed))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1",
+        "        }",
+        "        var bag = Bag{items: items, bonus: 3}",
+        "        return bag.RaiseTwice()",
+        "    }",
+        "    return -2",
+        "}",
+    ]);
+    // В `Raise` ручка массива читается один раз, обращение — без проверки границ.
+    assert_eq!(bounds_checks(&module, "game.Bag.Raise"), (1, 0));
+    let seeds = integers(&[0, 1, 5, -4]);
+    assert_eq!(assert_agreement(&module, "game.WholeElements", &seeds), 4);
+    assert_eq!(assert_agreement(&module, "game.Bags", &seeds), 4);
+    let call = |name: &str, seed: i128| {
+        let function = module.function_by_name(name).expect(name);
+        Machine::new(&module)
+            .call(function, vec![Value::Integer(seed)])
+            .expect(name)
+    };
+    // Первый шаг: pair = pairs[0]; запись `pairs[0] = {0, 7}` меняет и `pair`:
+    // 0·10 + 7 = 7. Дальше элементы 1 и 2: (5·10 + 6)·2 = 112. Итог 119; Fields(5) = 160.
+    assert_eq!(call("game.WholeElements", 5), Value::Integer(119_160));
+    // Raise (+3), Grow (bonus 4), Raise (+4): элементы 1 + 7 = 8 каждый.
+    assert_eq!(call("game.Bags", 1), Value::Integer(3000 + 400 + 16));
+}
+
+#[test]
 fn several_values_match_together() {
     let module = compile_one(&[
         "enum Mode",

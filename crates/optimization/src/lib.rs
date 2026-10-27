@@ -9,6 +9,8 @@
 //! 2. **Лишние параметры блоков** — те, в которые всегда приходит одно и то же значение.
 //! 3. **Свёртка констант**: `2 + 3` → `5`, `branch true` → `jump`.
 //! 4. **Повторные вычисления**: второе такое же вычисление берёт ответ первого.
+//!    Повторные чтения памяти (`repeated_loads`) — тоже, если память между ними не могла
+//!    измениться (это решают типы адресов).
 //! 5. **Удаление неиспользуемых значений.** Перед ним — поля составных значений без
 //!    лишних копий (`aggregate_fields`): `field (make S {a, b}).1` → `b`.
 //! 6. **Упрощение графа блоков.**
@@ -33,6 +35,7 @@ mod inlining;
 mod loop_rotation;
 mod memory_to_registers;
 mod repeated_computations;
+mod repeated_loads;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +50,7 @@ pub use inlining::inline_small_functions;
 pub use loop_rotation::rotate_loops;
 pub use memory_to_registers::promote_memory_to_registers;
 pub use repeated_computations::remove_repeated_computations;
+pub use repeated_loads::{TypeTable, remove_repeated_loads};
 
 /// Наибольшее число повторов шагов 2–6: обычно хватает двух-трёх.
 const MAXIMUM_ROUNDS: usize = 8;
@@ -58,8 +62,7 @@ const INLINING_ROUNDS: usize = 3;
 /// Оптимизирует все функции модуля.
 pub fn optimize_module(module: &mut Module) {
     for index in 0..module.functions.len() {
-        optimize_function(&mut module.functions[index]);
-        check_in_debug_builds(module, index);
+        optimize_in_module(module, index);
     }
     for _ in 0..INLINING_ROUNDS {
         let changed = inline_small_functions(module);
@@ -67,10 +70,20 @@ pub fn optimize_module(module: &mut Module) {
             break;
         }
         for function in changed {
-            optimize_function(&mut module.functions[function.0]);
-            check_in_debug_builds(module, function.0);
+            optimize_in_module(module, function.0);
         }
     }
+}
+
+fn optimize_in_module(module: &mut Module, index: usize) {
+    let Module {
+        functions,
+        structs,
+        enums,
+    } = module;
+    let types = TypeTable { structs, enums };
+    optimize_function_with_types(&mut functions[index], types);
+    check_in_debug_builds(module, index);
 }
 
 /// В отладочной сборке (и в тестах) IR проверяется после каждой оптимизированной функции —
@@ -89,7 +102,18 @@ fn check_in_debug_builds(module: &Module, index: usize) {
     }
 }
 
+/// Оптимизирует функцию без составных типов (для проверок отдельных функций).
 pub fn optimize_function(function: &mut Function) {
+    optimize_function_with_types(
+        function,
+        TypeTable {
+            structs: &[],
+            enums: &[],
+        },
+    );
+}
+
+pub fn optimize_function_with_types(function: &mut Function, types: TypeTable) {
     if function.blocks.is_empty() {
         return;
     }
@@ -98,25 +122,27 @@ pub fn optimize_function(function: &mut Function) {
     function.constructs.clear();
     simplify_control_flow(function);
     promote_memory_to_registers(function);
-    simplify_repeatedly(function);
+    simplify_repeatedly(function, types);
     // Поворот циклов — после остальных оптимизаций: так начала циклов уже короткие.
     if rotate_loops(function) {
         simplify_control_flow(function);
-        simplify_repeatedly(function);
+        simplify_repeatedly(function, types);
     }
     // Адрес без проверки ничего не делает сам: неиспользуемые такие адреса убираются.
     if remove_proven_bounds_checks(function) {
+        remove_repeated_computations(function);
         remove_dead_code(function);
     }
     function.renumber_values();
 }
 
 /// Шаги 2–6, пока что-то меняется.
-fn simplify_repeatedly(function: &mut Function) {
+fn simplify_repeatedly(function: &mut Function, types: TypeTable) {
     for _ in 0..MAXIMUM_ROUNDS {
         let mut is_changed = remove_redundant_block_parameters(function);
         is_changed |= fold_constants(function);
         is_changed |= simplify_aggregate_fields(function);
+        is_changed |= remove_repeated_loads(function, types);
         is_changed |= remove_repeated_computations(function);
         is_changed |= remove_dead_code(function);
         let block_count = function.blocks.len();
