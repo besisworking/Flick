@@ -209,9 +209,13 @@ for (let model in models.Items())
 Сжатые и распакованные строки живут во временном регионе внутри функции; в `frame` остаётся
 только готовая картинка. Проверено на файлах всех видов, сверенных с независимым декодером.
 
+`EncodePng(frame, image)` → `Result<Array<uint8>, MemoryError>` — запись картинки в PNG
+(RGBA по 8 бит): для скриншотов, сохранений, отладки шейдеров. Фильтр каждой строки — тот
+из пяти, после которого сумма модулей байтов меньше (как в libpng); сжатие — `DeflateZlib`.
+Размер — как у Pillow; файл читают `DecodePng` и Pillow.
+
 `DecodeQoi(frame, bytes)` → `Result<Image, ImageError>` — картинка формата QOI
-(qoiformat.org): без потерь, как PNG, но устроен проще и разбирается в разы быстрее
-(PNG — позже). `Image` — `width`, `height` и `pixels`: байты RGBA строками сверху вниз, как
+(qoiformat.org): без потерь, как PNG, но устроен проще и разбирается в разы быстрее. `Image` — `width`, `height` и `pixels`: байты RGBA строками сверху вниз, как
 у текстуры видеокарты. `ImageError`: `WrongFormat`, `Unsupported`, `Damaged`, `RegionFull`. Точки и таблица
 недавних цветов (256 байт) — в регионе `frame`.
 

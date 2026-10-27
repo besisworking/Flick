@@ -62,8 +62,9 @@
   Если номер шага не нужен, переменная называется `_`: `for (let _ in 0..times)`.
   Указанный тип переменной цикла должен совпасть с типом элементов.
 - Тип счётчика по диапазону из двух чисел без типа (`0..3`): `index`, если счётчик в теле
-  стоит в номере массива — сам или в арифметике (`values[place]`, `values[start + place]`,
-  `values[place..end]`), иначе — `int32`, как у чисел. Граница с типом (`0..values.count`, `first..4` с `int32 first`) задаёт тип сама;
+  стоит в номере массива — сам, в арифметике или через переменную без типа, вычисленную
+  из него (`values[place]`, `values[start + place]`, `values[place..end]`,
+  `let offset = (row * width + column) * 4` и `pixels[offset]`), иначе — `int32`, как у чисел. Граница с типом (`0..values.count`, `first..4` с `int32 first`) задаёт тип сама;
   явный тип — `for (uint8 step in 0..4)`.
 - `maximum_iterations` у `while` и `for` имеет тип `index`.
 - **Срез** `values[start..end]` — тоже `Array<T>`: ручка на элементы `start`…`end - 1` тех же

@@ -221,7 +221,7 @@ impl Checker<'_> {
                     None if is_untyped_range(&for_statement.iterable)
                         && block_uses_as_index(
                             &for_statement.body,
-                            &for_statement.variable.name.text,
+                            &derived_names(&for_statement.body, &for_statement.variable.name.text),
                         ) =>
                     {
                         Some(Type::Range(Box::new(Type::index())))
@@ -865,16 +865,48 @@ fn is_untyped_range(expression: &Expression) -> bool {
     }
 }
 
+/// Счётчик и переменные без типа, вычисленные из него арифметикой
+/// (`let place = (row * width + column) * 4`) — и из них, сколько бы ни было шагов.
+fn derived_names(body: &Block, counter: &str) -> Vec<String> {
+    let mut names = vec![counter.to_string()];
+    let mut declarations = Vec::new();
+    collect_untyped_declarations(body, &mut declarations);
+    loop {
+        let before = names.len();
+        for (name, initializer) in &declarations {
+            if !names.contains(name) && mentions_in_arithmetic(initializer, &names) {
+                names.push(name.clone());
+            }
+        }
+        if names.len() == before {
+            return names;
+        }
+    }
+}
+
+fn collect_untyped_declarations<'a>(block: &'a Block, found: &mut Vec<(String, &'a Expression)>) {
+    for statement in &block.statements {
+        if let StatementKind::VariableDeclaration(declaration) = &statement.kind
+            && declaration.declared_type.is_none()
+        {
+            found.push((declaration.name.text.clone(), &declaration.initializer));
+        }
+        for inner in crate::group_sharing::statement_blocks(statement) {
+            collect_untyped_declarations(inner, found);
+        }
+    }
+}
+
 /// Встречается ли имя в арифметике выражения (без вызовов): `name`, `start + name`,
 /// `(name * 2) % count`.
-fn mentions_in_arithmetic(expression: &Expression, name: &str) -> bool {
+fn mentions_in_arithmetic(expression: &Expression, names: &[String]) -> bool {
     match &expression.kind {
-        ExpressionKind::Name(found) => found.text == name,
+        ExpressionKind::Name(found) => names.contains(&found.text),
         ExpressionKind::Parenthesized(inner) | ExpressionKind::Unary { operand: inner, .. } => {
-            mentions_in_arithmetic(inner, name)
+            mentions_in_arithmetic(inner, names)
         }
         ExpressionKind::Binary { left, right, .. } => {
-            mentions_in_arithmetic(left, name) || mentions_in_arithmetic(right, name)
+            mentions_in_arithmetic(left, names) || mentions_in_arithmetic(right, names)
         }
         _ => false,
     }
@@ -882,18 +914,18 @@ fn mentions_in_arithmetic(expression: &Expression, name: &str) -> bool {
 
 /// Стоит ли имя `name` в номере массива где-то в блоке: `values[name]`, `values[start + name]`
 /// или граница среза `values[name..end]`.
-fn block_uses_as_index(block: &Block, name: &str) -> bool {
+fn block_uses_as_index(block: &Block, names: &[String]) -> bool {
     block.statements.iter().any(|statement| {
         crate::group_sharing::statement_blocks(statement)
             .iter()
-            .any(|inner| block_uses_as_index(inner, name))
+            .any(|inner| block_uses_as_index(inner, names))
             || crate::group_sharing::statement_expressions(statement)
                 .iter()
-                .any(|expression| expression_uses_as_index(expression, name))
+                .any(|expression| expression_uses_as_index(expression, names))
     })
 }
 
-fn expression_uses_as_index(expression: &Expression, name: &str) -> bool {
+fn expression_uses_as_index(expression: &Expression, names: &[String]) -> bool {
     match &expression.kind {
         ExpressionKind::Index { object, index } => {
             let direct = match &index.kind {
@@ -901,46 +933,46 @@ fn expression_uses_as_index(expression: &Expression, name: &str) -> bool {
                     operator: syntax_tree::BinaryOperator::Range,
                     left,
                     right,
-                } => mentions_in_arithmetic(left, name) || mentions_in_arithmetic(right, name),
-                _ => mentions_in_arithmetic(index, name),
+                } => mentions_in_arithmetic(left, names) || mentions_in_arithmetic(right, names),
+                _ => mentions_in_arithmetic(index, names),
             };
             direct
-                || expression_uses_as_index(object, name)
-                || expression_uses_as_index(index, name)
+                || expression_uses_as_index(object, names)
+                || expression_uses_as_index(index, names)
         }
-        ExpressionKind::Member { object, .. } => expression_uses_as_index(object, name),
+        ExpressionKind::Member { object, .. } => expression_uses_as_index(object, names),
         ExpressionKind::Call {
             callee, arguments, ..
         } => {
-            expression_uses_as_index(callee, name)
+            expression_uses_as_index(callee, names)
                 || arguments
                     .iter()
-                    .any(|argument| expression_uses_as_index(&argument.value, name))
+                    .any(|argument| expression_uses_as_index(&argument.value, names))
         }
-        ExpressionKind::Unary { operand, .. } => expression_uses_as_index(operand, name),
+        ExpressionKind::Unary { operand, .. } => expression_uses_as_index(operand, names),
         ExpressionKind::Binary { left, right, .. } => {
-            expression_uses_as_index(left, name) || expression_uses_as_index(right, name)
+            expression_uses_as_index(left, names) || expression_uses_as_index(right, names)
         }
         ExpressionKind::Try(inner)
         | ExpressionKind::Parenthesized(inner)
-        | ExpressionKind::Failure(inner) => expression_uses_as_index(inner, name),
+        | ExpressionKind::Failure(inner) => expression_uses_as_index(inner, names),
         ExpressionKind::Success(inner) => inner
             .as_ref()
-            .is_some_and(|inner| expression_uses_as_index(inner, name)),
+            .is_some_and(|inner| expression_uses_as_index(inner, names)),
         ExpressionKind::ValueLiteral { fields, .. } => fields
             .iter()
-            .any(|field| expression_uses_as_index(&field.value, name)),
+            .any(|field| expression_uses_as_index(&field.value, names)),
         ExpressionKind::ArrayLiteral(elements) => elements
             .iter()
-            .any(|element| expression_uses_as_index(element, name)),
+            .any(|element| expression_uses_as_index(element, names)),
         ExpressionKind::Match(match_expression) => {
             match_expression
                 .scrutinees
                 .iter()
-                .any(|scrutinee| expression_uses_as_index(scrutinee, name))
+                .any(|scrutinee| expression_uses_as_index(scrutinee, names))
                 || match_expression.arms.iter().any(|arm| match &arm.body {
-                    MatchArmBody::Expression(value) => expression_uses_as_index(value, name),
-                    MatchArmBody::Block(block) => block_uses_as_index(block, name),
+                    MatchArmBody::Expression(value) => expression_uses_as_index(value, names),
+                    MatchArmBody::Block(block) => block_uses_as_index(block, names),
                 })
         }
         _ => false,

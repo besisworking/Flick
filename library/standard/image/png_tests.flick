@@ -1483,3 +1483,58 @@ test BrokenPngPicturesAreRefused
         Test.Expect(cut)
     }
 }
+
+/// Записанная картинка читается обратно точно такой же.
+function boolean SurvivesEncoding(shared Region frame, Image image)
+{
+    let file = match (EncodePng(frame, image))
+    {
+        Ok(written) => written
+        Error(_) => return false
+    }
+    // Подпись и размеры в IHDR.
+    if (file[0] != 137 || file[1] != 80 || file[19] != uint8.WrappingFrom(image.width) ||
+        file[23] != uint8.WrappingFrom(image.height) || file[24] != 8 || file[25] != 6)
+    {
+        return false
+    }
+    return match (DecodePng(frame, file))
+    {
+        Ok(back) => back.width == image.width && back.height == image.height &&
+            SameBytes(back.pixels, image.pixels)
+        Error(_) => false
+    }
+}
+
+test PngPicturesSurviveEncoding
+{
+    region frame capacity 1024 * 1024
+    {
+        match (DecodePng(frame, Rgba))
+        {
+            Ok(image) => Test.Expect(SurvivesEncoding(frame, image))
+            Error(_) => Test.Expect(false)
+        }
+        uint8 zero = 0
+        match (frame.NewArray(24 * 16 * 4, zero))
+        {
+            Ok(created) =>
+            {
+                var pixels = created
+                for (let row in 0..16)
+                {
+                    for (let column in 0..24)
+                    {
+                        let place = (row * 24 + column) * 4
+                        pixels[place] = uint8.WrappingFrom(column * 10)
+                        pixels[place + 1] = uint8.WrappingFrom(row * 16)
+                        pixels[place + 2] = uint8.WrappingFrom(row * column)
+                        pixels[place + 3] = uint8.WrappingFrom(255 - row)
+                    }
+                }
+                Test.Expect(SurvivesEncoding(frame, Image{width: 24, height: 16, pixels: pixels}))
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

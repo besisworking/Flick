@@ -1,0 +1,131 @@
+module standard.image
+
+import standard.compression.Crc32
+import standard.compression.DeflateZlib
+
+/// Записывает картинку в файл PNG: RGBA по 8 бит, одним куском `IDAT`. Фильтр каждой
+/// строки выбирается по наименьшей сумме модулей отфильтрованных байтов (как в libpng) —
+/// после фильтра сжатие сильнее. Файл — в регионе `frame` ровно своей длины; строки после
+/// фильтров и сжатые данные живут во временном регионе. Читает файл `DecodePng`.
+public function Result<Array<uint8>, MemoryError> EncodePng(shared Region frame, Image image)
+{
+    let width = index.From(image.width)
+    let height = index.From(image.height)
+    let rowBytes = width * 4
+    let filteredBytes = (rowBytes + 1) * height
+    region scratch capacity filteredBytes * 2 + 64 * 1024
+    {
+        uint8 zero = 0
+        var filtered = try scratch.NewArray(filteredBytes, zero)
+        for (let row in 0..height)
+        {
+            FilterRow(image.pixels, filtered, row, rowBytes)
+        }
+        let compressed = try DeflateZlib(scratch, filtered)
+        // Подпись, IHDR (13 байтов данных), IDAT, IEND: у куска 12 байтов сверх данных.
+        var file = try frame.NewArray(8 + 25 + 12 + compressed.count + 12, zero)
+        for (let place in 0..PngSignature.count)
+        {
+            file[place] = PngSignature[place]
+        }
+        mutable index position = PngSignature.count
+        // IHDR: ширина, высота, 8 бит, RGBA (6), сжатие 0, фильтры 0, без чересстрочности.
+        let header = position + 8
+        PutBigEndian(file, header, image.width)
+        PutBigEndian(file, header + 4, image.height)
+        file[header + 8] = 8
+        file[header + 9] = 6
+        position = FinishChunk(file, position, HeaderChunk, 13)
+        let data = position + 8
+        for (let place in 0..compressed.count)
+        {
+            file[data + place] = compressed[place]
+        }
+        position = FinishChunk(file, position, DataChunk, compressed.count)
+        let _ = FinishChunk(file, position, EndChunk, 0)
+        return ok(file)
+    }
+}
+
+/// Кусок с местом `start`: длина, четыре буквы, данные (уже записаны), CRC-32 букв и
+/// данных. Ответ — место следующего куска.
+function index FinishChunk(exclusive Array<uint8> file, index start, uint32 kind, index size)
+{
+    PutBigEndian(file, start, uint32.WrappingFrom(size))
+    PutBigEndian(file, start + 4, kind)
+    let checksum = Crc32(file[start + 4..start + 8 + size])
+    PutBigEndian(file, start + 8 + size, checksum)
+    return start + 12 + size
+}
+
+function void PutBigEndian(exclusive Array<uint8> bytes, index start, uint32 value)
+{
+    bytes[start] = uint8.WrappingFrom(value >> 24)
+    bytes[start + 1] = uint8.WrappingFrom(value >> 16)
+    bytes[start + 2] = uint8.WrappingFrom(value >> 8)
+    bytes[start + 3] = uint8.WrappingFrom(value)
+}
+
+/// Строка `row` после лучшего из пяти фильтров: байт фильтра, затем разности.
+function void FilterRow(
+    Array<uint8> pixels,
+    exclusive Array<uint8> filtered,
+    index row,
+    index rowBytes
+)
+{
+    mutable uint8 bestFilter = 0
+    mutable uint64 bestCost = 0
+    for (let filter in 0..5)
+    {
+        mutable uint64 cost = 0
+        for (let column in 0..rowBytes)
+        {
+            let value = Filtered(pixels, row, column, rowBytes, uint8.WrappingFrom(filter))
+            // Байт как число со знаком: маленькие разности — в обе стороны от нуля.
+            cost = cost + uint64.From(value.Minimum(uint8.WrappingFrom(256 - int32.From(value))))
+        }
+        if (filter == 0 || cost < bestCost)
+        {
+            bestFilter = uint8.WrappingFrom(filter)
+            bestCost = cost
+        }
+    }
+    let start = row * (rowBytes + 1)
+    filtered[start] = bestFilter
+    for (let column in 0..rowBytes)
+    {
+        filtered[start + 1 + column] = Filtered(pixels, row, column, rowBytes, bestFilter)
+    }
+}
+
+/// Байт `column` строки `row` после фильтра (PNG, раздел 9): соседи слева — на точку
+/// (4 байта) раньше, сверху — в прошлой строке; за краем — нули.
+function uint8 Filtered(Array<uint8> pixels, index row, index column, index rowBytes, uint8 filter)
+{
+    let start = row * rowBytes
+    let current = pixels[start + column]
+    mutable uint8 left = 0
+    mutable uint8 above = 0
+    mutable uint8 corner = 0
+    if (column >= 4)
+    {
+        left = pixels[start + column - 4]
+    }
+    if (row > 0)
+    {
+        above = pixels[start - rowBytes + column]
+        if (column >= 4)
+        {
+            corner = pixels[start - rowBytes + column - 4]
+        }
+    }
+    return match (filter)
+    {
+        0 => current
+        1 => current.WrappingSubtract(left)
+        2 => current.WrappingSubtract(above)
+        3 => current.WrappingSubtract(uint8.WrappingFrom((uint32.From(left) + uint32.From(above)) / 2))
+        _ => current.WrappingSubtract(Paeth(left, above, corner))
+    }
+}

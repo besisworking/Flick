@@ -3239,6 +3239,15 @@ fn a_counter_used_as_an_index_counts_in_index() {
             "{",
             "    sum = sum + step",
             "}",
+            "for (let row in 0..2)",
+            "{",
+            "    for (let column in 0..2)",
+            "    {",
+            "        let offset = row * 2 + column",
+            "        let place = offset * 2",
+            "        total = total + values[place]",
+            "    }",
+            "}",
             "let first = 0",
             "for (let other in first..4)",
             "{",
@@ -3249,6 +3258,9 @@ fn a_counter_used_as_an_index_counts_in_index() {
     analysis.assert_clean();
     analysis.assert_type("place", "index");
     analysis.assert_type("start", "index");
+    // Через переменные, вычисленные из счётчиков.
+    analysis.assert_type("row", "index");
+    analysis.assert_type("column", "index");
     // Счётчик не номер массива — тип чисел по умолчанию.
     analysis.assert_type("step", "int32");
     // Граница с типом задаёт тип сама.
