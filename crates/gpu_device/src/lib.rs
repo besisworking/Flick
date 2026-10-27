@@ -9,6 +9,7 @@
 
 mod drawing;
 mod library;
+mod textures;
 pub mod vulkan;
 
 pub use drawing::{Blending, DrawCall, Faces};
@@ -254,9 +255,6 @@ impl GpuDevice {
         else {
             return Err(format!("there is no kernel `{}`", dispatch.kernel));
         };
-        if !kernel.textures.is_empty() || !dispatch.images.is_empty() {
-            return Err("textures on the video card are not supported yet".to_string());
-        }
         let mut run = Run::new(self);
         run.kernel(program, kernel, dispatch)
     }
@@ -301,6 +299,7 @@ struct Run<'d> {
     command_pools: Vec<NonDispatchable>,
     fences: Vec<NonDispatchable>,
     images: Vec<drawing::Image>,
+    samplers: Vec<NonDispatchable>,
     render_passes: Vec<NonDispatchable>,
     framebuffers: Vec<NonDispatchable>,
 }
@@ -318,6 +317,7 @@ impl<'d> Run<'d> {
             command_pools: Vec::new(),
             fences: Vec::new(),
             images: Vec::new(),
+            samplers: Vec::new(),
             render_passes: Vec::new(),
             framebuffers: Vec::new(),
         }
@@ -467,15 +467,30 @@ impl<'d> Run<'d> {
         bindings: &[u32],
         stages: u32,
     ) -> Result<NonDispatchable, String> {
+        let typed: Vec<(u32, u32)> = bindings
+            .iter()
+            .map(|&binding| (binding, vulkan::DESCRIPTOR_STORAGE_BUFFER))
+            .collect();
+        self.set_layout(&typed, stages)
+    }
+
+    /// Набор привязок: номер и вид дескриптора у каждой.
+    fn set_layout(
+        &mut self,
+        bindings: &[(u32, u32)],
+        stages: u32,
+    ) -> Result<NonDispatchable, String> {
         let descriptions: Vec<vulkan::DescriptorSetLayoutBinding> = bindings
             .iter()
-            .map(|&binding| vulkan::DescriptorSetLayoutBinding {
-                binding,
-                descriptorType: vulkan::DESCRIPTOR_STORAGE_BUFFER,
-                descriptorCount: 1,
-                stageFlags: stages,
-                pImmutableSamplers: std::ptr::null(),
-            })
+            .map(
+                |&(binding, descriptor_type)| vulkan::DescriptorSetLayoutBinding {
+                    binding,
+                    descriptorType: descriptor_type,
+                    descriptorCount: 1,
+                    stageFlags: stages,
+                    pImmutableSamplers: std::ptr::null(),
+                },
+            )
             .collect();
         let info = vulkan::DescriptorSetLayoutCreateInfo {
             sType: structure::DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -508,7 +523,7 @@ impl<'d> Run<'d> {
     ) -> Result<Option<GpuTrap>, String> {
         let functions = self.functions();
         let device = self.device.device;
-        // Буферы массивов (по привязкам) и буфер ловушек.
+        // Буферы массивов (по привязкам), картинки текстур и буфер ловушек.
         let mut array_buffers = Vec::new();
         for array in &kernel.arrays {
             let Some(bytes) = dispatch.buffers.get(array.binding as usize) else {
@@ -516,10 +531,20 @@ impl<'d> Run<'d> {
             };
             array_buffers.push((array.binding, self.buffer(bytes)?));
         }
+        let textures = self.textures(&kernel.textures, dispatch.images, dispatch.buffers)?;
         let trap_buffer = self.buffer(&gpu_code::NO_TRAP)?;
         let module = self.shader_module(&program.words)?;
-        let bindings: Vec<u32> = kernel.arrays.iter().map(|array| array.binding).collect();
-        let arrays_layout = self.storage_set_layout(&bindings, vulkan::STAGE_COMPUTE)?;
+        let mut bindings: Vec<(u32, u32)> = kernel
+            .arrays
+            .iter()
+            .map(|array| (array.binding, vulkan::DESCRIPTOR_STORAGE_BUFFER))
+            .collect();
+        bindings.extend(
+            textures
+                .iter()
+                .map(|texture| (texture.binding, texture.descriptor_type())),
+        );
+        let arrays_layout = self.set_layout(&bindings, vulkan::STAGE_COMPUTE)?;
         let traps_layout = self.storage_set_layout(&[0], vulkan::STAGE_COMPUTE)?;
         let set_layouts = [arrays_layout, traps_layout];
         let push_size = kernel.push_constant_size.max(4).next_multiple_of(4);
@@ -585,40 +610,7 @@ impl<'d> Run<'d> {
         self.pipelines.push(pipeline);
 
         // Наборы привязок.
-        let pool_size = vulkan::DescriptorPoolSize {
-            descriptorType: vulkan::DESCRIPTOR_STORAGE_BUFFER,
-            descriptorCount: kernel.arrays.len() as u32 + 1,
-        };
-        let pool_info = vulkan::DescriptorPoolCreateInfo {
-            sType: structure::DESCRIPTOR_POOL_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            maxSets: 2,
-            poolSizeCount: 1,
-            pPoolSizes: &pool_size,
-        };
-        let mut pool = 0;
-        check(
-            unsafe {
-                (functions.CreateDescriptorPool)(device, &pool_info, std::ptr::null(), &mut pool)
-            },
-            "vkCreateDescriptorPool",
-        )?;
-        self.descriptor_pools.push(pool);
-        let allocate_info = vulkan::DescriptorSetAllocateInfo {
-            sType: structure::DESCRIPTOR_SET_ALLOCATE_INFO,
-            pNext: std::ptr::null(),
-            descriptorPool: pool,
-            descriptorSetCount: 2,
-            pSetLayouts: set_layouts.as_ptr(),
-        };
-        let mut sets = [0; 2];
-        check(
-            unsafe {
-                (functions.AllocateDescriptorSets)(device, &allocate_info, sets.as_mut_ptr())
-            },
-            "vkAllocateDescriptorSets",
-        )?;
+        let sets = self.descriptor_sets(&set_layouts, &bindings)?;
         let mut buffer_infos = Vec::new();
         for &(_, buffer) in &array_buffers {
             buffer_infos.push(vulkan::DescriptorBufferInfo {
@@ -632,9 +624,18 @@ impl<'d> Run<'d> {
             offset: 0,
             range: vulkan::WHOLE_SIZE,
         });
+        let image_infos = self.texture_infos(&textures)?;
         let mut writes = Vec::new();
         for (position, &(binding, _)) in array_buffers.iter().enumerate() {
             writes.push(storage_write(sets[0], binding, &buffer_infos[position]));
+        }
+        for (texture, info) in textures.iter().zip(&image_infos) {
+            writes.push(image_write(
+                sets[0],
+                texture.binding,
+                texture.descriptor_type(),
+                info,
+            ));
         }
         writes.push(storage_write(
             sets[1],
@@ -651,7 +652,7 @@ impl<'d> Run<'d> {
             )
         };
 
-        // Команды: конвейер, наборы, константы, запуск групп.
+        // Команды: картинки, конвейер, наборы, константы, запуск групп, картинки обратно.
         let mut push_bytes = dispatch.push_constants.to_vec();
         push_bytes.resize(push_size as usize, 0);
         let groups: Vec<u32> = (0..3)
@@ -662,6 +663,11 @@ impl<'d> Run<'d> {
             })
             .collect();
         let command_buffer = self.command_buffer()?;
+        self.upload_textures(
+            command_buffer,
+            &textures,
+            vulkan::PIPELINE_STAGE_COMPUTE_SHADER,
+        );
         unsafe {
             (functions.CmdBindPipeline)(command_buffer, vulkan::BIND_POINT_COMPUTE, pipeline);
             (functions.CmdBindDescriptorSets)(
@@ -684,17 +690,80 @@ impl<'d> Run<'d> {
             );
             (functions.CmdDispatch)(command_buffer, groups[0], groups[1], groups[2]);
         }
+        self.download_textures(
+            command_buffer,
+            &textures,
+            vulkan::PIPELINE_STAGE_COMPUTE_SHADER,
+        );
         self.barrier_before_reading(command_buffer);
         self.submit_and_wait(command_buffer)?;
 
-        // Ответ: массивы — обратно в байты запуска, ловушка — из её буфера.
+        // Ответ: массивы и записанные картинки — обратно в байты запуска, ловушка — из её
+        // буфера.
         for &(binding, buffer) in &array_buffers {
             let bytes = &mut dispatch.buffers[binding as usize];
             self.read_buffer(buffer, bytes)?;
         }
+        self.read_textures(&textures, dispatch.buffers)?;
         let mut trap = [0u8; 4];
         self.read_buffer(trap_buffer, &mut trap)?;
         Ok(gpu_code::decode_trap(trap))
+    }
+
+    /// Наборы по раскладкам `layouts`; в пуле — дескрипторы `bindings` (набор 0) и буфер
+    /// ловушек (набор 1).
+    fn descriptor_sets(
+        &mut self,
+        layouts: &[NonDispatchable; 2],
+        bindings: &[(u32, u32)],
+    ) -> Result<[NonDispatchable; 2], String> {
+        let functions = self.functions();
+        let device = self.device.device;
+        let mut pool_sizes: Vec<vulkan::DescriptorPoolSize> = Vec::new();
+        let traps = (0, vulkan::DESCRIPTOR_STORAGE_BUFFER);
+        for &(_, descriptor_type) in bindings.iter().chain([&traps]) {
+            match pool_sizes
+                .iter_mut()
+                .find(|size| size.descriptorType == descriptor_type)
+            {
+                Some(size) => size.descriptorCount += 1,
+                None => pool_sizes.push(vulkan::DescriptorPoolSize {
+                    descriptorType: descriptor_type,
+                    descriptorCount: 1,
+                }),
+            }
+        }
+        let pool_info = vulkan::DescriptorPoolCreateInfo {
+            sType: structure::DESCRIPTOR_POOL_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            maxSets: 2,
+            poolSizeCount: pool_sizes.len() as u32,
+            pPoolSizes: pool_sizes.as_ptr(),
+        };
+        let mut pool = 0;
+        check(
+            unsafe {
+                (functions.CreateDescriptorPool)(device, &pool_info, std::ptr::null(), &mut pool)
+            },
+            "vkCreateDescriptorPool",
+        )?;
+        self.descriptor_pools.push(pool);
+        let allocate_info = vulkan::DescriptorSetAllocateInfo {
+            sType: structure::DESCRIPTOR_SET_ALLOCATE_INFO,
+            pNext: std::ptr::null(),
+            descriptorPool: pool,
+            descriptorSetCount: 2,
+            pSetLayouts: layouts.as_ptr(),
+        };
+        let mut sets = [0; 2];
+        check(
+            unsafe {
+                (functions.AllocateDescriptorSets)(device, &allocate_info, sets.as_mut_ptr())
+            },
+            "vkAllocateDescriptorSets",
+        )?;
+        Ok(sets)
     }
 
     /// Новый буфер команд, уже начатый.
@@ -825,6 +894,9 @@ impl Drop for Run<'_> {
             for &pool in &self.descriptor_pools {
                 (functions.DestroyDescriptorPool)(device, pool, std::ptr::null());
             }
+            for &sampler in &self.samplers {
+                (functions.DestroySampler)(device, sampler, std::ptr::null());
+            }
             for &framebuffer in &self.framebuffers {
                 (functions.DestroyFramebuffer)(device, framebuffer, std::ptr::null());
             }
@@ -873,6 +945,26 @@ fn storage_write(
         descriptorType: vulkan::DESCRIPTOR_STORAGE_BUFFER,
         pImageInfo: std::ptr::null(),
         pBufferInfo: info,
+        pTexelBufferView: std::ptr::null(),
+    }
+}
+
+fn image_write(
+    set: NonDispatchable,
+    binding: u32,
+    descriptor_type: u32,
+    info: &vulkan::DescriptorImageInfo,
+) -> vulkan::WriteDescriptorSet {
+    vulkan::WriteDescriptorSet {
+        sType: structure::WRITE_DESCRIPTOR_SET,
+        pNext: std::ptr::null(),
+        dstSet: set,
+        dstBinding: binding,
+        dstArrayElement: 0,
+        descriptorCount: 1,
+        descriptorType: descriptor_type,
+        pImageInfo: info,
+        pBufferInfo: std::ptr::null(),
         pTexelBufferView: std::ptr::null(),
     }
 }

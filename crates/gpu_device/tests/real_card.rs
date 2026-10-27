@@ -35,7 +35,8 @@ mod engine {
     }
 
     /// Исполнитель с той же записью, что у `gpu_code::simulator::Simulator`: ядра — на
-    /// видеокарте (если она есть и умеет всё, что ядру нужно), шейдеры — пока на исполнителе.
+    /// видеокарте (если она есть), отдельные вызовы шейдеров — на исполнителе (рисование
+    /// целиком проверяется в `drawing.rs`).
     pub struct Simulator {
         simulator: gpu_code::simulator::Simulator,
         program: Option<GpuProgram>,
@@ -54,14 +55,52 @@ mod engine {
             let (Some(program), Some(device)) = (&self.program, device()) else {
                 return self.simulator.run(dispatch);
             };
-            if !dispatch.images.is_empty() {
-                // Текстуры на видеокарте — следующий шаг.
-                return self.simulator.run(dispatch);
-            }
             let device = device
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            device.run_kernel(program, dispatch)
+            if dispatch.images.is_empty() {
+                return device.run_kernel(program, dispatch);
+            }
+            // Текстуры: видеокарта сглаживает и округляет в своей точности (`gpu-v1.md`,
+            // «Текстуры»), поэтому её точки сверяются с исполнителем с допуском, а дальше
+            // проверка идёт по точному ответу исполнителя.
+            let mut card_buffers = dispatch.buffers.to_vec();
+            let card_trap = device.run_kernel(
+                program,
+                Dispatch {
+                    kernel: dispatch.kernel,
+                    threads: dispatch.threads,
+                    buffers: &mut card_buffers,
+                    images: dispatch.images,
+                    push_constants: dispatch.push_constants,
+                },
+            )?;
+            let images = dispatch.images;
+            let kernel = dispatch.kernel;
+            let buffers = &mut *dispatch.buffers;
+            let trap = self.simulator.run(Dispatch {
+                kernel,
+                threads: dispatch.threads,
+                buffers,
+                images,
+                push_constants: dispatch.push_constants,
+            })?;
+            assert_eq!(card_trap, trap, "{kernel}: the trap on the video card");
+            for (binding, (card, exact)) in card_buffers.iter().zip(buffers.iter()).enumerate() {
+                let is_image = images.iter().any(|image| image.binding as usize == binding);
+                let worst = card
+                    .iter()
+                    .zip(exact)
+                    .map(|(left, right)| left.abs_diff(*right))
+                    .max()
+                    .unwrap_or(0);
+                let limit = if is_image { 2 } else { 0 };
+                assert!(
+                    card.len() == exact.len() && worst <= limit,
+                    "{kernel}: binding {binding} differs by {worst} on the video card (limit {limit})"
+                );
+            }
+            Ok(trap)
         }
 
         pub fn run_shader(&self, call: ShaderCall) -> Result<ShaderResult, String> {

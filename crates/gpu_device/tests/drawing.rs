@@ -11,6 +11,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
+use gpu_code::simulator::ImageSize;
 use gpu_code::{GpuProgram, ShaderInterface, generate};
 use gpu_device::{Blending, DrawCall, Faces, GpuDevice};
 use intermediate_representation::{Module, ShaderStage};
@@ -88,6 +89,14 @@ fragment(faces: front) function vector4_float32 Solid(Painted pixel)
     return pixel.tint
 }
 
+/// Сглаженное чтение текстуры по координатам из цвета вершин, плюс точное чтение угла.
+fragment function vector4_float32 Textured(Painted pixel, shared GpuTexture picture)
+{
+    let smooth = picture.Sample(vector2_float32{x: pixel.tint.x, y: pixel.tint.y})
+    let corner = picture.Read(1, 2)
+    return vector4_float32{x: smooth.x, y: smooth.y, z: smooth.z * 0.5 + corner.z * 0.5, w: 1.0}
+}
+
 function uint32 Byte(float32 value)
 {
     return match (uint32.TryFrom(value * 255.0 + 0.5))
@@ -148,6 +157,8 @@ struct Scene {
     background: [f32; 4],
     with_depth: bool,
     draws: Vec<Draw>,
+    /// Текстура для `Textured`: ширина, высота и точки RGBA.
+    picture: Option<(u32, u32, Vec<[u8; 4]>)>,
 }
 
 /// Число дробью Flick (всегда с точкой).
@@ -184,6 +195,21 @@ fn program_text(scene: &Scene) -> String {
             scene.width, scene.height
         ),
     ];
+    if let Some((width, height, points)) = &scene.picture {
+        lines.push(format!(
+            "    var picture = try Gpu.NewTexture({width}, {height}, {})",
+            vector4([0.0; 4])
+        ));
+        for (index, point) in points.iter().enumerate() {
+            let color = point.map(|byte| f32::from(byte) / 255.0);
+            lines.push(format!(
+                "    picture.Write({}, {}, {})",
+                index as u32 % width,
+                index as u32 / width,
+                vector4(color)
+            ));
+        }
+    }
     for (number, draw) in scene.draws.iter().enumerate() {
         let corners = format!("corners{number}");
         for (index, corner) in draw.corners.iter().enumerate() {
@@ -207,10 +233,10 @@ fn program_text(scene: &Scene) -> String {
             literal(draw.shift[0]),
             literal(draw.shift[1])
         );
-        let fragment_values = if draw.fragment == "Describe" {
-            format!(", {}", literal(draw.scale))
-        } else {
-            String::new()
+        let fragment_values = match draw.fragment {
+            "Describe" => format!(", {}", literal(draw.scale)),
+            "Textured" => ", picture".to_string(),
+            _ => String::new(),
         };
         if scene.with_depth {
             lines.push(format!(
@@ -397,6 +423,19 @@ fn on_the_card(program: &GpuProgram, scene: &Scene) -> Option<Vec<Point>> {
             _ => (Blending::Replace, Faces::Both),
         };
         let vertices = vertex_bytes(vertex, &draw.corners);
+        let (textures, images) = match (&scene.picture, fragment.textures.first()) {
+            (Some((width, height, points)), Some(texture)) => {
+                let mut textures = vec![Vec::new(); texture.binding as usize + 1];
+                textures[texture.binding as usize] = points.concat();
+                let size = ImageSize {
+                    binding: texture.binding,
+                    width: *width,
+                    height: *height,
+                };
+                (textures, vec![size])
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
         let trap = device
             .draw(
                 program,
@@ -411,6 +450,8 @@ fn on_the_card(program: &GpuProgram, scene: &Scene) -> Option<Vec<Point>> {
                     width: scene.width,
                     height: scene.height,
                     target: &mut target,
+                    textures: &textures,
+                    images: &images,
                     depth: if scene.with_depth {
                         Some(&mut depth)
                     } else {
@@ -578,6 +619,7 @@ fn colored_triangles_match_the_processor() {
             height: 30,
             background: BACKGROUND,
             with_depth: false,
+            picture: None,
             draws: vec![Draw::new("Fill", corners), shifted],
         },
         2,
@@ -605,6 +647,7 @@ fn shader_values_and_flat_fields_match_the_processor() {
             height: 16,
             background: [0.0; 4],
             with_depth: false,
+            picture: None,
             draws: vec![draw],
         },
         2,
@@ -637,6 +680,7 @@ fn depth_testing_matches_the_processor() {
             height: 24,
             background: BACKGROUND,
             with_depth: true,
+            picture: None,
             draws: vec![near, far],
         },
         2,
@@ -687,6 +731,7 @@ fn blending_and_faces_match_the_processor() {
             height: 20,
             background: BACKGROUND,
             with_depth: false,
+            picture: None,
             draws: vec![glass, glow, clockwise, counter_clockwise],
         },
         2,
@@ -723,9 +768,43 @@ fn clipping_at_the_camera_matches_the_processor() {
             height: 16,
             background: BACKGROUND,
             with_depth: true,
+            picture: None,
             draws: vec![floor],
         },
         2,
         16,
+    );
+}
+
+/// Текстура в пиксельном шейдере: сглаженное чтение с повтором за краем и точное чтение.
+#[test]
+fn textures_in_shaders_match_the_processor() {
+    let points: Vec<[u8; 4]> = (0..16u8)
+        .map(|index| {
+            let (x, y) = (index % 4, index / 4);
+            [x * 60, y * 60, (x + y) * 30, 255]
+        })
+        .collect();
+    // Координаты текстуры — в цвете вершин: от (−0.3, −0.2) до (1.7, 1.8), за краем повтор.
+    let surface = |u: f32, v: f32| [u, v, 0.0, 1.0];
+    let draw = Draw::new(
+        "Textured",
+        vec![
+            corner(-1.0, -1.0, 0.5, 1.0, surface(-0.3, -0.2), 0),
+            corner(3.0, -1.0, 0.5, 1.0, surface(3.7, -0.2), 0),
+            corner(-1.0, 3.0, 0.5, 1.0, surface(-0.3, 3.8), 0),
+        ],
+    );
+    check(
+        Scene {
+            width: 24,
+            height: 20,
+            background: BACKGROUND,
+            with_depth: false,
+            picture: Some((4, 4, points)),
+            draws: vec![draw],
+        },
+        3,
+        0,
     );
 }

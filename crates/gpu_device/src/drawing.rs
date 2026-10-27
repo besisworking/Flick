@@ -7,7 +7,7 @@
 
 use std::ffi::CString;
 
-use gpu_code::simulator::GpuTrap;
+use gpu_code::simulator::{GpuTrap, ImageSize};
 use gpu_code::{GpuProgram, SHADER_PUSH_HALF, ShaderInterface};
 use intermediate_representation::{IntegerType, IrType, ShaderStage};
 
@@ -45,6 +45,10 @@ pub struct DrawCall<'a> {
     pub target: &'a mut [u8],
     /// Буфер глубины (`Gpu.DrawWithDepth`): по числу на точку; меняется на месте.
     pub depth: Option<&'a mut [f32]>,
+    /// Текстуры пиксельного шейдера: точки по привязкам набора 0 и размеры (как у
+    /// `Dispatch`).
+    pub textures: &'a [Vec<u8>],
+    pub images: &'a [ImageSize],
 }
 
 impl GpuDevice {
@@ -64,8 +68,10 @@ impl GpuDevice {
         };
         let vertex = find(call.vertex_shader, ShaderStage::Vertex)?;
         let fragment = find(call.fragment_shader, ShaderStage::Fragment)?;
-        if !vertex.textures.is_empty() || !fragment.textures.is_empty() {
-            return Err("textures in shaders on the video card are not supported yet".to_string());
+        if !vertex.textures.is_empty() {
+            return Err(
+                "textures in vertex shaders on the video card are not supported yet".to_string(),
+            );
         }
         let pixels = call.width as usize * call.height as usize;
         if call.width == 0 || call.height == 0 || call.target.len() != pixels * 4 {
@@ -115,7 +121,7 @@ pub(crate) struct Image {
 
 impl Run<'_> {
     /// Картинка в памяти видеокарты (без начального содержимого) и её вид.
-    fn image(
+    pub(crate) fn image(
         &mut self,
         format: u32,
         usage: u32,
@@ -367,11 +373,16 @@ impl Run<'_> {
         )?;
         self.framebuffers.push(framebuffer);
 
-        // Раскладка: набор 0 пуст (текстур пока нет), набор 1 — ловушки.
+        // Раскладка: набор 0 — текстуры пиксельного шейдера, набор 1 — ловушки.
         let shader_stages = vulkan::STAGE_VERTEX | vulkan::STAGE_FRAGMENT;
-        let empty_layout = self.storage_set_layout(&[], shader_stages)?;
+        let textures = self.textures(&fragment.textures, call.images, call.textures)?;
+        let bindings: Vec<(u32, u32)> = textures
+            .iter()
+            .map(|texture| (texture.binding, texture.descriptor_type()))
+            .collect();
+        let textures_layout = self.set_layout(&bindings, vulkan::STAGE_FRAGMENT)?;
         let traps_layout = self.storage_set_layout(&[0], shader_stages)?;
-        let set_layouts = [empty_layout, traps_layout];
+        let set_layouts = [textures_layout, traps_layout];
         let half = SHADER_PUSH_HALF as u32;
         let push_ranges = [
             vulkan::PushConstantRange {
@@ -590,51 +601,42 @@ impl Run<'_> {
         )?;
         self.pipelines.push(pipeline);
 
-        // Набор ловушек.
-        let pool_size = vulkan::DescriptorPoolSize {
-            descriptorType: vulkan::DESCRIPTOR_STORAGE_BUFFER,
-            descriptorCount: 1,
-        };
-        let pool_info = vulkan::DescriptorPoolCreateInfo {
-            sType: structure::DESCRIPTOR_POOL_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            maxSets: 1,
-            poolSizeCount: 1,
-            pPoolSizes: &pool_size,
-        };
-        let mut pool = 0;
-        check(
-            unsafe {
-                (functions.CreateDescriptorPool)(device, &pool_info, std::ptr::null(), &mut pool)
-            },
-            "vkCreateDescriptorPool",
-        )?;
-        self.descriptor_pools.push(pool);
-        let allocate_info = vulkan::DescriptorSetAllocateInfo {
-            sType: structure::DESCRIPTOR_SET_ALLOCATE_INFO,
-            pNext: std::ptr::null(),
-            descriptorPool: pool,
-            descriptorSetCount: 1,
-            pSetLayouts: &traps_layout,
-        };
-        let mut traps_set = 0;
-        check(
-            unsafe { (functions.AllocateDescriptorSets)(device, &allocate_info, &mut traps_set) },
-            "vkAllocateDescriptorSets",
-        )?;
+        // Наборы: текстуры и ловушки.
+        let sets = self.descriptor_sets(&set_layouts, &bindings)?;
         let trap_info = vulkan::DescriptorBufferInfo {
             buffer: self.buffers[trap_buffer].buffer,
             offset: 0,
             range: vulkan::WHOLE_SIZE,
         };
-        let write = crate::storage_write(traps_set, 0, &trap_info);
-        unsafe { (functions.UpdateDescriptorSets)(device, 1, &write, 0, std::ptr::null()) };
+        let image_infos = self.texture_infos(&textures)?;
+        let mut writes = vec![crate::storage_write(sets[1], 0, &trap_info)];
+        for (texture, info) in textures.iter().zip(&image_infos) {
+            writes.push(crate::image_write(
+                sets[0],
+                texture.binding,
+                texture.descriptor_type(),
+                info,
+            ));
+        }
+        unsafe {
+            (functions.UpdateDescriptorSets)(
+                device,
+                writes.len() as u32,
+                writes.as_ptr(),
+                0,
+                std::ptr::null(),
+            )
+        };
 
         // Команды.
         let mut push_bytes = call.push_constants.to_vec();
         push_bytes.resize(2 * half as usize, 0);
         let command_buffer = self.command_buffer()?;
+        self.upload_textures(
+            command_buffer,
+            &textures,
+            vulkan::PIPELINE_STAGE_FRAGMENT_SHADER,
+        );
         let mut targets = vec![(color_image, color_buffer, vulkan::ASPECT_COLOR)];
         if let (Some(image), Some(buffer)) = (depth_image, depth_buffer) {
             targets.push((image, buffer, vulkan::ASPECT_DEPTH));
@@ -694,9 +696,9 @@ impl Run<'_> {
                 command_buffer,
                 vulkan::BIND_POINT_GRAPHICS,
                 pipeline_layout,
-                1,
-                1,
-                &traps_set,
+                0,
+                2,
+                sets.as_ptr(),
                 0,
                 std::ptr::null(),
             );
