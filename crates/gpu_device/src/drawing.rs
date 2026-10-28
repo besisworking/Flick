@@ -12,10 +12,10 @@ use gpu_code::{GpuProgram, SHADER_PUSH_HALF, ShaderInterface};
 use intermediate_representation::{IntegerType, IrType, ShaderStage};
 
 use crate::vulkan::{self, NonDispatchable, structure};
-use crate::{GpuDevice, Run, check};
+use crate::{CachedPipeline, GpuDevice, PipelineKey, Run, check, program_hash};
 
 /// Как цвет пиксельного шейдера ложится на прежний (`blend:` у объявления шейдера).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Blending {
     Replace,
     Alpha,
@@ -23,7 +23,7 @@ pub enum Blending {
 }
 
 /// Какие стороны треугольников рисуются (`faces:` у объявления шейдера).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Faces {
     Both,
     Front,
@@ -381,226 +381,253 @@ impl Run<'_> {
             .iter()
             .map(|texture| (texture.binding, texture.descriptor_type()))
             .collect();
-        let textures_layout = self.set_layout(&bindings, vulkan::STAGE_FRAGMENT)?;
-        let traps_layout = self.storage_set_layout(&[0], shader_stages)?;
-        let set_layouts = [textures_layout, traps_layout];
-        let half = SHADER_PUSH_HALF as u32;
-        let push_ranges = [
-            vulkan::PushConstantRange {
-                stageFlags: vulkan::STAGE_VERTEX,
-                offset: 0,
-                size: half,
-            },
-            vulkan::PushConstantRange {
-                stageFlags: vulkan::STAGE_FRAGMENT,
-                offset: half,
-                size: half,
-            },
-        ];
-        let layout_info = vulkan::PipelineLayoutCreateInfo {
-            sType: structure::PIPELINE_LAYOUT_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            setLayoutCount: 2,
-            pSetLayouts: set_layouts.as_ptr(),
-            pushConstantRangeCount: 2,
-            pPushConstantRanges: push_ranges.as_ptr(),
-        };
-        let mut pipeline_layout = 0;
-        check(
-            unsafe {
-                (functions.CreatePipelineLayout)(
-                    device,
-                    &layout_info,
-                    std::ptr::null(),
-                    &mut pipeline_layout,
-                )
-            },
-            "vkCreatePipelineLayout",
-        )?;
-        self.pipeline_layouts.push(pipeline_layout);
-
-        // Конвейер.
-        let module = self.shader_module(&program.words)?;
-        let vertex_entry = CString::new(vertex.name.clone()).map_err(|error| error.to_string())?;
-        let fragment_entry =
-            CString::new(fragment.name.clone()).map_err(|error| error.to_string())?;
-        let stages = [
-            stage(vulkan::STAGE_VERTEX, module, &vertex_entry),
-            stage(vulkan::STAGE_FRAGMENT, module, &fragment_entry),
-        ];
-        let binding = vulkan::VertexInputBindingDescription {
-            binding: 0,
-            stride: vertex.input_stride,
-            inputRate: vulkan::VERTEX_INPUT_RATE_VERTEX,
-        };
-        let mut attributes = Vec::new();
-        for slot in &vertex.inputs {
-            let Some(location) = slot.location else {
-                continue;
-            };
-            attributes.push(vulkan::VertexInputAttributeDescription {
-                location,
-                binding: 0,
-                format: attribute_format(&slot.value_type)?,
-                offset: slot.offset,
-            });
-        }
-        let vertex_input = vulkan::PipelineVertexInputStateCreateInfo {
-            sType: structure::PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            vertexBindingDescriptionCount: 1,
-            pVertexBindingDescriptions: &binding,
-            vertexAttributeDescriptionCount: attributes.len() as u32,
-            pVertexAttributeDescriptions: attributes.as_ptr(),
-        };
-        let input_assembly = vulkan::PipelineInputAssemblyStateCreateInfo {
-            sType: structure::PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            topology: vulkan::TOPOLOGY_TRIANGLE_LIST,
-            primitiveRestartEnable: 0,
-        };
-        let viewport = vulkan::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: width as f32,
-            height: height as f32,
-            minDepth: 0.0,
-            maxDepth: 1.0,
-        };
-        let scissor = vulkan::Rect2D {
-            x: 0,
-            y: 0,
+        let key = PipelineKey::Graphics {
+            program: program_hash(&program.words),
+            vertex: vertex.name.clone(),
+            fragment: fragment.name.clone(),
+            blending: call.blending,
+            faces: call.faces,
+            has_depth,
             width,
             height,
+            bindings: bindings.clone(),
         };
-        let viewport_state = vulkan::PipelineViewportStateCreateInfo {
-            sType: structure::PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            viewportCount: 1,
-            pViewports: &viewport,
-            scissorCount: 1,
-            pScissors: &scissor,
+        let cached = match self.device.cached_pipeline(&key) {
+            Some(cached) => cached,
+            None => {
+                let textures_layout = self.set_layout(&bindings, vulkan::STAGE_FRAGMENT)?;
+                let traps_layout = self.storage_set_layout(&[0], shader_stages)?;
+                let set_layouts = [textures_layout, traps_layout];
+                let half = SHADER_PUSH_HALF as u32;
+                let push_ranges = [
+                    vulkan::PushConstantRange {
+                        stageFlags: vulkan::STAGE_VERTEX,
+                        offset: 0,
+                        size: half,
+                    },
+                    vulkan::PushConstantRange {
+                        stageFlags: vulkan::STAGE_FRAGMENT,
+                        offset: half,
+                        size: half,
+                    },
+                ];
+                let layout_info = vulkan::PipelineLayoutCreateInfo {
+                    sType: structure::PIPELINE_LAYOUT_CREATE_INFO,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    setLayoutCount: 2,
+                    pSetLayouts: set_layouts.as_ptr(),
+                    pushConstantRangeCount: 2,
+                    pPushConstantRanges: push_ranges.as_ptr(),
+                };
+                let mut pipeline_layout = 0;
+                check(
+                    unsafe {
+                        (functions.CreatePipelineLayout)(
+                            device,
+                            &layout_info,
+                            std::ptr::null(),
+                            &mut pipeline_layout,
+                        )
+                    },
+                    "vkCreatePipelineLayout",
+                )?;
+                self.pipeline_layouts.push(pipeline_layout);
+
+                // Конвейер.
+                let module = self.shader_module(&program.words)?;
+                let vertex_entry =
+                    CString::new(vertex.name.clone()).map_err(|error| error.to_string())?;
+                let fragment_entry =
+                    CString::new(fragment.name.clone()).map_err(|error| error.to_string())?;
+                let stages = [
+                    stage(vulkan::STAGE_VERTEX, module, &vertex_entry),
+                    stage(vulkan::STAGE_FRAGMENT, module, &fragment_entry),
+                ];
+                let binding = vulkan::VertexInputBindingDescription {
+                    binding: 0,
+                    stride: vertex.input_stride,
+                    inputRate: vulkan::VERTEX_INPUT_RATE_VERTEX,
+                };
+                let mut attributes = Vec::new();
+                for slot in &vertex.inputs {
+                    let Some(location) = slot.location else {
+                        continue;
+                    };
+                    attributes.push(vulkan::VertexInputAttributeDescription {
+                        location,
+                        binding: 0,
+                        format: attribute_format(&slot.value_type)?,
+                        offset: slot.offset,
+                    });
+                }
+                let vertex_input = vulkan::PipelineVertexInputStateCreateInfo {
+                    sType: structure::PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    vertexBindingDescriptionCount: 1,
+                    pVertexBindingDescriptions: &binding,
+                    vertexAttributeDescriptionCount: attributes.len() as u32,
+                    pVertexAttributeDescriptions: attributes.as_ptr(),
+                };
+                let input_assembly = vulkan::PipelineInputAssemblyStateCreateInfo {
+                    sType: structure::PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    topology: vulkan::TOPOLOGY_TRIANGLE_LIST,
+                    primitiveRestartEnable: 0,
+                };
+                let viewport = vulkan::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: width as f32,
+                    height: height as f32,
+                    minDepth: 0.0,
+                    maxDepth: 1.0,
+                };
+                let scissor = vulkan::Rect2D {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                };
+                let viewport_state = vulkan::PipelineViewportStateCreateInfo {
+                    sType: structure::PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    viewportCount: 1,
+                    pViewports: &viewport,
+                    scissorCount: 1,
+                    pScissors: &scissor,
+                };
+                let rasterization = vulkan::PipelineRasterizationStateCreateInfo {
+                    sType: structure::PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    depthClampEnable: 0,
+                    rasterizerDiscardEnable: 0,
+                    polygonMode: vulkan::POLYGON_MODE_FILL,
+                    cullMode: match call.faces {
+                        Faces::Both => vulkan::CULL_NONE,
+                        Faces::Front => vulkan::CULL_BACK,
+                    },
+                    frontFace: vulkan::FRONT_COUNTER_CLOCKWISE,
+                    depthBiasEnable: 0,
+                    depthBiasConstantFactor: 0.0,
+                    depthBiasClamp: 0.0,
+                    depthBiasSlopeFactor: 0.0,
+                    lineWidth: 1.0,
+                };
+                let multisample = vulkan::PipelineMultisampleStateCreateInfo {
+                    sType: structure::PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    rasterizationSamples: vulkan::SAMPLE_COUNT_1,
+                    sampleShadingEnable: 0,
+                    minSampleShading: 0.0,
+                    pSampleMask: std::ptr::null(),
+                    alphaToCoverageEnable: 0,
+                    alphaToOneEnable: 0,
+                };
+                let depth_stencil = vulkan::PipelineDepthStencilStateCreateInfo {
+                    sType: structure::PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    depthTestEnable: u32::from(has_depth),
+                    depthWriteEnable: u32::from(has_depth),
+                    depthCompareOp: vulkan::COMPARE_LESS,
+                    depthBoundsTestEnable: 0,
+                    stencilTestEnable: 0,
+                    front: vulkan::StencilOpState::default(),
+                    back: vulkan::StencilOpState::default(),
+                    minDepthBounds: 0.0,
+                    maxDepthBounds: 1.0,
+                };
+                let (color_factors, alpha_factors) = match call.blending {
+                    Blending::Replace => (
+                        (vulkan::BLEND_ONE, vulkan::BLEND_ZERO),
+                        (vulkan::BLEND_ONE, vulkan::BLEND_ZERO),
+                    ),
+                    Blending::Alpha => (
+                        (
+                            vulkan::BLEND_SOURCE_ALPHA,
+                            vulkan::BLEND_ONE_MINUS_SOURCE_ALPHA,
+                        ),
+                        (vulkan::BLEND_ONE, vulkan::BLEND_ONE_MINUS_SOURCE_ALPHA),
+                    ),
+                    Blending::Add => (
+                        (vulkan::BLEND_ONE, vulkan::BLEND_ONE),
+                        (vulkan::BLEND_ONE, vulkan::BLEND_ONE),
+                    ),
+                };
+                let blend_attachment = vulkan::PipelineColorBlendAttachmentState {
+                    blendEnable: u32::from(call.blending != Blending::Replace),
+                    srcColorBlendFactor: color_factors.0,
+                    dstColorBlendFactor: color_factors.1,
+                    colorBlendOp: vulkan::BLEND_OPERATION_ADD,
+                    srcAlphaBlendFactor: alpha_factors.0,
+                    dstAlphaBlendFactor: alpha_factors.1,
+                    alphaBlendOp: vulkan::BLEND_OPERATION_ADD,
+                    colorWriteMask: vulkan::COLOR_WRITE_ALL,
+                };
+                let color_blend = vulkan::PipelineColorBlendStateCreateInfo {
+                    sType: structure::PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    logicOpEnable: 0,
+                    logicOp: 0,
+                    attachmentCount: 1,
+                    pAttachments: &blend_attachment,
+                    blendConstants: [0.0; 4],
+                };
+                let pipeline_info = vulkan::GraphicsPipelineCreateInfo {
+                    sType: structure::GRAPHICS_PIPELINE_CREATE_INFO,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    stageCount: 2,
+                    pStages: stages.as_ptr(),
+                    pVertexInputState: &vertex_input,
+                    pInputAssemblyState: &input_assembly,
+                    pTessellationState: std::ptr::null(),
+                    pViewportState: &viewport_state,
+                    pRasterizationState: &rasterization,
+                    pMultisampleState: &multisample,
+                    pDepthStencilState: &depth_stencil,
+                    pColorBlendState: &color_blend,
+                    pDynamicState: std::ptr::null(),
+                    layout: pipeline_layout,
+                    renderPass: render_pass,
+                    subpass: 0,
+                    basePipelineHandle: 0,
+                    basePipelineIndex: -1,
+                };
+                let mut pipeline = 0;
+                check(
+                    unsafe {
+                        (functions.CreateGraphicsPipelines)(
+                            device,
+                            0,
+                            1,
+                            &pipeline_info,
+                            std::ptr::null(),
+                            &mut pipeline,
+                        )
+                    },
+                    "vkCreateGraphicsPipelines",
+                )?;
+                self.pipelines.push(pipeline);
+                let cached = CachedPipeline {
+                    set_layouts,
+                    layout: pipeline_layout,
+                    pipeline,
+                };
+                self.keep_pipeline(key, cached);
+                cached
+            }
         };
-        let rasterization = vulkan::PipelineRasterizationStateCreateInfo {
-            sType: structure::PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            depthClampEnable: 0,
-            rasterizerDiscardEnable: 0,
-            polygonMode: vulkan::POLYGON_MODE_FILL,
-            cullMode: match call.faces {
-                Faces::Both => vulkan::CULL_NONE,
-                Faces::Front => vulkan::CULL_BACK,
-            },
-            frontFace: vulkan::FRONT_COUNTER_CLOCKWISE,
-            depthBiasEnable: 0,
-            depthBiasConstantFactor: 0.0,
-            depthBiasClamp: 0.0,
-            depthBiasSlopeFactor: 0.0,
-            lineWidth: 1.0,
-        };
-        let multisample = vulkan::PipelineMultisampleStateCreateInfo {
-            sType: structure::PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            rasterizationSamples: vulkan::SAMPLE_COUNT_1,
-            sampleShadingEnable: 0,
-            minSampleShading: 0.0,
-            pSampleMask: std::ptr::null(),
-            alphaToCoverageEnable: 0,
-            alphaToOneEnable: 0,
-        };
-        let depth_stencil = vulkan::PipelineDepthStencilStateCreateInfo {
-            sType: structure::PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            depthTestEnable: u32::from(has_depth),
-            depthWriteEnable: u32::from(has_depth),
-            depthCompareOp: vulkan::COMPARE_LESS,
-            depthBoundsTestEnable: 0,
-            stencilTestEnable: 0,
-            front: vulkan::StencilOpState::default(),
-            back: vulkan::StencilOpState::default(),
-            minDepthBounds: 0.0,
-            maxDepthBounds: 1.0,
-        };
-        let (color_factors, alpha_factors) = match call.blending {
-            Blending::Replace => (
-                (vulkan::BLEND_ONE, vulkan::BLEND_ZERO),
-                (vulkan::BLEND_ONE, vulkan::BLEND_ZERO),
-            ),
-            Blending::Alpha => (
-                (
-                    vulkan::BLEND_SOURCE_ALPHA,
-                    vulkan::BLEND_ONE_MINUS_SOURCE_ALPHA,
-                ),
-                (vulkan::BLEND_ONE, vulkan::BLEND_ONE_MINUS_SOURCE_ALPHA),
-            ),
-            Blending::Add => (
-                (vulkan::BLEND_ONE, vulkan::BLEND_ONE),
-                (vulkan::BLEND_ONE, vulkan::BLEND_ONE),
-            ),
-        };
-        let blend_attachment = vulkan::PipelineColorBlendAttachmentState {
-            blendEnable: u32::from(call.blending != Blending::Replace),
-            srcColorBlendFactor: color_factors.0,
-            dstColorBlendFactor: color_factors.1,
-            colorBlendOp: vulkan::BLEND_OPERATION_ADD,
-            srcAlphaBlendFactor: alpha_factors.0,
-            dstAlphaBlendFactor: alpha_factors.1,
-            alphaBlendOp: vulkan::BLEND_OPERATION_ADD,
-            colorWriteMask: vulkan::COLOR_WRITE_ALL,
-        };
-        let color_blend = vulkan::PipelineColorBlendStateCreateInfo {
-            sType: structure::PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            logicOpEnable: 0,
-            logicOp: 0,
-            attachmentCount: 1,
-            pAttachments: &blend_attachment,
-            blendConstants: [0.0; 4],
-        };
-        let pipeline_info = vulkan::GraphicsPipelineCreateInfo {
-            sType: structure::GRAPHICS_PIPELINE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            stageCount: 2,
-            pStages: stages.as_ptr(),
-            pVertexInputState: &vertex_input,
-            pInputAssemblyState: &input_assembly,
-            pTessellationState: std::ptr::null(),
-            pViewportState: &viewport_state,
-            pRasterizationState: &rasterization,
-            pMultisampleState: &multisample,
-            pDepthStencilState: &depth_stencil,
-            pColorBlendState: &color_blend,
-            pDynamicState: std::ptr::null(),
-            layout: pipeline_layout,
-            renderPass: render_pass,
-            subpass: 0,
-            basePipelineHandle: 0,
-            basePipelineIndex: -1,
-        };
-        let mut pipeline = 0;
-        check(
-            unsafe {
-                (functions.CreateGraphicsPipelines)(
-                    device,
-                    0,
-                    1,
-                    &pipeline_info,
-                    std::ptr::null(),
-                    &mut pipeline,
-                )
-            },
-            "vkCreateGraphicsPipelines",
-        )?;
-        self.pipelines.push(pipeline);
+        let (set_layouts, pipeline_layout, pipeline) =
+            (cached.set_layouts, cached.layout, cached.pipeline);
+        let half = SHADER_PUSH_HALF as u32;
 
         // Наборы: текстуры и ловушки.
         let sets = self.descriptor_sets(&set_layouts, &bindings)?;

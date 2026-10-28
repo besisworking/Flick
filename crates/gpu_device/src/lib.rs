@@ -39,6 +39,47 @@ pub struct GpuDevice {
     /// `release_shared` или до закрытия видеокарты.
     shared: std::sync::Mutex<std::collections::HashMap<u64, SharedAllocation>>,
     next_shared: std::sync::atomic::AtomicU64,
+    /// Собранные конвейеры ядер и рисования.
+    pipelines: std::sync::Mutex<std::collections::HashMap<PipelineKey, CachedPipeline>>,
+}
+
+/// Готовый конвейер: собирать его заново на каждый запуск дорого (драйвер компилирует
+/// SPIR-V), поэтому видеокарта хранит собранные до своего закрытия.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum PipelineKey {
+    Kernel {
+        program: u64,
+        name: String,
+        bindings: Vec<(u32, u32)>,
+    },
+    Graphics {
+        program: u64,
+        vertex: String,
+        fragment: String,
+        blending: Blending,
+        faces: Faces,
+        has_depth: bool,
+        width: u32,
+        height: u32,
+        bindings: Vec<(u32, u32)>,
+    },
+}
+
+/// Раскладки наборов, раскладка конвейера и сам конвейер.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CachedPipeline {
+    pub(crate) set_layouts: [NonDispatchable; 2],
+    pub(crate) layout: NonDispatchable,
+    pub(crate) pipeline: NonDispatchable,
+}
+
+/// Отпечаток модуля SPIR-V (FNV-1a по словам): ключ готовых конвейеров.
+pub(crate) fn program_hash(words: &[u32]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for word in words {
+        hash = (hash ^ u64::from(*word)).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^ words.len() as u64
 }
 
 /// Буфер общей памяти и его память.
@@ -125,6 +166,7 @@ impl GpuDevice {
             keeps_float_rules: false,
             shared: std::sync::Mutex::new(std::collections::HashMap::new()),
             next_shared: std::sync::atomic::AtomicU64::new(1),
+            pipelines: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         opened.choose_device()?;
         Ok(opened)
@@ -435,6 +477,15 @@ impl GpuDevice {
         }
     }
 
+    /// Собранный раньше конвейер.
+    pub(crate) fn cached_pipeline(&self, key: &PipelineKey) -> Option<CachedPipeline> {
+        self.pipelines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .copied()
+    }
+
     /// Буфер общей памяти по номеру.
     fn shared_buffer(&self, id: u64) -> Option<NonDispatchable> {
         self.shared
@@ -477,6 +528,31 @@ impl Drop for GpuDevice {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
                 );
+                let pipelines = std::mem::take(
+                    &mut *self
+                        .pipelines
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                for cached in pipelines.into_values() {
+                    (self.functions.DestroyPipeline)(
+                        self.device,
+                        cached.pipeline,
+                        std::ptr::null(),
+                    );
+                    (self.functions.DestroyPipelineLayout)(
+                        self.device,
+                        cached.layout,
+                        std::ptr::null(),
+                    );
+                    for layout in cached.set_layouts {
+                        (self.functions.DestroyDescriptorSetLayout)(
+                            self.device,
+                            layout,
+                            std::ptr::null(),
+                        );
+                    }
+                }
                 for allocation in shared.into_values() {
                     (self.functions.DestroyBuffer)(
                         self.device,
@@ -773,7 +849,6 @@ impl<'d> Run<'d> {
         }
         let textures = self.textures(&kernel.textures, dispatch.images, dispatch.buffers)?;
         let trap_buffer = self.buffer(&gpu_code::NO_TRAP)?;
-        let module = self.shader_module(&program.words)?;
         let mut bindings: Vec<(u32, u32)> = kernel
             .arrays
             .iter()
@@ -784,70 +859,90 @@ impl<'d> Run<'d> {
                 .iter()
                 .map(|texture| (texture.binding, texture.descriptor_type())),
         );
-        let arrays_layout = self.set_layout(&bindings, vulkan::STAGE_COMPUTE)?;
-        let traps_layout = self.storage_set_layout(&[0], vulkan::STAGE_COMPUTE)?;
-        let set_layouts = [arrays_layout, traps_layout];
         let push_size = kernel.push_constant_size.max(4).next_multiple_of(4);
-        let push_range = vulkan::PushConstantRange {
-            stageFlags: vulkan::STAGE_COMPUTE,
-            offset: 0,
-            size: push_size,
+        let key = PipelineKey::Kernel {
+            program: program_hash(&program.words),
+            name: kernel.name.clone(),
+            bindings: bindings.clone(),
         };
-        let layout_info = vulkan::PipelineLayoutCreateInfo {
-            sType: structure::PIPELINE_LAYOUT_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            setLayoutCount: 2,
-            pSetLayouts: set_layouts.as_ptr(),
-            pushConstantRangeCount: 1,
-            pPushConstantRanges: &push_range,
+        let cached = match self.device.cached_pipeline(&key) {
+            Some(cached) => cached,
+            None => {
+                let arrays_layout = self.set_layout(&bindings, vulkan::STAGE_COMPUTE)?;
+                let traps_layout = self.storage_set_layout(&[0], vulkan::STAGE_COMPUTE)?;
+                let set_layouts = [arrays_layout, traps_layout];
+                let push_range = vulkan::PushConstantRange {
+                    stageFlags: vulkan::STAGE_COMPUTE,
+                    offset: 0,
+                    size: push_size,
+                };
+                let layout_info = vulkan::PipelineLayoutCreateInfo {
+                    sType: structure::PIPELINE_LAYOUT_CREATE_INFO,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    setLayoutCount: 2,
+                    pSetLayouts: set_layouts.as_ptr(),
+                    pushConstantRangeCount: 1,
+                    pPushConstantRanges: &push_range,
+                };
+                let mut pipeline_layout = 0;
+                check(
+                    unsafe {
+                        (functions.CreatePipelineLayout)(
+                            device,
+                            &layout_info,
+                            std::ptr::null(),
+                            &mut pipeline_layout,
+                        )
+                    },
+                    "vkCreatePipelineLayout",
+                )?;
+                self.pipeline_layouts.push(pipeline_layout);
+                let module = self.shader_module(&program.words)?;
+                let entry = CString::new(kernel.name.clone()).map_err(|error| error.to_string())?;
+                let pipeline_info = vulkan::ComputePipelineCreateInfo {
+                    sType: structure::COMPUTE_PIPELINE_CREATE_INFO,
+                    pNext: std::ptr::null(),
+                    flags: 0,
+                    stage: vulkan::PipelineShaderStageCreateInfo {
+                        sType: structure::PIPELINE_SHADER_STAGE_CREATE_INFO,
+                        pNext: std::ptr::null(),
+                        flags: 0,
+                        stage: vulkan::STAGE_COMPUTE,
+                        module,
+                        pName: entry.as_ptr(),
+                        pSpecializationInfo: std::ptr::null(),
+                    },
+                    layout: pipeline_layout,
+                    basePipelineHandle: 0,
+                    basePipelineIndex: -1,
+                };
+                let mut pipeline = 0;
+                check(
+                    unsafe {
+                        (functions.CreateComputePipelines)(
+                            device,
+                            0,
+                            1,
+                            &pipeline_info,
+                            std::ptr::null(),
+                            &mut pipeline,
+                        )
+                    },
+                    "vkCreateComputePipelines",
+                )?;
+                self.pipelines.push(pipeline);
+                let cached = CachedPipeline {
+                    set_layouts,
+                    layout: pipeline_layout,
+                    pipeline,
+                };
+                self.keep_pipeline(key, cached);
+                cached
+            }
         };
-        let mut pipeline_layout = 0;
-        check(
-            unsafe {
-                (functions.CreatePipelineLayout)(
-                    device,
-                    &layout_info,
-                    std::ptr::null(),
-                    &mut pipeline_layout,
-                )
-            },
-            "vkCreatePipelineLayout",
-        )?;
-        self.pipeline_layouts.push(pipeline_layout);
-        let entry = CString::new(kernel.name.clone()).map_err(|error| error.to_string())?;
-        let pipeline_info = vulkan::ComputePipelineCreateInfo {
-            sType: structure::COMPUTE_PIPELINE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            stage: vulkan::PipelineShaderStageCreateInfo {
-                sType: structure::PIPELINE_SHADER_STAGE_CREATE_INFO,
-                pNext: std::ptr::null(),
-                flags: 0,
-                stage: vulkan::STAGE_COMPUTE,
-                module,
-                pName: entry.as_ptr(),
-                pSpecializationInfo: std::ptr::null(),
-            },
-            layout: pipeline_layout,
-            basePipelineHandle: 0,
-            basePipelineIndex: -1,
-        };
-        let mut pipeline = 0;
-        check(
-            unsafe {
-                (functions.CreateComputePipelines)(
-                    device,
-                    0,
-                    1,
-                    &pipeline_info,
-                    std::ptr::null(),
-                    &mut pipeline,
-                )
-            },
-            "vkCreateComputePipelines",
-        )?;
-        self.pipelines.push(pipeline);
+        let (set_layouts, pipeline_layout, pipeline) =
+            (cached.set_layouts, cached.layout, cached.pipeline);
 
         // Наборы привязок.
         let sets = self.descriptor_sets(&set_layouts, &bindings)?;
@@ -1064,6 +1159,22 @@ impl<'d> Run<'d> {
             "vkBeginCommandBuffer",
         )?;
         Ok(command_buffer)
+    }
+
+    /// Только что собранный конвейер переходит из запуска в запас видеокарты: запуск его
+    /// больше не уничтожает.
+    fn keep_pipeline(&mut self, key: PipelineKey, cached: CachedPipeline) {
+        self.set_layouts
+            .retain(|layout| !cached.set_layouts.contains(layout));
+        self.pipeline_layouts
+            .retain(|layout| *layout != cached.layout);
+        self.pipelines
+            .retain(|pipeline| *pipeline != cached.pipeline);
+        self.device
+            .pipelines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, cached);
     }
 
     /// Барьер в конце команд: всё, что записали шейдеры и копирования, видно процессору
