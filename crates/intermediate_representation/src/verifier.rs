@@ -707,6 +707,41 @@ impl FunctionVerifier<'_> {
             Operation::ClockNanoseconds => {
                 self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
             }
+            Operation::GpuRun {
+                kernel,
+                counts,
+                arguments,
+            } => {
+                let Some(callee) = self.module.functions.get(kernel.0) else {
+                    self.error(format!("kernel {} does not exist", kernel.0));
+                    return;
+                };
+                if counts.len() != 3 {
+                    self.error("`gpu_run` takes three thread counts".to_string());
+                }
+                for count in counts {
+                    self.expect_type(*count, &IrType::integer(32, false), "the thread count");
+                }
+                // Аргументы — параметры ядра после `GpuThread`.
+                let parameter_types: Vec<IrType> = callee
+                    .parameters
+                    .iter()
+                    .skip(1)
+                    .map(|parameter| callee.value_type(*parameter).clone())
+                    .collect();
+                if parameter_types.len() != arguments.len() {
+                    self.error(format!(
+                        "kernel `{}` takes {} argument(s), got {}",
+                        callee.name,
+                        parameter_types.len(),
+                        arguments.len()
+                    ));
+                }
+                for (argument, parameter_type) in arguments.iter().zip(&parameter_types) {
+                    self.expect_type(*argument, parameter_type, "the argument");
+                }
+                self.expect_result(&result_type, &IrType::Boolean);
+            }
             Operation::ClockSleep { microseconds } => {
                 self.expect_type(
                     *microseconds,

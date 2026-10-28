@@ -48,6 +48,8 @@ Usage:
                          compile a function to machine code and run it, for example:
                          flick run examples/program engine.math.SumOfSquares 10
                          --interpreter runs the IR interpreter instead of machine code,
+                         kernels (`Gpu.Run`) run on the video card if there is one;
+                         --cpu runs them on the processor, --gpu requires a video card,
                          --time prints how long compiling and running took,
                          --repeat N runs it N times and reports the best time
   flick test [--interpreter] <path> [name]
@@ -382,6 +384,22 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
             output,
         );
     }
+    // Ядра для видеокарты — из IR до оптимизаций (драйвер видеокарты оптимизирует сам).
+    let gpu_program = match &output_kind {
+        ProgramOutput::Run(options)
+            if !options.use_interpreter
+                && options.processor != KernelPlace::Processor
+                && !lowered.kernels.is_empty() =>
+        {
+            Some(gpu_code::generate(
+                &lowered.module,
+                &lowered.kernels,
+                &lowered.shaders,
+                &lowered.group_kernels,
+            ))
+        }
+        _ => None,
+    };
     let mut module = lowered.module;
     // Структура ветвлений (для генератора SPIR-V) — свойство перевода; в отладочной
     // сборке она проверяется у каждой программы, включая библиотеку и проверки.
@@ -413,7 +431,12 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         }
     }
     match output_kind {
-        ProgramOutput::Run(options) => run_function(&module, options),
+        ProgramOutput::Run(options) => {
+            if let Err(exit_code) = attach_video_card(&module, gpu_program, options) {
+                return exit_code;
+            }
+            run_function(&module, options)
+        }
         ProgramOutput::NativeTests(names) => run_native_tests(&module, names),
         ProgramOutput::Test {
             use_interpreter_only,
@@ -532,6 +555,49 @@ fn show_duration(duration: Duration) -> String {
 
 /// Выполняет функцию интерпретатором. Из командной строки можно передать только числа
 /// и `true`/`false`: их тип берётся из параметров функции.
+/// Подключает видеокарту к машинному коду программы (`Gpu.Run` идёт на ней). Без
+/// видеокарты ядра идут на процессоре; с `--gpu` это ошибка.
+fn attach_video_card(
+    module: &Module,
+    gpu_program: Option<Result<gpu_code::GpuProgram, String>>,
+    options: &RunOptions,
+) -> Result<(), ExitCode> {
+    let required = options.processor == KernelPlace::VideoCard;
+    let Some(program) = gpu_program else {
+        if required && !options.use_interpreter {
+            eprintln!("error: `--gpu`: the program has no kernels (`kernel(...) function`)");
+            return Err(ExitCode::from(2));
+        }
+        return Ok(());
+    };
+    let refuse = |reason: String| {
+        if required {
+            eprintln!("error: `--gpu`: {reason}");
+            Err(ExitCode::from(2))
+        } else {
+            Ok(())
+        }
+    };
+    let program = match program {
+        Ok(program) => program,
+        Err(error) => return refuse(format!("the kernels cannot run on a video card: {error}")),
+    };
+    let device = match gpu_device::GpuDevice::open() {
+        Ok(device) => device,
+        Err(error) => return refuse(format!("no video card: {error}")),
+    };
+    match native_execution::GpuRunner::new(device, program, module) {
+        Ok(runner) => {
+            if options.show_time {
+                eprintln!("video card: {}", runner.device_name());
+            }
+            native_execution::attach_gpu(runner);
+            Ok(())
+        }
+        Err(error) => refuse(error),
+    }
+}
+
 fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
     let main_name;
     let function_name = match &options.function {
@@ -1012,17 +1078,33 @@ struct RunOptions {
     use_interpreter: bool,
     show_time: bool,
     repeat: u32,
+    /// Где выполняется `Gpu.Run`.
+    processor: KernelPlace,
+}
+
+/// Где машинный код выполняет ядра (`Gpu.Run`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KernelPlace {
+    /// На видеокарте, если она есть; иначе на процессоре.
+    Automatic,
+    /// Только на процессоре (`--cpu`).
+    Processor,
+    /// Только на видеокарте (`--gpu`): без неё — ошибка.
+    VideoCard,
 }
 
 fn parse_run_options(written: &[String]) -> Option<(&str, RunOptions)> {
     let mut use_interpreter = false;
     let mut show_time = false;
     let mut repeat = 1;
+    let mut processor = KernelPlace::Automatic;
     let mut rest = written;
     while let Some((first, remaining)) = rest.split_first() {
         match first.as_str() {
             "--interpreter" => use_interpreter = true,
             "--time" => show_time = true,
+            "--cpu" => processor = KernelPlace::Processor,
+            "--gpu" => processor = KernelPlace::VideoCard,
             "--repeat" => {
                 let (count, after_count) = remaining.split_first()?;
                 repeat = count.parse().ok().filter(|count| *count > 0)?;
@@ -1049,6 +1131,7 @@ fn parse_run_options(written: &[String]) -> Option<(&str, RunOptions)> {
             use_interpreter,
             show_time,
             repeat,
+            processor,
         },
     ))
 }

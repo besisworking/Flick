@@ -904,6 +904,8 @@ impl<'module> Machine<'module> {
             Operation::ClockNanoseconds => {
                 Ok(Value::Integer(self.started.elapsed().as_nanos() as i128))
             }
+            // Интерпретатор — эталон на процессоре: ядро всегда выполняется циклами.
+            Operation::GpuRun { .. } => Ok(Value::Boolean(false)),
             Operation::ClockSleep { microseconds } => {
                 let Value::Integer(microseconds) = get(values, *microseconds)? else {
                     return Err(Trap::MalformedProgram(

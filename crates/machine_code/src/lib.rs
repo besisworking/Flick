@@ -73,6 +73,11 @@ pub const CLOCK_SLEEP_NAME: &str = "flick_runtime_clock_sleep";
 /// ожидания. В ядре Clutch OS это будут команды `rdtsc` и `pause` прямо в коде.
 pub const READ_TIMESTAMP_COUNTER_NAME: &str = "flick_runtime_read_timestamp_counter";
 pub const PAUSE_PROCESSOR_NAME: &str = "flick_runtime_pause_processor";
+/// `Gpu.Run` на видеокарте: `flick_runtime_gpu_run(ядро, x, y, z, адреса аргументов)` →
+/// `i8` (1 — выполнено; 0 — видеокарты нет, ядро выполняется на процессоре). Ядро — номер
+/// функции IR; адреса — по одному на аргумент ядра после `GpuThread`: где лежит значение в
+/// раскладке `DataLayout` (у составных и адресов — само значение, у чисел — место в стеке).
+pub const GPU_RUN_NAME: &str = "flick_runtime_gpu_run";
 /// `Benchmark.Keep(value)`: пустая функция, через которую значение «уходит» из кода.
 pub const KEEP_VALUE_NAME: &str = "flick_runtime_keep_value";
 pub const TIMESTAMP_COUNTER_FREQUENCY_NAME: &str = "flick_runtime_timestamp_counter_frequency";

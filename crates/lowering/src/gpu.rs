@@ -6,8 +6,8 @@
 //! `GpuThread`. Свой генератор SPIR-V переводит те же функции ядер для видеокарты.
 
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, IntegerType, IrType,
-    Operation, StructId, StructLayout, ValueId,
+    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, FunctionId, IntegerType,
+    IrType, Operation, StructId, StructLayout, ValueId,
 };
 use name_resolution::Location;
 use source_files::Span;
@@ -488,6 +488,21 @@ impl Lowerer<'_> {
         }
 
         let span = expression.span;
+        // Сначала — видеокарта, если программа к ней подключена; иначе (и в интерпретаторе)
+        // то же ядро выполняется здесь, на процессоре.
+        let done = self.append(
+            state,
+            Operation::GpuRun {
+                kernel: function,
+                counts: counts.clone(),
+                arguments: kernel_arguments.clone(),
+            },
+            IrType::Boolean,
+        );
+        let on_processor = state.builder.create_block();
+        let after = state.builder.create_block();
+        state.builder.branch(done, after, on_processor, after);
+        state.builder.switch_to(on_processor);
         // Ядро с обменом: функция группы (`group.rs`) на каждую группу по порядку.
         if self.typed.group_plans.contains_key(&kernel) {
             let group_function = self.group_function(kernel, span)?;
@@ -509,20 +524,48 @@ impl Lowerer<'_> {
                     })
                 })
             })?;
-            let IrType::Enum(result_layout) = result_type else {
-                return unsupported(expression.span, "`Gpu.Run` without a `Result`");
-            };
-            let ok_variant = self.result_variant(result_layout, "Ok");
-            return Ok(self.append(
+        } else {
+            self.thread_loops(
                 state,
-                Operation::MakeVariant {
-                    layout: result_layout,
-                    variant: ok_variant,
-                    payload: Vec::new(),
-                },
-                IrType::Enum(result_layout),
-            ));
+                function,
+                &counts,
+                &sizes,
+                &groups,
+                thread_layout,
+                &kernel_arguments,
+                span,
+            )?;
         }
+        state.builder.jump(after, Vec::new());
+        state.builder.switch_to(after);
+        let IrType::Enum(result_layout) = result_type else {
+            return unsupported(expression.span, "`Gpu.Run` without a `Result`");
+        };
+        let ok_variant = self.result_variant(result_layout, "Ok");
+        Ok(self.append(
+            state,
+            Operation::MakeVariant {
+                layout: result_layout,
+                variant: ok_variant,
+                payload: Vec::new(),
+            },
+            IrType::Enum(result_layout),
+        ))
+    }
+
+    /// Циклы по всем потокам сетки: каждый поток — вызов ядра со своим `GpuThread`.
+    #[allow(clippy::too_many_arguments)]
+    fn thread_loops(
+        &mut self,
+        state: &mut FunctionState,
+        function: FunctionId,
+        counts: &[ValueId],
+        sizes: &[ValueId],
+        groups: &[ValueId],
+        thread_layout: StructId,
+        kernel_arguments: &[ValueId],
+        span: Span,
+    ) -> LoweringResult<()> {
         let [count_x, count_y, count_z] = [counts[0], counts[1], counts[2]];
         self.counted_loop(state, count_z, span, &mut |lowerer, state, z| {
             lowerer.counted_loop(state, count_y, span, &mut |lowerer, state, y| {
@@ -551,8 +594,8 @@ impl Lowerer<'_> {
                             sizes[axis],
                         ));
                     }
-                    let local_index = lowerer.linear(state, &local, &sizes);
-                    let group_index = lowerer.linear(state, &group, &groups);
+                    let local_index = lowerer.linear(state, &local, sizes);
+                    let group_index = lowerer.linear(state, &group, groups);
                     let thread = lowerer.append(
                         state,
                         Operation::MakeStruct {
@@ -574,20 +617,7 @@ impl Lowerer<'_> {
                     Ok(())
                 })
             })
-        })?;
-        let IrType::Enum(result_layout) = result_type else {
-            return unsupported(expression.span, "`Gpu.Run` without a `Result`");
-        };
-        let ok_variant = self.result_variant(result_layout, "Ok");
-        Ok(self.append(
-            state,
-            Operation::MakeVariant {
-                layout: result_layout,
-                variant: ok_variant,
-                payload: Vec::new(),
-            },
-            IrType::Enum(result_layout),
-        ))
+        })
     }
 
     /// `a + b·размерA + c·размерA·размерB` для трёх чисел `uint32`.

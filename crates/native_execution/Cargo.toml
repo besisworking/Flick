@@ -8,6 +8,8 @@ edition.workspace = true
 [dependencies]
 intermediate_representation = { path = "../intermediate_representation" }
 machine_code = { path = "../machine_code" }
+gpu_code = { path = "../gpu_code" }
+gpu_device = { path = "../gpu_device" }
 cranelift-codegen = "0.135"
 cranelift-module = "0.135"
 cranelift-jit = "0.135"

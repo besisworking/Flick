@@ -465,6 +465,15 @@ pub enum Operation {
     ClockSleep {
         microseconds: ValueId,
     },
+    /// `Gpu.Run` на видеокарте, если программа к ней подключена: ядро `kernel` на сетке
+    /// `counts` (три `uint32`) с аргументами ядра после `GpuThread`. `bool`: выполнено ли —
+    /// если нет (видеокарты нет), то же ядро выполняется на процессоре циклами по потокам.
+    /// Интерпретатор — эталон — всегда отвечает `false`.
+    GpuRun {
+        kernel: FunctionId,
+        counts: Vec<ValueId>,
+        arguments: Vec<ValueId>,
+    },
     /// Возвращает память устройства системе.
     DmaRelease {
         address: ValueId,
@@ -746,6 +755,13 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::FileExists { path } | Operation::FileDelete { path, .. } => visit(path),
         Operation::ClockNanoseconds => {}
         Operation::ClockSleep { microseconds } => visit(microseconds),
+        Operation::GpuRun {
+            counts, arguments, ..
+        } => {
+            for value in counts.iter_mut().chain(arguments.iter_mut()) {
+                visit(value);
+            }
+        }
         Operation::PortWrite { port, value } => {
             visit(port);
             visit(value);

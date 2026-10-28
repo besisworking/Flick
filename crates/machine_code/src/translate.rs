@@ -47,6 +47,8 @@ struct ExternalFunctions {
     system_functions: Option<[FuncRef; 6]>,
     /// `Benchmark.Keep`: пустая функция среды выполнения, которой отдаётся значение.
     keep_value: Option<FuncRef>,
+    /// `Gpu.Run` на видеокарте (`GPU_RUN_NAME`).
+    gpu_run: Option<FuncRef>,
     /// Порядок двух текстов (−1, 0, 1) и текст из байтов в регионе.
     text_order: Option<FuncRef>,
     text_from_bytes: Option<FuncRef>,
@@ -472,6 +474,20 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let gpu_run = if uses(|operation| matches!(operation, Operation::GpuRun { .. })) {
+        let pointer = target.target_config().pointer_type();
+        let mut signature = target.make_signature();
+        for parameter in [types::I64, types::I32, types::I32, types::I32, pointer] {
+            signature.params.push(AbiParam::new(parameter));
+        }
+        signature.returns.push(AbiParam::new(types::I8));
+        let id = target
+            .declare_function(crate::GPU_RUN_NAME, Linkage::Import, &signature)
+            .map_err(|error| error.to_string())?;
+        Some(target.declare_func_in_func(id, &mut context.func))
+    } else {
+        None
+    };
     let keep_value = if uses(|operation| matches!(operation, Operation::KeepValue { .. })) {
         let mut signature = target.make_signature();
         signature.params.push(AbiParam::new(types::I64));
@@ -569,6 +585,7 @@ fn declare_external_functions<M: CodeModule>(
         text_order,
         text_from_bytes,
         keep_value,
+        gpu_run,
         region_partition,
         dma_allocate,
         dma_release,
@@ -1158,6 +1175,49 @@ impl Translator<'_, '_> {
             Operation::ClockNanoseconds => {
                 let [.., nanoseconds, _] = self.system_functions()?;
                 let call = self.builder.ins().call(nanoseconds, &[]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Operation::GpuRun {
+                kernel,
+                counts,
+                arguments,
+            } => {
+                let gpu_run = self.external.gpu_run.ok_or("`gpu_run` is not declared")?;
+                // Таблица адресов аргументов: составные значения и адреса — сами по себе
+                // адреса; числа, векторы и `boolean` — копия в стеке.
+                let table_size = (8 * arguments.len()).max(8) as u32;
+                let table = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    table_size,
+                    3,
+                ));
+                let table_address = self.builder.ins().stack_addr(self.pointer, table, 0);
+                for (position, argument) in arguments.iter().enumerate() {
+                    let argument_type = self.ir_type(*argument).clone();
+                    let value = self.value(*argument)?;
+                    let address = if is_aggregate(&argument_type)
+                        || matches!(argument_type, IrType::Pointer(_))
+                    {
+                        value
+                    } else {
+                        let slot = self.new_slot(&argument_type);
+                        self.store_value(slot, 0, value, &argument_type);
+                        slot
+                    };
+                    self.builder.ins().store(
+                        memory_flags(),
+                        address,
+                        table_address,
+                        (8 * position) as i32,
+                    );
+                }
+                let kernel = self.builder.ins().iconst(types::I64, kernel.0 as i64);
+                let mut call_arguments = vec![kernel];
+                for count in counts {
+                    call_arguments.push(self.value(*count)?);
+                }
+                call_arguments.push(table_address);
+                let call = self.builder.ins().call(gpu_run, &call_arguments);
                 Some(self.builder.inst_results(call)[0])
             }
             Operation::ClockSleep { microseconds } => {

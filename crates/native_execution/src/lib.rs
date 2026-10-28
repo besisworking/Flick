@@ -30,6 +30,10 @@ use machine_code::{
     define_entry_trampoline, reachable_functions,
 };
 
+mod gpu_runtime;
+
+pub use gpu_runtime::{GpuRunner, attach_gpu, detach_gpu};
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -944,6 +948,10 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
         flick_runtime_timestamp_counter_frequency as *const u8,
     );
     builder.symbol(KEEP_VALUE_NAME, flick_runtime_keep_value as *const u8);
+    builder.symbol(
+        machine_code::GPU_RUN_NAME,
+        gpu_runtime::flick_runtime_gpu_run as *const u8,
+    );
     builder.symbol(
         PAUSE_PROCESSOR_NAME,
         flick_runtime_pause_processor as *const u8,

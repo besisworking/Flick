@@ -416,6 +416,19 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::FileDelete { path, .. } => format!("file_delete v{}", path.0),
         Operation::ClockNanoseconds => "clock_nanoseconds".to_string(),
         Operation::ClockSleep { microseconds } => format!("clock_sleep v{}", microseconds.0),
+        Operation::GpuRun {
+            kernel,
+            counts,
+            arguments,
+        } => format!(
+            "gpu_run {}[{}]({})",
+            module
+                .functions
+                .get(kernel.0)
+                .map_or("?", |function| function.name.as_str()),
+            values(counts),
+            values(arguments)
+        ),
         Operation::PortWrite { port, value } => format!("port_write v{}, v{}", port.0, value.0),
         Operation::RegionPartition {
             region, capacity, ..
