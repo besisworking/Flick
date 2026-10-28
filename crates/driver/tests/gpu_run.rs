@@ -215,6 +215,115 @@ may_block function uint32 Stop(uint32 bad)
         Error(_) => 99
     }
 }
+public struct Corner
+{
+    vector4_float32 place
+    vector4_float32 tint
+}
+
+public struct Painted
+{
+    vector4_float32 position
+    vector4_float32 tint
+}
+
+vertex function Painted Pass(Corner corner, float32 lift)
+{
+    let place = corner.place
+    return Painted{position: vector4_float32{x: place.x, y: place.y - lift * place.w, z: place.z, w: place.w}, tint: corner.tint}
+}
+
+fragment function vector4_float32 Fill(Painted pixel)
+{
+    return pixel.tint
+}
+
+fragment(blend: alpha) function vector4_float32 Glass(Painted pixel, float32 strength)
+{
+    return vector4_float32{x: pixel.tint.x, y: pixel.tint.y, z: pixel.tint.z, w: pixel.tint.w * strength}
+}
+
+fragment function vector4_float32 Pattern(Painted pixel, shared GpuTexture picture)
+{
+    return picture.Sample(vector2_float32{x: pixel.tint.x, y: pixel.tint.y})
+}
+
+function Corner At(float32 x, float32 y, float32 z, float32 w, vector4_float32 tint)
+{
+    return Corner{place: vector4_float32{x: x * w, y: y * w, z: z * w, w: w}, tint: tint}
+}
+
+function uint32 Byte(float32 value)
+{
+    return match (uint32.TryFrom(value * 255.0 + 0.5))
+    {
+        Some(number) => number
+        None => 0
+    }
+}
+
+/// Сцена 48×32: треугольники с перспективой и глубиной, прозрачный поверх, текстура в
+/// углу. Печатаются байты всех точек.
+may_block function Result<uint32, GpuError> Scene()
+{
+    uint32 width = 48
+    uint32 height = 32
+    let red = vector4_float32{x: 1.0, y: 0.0, z: 0.0, w: 1.0}
+    let green = vector4_float32{x: 0.0, y: 1.0, z: 0.0, w: 1.0}
+    let blue = vector4_float32{x: 0.0, y: 0.0, z: 1.0, w: 1.0}
+    var frame = try Gpu.NewTexture(width, height, vector4_float32{x: 0.2, y: 0.4, z: 0.6, w: 0.8})
+    var depth = try Gpu.NewDepthBuffer(width, height)
+    var near = try Gpu.NewArray(3, At(-1.0, -1.0, 0.25, 1.0, red))
+    near.Write(1, At(0.9, -0.8, 0.75, 3.0, green))
+    near.Write(2, At(-0.7, 0.95, 0.5, 1.5, blue))
+    try Gpu.DrawWithDepth(Pass, Fill, near, frame, depth, 0.0)
+    var far = try Gpu.NewArray(3, At(1.0, 1.0, 0.4, 1.0, green))
+    far.Write(1, At(-1.6, 1.0, 0.4, 1.0, green))
+    far.Write(2, At(1.0, -1.6, 0.4, 1.0, blue))
+    try Gpu.DrawWithDepth(Pass, Fill, far, frame, depth, 0.1)
+    var glass = try Gpu.NewArray(3, At(-0.5, -0.5, 0.1, 1.0, vector4_float32{x: 1.0, y: 1.0, z: 1.0, w: 0.6}))
+    glass.Write(1, At(0.8, -0.2, 0.1, 1.0, vector4_float32{x: 0.0, y: 1.0, z: 1.0, w: 0.3}))
+    glass.Write(2, At(0.1, 0.9, 0.1, 1.0, vector4_float32{x: 1.0, y: 0.0, z: 1.0, w: 0.9}))
+    try Gpu.Draw(Pass, Glass, glass, frame, 0.0, 0.8)
+    var picture = try Gpu.NewTexture(4, 4, red)
+    uint32 side = 4
+    for (let y in 0..side)
+    {
+        for (let x in 0..side)
+        {
+            let level = float32.NearestFrom((x + y * side) * 16) / 255.0
+            picture.Write(x, y, vector4_float32{x: level, y: 1.0 - level, z: 0.2, w: 1.0})
+        }
+    }
+    var corner = try Gpu.NewArray(3, At(0.3, 0.3, 0.05, 1.0, vector4_float32{x: -0.2, y: -0.3, z: 0.0, w: 1.0}))
+    corner.Write(1, At(1.0, 0.3, 0.05, 1.0, vector4_float32{x: 1.7, y: -0.3, z: 0.0, w: 1.0}))
+    corner.Write(2, At(0.3, 1.0, 0.05, 1.0, vector4_float32{x: -0.2, y: 1.6, z: 0.0, w: 1.0}))
+    try Gpu.Draw(Pass, Pattern, corner, frame, 0.0, picture)
+    for (let y in 0..height)
+    {
+        for (let x in 0..width)
+        {
+            let color = frame.Read(x, y)
+            Console.Print(Byte(color.x))
+            Console.Print(" ")
+            Console.Print(Byte(color.y))
+            Console.Print(" ")
+            Console.Print(Byte(color.z))
+            Console.Print(" ")
+            Console.PrintLine(Byte(color.w))
+        }
+    }
+    return ok(0)
+}
+
+may_block function uint32 Draw()
+{
+    return match (Scene())
+    {
+        Ok(code) => code
+        Error(_) => 99
+    }
+}
 "#;
 
 /// Пишет программу во временную папку и запускает `flick run` с её функцией.
@@ -287,4 +396,36 @@ fn a_kernel_that_stops_stops_the_program() {
     if requires_gpu() {
         assert!(errors.contains("video card, thread 5"), "{errors}");
     }
+}
+
+/// Рисование на видеокарте совпадает с эталоном на процессоре: цвет — до двух ступеней
+/// (смешивание в точности видеокарты), точки на самой границе треугольников — не больше 2%.
+#[test]
+fn drawing_on_the_video_card_matches_the_processor() {
+    let processor = run("draw-processor", &["--cpu"], "game.Draw", &[]);
+    assert!(processor.status.success(), "{}", text(&processor.stderr));
+    let options: &[&str] = if requires_gpu() { &["--gpu"] } else { &[] };
+    let card = run("draw-card", options, "game.Draw", &[]);
+    assert!(card.status.success(), "{}", text(&card.stderr));
+    let points = |output: &Output| -> Vec<Vec<u32>> {
+        text(&output.stdout)
+            .lines()
+            .filter(|line| line.contains(' '))
+            .map(|line| line.split(' ').map(|part| part.parse().unwrap()).collect())
+            .collect()
+    };
+    let expected = points(&processor);
+    let actual = points(&card);
+    assert_eq!(expected.len(), 48 * 32);
+    assert_eq!(actual.len(), expected.len());
+    let different = expected
+        .iter()
+        .zip(&actual)
+        .filter(|(left, right)| left.iter().zip(*right).any(|(a, b)| a.abs_diff(*b) > 2))
+        .count();
+    eprintln!("{different} of {} points differ", expected.len());
+    assert!(
+        different * 50 <= expected.len(),
+        "{different} points differ"
+    );
 }

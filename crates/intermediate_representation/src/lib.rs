@@ -474,6 +474,16 @@ pub enum Operation {
         counts: Vec<ValueId>,
         arguments: Vec<ValueId>,
     },
+    /// `Gpu.Draw` / `Gpu.DrawWithDepth` на видеокарте, если программа к ней подключена:
+    /// аргументы — вершины, цель, буфер глубины (если `has_depth`), затем значения
+    /// вершинного и пиксельного шейдеров. `bool`: выполнено ли — если нет, рисует эталонный
+    /// растеризатор на процессоре. Интерпретатор всегда отвечает `false`.
+    GpuDraw {
+        vertex: FunctionId,
+        fragment: FunctionId,
+        has_depth: bool,
+        arguments: Vec<ValueId>,
+    },
     /// Возвращает память устройства системе.
     DmaRelease {
         address: ValueId,
@@ -759,6 +769,11 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
             counts, arguments, ..
         } => {
             for value in counts.iter_mut().chain(arguments.iter_mut()) {
+                visit(value);
+            }
+        }
+        Operation::GpuDraw { arguments, .. } => {
+            for value in arguments {
                 visit(value);
             }
         }

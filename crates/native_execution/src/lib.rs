@@ -953,6 +953,10 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
         gpu_runtime::flick_runtime_gpu_run as *const u8,
     );
     builder.symbol(
+        machine_code::GPU_DRAW_NAME,
+        gpu_runtime::flick_runtime_gpu_draw as *const u8,
+    );
+    builder.symbol(
         PAUSE_PROCESSOR_NAME,
         flick_runtime_pause_processor as *const u8,
     );

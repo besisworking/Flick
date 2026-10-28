@@ -47,8 +47,9 @@ struct ExternalFunctions {
     system_functions: Option<[FuncRef; 6]>,
     /// `Benchmark.Keep`: пустая функция среды выполнения, которой отдаётся значение.
     keep_value: Option<FuncRef>,
-    /// `Gpu.Run` на видеокарте (`GPU_RUN_NAME`).
+    /// `Gpu.Run` и `Gpu.Draw` на видеокарте (`GPU_RUN_NAME`, `GPU_DRAW_NAME`).
     gpu_run: Option<FuncRef>,
+    gpu_draw: Option<FuncRef>,
     /// Порядок двух текстов (−1, 0, 1) и текст из байтов в регионе.
     text_order: Option<FuncRef>,
     text_from_bytes: Option<FuncRef>,
@@ -488,6 +489,20 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let gpu_draw = if uses(|operation| matches!(operation, Operation::GpuDraw { .. })) {
+        let pointer = target.target_config().pointer_type();
+        let mut signature = target.make_signature();
+        for parameter in [types::I64, types::I64, types::I8, pointer] {
+            signature.params.push(AbiParam::new(parameter));
+        }
+        signature.returns.push(AbiParam::new(types::I8));
+        let id = target
+            .declare_function(crate::GPU_DRAW_NAME, Linkage::Import, &signature)
+            .map_err(|error| error.to_string())?;
+        Some(target.declare_func_in_func(id, &mut context.func))
+    } else {
+        None
+    };
     let keep_value = if uses(|operation| matches!(operation, Operation::KeepValue { .. })) {
         let mut signature = target.make_signature();
         signature.params.push(AbiParam::new(types::I64));
@@ -586,6 +601,7 @@ fn declare_external_functions<M: CodeModule>(
         text_from_bytes,
         keep_value,
         gpu_run,
+        gpu_draw,
         region_partition,
         dma_allocate,
         dma_release,
@@ -664,6 +680,37 @@ impl Translator<'_, '_> {
     fn size_and_alignment(&self, value_type: &IrType) -> (u64, u64) {
         let layout = self.layout.layout_of(value_type);
         (layout.size, layout.alignment)
+    }
+
+    /// Таблица адресов аргументов для среды выполнения (`GPU_RUN_NAME`): составные значения
+    /// и адреса — сами по себе адреса; числа, векторы и `boolean` — копия в стеке.
+    fn argument_table(&mut self, arguments: &[ValueId]) -> TranslationResult<Value> {
+        let table_size = (8 * arguments.len()).max(8) as u32;
+        let table = self.builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            table_size,
+            3,
+        ));
+        let table_address = self.builder.ins().stack_addr(self.pointer, table, 0);
+        for (position, argument) in arguments.iter().enumerate() {
+            let argument_type = self.ir_type(*argument).clone();
+            let value = self.value(*argument)?;
+            let address =
+                if is_aggregate(&argument_type) || matches!(argument_type, IrType::Pointer(_)) {
+                    value
+                } else {
+                    let slot = self.new_slot(&argument_type);
+                    self.store_value(slot, 0, value, &argument_type);
+                    slot
+                };
+            self.builder.ins().store(
+                memory_flags(),
+                address,
+                table_address,
+                (8 * position) as i32,
+            );
+        }
+        Ok(table_address)
     }
 
     /// Новое место в памяти функции; возвращает его адрес.
@@ -1183,34 +1230,7 @@ impl Translator<'_, '_> {
                 arguments,
             } => {
                 let gpu_run = self.external.gpu_run.ok_or("`gpu_run` is not declared")?;
-                // Таблица адресов аргументов: составные значения и адреса — сами по себе
-                // адреса; числа, векторы и `boolean` — копия в стеке.
-                let table_size = (8 * arguments.len()).max(8) as u32;
-                let table = self.builder.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    table_size,
-                    3,
-                ));
-                let table_address = self.builder.ins().stack_addr(self.pointer, table, 0);
-                for (position, argument) in arguments.iter().enumerate() {
-                    let argument_type = self.ir_type(*argument).clone();
-                    let value = self.value(*argument)?;
-                    let address = if is_aggregate(&argument_type)
-                        || matches!(argument_type, IrType::Pointer(_))
-                    {
-                        value
-                    } else {
-                        let slot = self.new_slot(&argument_type);
-                        self.store_value(slot, 0, value, &argument_type);
-                        slot
-                    };
-                    self.builder.ins().store(
-                        memory_flags(),
-                        address,
-                        table_address,
-                        (8 * position) as i32,
-                    );
-                }
+                let table_address = self.argument_table(arguments)?;
                 let kernel = self.builder.ins().iconst(types::I64, kernel.0 as i64);
                 let mut call_arguments = vec![kernel];
                 for count in counts {
@@ -1218,6 +1238,23 @@ impl Translator<'_, '_> {
                 }
                 call_arguments.push(table_address);
                 let call = self.builder.ins().call(gpu_run, &call_arguments);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Operation::GpuDraw {
+                vertex,
+                fragment,
+                has_depth,
+                arguments,
+            } => {
+                let gpu_draw = self.external.gpu_draw.ok_or("`gpu_draw` is not declared")?;
+                let table_address = self.argument_table(arguments)?;
+                let vertex = self.builder.ins().iconst(types::I64, vertex.0 as i64);
+                let fragment = self.builder.ins().iconst(types::I64, fragment.0 as i64);
+                let has_depth = self.builder.ins().iconst(types::I8, i64::from(*has_depth));
+                let call = self
+                    .builder
+                    .ins()
+                    .call(gpu_draw, &[vertex, fragment, has_depth, table_address]);
                 Some(self.builder.inst_results(call)[0])
             }
             Operation::ClockSleep { microseconds } => {

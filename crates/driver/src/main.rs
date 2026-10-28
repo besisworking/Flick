@@ -48,7 +48,8 @@ Usage:
                          compile a function to machine code and run it, for example:
                          flick run examples/program engine.math.SumOfSquares 10
                          --interpreter runs the IR interpreter instead of machine code,
-                         kernels (`Gpu.Run`) run on the video card if there is one;
+                         kernels and drawing (`Gpu.Run`, `Gpu.Draw`) run on the video
+                         card if there is one;
                          --cpu runs them on the processor, --gpu requires a video card,
                          --time prints how long compiling and running took,
                          --repeat N runs it N times and reports the best time
@@ -384,18 +385,42 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
             output,
         );
     }
-    // Ядра для видеокарты — из IR до оптимизаций (драйвер видеокарты оптимизирует сам).
+    // Ядра и шейдеры для видеокарты — из IR до оптимизаций (драйвер видеокарты оптимизирует
+    // сам); с ними — смешивание и стороны пиксельных шейдеров по именам.
     let gpu_program = match &output_kind {
         ProgramOutput::Run(options)
             if !options.use_interpreter
                 && options.processor != KernelPlace::Processor
-                && !lowered.kernels.is_empty() =>
+                && !(lowered.kernels.is_empty() && lowered.shaders.is_empty()) =>
         {
-            Some(gpu_code::generate(
-                &lowered.module,
-                &lowered.kernels,
-                &lowered.shaders,
-                &lowered.group_kernels,
+            let settings: Vec<(String, gpu_device::Blending, gpu_device::Faces)> = lowered
+                .fragment_settings
+                .iter()
+                .map(|(function, blending, faces)| {
+                    let blending = match blending {
+                        syntax_tree::Blending::Replace => gpu_device::Blending::Replace,
+                        syntax_tree::Blending::Alpha => gpu_device::Blending::Alpha,
+                        syntax_tree::Blending::Add => gpu_device::Blending::Add,
+                    };
+                    let faces = match faces {
+                        syntax_tree::Faces::Both => gpu_device::Faces::Both,
+                        syntax_tree::Faces::Front => gpu_device::Faces::Front,
+                    };
+                    (
+                        lowered.module.functions[function.0].name.clone(),
+                        blending,
+                        faces,
+                    )
+                })
+                .collect();
+            Some((
+                gpu_code::generate(
+                    &lowered.module,
+                    &lowered.kernels,
+                    &lowered.shaders,
+                    &lowered.group_kernels,
+                ),
+                settings,
             ))
         }
         _ => None,
@@ -555,17 +580,25 @@ fn show_duration(duration: Duration) -> String {
 
 /// Выполняет функцию интерпретатором. Из командной строки можно передать только числа
 /// и `true`/`false`: их тип берётся из параметров функции.
+/// Модуль SPIR-V программы (или почему его нет) и настройки пиксельных шейдеров.
+type GpuModule = (
+    Result<gpu_code::GpuProgram, String>,
+    Vec<(String, gpu_device::Blending, gpu_device::Faces)>,
+);
+
 /// Подключает видеокарту к машинному коду программы (`Gpu.Run` идёт на ней). Без
 /// видеокарты ядра идут на процессоре; с `--gpu` это ошибка.
 fn attach_video_card(
     module: &Module,
-    gpu_program: Option<Result<gpu_code::GpuProgram, String>>,
+    gpu_program: Option<GpuModule>,
     options: &RunOptions,
 ) -> Result<(), ExitCode> {
     let required = options.processor == KernelPlace::VideoCard;
-    let Some(program) = gpu_program else {
+    let Some((program, settings)) = gpu_program else {
         if required && !options.use_interpreter {
-            eprintln!("error: `--gpu`: the program has no kernels (`kernel(...) function`)");
+            eprintln!(
+                "error: `--gpu`: the program has no kernels or shaders (`kernel(...) function`, `vertex function`, `fragment function`)"
+            );
             return Err(ExitCode::from(2));
         }
         return Ok(());
@@ -586,7 +619,7 @@ fn attach_video_card(
         Ok(device) => device,
         Err(error) => return refuse(format!("no video card: {error}")),
     };
-    match native_execution::GpuRunner::new(device, program, module) {
+    match native_execution::GpuRunner::new(device, program, module, &settings) {
         Ok(runner) => {
             if options.show_time {
                 eprintln!("video card: {}", runner.device_name());

@@ -128,6 +128,24 @@ impl Lowerer<'_> {
         for (argument, parameter) in values.iter().zip(parameters) {
             call_arguments.push(self.lower_argument(state, &argument.value, parameter.passing)?);
         }
+        // Сначала — видеокарта, если программа к ней подключена; иначе (и в интерпретаторе)
+        // рисует эталонный растеризатор на процессоре.
+        let vertex_function = self.request_function(vertex, &Substitution::new());
+        let fragment_function = self.request_function(fragment, &Substitution::new());
+        let done = self.append(
+            state,
+            Operation::GpuDraw {
+                vertex: vertex_function,
+                fragment: fragment_function,
+                has_depth: with_depth,
+                arguments: call_arguments.clone(),
+            },
+            IrType::Boolean,
+        );
+        let on_processor = state.builder.create_block();
+        let after = state.builder.create_block();
+        state.builder.branch(done, after, on_processor, after);
+        state.builder.switch_to(on_processor);
         self.append(
             state,
             Operation::Call {
@@ -136,6 +154,8 @@ impl Lowerer<'_> {
             },
             IrType::Unit,
         );
+        state.builder.jump(after, Vec::new());
+        state.builder.switch_to(after);
         let IrType::Enum(result_layout) = result_type else {
             return unsupported(expression.span, "`Gpu.Draw` without a `Result`");
         };

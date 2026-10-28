@@ -78,6 +78,10 @@ pub const PAUSE_PROCESSOR_NAME: &str = "flick_runtime_pause_processor";
 /// функции IR; адреса — по одному на аргумент ядра после `GpuThread`: где лежит значение в
 /// раскладке `DataLayout` (у составных и адресов — само значение, у чисел — место в стеке).
 pub const GPU_RUN_NAME: &str = "flick_runtime_gpu_run";
+/// `Gpu.Draw` на видеокарте: `flick_runtime_gpu_draw(вершинный, пиксельный, есть ли
+/// глубина, адреса аргументов)` → `i8` (как `GPU_RUN_NAME`; аргументы — вершины, цель,
+/// буфер глубины, значения шейдеров).
+pub const GPU_DRAW_NAME: &str = "flick_runtime_gpu_draw";
 /// `Benchmark.Keep(value)`: пустая функция, через которую значение «уходит» из кода.
 pub const KEEP_VALUE_NAME: &str = "flick_runtime_keep_value";
 pub const TIMESTAMP_COUNTER_FREQUENCY_NAME: &str = "flick_runtime_timestamp_counter_frequency";

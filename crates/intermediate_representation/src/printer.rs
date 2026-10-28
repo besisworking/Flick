@@ -416,6 +416,26 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::FileDelete { path, .. } => format!("file_delete v{}", path.0),
         Operation::ClockNanoseconds => "clock_nanoseconds".to_string(),
         Operation::ClockSleep { microseconds } => format!("clock_sleep v{}", microseconds.0),
+        Operation::GpuDraw {
+            vertex,
+            fragment,
+            has_depth,
+            arguments,
+        } => {
+            let name = |function: &crate::FunctionId| {
+                module
+                    .functions
+                    .get(function.0)
+                    .map_or("?", |function| function.name.as_str())
+            };
+            format!(
+                "gpu_draw{} {}, {}({})",
+                if *has_depth { ".depth" } else { "" },
+                name(vertex),
+                name(fragment),
+                values(arguments)
+            )
+        }
         Operation::GpuRun {
             kernel,
             counts,

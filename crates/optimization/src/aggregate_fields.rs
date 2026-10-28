@@ -106,6 +106,7 @@ fn may_write_memory(operation: &Operation) -> bool {
             | Operation::ClockNanoseconds
             | Operation::ClockSleep { .. }
             | Operation::GpuRun { .. }
+            | Operation::GpuDraw { .. }
             | Operation::PortWrite { .. }
             | Operation::RegionCopyArray { .. }
             | Operation::AtomicStore { .. }

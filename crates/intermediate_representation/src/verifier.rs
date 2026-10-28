@@ -707,6 +707,29 @@ impl FunctionVerifier<'_> {
             Operation::ClockNanoseconds => {
                 self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
             }
+            Operation::GpuDraw {
+                vertex,
+                fragment,
+                has_depth,
+                arguments,
+            } => {
+                let shaders = [vertex, fragment].map(|shader| self.module.functions.get(shader.0));
+                let [Some(vertex), Some(fragment)] = shaders else {
+                    self.error("`gpu_draw` of a shader that does not exist".to_string());
+                    return;
+                };
+                let expected = 2
+                    + usize::from(*has_depth)
+                    + vertex.parameters.len().saturating_sub(1)
+                    + fragment.parameters.len().saturating_sub(1);
+                if arguments.len() != expected {
+                    self.error(format!(
+                        "`gpu_draw` takes {expected} argument(s), got {}",
+                        arguments.len()
+                    ));
+                }
+                self.expect_result(&result_type, &IrType::Boolean);
+            }
             Operation::GpuRun {
                 kernel,
                 counts,

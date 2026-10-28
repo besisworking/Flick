@@ -1,7 +1,7 @@
-//! `Gpu.Run` из машинного кода на настоящей видеокарте.
+//! `Gpu.Run` и `Gpu.Draw` из машинного кода на настоящей видеокарте.
 //!
 //! Машинный код зовёт `flick_runtime_gpu_run(ядро, x, y, z, адреса)` (`machine_code::
-//! GPU_RUN_NAME`). Если программа подключена к видеокарте (`attach_gpu`), здесь байты
+//! GPU_RUN_NAME`) и `flick_runtime_gpu_draw` (`GPU_DRAW_NAME`). Если программа подключена к видеокарте (`attach_gpu`), здесь байты
 //! массивов и текстур читаются из памяти программы по раскладке `DataLayout`, ядро
 //! выполняется через `gpu_device`, и записанные массивы и текстуры копируются обратно.
 //! Без видеокарты ответ — 0, и то же ядро выполняется циклами на процессоре.
@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use gpu_code::GpuProgram;
 use gpu_code::simulator::{Dispatch, GpuTrap, ImageSize};
-use gpu_device::GpuDevice;
+use gpu_device::{Blending, DrawCall, Faces, GpuDevice};
 use intermediate_representation::{DataLayout, IrType, Module};
 use machine_code::RuntimeTrap;
 
@@ -25,6 +25,31 @@ pub struct GpuRunner {
     program: GpuProgram,
     /// План ядра по номеру его функции IR.
     kernels: HashMap<usize, KernelPlan>,
+    /// План шейдера по номеру его функции IR.
+    shaders: HashMap<usize, ShaderPlan>,
+    /// Где поля у структур текстуры и буфера глубины.
+    texture_fields: Option<ImageFields>,
+    depth_fields: Option<ImageFields>,
+}
+
+/// Смещения полей `GpuTexture` / `GpuDepthBuffer`: ширина, высота, массив точек.
+#[derive(Clone, Copy)]
+struct ImageFields {
+    width: u64,
+    height: u64,
+    points: u64,
+}
+
+/// Шейдер рисования: имя точки входа, настройки и что делать с его значениями.
+struct ShaderPlan {
+    name: String,
+    /// Смещение массива у `GpuArray` входов (у вершинного шейдера).
+    items_offset: u64,
+    blending: Blending,
+    faces: Faces,
+    /// Параметры после первого: значения в константы и текстуры (только `shared`).
+    parameters: Vec<ParameterPlan>,
+    texture_count: usize,
 }
 
 /// Как превратить аргументы ядра в запуск.
@@ -62,13 +87,105 @@ enum ParameterPlan {
 }
 
 impl GpuRunner {
-    /// Связывает модуль SPIR-V программы с её функциями IR (ядра — по полным именам).
+    /// Связывает модуль SPIR-V программы с её функциями IR (ядра и шейдеры — по полным
+    /// именам). `fragment_settings` — смешивание и стороны пиксельных шейдеров по именам.
     pub fn new(
         device: GpuDevice,
         program: GpuProgram,
         module: &Module,
+        fragment_settings: &[(String, Blending, Faces)],
     ) -> Result<GpuRunner, String> {
         let layout = DataLayout::new(module);
+        let image_fields = |name: &str| {
+            module
+                .structs
+                .iter()
+                .position(|structure| structure.name == name)
+                .map(|id| {
+                    let offsets = &layout.structs[id].field_offsets;
+                    ImageFields {
+                        width: offsets[1],
+                        height: offsets[2],
+                        points: offsets[3],
+                    }
+                })
+        };
+        let texture_fields = image_fields("GpuTexture");
+        let depth_fields = image_fields("GpuDepthBuffer");
+        let mut shaders = HashMap::new();
+        for interface in &program.shaders {
+            let Some(function_index) = module
+                .functions
+                .iter()
+                .position(|function| function.name == interface.name)
+            else {
+                return Err(format!("shader `{}` is not in the program", interface.name));
+            };
+            let function = &module.functions[function_index];
+            // `GpuArray` входов: смещение массива в структуре.
+            let input_type = function
+                .parameters
+                .first()
+                .map(|parameter| function.value_type(*parameter).clone());
+            let items_offset = module
+                .structs
+                .iter()
+                .enumerate()
+                .find(|(_, structure)| {
+                    structure.name == "GpuArray"
+                        && matches!(&structure.fields[1].1, IrType::Array(element) if Some(element.as_ref()) == input_type.as_ref())
+                })
+                .map_or(8, |(id, _)| layout.structs[id].field_offsets[1]);
+            let mut parameters = Vec::new();
+            let mut textures = 0usize;
+            let mut values = interface.value_offsets.iter();
+            for parameter in function.parameters.iter().skip(1) {
+                let parameter_type = function.value_type(*parameter);
+                let is_texture = matches!(parameter_type, IrType::Struct(id) if module.structs[id.0].name == "GpuTexture");
+                if is_texture {
+                    let Some(fields) = texture_fields else {
+                        return Err("`GpuTexture` is not in the program".to_string());
+                    };
+                    parameters.push(ParameterPlan::Texture {
+                        binding: textures,
+                        width_offset: fields.width,
+                        height_offset: fields.height,
+                        texels_offset: fields.points,
+                        is_written: false,
+                    });
+                    textures += 1;
+                } else {
+                    let Some(push_offset) = values.next() else {
+                        return Err(format!(
+                            "shader `{}`: more values than the video card expects",
+                            interface.name
+                        ));
+                    };
+                    parameters.push(ParameterPlan::Value {
+                        push_offset: *push_offset,
+                        size: layout.layout_of(parameter_type).size,
+                        is_boolean: *parameter_type == IrType::Boolean,
+                    });
+                }
+            }
+            let (blending, faces) = fragment_settings
+                .iter()
+                .find(|(name, _, _)| *name == interface.name)
+                .map_or((Blending::Replace, Faces::Both), |(_, blending, faces)| {
+                    (*blending, *faces)
+                });
+            shaders.insert(
+                function_index,
+                ShaderPlan {
+                    name: interface.name.clone(),
+                    items_offset,
+                    blending,
+                    faces,
+                    parameters,
+                    texture_count: textures,
+                },
+            );
+        }
         let mut kernels = HashMap::new();
         for interface in &program.kernels {
             let Some(function_index) = module
@@ -156,6 +273,9 @@ impl GpuRunner {
             device,
             program,
             kernels,
+            shaders,
+            texture_fields,
+            depth_fields,
         })
     }
 
@@ -246,16 +366,8 @@ impl GpuRunner {
                     size,
                     is_boolean,
                 } => {
-                    let start = push_offset as usize;
-                    if is_boolean {
-                        // SAFETY: `boolean` — один байт в месте стека.
-                        let value = u32::from(unsafe { address.read() } != 0);
-                        push[start..start + 4].copy_from_slice(&value.to_le_bytes());
-                    } else {
-                        // SAFETY: значение — `size` байтов по адресу.
-                        let bytes = unsafe { std::slice::from_raw_parts(address, size as usize) };
-                        push[start..start + size as usize].copy_from_slice(bytes);
-                    }
+                    // SAFETY: значение по адресу таблицы (`size` байтов или `boolean`).
+                    unsafe { write_value(&mut push, push_offset, size, is_boolean, address) };
                 }
             }
         }
@@ -276,6 +388,186 @@ impl GpuRunner {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination, bytes.len()) };
         }
         Ok(trap)
+    }
+}
+
+impl GpuRunner {
+    /// Рисование; `Ok(None)` — без ловушки.
+    ///
+    /// # Safety
+    ///
+    /// `addresses` — вершины, цель, буфер глубины (если `has_depth`), затем значения
+    /// вершинного и пиксельного шейдеров, как их кладёт машинный код (`GPU_DRAW_NAME`).
+    #[allow(unsafe_code)]
+    unsafe fn draw(
+        &self,
+        vertex: usize,
+        fragment: usize,
+        has_depth: bool,
+        addresses: *const *const u8,
+    ) -> Result<Option<GpuTrap>, String> {
+        let (Some(vertex_plan), Some(fragment_plan)) =
+            (self.shaders.get(&vertex), self.shaders.get(&fragment))
+        else {
+            return Err("the shaders are not in the video card module".to_string());
+        };
+        let Some(texture_fields) = self.texture_fields else {
+            return Err("`GpuTexture` is not in the program".to_string());
+        };
+        // SAFETY: таблица адресов по `# Safety`.
+        let address = |position: usize| unsafe { *addresses.add(position) };
+        let vertex_interface = self
+            .program
+            .shaders
+            .iter()
+            .find(|shader| shader.name == vertex_plan.name)
+            .ok_or("no vertex shader interface")?;
+        // Вершины.
+        // SAFETY: `GpuArray` в памяти программы; массив — адрес элементов и число.
+        let (vertex_data, vertex_count) =
+            unsafe { array_parts(address(0).add(vertex_plan.items_offset as usize)) };
+        let vertex_bytes = vertex_count as usize * vertex_interface.input_stride as usize;
+        // SAFETY: элементы массива вершин — `vertex_bytes` байтов.
+        let vertices = unsafe { std::slice::from_raw_parts(vertex_data, vertex_bytes) };
+        // Цель.
+        // SAFETY: поля `GpuTexture` по смещениям раскладки.
+        let (width, height, target_data, target_count) =
+            unsafe { image_parts(address(1), texture_fields) };
+        let pixel_count = width as usize * height as usize;
+        if target_count as usize != pixel_count {
+            return Err("the target texture has the wrong number of points".to_string());
+        }
+        // SAFETY: точки цели — `pixel_count` чисел `uint32`; их меняет только этот вызов.
+        let target =
+            unsafe { std::slice::from_raw_parts_mut(target_data.cast_mut(), pixel_count * 4) };
+        let mut next = 2;
+        let depth = if has_depth {
+            let Some(depth_fields) = self.depth_fields else {
+                return Err("`GpuDepthBuffer` is not in the program".to_string());
+            };
+            // SAFETY: поля `GpuDepthBuffer` по смещениям раскладки.
+            let (depth_width, depth_height, depth_data, depth_count) =
+                unsafe { image_parts(address(next), depth_fields) };
+            next += 1;
+            if depth_width != width || depth_height != height || depth_count as usize != pixel_count
+            {
+                return Err("the depth buffer is not the size of the target".to_string());
+            }
+            // SAFETY: глубины — `pixel_count` чисел `float32`, выровненных как `f32`.
+            Some(unsafe {
+                std::slice::from_raw_parts_mut(depth_data.cast::<f32>().cast_mut(), pixel_count)
+            })
+        } else {
+            None
+        };
+        // Значения шейдеров: константы (вершинный — 0…63, пиксельный — 64…127) и текстуры
+        // пиксельного шейдера.
+        let mut push = vec![0u8; 128];
+        let mut textures = vec![Vec::new(); fragment_plan.texture_count];
+        let mut images = Vec::new();
+        for (plan, is_fragment) in [(vertex_plan, false), (fragment_plan, true)] {
+            for parameter in &plan.parameters {
+                let value_address = address(next);
+                next += 1;
+                match *parameter {
+                    ParameterPlan::Value {
+                        push_offset,
+                        size,
+                        is_boolean,
+                    } => {
+                        // SAFETY: значение по адресу таблицы (`size` байтов или `boolean`).
+                        unsafe {
+                            write_value(&mut push, push_offset, size, is_boolean, value_address)
+                        };
+                    }
+                    ParameterPlan::Texture { binding, .. } if is_fragment => {
+                        // SAFETY: `GpuTexture` в памяти программы.
+                        let (texture_width, texture_height, data, count) =
+                            unsafe { image_parts(value_address, texture_fields) };
+                        // SAFETY: точки текстуры — `count` чисел `uint32`.
+                        textures[binding] =
+                            unsafe { std::slice::from_raw_parts(data, count as usize * 4) }
+                                .to_vec();
+                        images.push(ImageSize {
+                            binding: binding as u32,
+                            width: texture_width,
+                            height: texture_height,
+                        });
+                    }
+                    _ => {
+                        return Err(
+                            "textures in vertex shaders on the video card are not supported yet"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        self.device.draw(
+            &self.program,
+            DrawCall {
+                vertex_shader: &vertex_plan.name,
+                fragment_shader: &fragment_plan.name,
+                vertices,
+                vertex_count: vertex_count as u32,
+                push_constants: &push,
+                blending: fragment_plan.blending,
+                faces: fragment_plan.faces,
+                width,
+                height,
+                target,
+                depth,
+                textures: &textures,
+                images: &images,
+            },
+        )
+    }
+}
+
+/// Значение аргумента — в константы запуска (`boolean` — как `uint32`).
+///
+/// # Safety
+///
+/// По адресу — значение размером `size` (или один байт `boolean`).
+#[allow(unsafe_code)]
+unsafe fn write_value(
+    push: &mut [u8],
+    offset: u32,
+    size: u64,
+    is_boolean: bool,
+    address: *const u8,
+) {
+    let start = offset as usize;
+    if is_boolean {
+        // SAFETY: см. `# Safety`.
+        let value = u32::from(unsafe { address.read() } != 0);
+        push[start..start + 4].copy_from_slice(&value.to_le_bytes());
+    } else {
+        // SAFETY: см. `# Safety`.
+        let bytes = unsafe { std::slice::from_raw_parts(address, size as usize) };
+        push[start..start + size as usize].copy_from_slice(bytes);
+    }
+}
+
+/// Ширина, высота, адрес точек и их число у текстуры или буфера глубины в памяти.
+///
+/// # Safety
+///
+/// `address` — структура `GpuTexture` или `GpuDepthBuffer` с полями `fields`.
+#[allow(unsafe_code)]
+unsafe fn image_parts(address: *const u8, fields: ImageFields) -> (u32, u32, *const u8, u64) {
+    // SAFETY: см. `# Safety`.
+    unsafe {
+        let width = address
+            .add(fields.width as usize)
+            .cast::<u32>()
+            .read_unaligned();
+        let height = address
+            .add(fields.height as usize)
+            .cast::<u32>()
+            .read_unaligned();
+        let (data, count) = array_parts(address.add(fields.points as usize));
+        (width, height, data, count)
     }
 }
 
@@ -353,6 +645,46 @@ pub(crate) extern "C" fn flick_runtime_gpu_run(
         Err(error) => {
             eprintln!(
                 "warning: the video card failed ({error}); kernels run on the processor from now on"
+            );
+            *guard = None;
+            0
+        }
+    }
+}
+
+/// `Gpu.Draw` из машинного кода: 1 — нарисовано на видеокарте, 0 — рисовать на процессоре.
+#[allow(unsafe_code)]
+pub(crate) extern "C" fn flick_runtime_gpu_draw(
+    vertex: i64,
+    fragment: i64,
+    has_depth: i8,
+    addresses: *const *const u8,
+) -> i8 {
+    let mut guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(gpu) = guard.as_ref() else {
+        return 0;
+    };
+    // SAFETY: машинный код кладёт таблицу адресов аргументов рисования (`GPU_DRAW_NAME`).
+    match unsafe {
+        gpu.draw(
+            vertex as usize,
+            fragment as usize,
+            has_depth != 0,
+            addresses,
+        )
+    } {
+        Ok(None) => 1,
+        Ok(Some(trap)) => {
+            let reason = runtime_trap(trap);
+            eprintln!(
+                "the program stopped: {} (in a shader on the video card)",
+                reason.message()
+            );
+            std::process::exit(crate::TRAP_EXIT_CODE)
+        }
+        Err(error) => {
+            eprintln!(
+                "warning: the video card failed ({error}); kernels and drawing run on the processor from now on"
             );
             *guard = None;
             0
