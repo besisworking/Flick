@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use diagnostics::Diagnostic;
 use source_files::{FileId, Span};
+
+/// Начало имени файлов стандартной библиотеки (`standard_library::FILES`).
+pub(crate) const STANDARD_FILE_PREFIX: &str = "<standard>/";
 use syntax_tree::Name;
 
 use crate::builtins::{
@@ -57,6 +60,9 @@ pub(crate) struct Resolver<'a> {
     pub(crate) module_by_path: HashMap<String, ModuleId>,
     /// Пути всех модулей и все их начала: для модуля `game.input` здесь `game` и `game.input`.
     pub(crate) module_path_prefixes: HashSet<String>,
+    /// Начала путей модулей стандартной библиотеки: только их видят её файлы (о модулях
+    /// программы библиотека не знает, и их имена не мешают её локальным именам).
+    pub(crate) standard_module_prefixes: HashSet<String>,
     /// Модуль каждого файла. `None`, если в файле нет объявления `module` (ошибку уже показал парсер).
     pub(crate) file_modules: Vec<Option<ModuleId>>,
     /// Импорты каждого файла по коротким именам.
@@ -83,6 +89,7 @@ impl<'a> Resolver<'a> {
             modules: Vec::new(),
             module_by_path: HashMap::new(),
             module_path_prefixes: HashSet::new(),
+            standard_module_prefixes: HashSet::new(),
             file_modules: vec![None; files.len()],
             imports: files.iter().map(|_| BTreeMap::new()).collect(),
             builtins: BTreeMap::new(),
@@ -278,6 +285,24 @@ impl<'a> Resolver<'a> {
         self.diagnostics[self.current_file.0].push(diagnostic);
     }
 
+    /// Файл стандартной библиотеки (`<standard>/…`).
+    pub(crate) fn is_standard_file(&self, file: FileId) -> bool {
+        self.files[file.0]
+            .source_file
+            .name()
+            .starts_with(STANDARD_FILE_PREFIX)
+    }
+
+    /// Начало пути модуля, который видит текущий файл: файлы библиотеки — только модули
+    /// библиотеки, файлы программы — все.
+    pub(crate) fn is_module_prefix_seen_here(&self, prefix: &str) -> bool {
+        if self.is_standard_file(self.current_file) {
+            self.standard_module_prefixes.contains(prefix)
+        } else {
+            self.module_path_prefixes.contains(prefix)
+        }
+    }
+
     /// `game/input.flick:12:5` — место для текста сообщения.
     pub(crate) fn describe_location(&self, location: Location) -> String {
         let source_file = self.files[location.file.0].source_file;
@@ -382,7 +407,7 @@ impl<'a> Resolver<'a> {
                 self.describe_declaration_place(existing)
             );
             self.error(name.span, message, Some(help));
-        } else if self.module_path_prefixes.contains(&name.text) {
+        } else if self.is_module_prefix_seen_here(&name.text) {
             self.error(
                 name.span,
                 format!("`{}` is already the name of a module", name.text),

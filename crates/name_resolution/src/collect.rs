@@ -77,6 +77,9 @@ impl Resolver<'_> {
             }
             prefix.push_str(&segment.text);
             self.module_path_prefixes.insert(prefix.clone());
+            if self.is_standard_file(self.current_file) {
+                self.standard_module_prefixes.insert(prefix.clone());
+            }
             self.record(segment.span, Resolution::ModulePath(prefix.clone()));
         }
 

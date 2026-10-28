@@ -280,6 +280,32 @@ fn a_local_name_cannot_repeat_a_module_name() {
     );
 }
 
+/// Имя модуля программы не мешает локальным именам стандартной библиотеки: она о модулях
+/// программы не знает (программа `module speed` и параметр `speed` в библиотеке).
+#[test]
+fn program_module_names_do_not_constrain_the_standard_library() {
+    analyze(&[
+        (
+            "<standard>/audio/voice.flick",
+            "module standard.audio\n\npublic function float32 Faster(float32 speed)\n{\n    return speed * 2.0\n}\n",
+        ),
+        (
+            "speed.flick",
+            "module speed\n\nfunction float32 Go()\n{\n    return standard.audio.Faster(1.0)\n}\n",
+        ),
+    ])
+    .assert_clean();
+    // В самой программе правило остаётся.
+    assert_eq!(
+        analyze(&[(
+            "speed.flick",
+            "module speed\n\nfunction float32 Go(float32 speed)\n{\n    return speed\n}\n",
+        )])
+        .messages(),
+        vec!["error: `speed` is already the name of a module"]
+    );
+}
+
 // ----- Неизвестные имена и подсказки -----
 
 #[test]

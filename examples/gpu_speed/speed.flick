@@ -1,0 +1,64 @@
+module speed
+
+// Множество Мандельброта на видеокарте и на процессоре: одно и то же ядро.
+//   flick run --time --cpu examples/gpu_speed speed.Checksum 1024
+//   flick run --time --gpu examples/gpu_speed speed.Checksum 1024
+// Ядро считает только `+ − ×` и сравнения, поэтому сумма одна и та же бит в бит.
+
+/// Сколько шагов точка `(x, y)` картинки остаётся в круге радиуса 2 (не больше `limit`).
+kernel(8, 8) function void Escape(
+    GpuThread thread,
+    exclusive GpuArray<uint32> counts,
+    float32 step,
+    uint32 limit
+)
+{
+    let cx = float32.NearestFrom(thread.x) * step - 2.0
+    let cy = float32.NearestFrom(thread.y) * step - 1.5
+    mutable float32 x = 0.0
+    mutable float32 y = 0.0
+    mutable uint32 count = 0
+    mutable boolean escaped = false
+    for (let _ in 0..limit)
+    {
+        if (escaped == false)
+        {
+            let next = x * x - y * y + cx
+            y = 2.0 * x * y + cy
+            x = next
+            if (x * x + y * y > 4.0)
+            {
+                escaped = true
+            }
+            else
+            {
+                count = count + 1
+            }
+        }
+    }
+    counts[thread.index] = count
+}
+
+/// Картинка `size × size`, до 256 шагов на точку; ответ — сумма шагов всех точек.
+may_block function Result<uint64, GpuError> Picture(uint32 size)
+{
+    uint32 zero = 0
+    var counts = try Gpu.NewArray(size * size, zero)
+    let step = 3.0 / float32.NearestFrom(size)
+    try Gpu.Run(Escape, size, size, counts, step, 256)
+    mutable uint64 total = 0
+    for (let i in 0..size * size)
+    {
+        total = total + uint64.From(counts.Read(i))
+    }
+    return ok(total)
+}
+
+public may_block function uint64 Checksum(uint32 size)
+{
+    return match (Picture(size))
+    {
+        Ok(total) => total
+        Error(_) => 0
+    }
+}
