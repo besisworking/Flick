@@ -6,8 +6,8 @@
 //! `GpuThread`. Свой генератор SPIR-V переводит те же функции ядер для видеокарты.
 
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, FunctionId, IntegerType,
-    IrType, Operation, StructId, StructLayout, ValueId,
+    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, IntegerType, IrType,
+    Operation, StructId, StructLayout, ValueId,
 };
 use name_resolution::Location;
 use source_files::Span;
@@ -468,33 +468,6 @@ impl Lowerer<'_> {
                 parameter.passing,
             )?);
         }
-        let mut sizes = Vec::new();
-        for axis in 0..3 {
-            let size = group_size.get(axis).copied().unwrap_or(1);
-            sizes.push(self.constant(state, Constant::Integer(i128::from(size)), UINT32));
-        }
-        let Some(thread_symbol) = self.gpu_thread_symbol else {
-            return unsupported(expression.span, "`Gpu.Run` without `GpuThread`");
-        };
-        let thread_type = self.lower_type(
-            &Type::Named {
-                symbol: thread_symbol,
-                arguments: Vec::new(),
-            },
-            expression.span,
-        )?;
-        let IrType::Struct(thread_layout) = thread_type else {
-            return unsupported(expression.span, "`GpuThread` that is not a struct");
-        };
-        // Групп по каждому измерению: ⌈потоков / размер группы⌉.
-        let mut groups = Vec::new();
-        for axis in 0..3 {
-            let one = self.constant(state, Constant::Integer(1), UINT32);
-            let rounded = self.u32_binary(state, BinaryOperator::Add, counts[axis], sizes[axis]);
-            let rounded = self.u32_binary(state, BinaryOperator::Subtract, rounded, one);
-            groups.push(self.u32_binary(state, BinaryOperator::Divide, rounded, sizes[axis]));
-        }
-
         let span = expression.span;
         // Сначала — видеокарта, если программа к ней подключена; иначе (и в интерпретаторе)
         // то же ядро выполняется здесь, на процессоре.
@@ -511,39 +484,10 @@ impl Lowerer<'_> {
         let after = state.builder.create_block();
         state.builder.branch(done, after, on_processor, after);
         state.builder.switch_to(on_processor);
-        // Ядро с обменом: функция группы (`group.rs`) на каждую группу по порядку.
-        if self.typed.group_plans.contains_key(&kernel) {
-            let group_function = self.group_function(kernel, span)?;
-            let [groups_x, groups_y, groups_z] = [groups[0], groups[1], groups[2]];
-            self.counted_loop(state, groups_z, span, &mut |lowerer, state, z| {
-                lowerer.counted_loop(state, groups_y, span, &mut |lowerer, state, y| {
-                    lowerer.counted_loop(state, groups_x, span, &mut |lowerer, state, x| {
-                        let mut call_arguments = vec![x, y, z, counts[0], counts[1], counts[2]];
-                        call_arguments.extend(kernel_arguments.iter().copied());
-                        lowerer.append(
-                            state,
-                            Operation::Call {
-                                function: group_function,
-                                arguments: call_arguments,
-                            },
-                            IrType::Unit,
-                        );
-                        Ok(())
-                    })
-                })
-            })?;
-        } else {
-            self.thread_loops(
-                state,
-                function,
-                &counts,
-                &sizes,
-                &groups,
-                thread_layout,
-                &kernel_arguments,
-                span,
-            )?;
-        }
+        // Ядро с обменом — функция группы (`group.rs`) на каждую группу; иначе — ядро на
+        // каждый поток. Сетка делится на куски по ядрам процессора (`gpu_chunks.rs`).
+        let grouped = self.typed.group_plans.contains_key(&kernel);
+        self.run_kernel_on_processor(state, kernel, grouped, &counts, &kernel_arguments, span)?;
         state.builder.jump(after, Vec::new());
         state.builder.switch_to(after);
         let IrType::Enum(result_layout) = result_type else {
@@ -559,87 +503,6 @@ impl Lowerer<'_> {
             },
             IrType::Enum(result_layout),
         ))
-    }
-
-    /// Циклы по всем потокам сетки: каждый поток — вызов ядра со своим `GpuThread`.
-    #[allow(clippy::too_many_arguments)]
-    fn thread_loops(
-        &mut self,
-        state: &mut FunctionState,
-        function: FunctionId,
-        counts: &[ValueId],
-        sizes: &[ValueId],
-        groups: &[ValueId],
-        thread_layout: StructId,
-        kernel_arguments: &[ValueId],
-        span: Span,
-    ) -> LoweringResult<()> {
-        let [count_x, count_y, count_z] = [counts[0], counts[1], counts[2]];
-        self.counted_loop(state, count_z, span, &mut |lowerer, state, z| {
-            lowerer.counted_loop(state, count_y, span, &mut |lowerer, state, y| {
-                lowerer.counted_loop(state, count_x, span, &mut |lowerer, state, x| {
-                    let position = [x, y, z];
-                    // index = x + y·ширина + z·ширина·высота
-                    let row = lowerer.u32_binary(state, BinaryOperator::Multiply, y, count_x);
-                    let plane_size =
-                        lowerer.u32_binary(state, BinaryOperator::Multiply, count_x, count_y);
-                    let plane = lowerer.u32_binary(state, BinaryOperator::Multiply, z, plane_size);
-                    let partial = lowerer.u32_binary(state, BinaryOperator::Add, x, row);
-                    let index = lowerer.u32_binary(state, BinaryOperator::Add, partial, plane);
-                    let mut group = Vec::new();
-                    let mut local = Vec::new();
-                    for axis in 0..3 {
-                        group.push(lowerer.u32_binary(
-                            state,
-                            BinaryOperator::Divide,
-                            position[axis],
-                            sizes[axis],
-                        ));
-                        local.push(lowerer.u32_binary(
-                            state,
-                            BinaryOperator::Remainder,
-                            position[axis],
-                            sizes[axis],
-                        ));
-                    }
-                    let local_index = lowerer.linear(state, &local, sizes);
-                    let group_index = lowerer.linear(state, &group, groups);
-                    let thread = lowerer.append(
-                        state,
-                        Operation::MakeStruct {
-                            layout: thread_layout,
-                            fields: vec![index, x, y, z, local_index, group_index],
-                        },
-                        IrType::Struct(thread_layout),
-                    );
-                    let mut call_arguments = vec![thread];
-                    call_arguments.extend(kernel_arguments.iter().copied());
-                    lowerer.append(
-                        state,
-                        Operation::Call {
-                            function,
-                            arguments: call_arguments,
-                        },
-                        IrType::Unit,
-                    );
-                    Ok(())
-                })
-            })
-        })
-    }
-
-    /// `a + b·размерA + c·размерA·размерB` для трёх чисел `uint32`.
-    fn linear(
-        &mut self,
-        state: &mut FunctionState,
-        parts: &[ValueId],
-        sizes: &[ValueId],
-    ) -> ValueId {
-        let row = self.u32_binary(state, BinaryOperator::Multiply, parts[1], sizes[0]);
-        let plane_size = self.u32_binary(state, BinaryOperator::Multiply, sizes[0], sizes[1]);
-        let plane = self.u32_binary(state, BinaryOperator::Multiply, parts[2], plane_size);
-        let partial = self.u32_binary(state, BinaryOperator::Add, parts[0], row);
-        self.u32_binary(state, BinaryOperator::Add, partial, plane)
     }
 
     pub(crate) fn u32_binary(

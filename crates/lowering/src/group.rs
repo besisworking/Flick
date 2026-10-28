@@ -1013,7 +1013,7 @@ impl Lowerer<'_> {
         Ok(())
     }
 
-    fn widen(&mut self, state: &mut FunctionState, value: ValueId) -> ValueId {
+    pub(crate) fn widen(&mut self, state: &mut FunctionState, value: ValueId) -> ValueId {
         self.append(
             state,
             Operation::Convert {

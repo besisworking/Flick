@@ -20,6 +20,7 @@ mod drawing;
 mod dynamic;
 mod expressions;
 mod gpu;
+mod gpu_chunks;
 mod group;
 mod hardware;
 mod lowerer;

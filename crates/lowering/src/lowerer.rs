@@ -152,6 +152,8 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) group_segments: HashMap<(SymbolId, Location), FunctionId>,
     pub(crate) group_segment_lists: HashMap<SymbolId, Vec<FunctionId>>,
     pub(crate) group_functions: HashMap<SymbolId, FunctionId>,
+    /// Функции «кусок сетки» ядер (`gpu_chunks.rs`).
+    pub(crate) chunk_functions: HashMap<SymbolId, FunctionId>,
     pub(crate) group_allocation_layouts: Vec<(IrType, EnumId)>,
     group_kernel_symbols: Vec<(FunctionId, SymbolId)>,
 }
@@ -217,6 +219,7 @@ impl<'a> Lowerer<'a> {
             group_segments: HashMap::new(),
             group_segment_lists: HashMap::new(),
             group_functions: HashMap::new(),
+            chunk_functions: HashMap::new(),
             group_allocation_layouts: Vec::new(),
             group_kernel_symbols: Vec::new(),
         }
