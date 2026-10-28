@@ -656,7 +656,7 @@ impl FunctionVerifier<'_> {
                 }
                 None => self.error(format!("v{} is not an atomic cell", pointer.0)),
             },
-            Operation::RegionCreate { capacity } => {
+            Operation::RegionCreate { capacity, .. } => {
                 self.expect_type(
                     *capacity,
                     &IrType::Integer(crate::IntegerType::INDEX),

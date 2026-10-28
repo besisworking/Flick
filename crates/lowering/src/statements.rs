@@ -223,9 +223,13 @@ impl Lowerer<'_> {
             }
             StatementKind::Region(region) => {
                 let capacity = self.lower_expression(state, &region.capacity)?;
-                let handle = state
-                    .builder
-                    .append(Operation::RegionCreate { capacity }, IrType::Region);
+                let handle = state.builder.append(
+                    Operation::RegionCreate {
+                        capacity,
+                        for_gpu: false,
+                    },
+                    IrType::Region,
+                );
                 if let Some(symbol) = self.symbol_at(state.file, region.name.span) {
                     state.locals.insert(symbol, Local::Value(handle));
                 }

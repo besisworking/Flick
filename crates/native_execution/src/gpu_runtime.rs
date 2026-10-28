@@ -15,13 +15,16 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use gpu_code::GpuProgram;
 use gpu_code::simulator::{Dispatch, GpuTrap, ImageSize};
-use gpu_device::{Blending, DrawCall, Faces, GpuDevice};
+use gpu_device::{Blending, DrawCall, Faces, GpuDevice, SharedBinding};
 use intermediate_representation::{DataLayout, IrType, Module};
 use machine_code::RuntimeTrap;
 
 /// Видеокарта программы и что нужно знать о каждом ядре.
 pub struct GpuRunner {
     device: GpuDevice,
+    /// Видеокарта отказала: дальше ядра и рисование идут на процессоре. Сама видеокарта не
+    /// закрывается — в её общей памяти живут массивы программы.
+    failed: bool,
     program: GpuProgram,
     /// План ядра по номеру его функции IR.
     kernels: HashMap<usize, KernelPlan>,
@@ -271,6 +274,7 @@ impl GpuRunner {
         }
         Ok(GpuRunner {
             device,
+            failed: false,
             program,
             kernels,
             shaders,
@@ -310,6 +314,7 @@ impl GpuRunner {
         }
         // Где лежат байты каждой привязки в памяти программы (для обратного копирования).
         let mut write_back: Vec<(usize, *mut u8)> = Vec::new();
+        let mut shared = Vec::new();
         for (position, parameter) in plan.parameters.iter().enumerate() {
             // SAFETY: таблица адресов — по одному на параметр (см. `# Safety`).
             let address = unsafe { *addresses.add(position) };
@@ -323,6 +328,19 @@ impl GpuRunner {
                     // SAFETY: массив в памяти — адрес элементов и их число (`machine_code`).
                     let (data, count) = unsafe { array_parts(address.add(items_offset as usize)) };
                     let length = count as usize * element_size as usize;
+                    // Массив в общей памяти — привязка без копирования.
+                    if let Some((memory, offset)) = shared_memory_of(data, length)
+                        && offset % gpu_device::SHARED_OFFSET_ALIGNMENT == 0
+                        && length > 0
+                    {
+                        shared.push(SharedBinding {
+                            binding: binding as u32,
+                            memory,
+                            offset,
+                            length: length as u64,
+                        });
+                        continue;
+                    }
                     // SAFETY: элементы массива программы — `length` байтов по адресу `data`.
                     buffers[binding] = unsafe { std::slice::from_raw_parts(data, length) }.to_vec();
                     if is_written {
@@ -371,7 +389,7 @@ impl GpuRunner {
                 }
             }
         }
-        let trap = self.device.run_kernel(
+        let trap = self.device.run_kernel_sharing(
             &self.program,
             Dispatch {
                 kernel: &plan.name,
@@ -380,6 +398,7 @@ impl GpuRunner {
                 images: &images,
                 push_constants: &push,
             },
+            &shared,
         )?;
         for (binding, destination) in write_back {
             let bytes = &buffers[binding];
@@ -626,7 +645,7 @@ pub(crate) extern "C" fn flick_runtime_gpu_run(
     addresses: *const *const u8,
 ) -> i8 {
     let mut guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(gpu) = guard.as_ref() else {
+    let Some(gpu) = guard.as_mut().filter(|gpu| !gpu.failed) else {
         return 0;
     };
     let counts = [count_x as u32, count_y as u32, count_z as u32];
@@ -646,7 +665,7 @@ pub(crate) extern "C" fn flick_runtime_gpu_run(
             eprintln!(
                 "warning: the video card failed ({error}); kernels run on the processor from now on"
             );
-            *guard = None;
+            gpu.failed = true;
             0
         }
     }
@@ -661,7 +680,7 @@ pub(crate) extern "C" fn flick_runtime_gpu_draw(
     addresses: *const *const u8,
 ) -> i8 {
     let mut guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(gpu) = guard.as_ref() else {
+    let Some(gpu) = guard.as_mut().filter(|gpu| !gpu.failed) else {
         return 0;
     };
     // SAFETY: машинный код кладёт таблицу адресов аргументов рисования (`GPU_DRAW_NAME`).
@@ -686,8 +705,84 @@ pub(crate) extern "C" fn flick_runtime_gpu_draw(
             eprintln!(
                 "warning: the video card failed ({error}); kernels and drawing run on the processor from now on"
             );
-            *guard = None;
+            gpu.failed = true;
             0
         }
     }
+}
+
+// ----- Общая память: регионы `GpuArray` -----
+
+/// Регион в общей памяти видеокарты: заголовок для машинного кода и номер памяти.
+struct SharedRegion {
+    header: Box<[u64; 3]>,
+    memory: u64,
+    start: usize,
+    size: usize,
+}
+
+/// Регионы в общей памяти по адресу заголовка.
+fn shared_regions() -> &'static Mutex<HashMap<usize, SharedRegion>> {
+    static REGIONS: OnceLock<Mutex<HashMap<usize, SharedRegion>>> = OnceLock::new();
+    REGIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Номер общей памяти и смещение в ней, если `length` байтов от `data` лежат в регионе
+/// общей памяти.
+fn shared_memory_of(data: *const u8, length: usize) -> Option<(u64, u64)> {
+    let address = data as usize;
+    let regions = shared_regions()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    regions
+        .values()
+        .find(|region| address >= region.start && address + length <= region.start + region.size)
+        .map(|region| (region.memory, (address - region.start) as u64))
+}
+
+/// Регион `GpuArray` (`machine_code::GPU_REGION_CREATE_NAME`): в общей памяти, если
+/// программа подключена к видеокарте, иначе — обычный.
+pub(crate) extern "C" fn flick_runtime_gpu_region_create(capacity: u64) -> *mut u64 {
+    let guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(gpu) = guard.as_ref().filter(|gpu| !gpu.failed)
+        && let Ok(memory) = gpu.device.allocate_shared(capacity)
+    {
+        let mut header = Box::new([memory.address as u64, 0, capacity]);
+        let address = header.as_mut_ptr();
+        shared_regions()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                address as usize,
+                SharedRegion {
+                    header,
+                    memory: memory.id,
+                    start: memory.address as usize,
+                    size: memory.size as usize,
+                },
+            );
+        return address;
+    }
+    drop(guard);
+    crate::flick_runtime_region_create(capacity)
+}
+
+/// Освобождает регион общей памяти; `false` — это не он.
+pub(crate) fn release_shared_region(header: *mut u64) -> bool {
+    let region = shared_regions()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&(header as usize));
+    let Some(region) = region else {
+        return false;
+    };
+    drop(region.header);
+    if let Some(gpu) = runner()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+    {
+        gpu.device.release_shared(region.memory);
+    }
+    true
 }

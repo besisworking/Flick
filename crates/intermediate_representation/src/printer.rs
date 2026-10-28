@@ -361,7 +361,11 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
                 .collect();
             format!("parallel {{ {} }}", calls.join("; "))
         }
-        Operation::RegionCreate { capacity } => format!("region_create v{}", capacity.0),
+        Operation::RegionCreate { capacity, for_gpu } => format!(
+            "region_create{} v{}",
+            if *for_gpu { ".gpu" } else { "" },
+            capacity.0
+        ),
         Operation::Math {
             function,
             arguments,

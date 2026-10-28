@@ -78,6 +78,9 @@ pub const PAUSE_PROCESSOR_NAME: &str = "flick_runtime_pause_processor";
 /// функции IR; адреса — по одному на аргумент ядра после `GpuThread`: где лежит значение в
 /// раскладке `DataLayout` (у составных и адресов — само значение, у чисел — место в стеке).
 pub const GPU_RUN_NAME: &str = "flick_runtime_gpu_run";
+/// Регион `GpuArray`: `flick_runtime_gpu_region_create(ёмкость)` → заголовок, как у
+/// `REGION_CREATE_NAME`, но память — общая с видеокартой, если программа к ней подключена.
+pub const GPU_REGION_CREATE_NAME: &str = "flick_runtime_gpu_region_create";
 /// `Gpu.Draw` на видеокарте: `flick_runtime_gpu_draw(вершинный, пиксельный, есть ли
 /// глубина, адреса аргументов)` → `i8` (как `GPU_RUN_NAME`; аргументы — вершины, цель,
 /// буфер глубины, значения шейдеров).

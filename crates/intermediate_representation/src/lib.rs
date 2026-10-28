@@ -413,6 +413,10 @@ pub enum Operation {
     /// и «прогревается»; если система не дала память — остановка программы.
     RegionCreate {
         capacity: ValueId,
+        /// Память `GpuArray`: если программа подключена к видеокарте, регион берётся из
+        /// общей памяти (видна и процессору, и видеокарте) — ядра читают и пишут её без
+        /// копирования. Иначе — обычный регион.
+        for_gpu: bool,
     },
     /// Освобождает регион целиком. Данные региона после этого недоступны: проверка регионов
     /// гарантирует, что ссылок на них не осталось.
@@ -749,7 +753,7 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::ArrayCount { array } => visit(array),
         Operation::GroupTile { .. } => {}
         Operation::GroupShare { value, .. } => visit(value),
-        Operation::RegionCreate { capacity } => visit(capacity),
+        Operation::RegionCreate { capacity, .. } => visit(capacity),
         Operation::RegionRelease { region } => visit(region),
         Operation::DmaAllocate { byte_count, .. } => visit(byte_count),
         Operation::DmaRelease { address } => visit(address),

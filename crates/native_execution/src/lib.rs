@@ -309,6 +309,9 @@ extern "C" fn flick_runtime_dma_release(address: u64) {
 }
 
 extern "C" fn flick_runtime_region_release(header: *mut u64) {
+    if gpu_runtime::release_shared_region(header) {
+        return;
+    }
     let released = REGIONS.with(|regions| regions.borrow_mut().remove(&(header as usize)));
     if let Some(region) = released {
         drop(region.header);
@@ -951,6 +954,10 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     builder.symbol(
         machine_code::GPU_RUN_NAME,
         gpu_runtime::flick_runtime_gpu_run as *const u8,
+    );
+    builder.symbol(
+        machine_code::GPU_REGION_CREATE_NAME,
+        gpu_runtime::flick_runtime_gpu_region_create as *const u8,
     );
     builder.symbol(
         machine_code::GPU_DRAW_NAME,

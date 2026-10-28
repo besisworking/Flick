@@ -800,7 +800,7 @@ impl<'module> Machine<'module> {
                 };
                 Ok(Value::Pointer(storage.child(start + position as usize)))
             }
-            Operation::RegionCreate { capacity } => {
+            Operation::RegionCreate { capacity, .. } => {
                 let Value::Integer(capacity) = get(values, *capacity)? else {
                     return Err(Trap::MalformedProgram(
                         "the capacity is not a number".to_string(),

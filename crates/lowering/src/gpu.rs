@@ -353,7 +353,15 @@ impl Lowerer<'_> {
             },
             IrType::Integer(IntegerType::INDEX),
         );
-        let region = self.append(state, Operation::RegionCreate { capacity }, IrType::Region);
+        // Регион массива — в общей памяти, если программа подключена к видеокарте.
+        let region = self.append(
+            state,
+            Operation::RegionCreate {
+                capacity,
+                for_gpu: true,
+            },
+            IrType::Region,
+        );
         let (Some(result_symbol), Some(memory_error)) =
             (self.result_symbol, self.memory_error_symbol)
         else {

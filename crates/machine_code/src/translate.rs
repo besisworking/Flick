@@ -30,6 +30,8 @@ struct ExternalFunctions {
     float64_remainder: Option<FuncRef>,
     /// Создание и освобождение регионов — работа среды выполнения (память у системы).
     region_create: Option<FuncRef>,
+    /// Регион `GpuArray` (общая с видеокартой память, если она подключена).
+    gpu_region_create: Option<FuncRef>,
     region_release: Option<FuncRef>,
     read_timestamp_counter: Option<FuncRef>,
     /// Функции текста: склейка, значение текстом, число из текста.
@@ -555,7 +557,7 @@ fn declare_external_functions<M: CodeModule>(
             )
         })
     });
-    let (region_create, region_release) = if uses_regions {
+    let (region_create, region_release, gpu_region_create) = if uses_regions {
         let pointer = target.target_config().pointer_type();
         let mut create_signature = target.make_signature();
         create_signature.params.push(AbiParam::new(types::I64));
@@ -576,12 +578,20 @@ fn declare_external_functions<M: CodeModule>(
                 &release_signature,
             )
             .map_err(|error| error.to_string())?;
+        let gpu_create = target
+            .declare_function(
+                crate::GPU_REGION_CREATE_NAME,
+                Linkage::Import,
+                &create_signature,
+            )
+            .map_err(|error| error.to_string())?;
         (
             Some(target.declare_func_in_func(create, &mut context.func)),
             Some(target.declare_func_in_func(release, &mut context.func)),
+            Some(target.declare_func_in_func(gpu_create, &mut context.func)),
         )
     } else {
-        (None, None)
+        (None, None, None)
     };
     let trap_handler = target.declare_func_in_func(trap_handler, &mut context.func);
     Ok(ExternalFunctions {
@@ -591,6 +601,7 @@ fn declare_external_functions<M: CodeModule>(
         float64_remainder,
         region_create,
         region_release,
+        gpu_region_create,
         read_timestamp_counter,
         task_thunks,
         run_parallel,
@@ -1535,12 +1546,14 @@ impl Translator<'_, '_> {
                 let value = self.value(*value)?;
                 Some(self.builder.ins().insertlane(vector, value, *lane as u8))
             }
-            Operation::RegionCreate { capacity } => {
+            Operation::RegionCreate { capacity, for_gpu } => {
                 let capacity = self.value(*capacity)?;
-                let create = self
-                    .external
-                    .region_create
-                    .ok_or("regions are not declared")?;
+                let create = if *for_gpu {
+                    self.external.gpu_region_create
+                } else {
+                    self.external.region_create
+                }
+                .ok_or("regions are not declared")?;
                 let call = self.builder.ins().call(create, &[capacity]);
                 Some(self.builder.inst_results(call)[0])
             }

@@ -157,3 +157,54 @@ fn the_video_card_opens_or_says_why_not() {
         }
     }
 }
+
+/// Общая память: процессор пишет числа прямо в неё, ядро меняет их на месте без
+/// копирования, процессор читает ответ по тому же адресу.
+#[test]
+fn kernels_change_shared_memory_in_place() {
+    let Ok(device) = gpu_device::GpuDevice::open() else {
+        assert!(std::env::var("FLICK_REQUIRE_GPU").as_deref() != Ok("1"));
+        return;
+    };
+    let lines = [
+        "kernel(64) function void Twice(GpuThread thread, exclusive GpuArray<uint32> values, uint32 add)",
+        "{",
+        "    values[thread.index] = values[thread.index] * 2 + add",
+        "}",
+    ];
+    let (_, program, _) = compile(&lines);
+    let count = 1000usize;
+    let memory = device
+        .allocate_shared((count * 4) as u64)
+        .unwrap_or_else(|error| panic!("{error}"));
+    // SAFETY: общая память на `count` чисел, отображённая для процессора.
+    let numbers = unsafe { std::slice::from_raw_parts_mut(memory.address.cast::<u32>(), count) };
+    for (index, number) in numbers.iter_mut().enumerate() {
+        *number = index as u32;
+    }
+    let push = launch(&program, "game.Twice", [count as u32, 1, 1], &[7]);
+    let mut buffers = vec![Vec::new()];
+    let trap = device
+        .run_kernel_sharing(
+            &program,
+            Dispatch {
+                kernel: "game.Twice",
+                threads: [count as u32, 1, 1],
+                buffers: &mut buffers,
+                images: &[],
+                push_constants: &push,
+            },
+            &[gpu_device::SharedBinding {
+                binding: 0,
+                memory: memory.id,
+                offset: 0,
+                length: (count * 4) as u64,
+            }],
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(trap, None);
+    for (index, number) in numbers.iter().enumerate() {
+        assert_eq!(*number, index as u32 * 2 + 7);
+    }
+    device.release_shared(memory.id);
+}

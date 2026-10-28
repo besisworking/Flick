@@ -624,7 +624,10 @@ impl Lowerer<'_> {
         );
         let region = self.append(
             &mut state,
-            Operation::RegionCreate { capacity },
+            Operation::RegionCreate {
+                capacity,
+                for_gpu: false,
+            },
             IrType::Region,
         );
         let count = self.constant(

@@ -35,7 +35,42 @@ pub struct GpuDevice {
     /// Умеет ли видеокарта считать дробные строго (`±0`, NaN, бесконечности):
     /// `shaderSignedZeroInfNanPreserveFloat32`. Без этого код Flick на ней не запускается.
     keeps_float_rules: bool,
+    /// Общая память (`allocate_shared`): видна и процессору, и видеокарте, живёт до
+    /// `release_shared` или до закрытия видеокарты.
+    shared: std::sync::Mutex<std::collections::HashMap<u64, SharedAllocation>>,
+    next_shared: std::sync::atomic::AtomicU64,
 }
+
+/// Буфер общей памяти и его память.
+struct SharedAllocation {
+    buffer: NonDispatchable,
+    memory: NonDispatchable,
+}
+
+/// Общая память: процессор пишет и читает её по `address`, видеокарта получает её как
+/// буфер хранения без копирования (`SharedBinding`).
+#[derive(Debug, Clone, Copy)]
+pub struct SharedMemory {
+    pub id: u64,
+    pub address: *mut u8,
+    pub size: u64,
+}
+
+// Адрес — память видеокарты, отображённая на всё время жизни; переносить его безопасно.
+unsafe impl Send for SharedMemory {}
+
+/// Привязка массива ядра к общей памяти: `length` байтов от `offset` (кратно 256).
+#[derive(Debug, Clone, Copy)]
+pub struct SharedBinding {
+    pub binding: u32,
+    pub memory: u64,
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// Наибольшее требование Vulkan к выравниванию начала привязки буфера хранения
+/// (`minStorageBufferOffsetAlignment`).
+pub const SHARED_OFFSET_ALIGNMENT: u64 = 256;
 
 // Видеокарта используется из одного потока за раз (`&mut` не нужен: запуски независимы).
 unsafe impl Send for GpuDevice {}
@@ -88,6 +123,8 @@ impl GpuDevice {
             name: String::new(),
             missing_shader_writes: None,
             keeps_float_rules: false,
+            shared: std::sync::Mutex::new(std::collections::HashMap::new()),
+            next_shared: std::sync::atomic::AtomicU64::new(1),
         };
         opened.choose_device()?;
         Ok(opened)
@@ -270,6 +307,17 @@ impl GpuDevice {
         program: &GpuProgram,
         dispatch: Dispatch,
     ) -> Result<Option<GpuTrap>, String> {
+        self.run_kernel_sharing(program, dispatch, &[])
+    }
+
+    /// То же, но массивы привязок из `shared` берутся прямо из общей памяти: их байты в
+    /// `dispatch.buffers` не нужны и не меняются — видеокарта пишет в саму память.
+    pub fn run_kernel_sharing(
+        &self,
+        program: &GpuProgram,
+        dispatch: Dispatch,
+        shared: &[SharedBinding],
+    ) -> Result<Option<GpuTrap>, String> {
         self.check_float_rules()?;
         let Some(kernel) = program
             .kernels
@@ -279,7 +327,121 @@ impl GpuDevice {
             return Err(format!("there is no kernel `{}`", dispatch.kernel));
         };
         let mut run = Run::new(self);
-        run.kernel(program, kernel, dispatch)
+        run.kernel(program, kernel, dispatch, shared)
+    }
+
+    /// Общая память на `size` байтов (не меньше 16), отображённая для процессора на всё
+    /// время жизни: `Gpu.NewArray` кладёт сюда элементы, и ядро читает их без копирования.
+    pub fn allocate_shared(&self, size: u64) -> Result<SharedMemory, String> {
+        let functions = &self.functions;
+        let size = size.max(16).next_multiple_of(16);
+        let info = vulkan::BufferCreateInfo {
+            sType: structure::BUFFER_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            size,
+            usage: vulkan::BUFFER_USAGE_STORAGE
+                | vulkan::BUFFER_USAGE_VERTEX
+                | vulkan::BUFFER_USAGE_TRANSFER_SOURCE
+                | vulkan::BUFFER_USAGE_TRANSFER_DESTINATION,
+            sharingMode: 0,
+            queueFamilyIndexCount: 0,
+            pQueueFamilyIndices: std::ptr::null(),
+        };
+        let mut buffer = 0;
+        // SAFETY: структура заполнена по спецификации.
+        check(
+            unsafe { (functions.CreateBuffer)(self.device, &info, std::ptr::null(), &mut buffer) },
+            "vkCreateBuffer",
+        )?;
+        let mut requirements = vulkan::MemoryRequirements::default();
+        unsafe { (functions.GetBufferMemoryRequirements)(self.device, buffer, &mut requirements) };
+        // Видная процессору и согласованная; кешируемая — если есть (быстрое чтение
+        // процессором).
+        let visible = vulkan::MEMORY_HOST_VISIBLE | vulkan::MEMORY_HOST_COHERENT;
+        let Some(memory_type) = self
+            .memory_type(
+                requirements.memoryTypeBits,
+                visible | vulkan::MEMORY_HOST_CACHED,
+            )
+            .or_else(|| self.memory_type(requirements.memoryTypeBits, visible))
+        else {
+            unsafe { (functions.DestroyBuffer)(self.device, buffer, std::ptr::null()) };
+            return Err("the video card has no memory the processor can see".to_string());
+        };
+        let allocate = vulkan::MemoryAllocateInfo {
+            sType: structure::MEMORY_ALLOCATE_INFO,
+            pNext: std::ptr::null(),
+            allocationSize: requirements.size,
+            memoryTypeIndex: memory_type,
+        };
+        let mut memory = 0;
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        let result = check(
+            unsafe {
+                (functions.AllocateMemory)(self.device, &allocate, std::ptr::null(), &mut memory)
+            },
+            "vkAllocateMemory",
+        )
+        .and_then(|()| {
+            check(
+                unsafe { (functions.BindBufferMemory)(self.device, buffer, memory, 0) },
+                "vkBindBufferMemory",
+            )
+        })
+        .and_then(|()| {
+            check(
+                unsafe { (functions.MapMemory)(self.device, memory, 0, size, 0, &mut mapped) },
+                "vkMapMemory",
+            )
+        });
+        if let Err(error) = result {
+            unsafe {
+                (functions.DestroyBuffer)(self.device, buffer, std::ptr::null());
+                if memory != 0 {
+                    (functions.FreeMemory)(self.device, memory, std::ptr::null());
+                }
+            }
+            return Err(error);
+        }
+        let id = self
+            .next_shared
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, SharedAllocation { buffer, memory });
+        Ok(SharedMemory {
+            id,
+            address: mapped.cast(),
+            size,
+        })
+    }
+
+    /// Возвращает общую память (её адрес больше не годен).
+    pub fn release_shared(&self, id: u64) {
+        let allocation = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        if let Some(allocation) = allocation {
+            // SAFETY: буфер и память созданы `allocate_shared`; видеокарта ими уже не
+            // пользуется — каждый запуск ждёт своего конца.
+            unsafe {
+                (self.functions.DestroyBuffer)(self.device, allocation.buffer, std::ptr::null());
+                (self.functions.FreeMemory)(self.device, allocation.memory, std::ptr::null());
+            }
+        }
+    }
+
+    /// Буфер общей памяти по номеру.
+    fn shared_buffer(&self, id: u64) -> Option<NonDispatchable> {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .map(|allocation| allocation.buffer)
     }
 
     /// Ошибка, если видеокарта не умеет считать дробные строго.
@@ -309,6 +471,20 @@ impl Drop for GpuDevice {
         unsafe {
             if !self.device.is_null() {
                 (self.functions.DeviceWaitIdle)(self.device);
+                let shared = std::mem::take(
+                    &mut *self
+                        .shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                for allocation in shared.into_values() {
+                    (self.functions.DestroyBuffer)(
+                        self.device,
+                        allocation.buffer,
+                        std::ptr::null(),
+                    );
+                    (self.functions.FreeMemory)(self.device, allocation.memory, std::ptr::null());
+                }
                 (self.functions.DestroyDevice)(self.device, std::ptr::null());
             }
             (self.functions.DestroyInstance)(self.instance, std::ptr::null());
@@ -556,13 +732,32 @@ impl<'d> Run<'d> {
         program: &GpuProgram,
         kernel: &KernelInterface,
         dispatch: Dispatch,
+        shared: &[SharedBinding],
     ) -> Result<Option<GpuTrap>, String> {
         let functions = self.functions();
         let device = self.device.device;
-        // Буферы массивов (по привязкам), картинки текстур и буфер ловушек.
+        // Буферы массивов (по привязкам), картинки текстур и буфер ловушек. Массив в общей
+        // памяти привязывается как есть; остальные — копией байтов.
         let mut array_buffers = Vec::new();
         let mut array_lengths = Vec::new();
+        let mut shared_arrays: Vec<(u32, NonDispatchable, u64, u64)> = Vec::new();
         for array in &kernel.arrays {
+            if let Some(binding) = shared
+                .iter()
+                .find(|binding| binding.binding == array.binding)
+            {
+                let Some(buffer) = self.device.shared_buffer(binding.memory) else {
+                    return Err(format!("no shared memory {}", binding.memory));
+                };
+                if binding.length == 0 || binding.offset % SHARED_OFFSET_ALIGNMENT != 0 {
+                    return Err(format!(
+                        "the shared array at binding {} is empty or not aligned",
+                        array.binding
+                    ));
+                }
+                shared_arrays.push((array.binding, buffer, binding.offset, binding.length));
+                continue;
+            }
             let Some(bytes) = dispatch.buffers.get(array.binding as usize) else {
                 return Err(format!("no bytes for binding {}", array.binding));
             };
@@ -672,9 +867,22 @@ impl<'d> Run<'d> {
             range: vulkan::WHOLE_SIZE,
         });
         let image_infos = self.texture_infos(&textures)?;
+        let shared_infos: Vec<vulkan::DescriptorBufferInfo> = shared_arrays
+            .iter()
+            .map(
+                |&(_, buffer, offset, length)| vulkan::DescriptorBufferInfo {
+                    buffer,
+                    offset,
+                    range: length,
+                },
+            )
+            .collect();
         let mut writes = Vec::new();
         for (position, &(binding, _)) in array_buffers.iter().enumerate() {
             writes.push(storage_write(sets[0], binding, &buffer_infos[position]));
+        }
+        for (info, &(binding, ..)) in shared_infos.iter().zip(&shared_arrays) {
+            writes.push(storage_write(sets[0], binding, info));
         }
         for (texture, info) in textures.iter().zip(&image_infos) {
             writes.push(image_write(

@@ -138,7 +138,14 @@ impl Lowerer<'_> {
         );
         let four = self.constant(state, Constant::Integer(4), INDEX);
         let capacity = self.append(state, checked(BinaryOperator::Multiply, count, four), INDEX);
-        let region = self.append(state, Operation::RegionCreate { capacity }, IrType::Region);
+        let region = self.append(
+            state,
+            Operation::RegionCreate {
+                capacity,
+                for_gpu: false,
+            },
+            IrType::Region,
+        );
         let pack = self.texture_function(texture_functions::PACK);
         let initial = self.append(
             state,
@@ -444,7 +451,14 @@ impl Lowerer<'_> {
         );
         let four = self.constant(state, Constant::Integer(4), INDEX);
         let capacity = self.append(state, checked(BinaryOperator::Multiply, count, four), INDEX);
-        let region = self.append(state, Operation::RegionCreate { capacity }, IrType::Region);
+        let region = self.append(
+            state,
+            Operation::RegionCreate {
+                capacity,
+                for_gpu: false,
+            },
+            IrType::Region,
+        );
         let (Some(result_symbol), Some(memory_error), Some(array_symbol)) = (
             self.result_symbol,
             self.memory_error_symbol,
