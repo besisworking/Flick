@@ -90,55 +90,64 @@ fn skip_forwarding_blocks(function: &mut Function) {
 
 /// `A: ... jump B(x)`, и в `B` больше никто не входит → команды `B` дописываются в `A`,
 /// параметр `B` заменяется на `x`.
+///
+/// Один проход: число входов считается один раз (склейка переносит выходы `B` в `A`, и
+/// числа входов остальных блоков не меняются), цепочка `A → B → C …` склеивается целиком,
+/// а замены параметров копятся и применяются ко всей функции один раз — иначе каждая склейка
+/// обходила бы всю функцию, и время росло бы как квадрат её размера.
 fn merge_straight_chains(function: &mut Function) {
     let structural = structural_blocks(function);
-    loop {
-        let mut predecessor_count = vec![0usize; function.blocks.len()];
-        for block in &function.blocks {
-            for target in block.terminator.targets() {
-                predecessor_count[target.0] += 1;
-            }
+    let mut predecessor_count = vec![0usize; function.blocks.len()];
+    for block in &function.blocks {
+        for target in block.terminator.targets() {
+            predecessor_count[target.0] += 1;
         }
-        let candidate = function
-            .blocks
-            .iter()
-            .enumerate()
-            .find_map(|(index, block)| match &block.terminator {
+    }
+    let mut replacements: HashMap<ValueId, ValueId> = HashMap::new();
+    for first in 0..function.blocks.len() {
+        if structural.contains(&first) {
+            continue;
+        }
+        loop {
+            let second = match &function.blocks[first].terminator {
                 Terminator::Jump { target, .. }
-                    if target.0 != index
+                    if target.0 != first
                         && target.0 != 0
                         && predecessor_count[target.0] == 1
-                        && !structural.contains(&index)
                         && !structural.contains(&target.0) =>
                 {
-                    Some((index, target.0))
+                    target.0
                 }
-                _ => None,
-            });
-        let Some((first, second)) = candidate else {
-            return;
-        };
-        let Terminator::Jump { arguments, .. } = std::mem::replace(
-            &mut function.blocks[first].terminator,
-            Terminator::Unreachable,
-        ) else {
-            unreachable!("кандидат найден по переходу `jump`");
-        };
-        let absorbed = std::mem::replace(
-            &mut function.blocks[second],
-            Block {
-                parameters: Vec::new(),
-                instructions: Vec::new(),
-                terminator: Terminator::Unreachable,
-            },
-        );
-        let replacements: HashMap<ValueId, ValueId> =
-            absorbed.parameters.iter().copied().zip(arguments).collect();
-        let target = &mut function.blocks[first];
-        target.instructions.extend(absorbed.instructions);
-        target.terminator = absorbed.terminator;
-        function.replace_uses(&replacements);
+                _ => break,
+            };
+            let Terminator::Jump { arguments, .. } = std::mem::replace(
+                &mut function.blocks[first].terminator,
+                Terminator::Unreachable,
+            ) else {
+                unreachable!("кандидат найден по переходу `jump`");
+            };
+            let absorbed = std::mem::replace(
+                &mut function.blocks[second],
+                Block {
+                    parameters: Vec::new(),
+                    instructions: Vec::new(),
+                    terminator: Terminator::Unreachable,
+                },
+            );
+            replacements.extend(absorbed.parameters.iter().copied().zip(arguments));
+            // Склеенный блок больше не вход ни для кого.
+            predecessor_count[second] = 0;
+            let target = &mut function.blocks[first];
+            target.instructions.extend(absorbed.instructions);
+            target.terminator = absorbed.terminator;
+        }
     }
+    if replacements.is_empty() {
+        return;
+    }
+    // Аргумент сам может быть параметром склеенного блока: `replace_uses` идёт по
+    // заменам до конца цепочки.
+    function.replace_uses(&replacements);
 }
 
 /// Убирает блоки, до которых нельзя дойти от входа, и расставляет оставшиеся в обратном
