@@ -259,8 +259,9 @@ fragment function vector4_float32 Shade(Painted pixel, shared GpuTexture albedo)
 - Пока нет: цвета sRGB (гамма), mipmap, загрузка картинки из файла.
 
 **SPIR-V.** `shared`-текстура — `OpTypeSampledImage` (картинка со своим сэмплером:
-билинейный, `repeat`), `Read` — `OpImageFetch`, `Sample` — `OpImageSampleExplicitLod` с
-уровнем 0. `exclusive`-текстура — картинка хранения формата `Rgba8`: `OpImageRead` и
+билинейный или ближайшая точка, `repeat` или край — по тому, каким `Sample…` её читают;
+способ записан в `TextureBinding::sampling`, и среда выполнения привязывает такой сэмплер
+Vulkan), `Read` — `OpImageFetch`, `Sample…` — `OpImageSampleExplicitLod` с уровнем 0. `exclusive`-текстура — картинка хранения формата `Rgba8`: `OpImageRead` и
 `OpImageWrite`. Привязки — в наборе 0 вместе с массивами, по порядку параметров (у
 шейдера — только текстуры, у вершинного — начиная с 16); размеры — `OpImageQuerySizeLod` / `OpImageQuerySize`
 (возможность `ImageQuery`). `flick gpu` печатает, что привязать: картинку со сэмплером
@@ -562,7 +563,7 @@ Vulkan — тогда `GpuDevice::open` честно отвечает, чего 
 | 5н | массивы `GpuArray` в шейдерах (чтение) | готово, проверено на RTX 5060 |
 | 5о | рисование копиями: `vertex(instance: …)`, `Gpu.DrawInstances` | готово, проверено на RTX 5060 |
 | 5п | дробные текстуры `GpuFloatTexture` (HDR): ядра, шейдеры, цель рисования | готово, проверено на RTX 5060 |
-| 5р | способы чтения: `SampleNearest`, `SampleClamped`, `SampleNearestClamped` (сэмплер привязки) | в работе: эталон, SPIR-V, исполнитель и сэмплеры Vulkan сделаны; проверки и видеокарта — дальше |
+| 5р | способы чтения: `SampleNearest`, `SampleClamped`, `SampleNearestClamped` (сэмплер привязки) | готово, ждёт проверки на видеокарте |
 | 6 | атомарные операции: `GpuAtomicArray<T>` | готово |
 | 6а | общая память группы и барьеры: `thread.ShareWithGroup` | готово |
 | 6б | запись итога группы одним потоком (`array[thread.groupIndex]` у потока 0 группы) | готово |

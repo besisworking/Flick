@@ -307,7 +307,7 @@ vertex function Painted Raised(Corner corner, shared GpuTexture heights)
 
 fragment function vector4_float32 Pattern(Painted pixel, shared GpuTexture picture)
 {
-    return picture.Sample(vector2_float32{x: pixel.tint.x, y: pixel.tint.y})
+    return picture.SampleClamped(vector2_float32{x: pixel.tint.x, y: pixel.tint.y})
 }
 
 function Corner At(float32 x, float32 y, float32 z, float32 w, vector4_float32 tint)

@@ -135,10 +135,11 @@ fragment(faces: front) function vector4_float32 Solid(Painted pixel)
     return pixel.tint
 }
 
-/// Сглаженное чтение текстуры по координатам из цвета вершин, плюс точное чтение угла.
+/// Сглаженное чтение текстуры (за краем — крайняя точка) по координатам из цвета вершин,
+/// плюс точное чтение угла.
 fragment function vector4_float32 Textured(Painted pixel, shared GpuTexture picture)
 {
-    let smooth = picture.Sample(vector2_float32{x: pixel.tint.x, y: pixel.tint.y})
+    let smooth = picture.SampleClamped(vector2_float32{x: pixel.tint.x, y: pixel.tint.y})
     let corner = picture.Read(1, 2)
     return vector4_float32{x: smooth.x, y: smooth.y, z: smooth.z * 0.5 + corner.z * 0.5, w: 1.0}
 }

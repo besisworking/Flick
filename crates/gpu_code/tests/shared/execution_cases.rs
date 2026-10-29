@@ -1675,3 +1675,209 @@ fn float_textures_keep_any_values() {
         );
     }
 }
+
+const SAMPLING: &[&str] = &[
+    "kernel(8, 8) function void Paint(GpuThread thread, exclusive GpuTexture image)",
+    "{",
+    "    let red = float32.NearestFrom(thread.x) / float32.NearestFrom(image.Width())",
+    "    let green = float32.NearestFrom(thread.y) / float32.NearestFrom(image.Height())",
+    "    let blue = float32.NearestFrom((thread.x * 7 + thread.y * 3) % 5) / 4.0",
+    "    image.Write(thread.x, thread.y, vector4_float32{x: red, y: green, z: blue, w: 1.0})",
+    "}",
+    "",
+    "/// Одна картинка четырьмя параметрами — у каждого свой сэмплер. Точки — внутри точек",
+    "/// картинки (дробь 0,2; 0,45 или 0,7), от одной ширины левее до одной правее: ближайшая",
+    "/// точка однозначна и у видеокарты.",
+    "kernel(16) function void Modes(GpuThread thread, shared GpuTexture smooth, shared GpuTexture nearest, shared GpuTexture clamped, shared GpuTexture both, exclusive GpuTexture first, exclusive GpuTexture second, exclusive GpuTexture third, exclusive GpuTexture fourth)",
+    "{",
+    "    let width = smooth.Width()",
+    "    let height = smooth.Height()",
+    "    let across = float32.NearestFrom(thread.x % (3 * width)) - float32.NearestFrom(width) + 0.2 + 0.25 * float32.NearestFrom(thread.x % 3)",
+    "    let down = float32.NearestFrom(thread.x * 7 % (3 * height)) - float32.NearestFrom(height) + 0.2 + 0.25 * float32.NearestFrom(thread.x / 3 % 3)",
+    "    let point = vector2_float32{x: across / float32.NearestFrom(width), y: down / float32.NearestFrom(height)}",
+    "    first.Write(thread.x, thread.y, smooth.Sample(point))",
+    "    second.Write(thread.x, thread.y, nearest.SampleNearest(point))",
+    "    third.Write(thread.x, thread.y, clamped.SampleClamped(point))",
+    "    fourth.Write(thread.x, thread.y, both.SampleNearestClamped(point))",
+    "}",
+    "",
+    "function uint64 MixColor(uint64 start, vector4_float32 color)",
+    "{",
+    "    mutable uint64 total = start",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.x * 255.0))",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.y * 255.0))",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.z * 255.0))",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.w * 255.0))",
+    "    return total",
+    "}",
+    "",
+    "function uint64 Whole(float32 value)",
+    "{",
+    "    return match (uint32.TryFrom(value.Round()))",
+    "    {",
+    "        Some(number) => uint64.From(number)",
+    "        None => 999",
+    "    }",
+    "}",
+    "",
+    "may_block function Result<uint64, GpuError> Run(uint32 width, uint32 height, uint32 count)",
+    "{",
+    "    let zero = vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0}",
+    "    var image = try Gpu.NewTexture(width, height, zero)",
+    "    try Gpu.Run(Paint, width, height, image)",
+    "    var first = try Gpu.NewTexture(count, 1, zero)",
+    "    var second = try Gpu.NewTexture(count, 1, zero)",
+    "    var third = try Gpu.NewTexture(count, 1, zero)",
+    "    var fourth = try Gpu.NewTexture(count, 1, zero)",
+    "    try Gpu.Run(Modes, count, image, image, image, image, first, second, third, fourth)",
+    "    mutable uint64 total = 0",
+    "    for (let place in 0..count)",
+    "    {",
+    "        total = MixColor(total, first.Read(place, 0))",
+    "        total = MixColor(total, second.Read(place, 0))",
+    "        total = MixColor(total, third.Read(place, 0))",
+    "        total = MixColor(total, fourth.Read(place, 0))",
+    "    }",
+    "    return ok(total)",
+    "}",
+    "",
+    "may_block function uint64 OnProcessor(uint32 width, uint32 height, uint32 count)",
+    "{",
+    "    return match (Run(width, height, count))",
+    "    {",
+    "        Ok(total) => total",
+    "        Error(_) => 0",
+    "    }",
+    "}",
+];
+
+/// Способы чтения: у каждой привязки свой сэмплер; исполнитель SPIR-V читает так же, как
+/// процессор, до бита. Одна текстура двумя способами — ошибка генератора.
+#[test]
+fn sampling_modes_match_the_processor() {
+    let (module, program, simulator) = compile(SAMPLING);
+    let modes = program
+        .kernels
+        .iter()
+        .find(|kernel| kernel.name == "game.Modes")
+        .expect("Modes")
+        .clone();
+    let samplings: Vec<Sampling> = modes
+        .textures
+        .iter()
+        .filter(|texture| !texture.is_written)
+        .map(|texture| texture.sampling)
+        .collect();
+    assert_eq!(
+        samplings,
+        [
+            Sampling { nearest: false, clamped: false },
+            Sampling { nearest: true, clamped: false },
+            Sampling { nearest: false, clamped: true },
+            Sampling { nearest: true, clamped: true },
+        ]
+    );
+    let count = 48u32;
+    for (width, height) in [(1u32, 1u32), (5, 3), (13, 9)] {
+        let texels = (width * height) as usize;
+        let mut buffers = vec![vec![0u8; texels * 4]];
+        let push = launch(&program, "game.Paint", [width, height, 1], &[]);
+        let trap = simulator
+            .run(Dispatch {
+                kernel: "game.Paint",
+                threads: [width, height, 1],
+                buffers: &mut buffers,
+                images: &[texture_size(0, width, height)],
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        let painted = buffers.remove(0);
+        let mut buffers = vec![painted.clone(); 4];
+        buffers.extend(vec![vec![0u8; count as usize * 4]; 4]);
+        let images: Vec<ImageSize> = modes
+            .textures
+            .iter()
+            .map(|texture| {
+                let (width, height) = if texture.is_written {
+                    (count, 1)
+                } else {
+                    (width, height)
+                };
+                ImageSize {
+                    sampling: texture.sampling,
+                    ..texture_size(texture.binding, width, height)
+                }
+            })
+            .collect();
+        let push = launch(&program, "game.Modes", [count, 1, 1], &[]);
+        let trap = simulator
+            .run(Dispatch {
+                kernel: "game.Modes",
+                threads: [count, 1, 1],
+                buffers: &mut buffers,
+                images: &images,
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        let outputs = &buffers[4..];
+        let mut total = 0u64;
+        for place in 0..count as usize {
+            for output in outputs {
+                total = mix_bytes(total, &output[place * 4..place * 4 + 4]);
+            }
+        }
+        let processor = Machine::new(&module)
+            .call_by_name(
+                "game.OnProcessor",
+                vec![
+                    Value::Integer(width.into()),
+                    Value::Integer(height.into()),
+                    Value::Integer(count.into()),
+                ],
+            )
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        assert_eq!(processor, Value::Integer(total.into()), "{width}×{height}");
+        // Ближайшая точка — ровно одна из точек картинки.
+        for place in 0..count as usize {
+            let color = &outputs[1][place * 4..place * 4 + 4];
+            let found = painted.chunks_exact(4).any(|texel| texel == color);
+            assert!(found, "nearest {place}: {color:?} is not a point of the picture");
+        }
+    }
+
+    // Одна текстура двумя способами в одном ядре.
+    let lines = [
+        "kernel(4) function void Twice(GpuThread thread, shared GpuTexture image, exclusive GpuArray<vector4_float32> output)",
+        "{",
+        "    let point = vector2_float32{x: 0.5, y: 0.5}",
+        "    output[thread.index] = image.Sample(point) + image.SampleNearest(point)",
+        "}",
+    ];
+    let text = format!("module game\n\n{}\n", lines.join("\n"));
+    let source_files = [SourceFile::new("main.flick", text.as_str())];
+    let parsed: Vec<parser::ParsedFile> = source_files.iter().map(parser::parse).collect();
+    let program_files: Vec<ProgramFile> = source_files
+        .iter()
+        .zip(&parsed)
+        .map(|(source_file, parsed_file)| ProgramFile {
+            source_file,
+            tree: &parsed_file.tree,
+        })
+        .collect();
+    let resolved = resolve_names(&program_files);
+    let typed = check_types(&program_files, &resolved);
+    let lowered = lowering::lower_program(&program_files, &resolved, &typed);
+    let error = generate(
+        &lowered.module,
+        &lowered.kernels,
+        &lowered.shaders,
+        &lowered.group_kernels,
+    )
+    .expect_err("two samplers for one texture");
+    assert!(
+        error.contains("reads one texture with both `Sample` and `SampleNearest`"),
+        "{error}"
+    );
+}
