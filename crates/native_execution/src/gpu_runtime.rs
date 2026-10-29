@@ -82,6 +82,7 @@ enum ParameterPlan {
         texels_offset: u64,
         is_written: bool,
         is_float: bool,
+        sampling: gpu_code::Sampling,
     },
     /// Значение: байты в константы запуска.
     Value {
@@ -187,6 +188,12 @@ impl GpuRunner {
                     let Some(fields) = texture_fields else {
                         return Err("`GpuTexture` is not in the program".to_string());
                     };
+                    let sampling = interface
+                        .textures
+                        .iter()
+                        .find(|texture| texture.binding == binding)
+                        .map(|texture| texture.sampling)
+                        .unwrap_or_default();
                     parameters.push(ParameterPlan::Texture {
                         binding: binding as usize,
                         width_offset: fields.width,
@@ -194,6 +201,7 @@ impl GpuRunner {
                         texels_offset: fields.points,
                         is_written: false,
                         is_float: name == Some("GpuFloatTexture"),
+                        sampling,
                     });
                 } else {
                     let Some(push_offset) = values.next() else {
@@ -271,18 +279,18 @@ impl GpuRunner {
                     }
                     (Some(texture_name @ ("GpuTexture" | "GpuFloatTexture")), Some(id)) => {
                         let offsets = &layout.structs[id.0].field_offsets;
-                        let is_written = interface
+                        let found = interface
                             .textures
                             .iter()
-                            .find(|texture| texture.binding as usize == binding)
-                            .is_some_and(|texture| texture.is_written);
+                            .find(|texture| texture.binding as usize == binding);
                         parameters.push(ParameterPlan::Texture {
                             binding,
                             width_offset: offsets[1],
                             height_offset: offsets[2],
                             texels_offset: offsets[3],
-                            is_written,
+                            is_written: found.is_some_and(|texture| texture.is_written),
                             is_float: texture_name == "GpuFloatTexture",
+                            sampling: found.map(|texture| texture.sampling).unwrap_or_default(),
                         });
                         binding += 1;
                     }
@@ -393,6 +401,7 @@ impl GpuRunner {
                     texels_offset,
                     is_written,
                     is_float,
+                    sampling,
                 } => {
                     // SAFETY: поля структуры `GpuTexture` по смещениям раскладки.
                     let (width, height, data, count) = unsafe {
@@ -413,6 +422,7 @@ impl GpuRunner {
                         width,
                         height,
                         float: is_float,
+                        sampling,
                     });
                     // Текстура в общей памяти: её точки копирует видеокарта.
                     if let Some(span) = shared_span_of(data, length) {
@@ -588,7 +598,10 @@ impl GpuRunner {
                         };
                     }
                     ParameterPlan::Texture {
-                        binding, is_float, ..
+                        binding,
+                        is_float,
+                        sampling,
+                        ..
                     } => {
                         // SAFETY: `GpuTexture` в памяти программы (у дробной поля там же).
                         let (texture_width, texture_height, data, count) =
@@ -611,6 +624,7 @@ impl GpuRunner {
                             width: texture_width,
                             height: texture_height,
                             float: is_float,
+                            sampling,
                         });
                     }
                     ParameterPlan::Array {

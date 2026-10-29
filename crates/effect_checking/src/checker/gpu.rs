@@ -613,10 +613,10 @@ impl EffectChecker<'_> {
                     ));
                 }
             }
-            "Sample" => found.push((
+            "Sample" | "SampleNearest" | "SampleClamped" | "SampleNearestClamped" => found.push((
                 span,
                 format!(
-                    "kernel `{name}` writes into `{texture}`, so it cannot `Sample` it: smoothing reads the neighbouring points"
+                    "kernel `{name}` writes into `{texture}`, so it cannot `{method}` it: other threads change the points it would read"
                 ),
                 "sample a `shared` texture; each thread reads its own point with `Read(thread.x, thread.y)`"
                     .to_string(),

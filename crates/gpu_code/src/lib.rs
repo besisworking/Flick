@@ -147,6 +147,29 @@ pub struct TextureBinding {
     pub binding: u32,
     pub is_written: bool,
     pub is_float: bool,
+    /// Сэмплер привязки: как ядро или шейдер читает её по координатам (`Sample…`).
+    pub sampling: Sampling,
+}
+
+/// Сэмплер текстуры: билинейный или ближайшая точка, за краем — повтор или крайняя точка.
+/// Один на текстуру в ядре или шейдере (`Sample`, `SampleNearest`, `SampleClamped`,
+/// `SampleNearestClamped`), без уровней детализации.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct Sampling {
+    pub nearest: bool,
+    pub clamped: bool,
+}
+
+impl Sampling {
+    /// Имя метода Flick, который читает так.
+    pub fn method(self) -> &'static str {
+        match (self.nearest, self.clamped) {
+            (false, false) => "Sample",
+            (true, false) => "SampleNearest",
+            (false, true) => "SampleClamped",
+            (true, true) => "SampleNearestClamped",
+        }
+    }
 }
 
 /// Переводит ядра (функция и размер группы) и шейдеры в модуль SPIR-V. Ошибка — словами:

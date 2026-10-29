@@ -115,12 +115,18 @@ impl Lowerer<'_> {
             ("Read", false) => texture_functions::READ,
             ("Write", false) => texture_functions::WRITE,
             ("Sample", false) => texture_functions::SAMPLE,
+            ("SampleNearest", false) => texture_functions::SAMPLE_NEAREST,
+            ("SampleClamped", false) => texture_functions::SAMPLE_CLAMPED,
+            ("SampleNearestClamped", false) => texture_functions::SAMPLE_NEAREST_CLAMPED,
             ("Width", false) => texture_functions::WIDTH,
             ("Height", false) => texture_functions::HEIGHT,
             ("WritePixels", false) => WRITE_PIXELS,
             ("Read", true) => texture_functions::FLOAT_READ,
             ("Write", true) => texture_functions::FLOAT_WRITE,
             ("Sample", true) => texture_functions::FLOAT_SAMPLE,
+            ("SampleNearest", true) => texture_functions::FLOAT_SAMPLE_NEAREST,
+            ("SampleClamped", true) => texture_functions::FLOAT_SAMPLE_CLAMPED,
+            ("SampleNearestClamped", true) => texture_functions::FLOAT_SAMPLE_NEAREST_CLAMPED,
             ("Width", true) => texture_functions::FLOAT_WIDTH,
             ("Height", true) => texture_functions::FLOAT_HEIGHT,
             _ => return unsupported(expression.span, format!("`GpuTexture.{name}`")),
@@ -296,13 +302,14 @@ impl Lowerer<'_> {
                 build_write(texture, Some(pack), name)
             }
             texture_functions::FLOAT_WRITE => build_write(texture, None, name),
-            texture_functions::SAMPLE => {
-                let read = self.texture_function(texture_functions::READ);
-                build_sample(texture, read, name)
-            }
-            texture_functions::FLOAT_SAMPLE => {
-                let read = self.texture_function(texture_functions::FLOAT_READ);
-                build_sample(texture, read, name)
+            _ if texture_functions::sampling(name).is_some() => {
+                let (nearest, clamped) = texture_functions::sampling(name).unwrap_or_default();
+                let read = self.texture_function(if float {
+                    texture_functions::FLOAT_READ
+                } else {
+                    texture_functions::READ
+                });
+                build_sample(texture, read, name, nearest, clamped)
             }
             texture_functions::WIDTH | texture_functions::FLOAT_WIDTH => {
                 build_size(texture, 1, name)
@@ -1059,17 +1066,19 @@ fn build_size(
     emit.finish()
 }
 
-/// `GpuTexture.Sample(texture, point) → цвет`: билинейное сглаживание по правилам Vulkan
-/// (центр точки `x` — `(x + 0.5) / ширина`), за краем картинка повторяется. Бесконечные и
-/// NaN-координаты читаются как 0. Порядок вычислений тот же, что у исполнителя SPIR-V.
+/// `GpuTexture.Sample…(texture, point) → цвет` по правилам Vulkan. Сглаженное: центр точки
+/// `x` — `(x + 0.5) / ширина`, смешиваются четыре соседние точки. Ближайшая точка
+/// (`nearest`): номер — `⌊u · ширина⌋`. За краем — повтор или, у `clamped`, крайняя точка.
 fn build_sample(
     texture_type: IrType,
     read: FunctionId,
     name: &str,
+    nearest: bool,
+    clamped: bool,
 ) -> intermediate_representation::Function {
     let mut emit = Emit::new(name, vec![texture_type, IrType::Vector(2)], COLOR);
     let (texture, point) = (emit.parameter(0), emit.parameter(1));
-    // По каждой оси: две соседние точки и вес второй.
+    // По каждой оси: две соседние точки и вес второй (у ближайшей — одна точка).
     let mut axes = Vec::new();
     for (lane, field) in [(0usize, 1usize), (1, 2)] {
         let coordinate = emit.op(
@@ -1093,8 +1102,12 @@ fn build_sample(
             size_float,
             IrType::Float32,
         );
-        let half = emit.float(0.5);
-        let shifted = emit.binary(BinaryOperator::Subtract, scaled, half, IrType::Float32);
+        let shifted = if nearest {
+            scaled
+        } else {
+            let half = emit.float(0.5);
+            emit.binary(BinaryOperator::Subtract, scaled, half, IrType::Float32)
+        };
         // Конечно ли число: `t − t` — 0 у конечных, NaN у NaN и бесконечностей.
         let difference = emit.binary(BinaryOperator::Subtract, shifted, shifted, IrType::Float32);
         let zero = emit.float(0.0);
@@ -1102,23 +1115,34 @@ fn build_sample(
         let position = emit.select(finite, shifted, zero, IrType::Float32);
         let floor = emit.math(MathFunction::Floor, vec![position]);
         let weight = emit.binary(BinaryOperator::Subtract, position, floor, IrType::Float32);
-        // Повтор: floor − размер·⌊floor / размер⌋; за пределами 0…размер (неточность
-        // огромных чисел) — 0.
-        let ratio = emit.binary(BinaryOperator::Divide, floor, size_float, IrType::Float32);
-        let turns = emit.math(MathFunction::Floor, vec![ratio]);
-        let whole = emit.binary(BinaryOperator::Multiply, size_float, turns, IrType::Float32);
-        let wrapped = emit.binary(BinaryOperator::Subtract, floor, whole, IrType::Float32);
-        let not_negative = emit.compare(Comparison::GreaterOrEqual, wrapped, zero);
-        let below = emit.compare(Comparison::Less, wrapped, size_float);
-        let limited = emit.select(below, wrapped, zero, IrType::Float32);
-        let first_float = emit.select(not_negative, limited, zero, IrType::Float32);
-        let first = emit.convert(first_float, ConversionMode::Exact, UINT32);
-        let one = emit.integer(1);
-        let next = emit.binary(BinaryOperator::Add, first, one, UINT32);
-        let at_edge = emit.compare(Comparison::Equal, next, size);
-        let zero_index = emit.integer(0);
-        let second = emit.select(at_edge, zero_index, next, UINT32);
+        let one_float = emit.float(1.0);
+        let first = if clamped {
+            edge_index(&mut emit, floor, size_float)
+        } else {
+            wrapped_index(&mut emit, floor, size_float)
+        };
+        let second = if clamped {
+            let after = emit.binary(BinaryOperator::Add, floor, one_float, IrType::Float32);
+            edge_index(&mut emit, after, size_float)
+        } else {
+            let one = emit.integer(1);
+            let next = emit.binary(BinaryOperator::Add, first, one, UINT32);
+            let at_edge = emit.compare(Comparison::Equal, next, size);
+            let zero_index = emit.integer(0);
+            emit.select(at_edge, zero_index, next, UINT32)
+        };
         axes.push((first, second, weight));
+    }
+    if nearest {
+        let color = emit.op(
+            Operation::Call {
+                function: read,
+                arguments: vec![texture, axes[0].0, axes[1].0],
+            },
+            COLOR,
+        );
+        emit.builder.terminate(Terminator::Return(Some(color)));
+        return emit.finish();
     }
     let [(x0, x1, alpha), (y0, y1, beta)] = [axes[0], axes[1]];
     let one = emit.float(1.0);
@@ -1160,4 +1184,30 @@ fn build_sample(
     let total = total.unwrap_or(one);
     emit.builder.terminate(Terminator::Return(Some(total)));
     emit.finish()
+}
+
+/// Повтор: `n − размер·⌊n / размер⌋`; за пределами 0…размер (неточность огромных чисел) — 0.
+fn wrapped_index(emit: &mut Emit, floor: ValueId, size_float: ValueId) -> ValueId {
+    let zero = emit.float(0.0);
+    let ratio = emit.binary(BinaryOperator::Divide, floor, size_float, IrType::Float32);
+    let turns = emit.math(MathFunction::Floor, vec![ratio]);
+    let whole = emit.binary(BinaryOperator::Multiply, size_float, turns, IrType::Float32);
+    let wrapped = emit.binary(BinaryOperator::Subtract, floor, whole, IrType::Float32);
+    let not_negative = emit.compare(Comparison::GreaterOrEqual, wrapped, zero);
+    let below = emit.compare(Comparison::Less, wrapped, size_float);
+    let limited = emit.select(below, wrapped, zero, IrType::Float32);
+    let index = emit.select(not_negative, limited, zero, IrType::Float32);
+    emit.convert(index, ConversionMode::Exact, UINT32)
+}
+
+/// Край: номер ограничен от 0 до `размер − 1`.
+fn edge_index(emit: &mut Emit, floor: ValueId, size_float: ValueId) -> ValueId {
+    let zero = emit.float(0.0);
+    let one = emit.float(1.0);
+    let last = emit.binary(BinaryOperator::Subtract, size_float, one, IrType::Float32);
+    let below = emit.compare(Comparison::Less, floor, zero);
+    let above = emit.compare(Comparison::Greater, floor, last);
+    let raised = emit.select(below, zero, floor, IrType::Float32);
+    let index = emit.select(above, last, raised, IrType::Float32);
+    emit.convert(index, ConversionMode::Exact, UINT32)
 }

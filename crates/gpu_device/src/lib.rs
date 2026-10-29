@@ -613,7 +613,8 @@ struct Run<'d> {
     command_pools: Vec<NonDispatchable>,
     fences: Vec<NonDispatchable>,
     images: Vec<drawing::Image>,
-    samplers: Vec<NonDispatchable>,
+    /// Сэмплеры по способам чтения (создаются при первой нужде).
+    samplers: Vec<(gpu_code::Sampling, NonDispatchable)>,
     render_passes: Vec<NonDispatchable>,
     framebuffers: Vec<NonDispatchable>,
 }
@@ -1306,7 +1307,7 @@ impl Drop for Run<'_> {
             for &pool in &self.descriptor_pools {
                 (functions.DestroyDescriptorPool)(device, pool, std::ptr::null());
             }
-            for &sampler in &self.samplers {
+            for &(_, sampler) in &self.samplers {
                 (functions.DestroySampler)(device, sampler, std::ptr::null());
             }
             for &framebuffer in &self.framebuffers {

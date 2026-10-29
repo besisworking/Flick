@@ -830,7 +830,7 @@ fn textures_follow_the_own_point_rule() {
             "error: `Helper` runs on the GPU (kernel `Bad` calls it), so it cannot take a `GpuTexture`",
             "error: kernel `Bad` writes into `target`, so each thread uses only its own point: `target.Write(thread.x, thread.y, color)`",
             "error: kernel `Bad` writes into `target`, so each thread uses only its own point: `target.Read(thread.x, thread.y)`",
-            "error: kernel `Bad` writes into `target`, so it cannot `Sample` it: smoothing reads the neighbouring points",
+            "error: kernel `Bad` writes into `target`, so it cannot `Sample` it: other threads change the points it would read",
             "error: kernel `Bad` uses `target` only through its methods: `target.Read(x, y)`, `target.Sample(point)`",
             "error: `Pick` runs on the GPU (shader `Palette` calls it), so it cannot take a `GpuArray`",
             "error: shader `Palette` uses `colors` only by its elements: `colors[i]`",

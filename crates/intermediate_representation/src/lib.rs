@@ -33,6 +33,9 @@ pub mod texture_functions {
     pub const READ: &str = "GpuTexture.Read";
     pub const WRITE: &str = "GpuTexture.Write";
     pub const SAMPLE: &str = "GpuTexture.Sample";
+    pub const SAMPLE_NEAREST: &str = "GpuTexture.SampleNearest";
+    pub const SAMPLE_CLAMPED: &str = "GpuTexture.SampleClamped";
+    pub const SAMPLE_NEAREST_CLAMPED: &str = "GpuTexture.SampleNearestClamped";
     pub const WIDTH: &str = "GpuTexture.Width";
     pub const HEIGHT: &str = "GpuTexture.Height";
     /// Цвет → четыре байта (только на процессоре: запись и заливка).
@@ -42,6 +45,9 @@ pub mod texture_functions {
     pub const FLOAT_READ: &str = "GpuFloatTexture.Read";
     pub const FLOAT_WRITE: &str = "GpuFloatTexture.Write";
     pub const FLOAT_SAMPLE: &str = "GpuFloatTexture.Sample";
+    pub const FLOAT_SAMPLE_NEAREST: &str = "GpuFloatTexture.SampleNearest";
+    pub const FLOAT_SAMPLE_CLAMPED: &str = "GpuFloatTexture.SampleClamped";
+    pub const FLOAT_SAMPLE_NEAREST_CLAMPED: &str = "GpuFloatTexture.SampleNearestClamped";
     pub const FLOAT_WIDTH: &str = "GpuFloatTexture.Width";
     pub const FLOAT_HEIGHT: &str = "GpuFloatTexture.Height";
 
@@ -53,6 +59,18 @@ pub mod texture_functions {
         }
         name.strip_prefix("GpuFloatTexture.")
             .map(|operation| (operation, true))
+    }
+
+    /// Способ чтения по координатам: (ближайшая точка, край без повтора); `None` — это не
+    /// чтение по координатам.
+    pub fn sampling(name: &str) -> Option<(bool, bool)> {
+        match operation(name)?.0 {
+            "Sample" => Some((false, false)),
+            "SampleNearest" => Some((true, false)),
+            "SampleClamped" => Some((false, true)),
+            "SampleNearestClamped" => Some((true, true)),
+            _ => None,
+        }
     }
 }
 pub use cleanup::{simplify_control_flow, simplify_module};

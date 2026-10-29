@@ -6,8 +6,8 @@
 //! в общей памяти копирует сама видеокарта; остальные сначала копируются в промежуточный
 //! буфер процессором.
 
-use gpu_code::TextureBinding;
 use gpu_code::simulator::ImageSize;
+use gpu_code::{Sampling, TextureBinding};
 
 use crate::vulkan::{self, Handle, NonDispatchable, structure};
 use crate::{Run, SharedBinding, SharedSpan, check};
@@ -24,6 +24,7 @@ pub(crate) enum Staging {
 pub(crate) struct DeviceTexture {
     pub(crate) binding: u32,
     pub(crate) is_written: bool,
+    sampling: Sampling,
     image: usize,
     staging: Staging,
     width: u32,
@@ -120,6 +121,7 @@ impl Run<'_> {
             result.push(DeviceTexture {
                 binding: texture.binding,
                 is_written: texture.is_written,
+                sampling: texture.sampling,
                 image,
                 staging,
                 width: size.width,
@@ -129,21 +131,32 @@ impl Run<'_> {
         Ok(result)
     }
 
-    /// Сэмплер текстур: билинейный, `repeat`, без уровней детализации.
-    fn sampler(&mut self) -> Result<NonDispatchable, String> {
-        if let Some(&sampler) = self.samplers.first() {
+    /// Сэмплер текстур: билинейный или ближайшая точка, `repeat` или край, без уровней
+    /// детализации.
+    fn sampler(&mut self, sampling: Sampling) -> Result<NonDispatchable, String> {
+        if let Some(&(_, sampler)) = self.samplers.iter().find(|(mode, _)| *mode == sampling) {
             return Ok(sampler);
         }
+        let filter = if sampling.nearest {
+            vulkan::FILTER_NEAREST
+        } else {
+            vulkan::FILTER_LINEAR
+        };
+        let address = if sampling.clamped {
+            vulkan::ADDRESS_CLAMP_TO_EDGE
+        } else {
+            vulkan::ADDRESS_REPEAT
+        };
         let info = vulkan::SamplerCreateInfo {
             sType: structure::SAMPLER_CREATE_INFO,
             pNext: std::ptr::null(),
             flags: 0,
-            magFilter: vulkan::FILTER_LINEAR,
-            minFilter: vulkan::FILTER_LINEAR,
+            magFilter: filter,
+            minFilter: filter,
             mipmapMode: vulkan::MIPMAP_NEAREST,
-            addressModeU: vulkan::ADDRESS_REPEAT,
-            addressModeV: vulkan::ADDRESS_REPEAT,
-            addressModeW: vulkan::ADDRESS_REPEAT,
+            addressModeU: address,
+            addressModeV: address,
+            addressModeW: address,
             mipLodBias: 0.0,
             anisotropyEnable: 0,
             maxAnisotropy: 1.0,
@@ -166,7 +179,7 @@ impl Run<'_> {
             },
             "vkCreateSampler",
         )?;
-        self.samplers.push(sampler);
+        self.samplers.push((sampling, sampler));
         Ok(sampler)
     }
 
@@ -180,7 +193,7 @@ impl Run<'_> {
             let sampler = if texture.is_written {
                 0
             } else {
-                self.sampler()?
+                self.sampler(texture.sampling)?
             };
             infos.push(vulkan::DescriptorImageInfo {
                 sampler,

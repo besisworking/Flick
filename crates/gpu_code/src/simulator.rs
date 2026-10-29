@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use crate::Sampling;
 use crate::spirv::{built_in, decoration, glsl, image, op, storage};
 
 /// Ошибка модуля или исполнения.
@@ -159,6 +160,8 @@ pub struct ImageSize {
     pub width: u32,
     pub height: u32,
     pub float: bool,
+    /// Сэмплер привязки (как у `TextureBinding`).
+    pub sampling: Sampling,
 }
 
 /// Ловушка, записанная потоком: код (`trap_codes`) и номер потока.
@@ -1756,31 +1759,51 @@ impl Machine<'_, '_> {
         Ok(())
     }
 
-    /// Билинейное чтение с повтором за краем (сэмплер генератора), уровень 0. Шаги и их
-    /// порядок — как у эталона на процессоре (`GpuTexture.Sample` в IR).
+    /// Чтение по координатам сэмплером привязки, уровень 0. Шаги и их порядок — как у
+    /// эталона на процессоре (`GpuTexture.Sample…` в IR).
     fn sample(&mut self, binding: u32, point: [f32; 2]) -> SimulationResult<Value> {
         let size = self.image_size(binding)?;
+        let sampling = self
+            .images
+            .iter()
+            .find(|image| image.binding == binding)
+            .map(|image| image.sampling)
+            .unwrap_or_default();
         let mut axes = [(0u32, 0u32, 0.0f32); 2];
         for axis in 0..2 {
             let size_float = size[axis] as f32;
-            let shifted = point[axis] * size_float - 0.5;
+            let scaled = point[axis] * size_float;
+            let shifted = if sampling.nearest {
+                scaled
+            } else {
+                scaled - 0.5
+            };
             let position = if shifted.is_finite() { shifted } else { 0.0 };
             let floor = position.floor();
             let weight = position - floor;
-            let wrapped = floor - size_float * (floor / size_float).floor();
-            let first = if (0.0..size_float).contains(&wrapped) {
-                wrapped as u32
+            let (first, second) = if sampling.clamped {
+                let edge = |value: f32| value.max(0.0).min(size_float - 1.0) as u32;
+                (edge(floor), edge(floor + 1.0))
             } else {
-                0
-            };
-            let second = if first + 1 == size[axis] {
-                0
-            } else {
-                first + 1
+                let wrapped = floor - size_float * (floor / size_float).floor();
+                let first = if (0.0..size_float).contains(&wrapped) {
+                    wrapped as u32
+                } else {
+                    0
+                };
+                let second = if first + 1 == size[axis] {
+                    0
+                } else {
+                    first + 1
+                };
+                (first, second)
             };
             axes[axis] = (first, second, weight);
         }
         let [(x0, x1, alpha), (y0, y1, beta)] = axes;
+        if sampling.nearest {
+            return self.read_texel(binding, [x0, y0]);
+        }
         let corners = [
             (x0, y0, (1.0 - alpha) * (1.0 - beta)),
             (x1, y0, alpha * (1.0 - beta)),

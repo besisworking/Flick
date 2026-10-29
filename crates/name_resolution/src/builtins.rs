@@ -123,13 +123,16 @@ pub(crate) const GPU_METHODS: [&str; 10] = [
 ];
 /// Массив видеокарты на процессоре: `Read(i)`, `Write(i, value)`, `Count()`, `Release()`.
 pub(crate) const GPU_ARRAY_METHODS: [&str; 4] = ["Read", "Write", "Count", "Release"];
-/// Текстура видеокарты (цвета RGBA по 8 бит): точки по номерам, сглаженное чтение по
-/// координатам 0…1, размеры; на процессоре — запись всей картинки байтами RGBA
-/// (`WritePixels`).
-pub(crate) const GPU_TEXTURE_METHODS: [&str; 7] = [
+/// Текстура видеокарты (цвета RGBA по 8 бит): точки по номерам, чтение по координатам 0…1
+/// (сглаженное или ближайшая точка, с повтором или с краем), размеры; на процессоре —
+/// запись всей картинки байтами RGBA (`WritePixels`).
+pub(crate) const GPU_TEXTURE_METHODS: [&str; 10] = [
     "Read",
     "Write",
     "Sample",
+    "SampleNearest",
+    "SampleClamped",
+    "SampleNearestClamped",
     "Width",
     "Height",
     "WritePixels",
@@ -137,8 +140,17 @@ pub(crate) const GPU_TEXTURE_METHODS: [&str; 7] = [
 ];
 /// Дробная текстура видеокарты (точка — четыре `float32`, без обрезки до 0…1: HDR): те же
 /// методы, кроме записи байтами.
-pub(crate) const GPU_FLOAT_TEXTURE_METHODS: [&str; 6] =
-    ["Read", "Write", "Sample", "Width", "Height", "Release"];
+pub(crate) const GPU_FLOAT_TEXTURE_METHODS: [&str; 9] = [
+    "Read",
+    "Write",
+    "Sample",
+    "SampleNearest",
+    "SampleClamped",
+    "SampleNearestClamped",
+    "Width",
+    "Height",
+    "Release",
+];
 /// Буфер глубины рисования: по числу `float32` на точку (1 — дальняя плоскость).
 pub(crate) const GPU_DEPTH_BUFFER_METHODS: [&str; 5] =
     ["Read", "Clear", "Width", "Height", "Release"];

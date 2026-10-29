@@ -1834,7 +1834,7 @@ impl Checker<'_> {
                 ],
                 Type::void(),
             ),
-            "Sample" => (
+            "Sample" | "SampleNearest" | "SampleClamped" | "SampleNearestClamped" => (
                 None,
                 vec![FieldInfo::new(
                     Some("point".to_string()),

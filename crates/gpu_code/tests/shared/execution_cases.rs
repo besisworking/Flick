@@ -5,7 +5,7 @@
 
 use crate::engine::Simulator;
 use gpu_code::simulator::{Dispatch, GpuTrap, ImageSize};
-use gpu_code::{GpuProgram, generate, trap_codes};
+use gpu_code::{GpuProgram, Sampling, generate, trap_codes};
 use intermediate_representation::Module;
 use interpreter::{Machine, Value};
 use name_resolution::{ProgramFile, resolve_names};
@@ -1234,6 +1234,7 @@ fn texture_size(binding: u32, width: u32, height: u32) -> ImageSize {
         width,
         height,
         float: false,
+        sampling: Sampling::default(),
     }
 }
 
@@ -1463,6 +1464,7 @@ fn shaders_read_arrays() {
         width: 1,
         height: 1,
         float: false,
+        sampling: Sampling::default(),
     }];
     let push = shader_constants(&program, "game.Weighted", &[]);
     let pixel = simulator
@@ -1617,6 +1619,7 @@ fn float_textures_keep_any_values() {
             width,
             height,
             float: true,
+            sampling: Sampling::default(),
         };
         let mut buffers = vec![vec![0u8; count * 16]];
         let push = launch(&program, "game.Fill", [width, height, 1], &[]);

@@ -11,8 +11,8 @@ use intermediate_representation::{
 
 use crate::spirv::{built_in, decoration, glsl, image, instruction, op, storage, string_words};
 use crate::{
-    ArrayBinding, GpuProgram, KernelInterface, SHADER_PUSH_HALF, ShaderInterface, ShaderSlot,
-    TextureBinding, trap_codes,
+    ArrayBinding, GpuProgram, KernelInterface, SHADER_PUSH_HALF, Sampling, ShaderInterface,
+    ShaderSlot, TextureBinding, trap_codes,
 };
 
 /// Тип SPIR-V (ключ, чтобы не объявлять один тип дважды).
@@ -103,11 +103,16 @@ enum ParameterKind {
 }
 
 /// Переменная текстуры (`UniformConstant`): картинка хранения или со сэмплером.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct TextureVariable {
     variable: u32,
     storage: bool,
     float: bool,
+    /// Точка входа и привязка (чтобы вписать сэмплер в описание точки входа).
+    entry: String,
+    binding: u32,
+    /// Как текстуру читают по координатам (`None` — не читают).
+    sampling: Option<Sampling>,
 }
 
 /// Ядро с обменом в своей функции: первая общая память ядра среди `Generator::tiles` и номер
@@ -310,6 +315,27 @@ impl<'m> Generator<'m> {
         while let Some(function) = self.pending.pop() {
             if self.emitted.insert(function) {
                 self.emit_function(function)?;
+            }
+        }
+        // Сэмплеры привязок — по тому, как их прочитали.
+        for texture in &self.textures {
+            let Some(sampling) = texture.sampling else {
+                continue;
+            };
+            let bindings = interfaces
+                .iter_mut()
+                .filter(|interface| interface.name == texture.entry)
+                .flat_map(|interface| interface.textures.iter_mut())
+                .chain(
+                    shader_interfaces
+                        .iter_mut()
+                        .filter(|interface| interface.name == texture.entry)
+                        .flat_map(|interface| interface.textures.iter_mut()),
+                );
+            for binding in bindings {
+                if binding.binding == texture.binding {
+                    binding.sampling = sampling;
+                }
             }
         }
         if !self.textures.is_empty() {
@@ -764,6 +790,7 @@ impl<'m> Generator<'m> {
                     binding: next_binding,
                     is_written: is_pointer,
                     is_float,
+                    sampling: Sampling::default(),
                 });
                 next_binding += 1;
                 continue;
@@ -1302,6 +1329,7 @@ impl<'m> Generator<'m> {
                     binding,
                     is_written: false,
                     is_float,
+                    sampling: Sampling::default(),
                 });
                 bindings.push(Some(Value::Texture(texture)));
             } else {
@@ -1625,6 +1653,9 @@ impl<'m> Generator<'m> {
             variable,
             storage,
             float,
+            entry: entry.to_string(),
+            binding,
+            sampling: None,
         });
         self.textures.len() - 1
     }
@@ -1645,7 +1676,8 @@ impl<'m> Generator<'m> {
                 "`{name}`: a texture that is not a parameter of the kernel or shader"
             ));
         };
-        let texture = self.textures[texture];
+        let texture_index = texture;
+        let texture = self.textures[texture].clone();
         let handle_type = if texture.storage {
             self.type_id(TypeKey::Image {
                 storage: true,
@@ -1661,9 +1693,22 @@ impl<'m> Generator<'m> {
                 "`{name}`: `{function_name}` is not a texture operation"
             ));
         };
-        if operation == "Sample" {
+        if let Some((nearest, clamped)) = texture_functions::sampling(function_name) {
             if texture.storage {
                 return Err(format!("`{name}`: sampling a texture the kernel writes"));
+            }
+            // Сэмплер — свойство привязки: одна текстура читается в точке входа одним способом.
+            let sampling = Sampling { nearest, clamped };
+            match texture.sampling {
+                Some(earlier) if earlier != sampling => {
+                    return Err(format!(
+                        "`{}` reads one texture with both `{}` and `{}`: a texture has one sampler in a kernel or shader; pass the texture twice, one parameter for each way",
+                        texture.entry,
+                        earlier.method(),
+                        sampling.method()
+                    ));
+                }
+                _ => self.textures[texture_index].sampling = Some(sampling),
             }
             let point = self.id(state, arguments[1])?;
             let float = self.type_id(TypeKey::Float);

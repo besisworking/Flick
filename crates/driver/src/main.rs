@@ -1527,9 +1527,21 @@ fn texture_line(texture: &gpu_code::TextureBinding) -> String {
         "  set 0, binding {}: texture RGBA8 ({})\n",
         texture.binding,
         if texture.is_written {
-            "storage image R8G8B8A8_UNORM, written"
+            "storage image R8G8B8A8_UNORM, written".to_string()
         } else {
-            "combined image sampler: linear, repeat"
+            format!(
+                "combined image sampler: {}, {}",
+                if texture.sampling.nearest {
+                    "nearest"
+                } else {
+                    "linear"
+                },
+                if texture.sampling.clamped {
+                    "clamp to edge"
+                } else {
+                    "repeat"
+                }
+            )
         }
     )
 }
