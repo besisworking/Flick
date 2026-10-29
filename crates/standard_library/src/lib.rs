@@ -26,6 +26,10 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/text/text_search.flick"),
     },
     LibraryFile {
+        name: "<standard>/text/number_text.flick",
+        text: include_str!("../../../library/standard/text/number_text.flick"),
+    },
+    LibraryFile {
         name: "<standard>/collections/ring_queue.flick",
         text: include_str!("../../../library/standard/collections/ring_queue.flick"),
     },
@@ -72,6 +76,14 @@ pub const FILES: &[LibraryFile] = &[
     LibraryFile {
         name: "<standard>/font/positioning.flick",
         text: include_str!("../../../library/standard/font/positioning.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/json/json.flick",
+        text: include_str!("../../../library/standard/json/json.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/json/json_writer.flick",
+        text: include_str!("../../../library/standard/json/json_writer.flick"),
     },
     LibraryFile {
         name: "<standard>/font/layout.flick",

@@ -340,6 +340,61 @@ FreeType (в худшей точке — до нескольких ступен�
 Пример — `examples/text`: строка шрифтом TrueType в картинку PNG
 (`flick run examples/text -- шрифт.ttf "текст" картинка.png 48`).
 
+## `standard.json`
+
+JSON (RFC 8259) — настройки, сохранения, данные уровней, обмен с инструментами.
+
+**Чтение.** `JsonDocument.Parse(frame, text)` разбирает текст за два прохода (проверка
+и подсчёт, затем заполнение) в плоский массив узлов ровно нужной длины — около 40 байтов на
+значение. Строки без `\` не копируются: это части исходного текста.
+
+| Что | Что делает |
+|---|---|
+| `JsonDocument.Parse(frame, text)` | `Result<JsonDocument, JsonError>`; `JsonError` — `problem` и `position` (номер байта): `UnexpectedEnd`, `UnexpectedCharacter`, `BadNumber` (`01`, `1.`, `.5`, `+1`), `BadEscape` (в том числе одиночная половина суррогатной пары), `ControlCharacter`, `TooDeep` (глубже 512), `TrailingCharacters`, `RegionFull` |
+| `document.Root()`, `ValueCount()` | корневое значение, число значений |
+| `value.Kind()` | `JsonKind`: `Null`, `Boolean`, `Number`, `Text`, `Array`, `Object` |
+| `value.Boolean()`, `Number()`, `Integer()`, `IsNull()` | значение или `None`, если вид не тот; `Integer` — только целые, точные в `float64` (до 2⁵³) |
+| `value.TextIn(frame)` | текст: без `\` — часть исходного, иначе раскрытая копия в регионе |
+| `value.Count()`, `Item(n)` | элементы массива (у объекта — значения пар по порядку) |
+| `value.Field(name)`, `KeyAt(n)` | поле объекта по имени (ключи сравниваются раскрытыми: `"\u0041"` — это `A`), ключ пары |
+| `value.Position()` | номер байта значения в тексте — для сообщений об ошибках в данных |
+
+Числа читаются ближайшим `float64` (как в JavaScript); слишком большие — бесконечность.
+
+**Запись.** `JsonWriter` пишет в буфер постоянной ёмкости: значения, ключи и скобки по
+порядку, запятые, кавычки и экранирование — сам. Первая ошибка запоминается, дальнейшие вызовы
+ничего не пишут, `Finish` её возвращает — проверять каждый вызов не нужно.
+
+| Что | Что делает |
+|---|---|
+| `JsonWriter.Create(frame, byteCapacity, indent)` | писатель; `indent` — пробелов на уровень (0 — одной строкой, как `separators=(',',':')` в Python; иначе — как `indent=n`) |
+| `BeginObject()`, `EndObject()`, `BeginArray()`, `EndArray()`, `AddKey(name)` | скобки и ключи |
+| `AddNull()`, `AddBoolean(value)`, `AddInteger(int64)`, `AddNumber(float64)`, `AddText(text)` | значения; дробные — кратчайшими цифрами (`AppendFloat64`) |
+| `Finish(frame)` | `Result<Text, JsonWriteProblem>`: `Full`, `Misplaced` (значение вместо ключа, не та скобка, второй корень, незакрытые скобки), `TooDeep`, `NotFinite` (`NaN` и бесконечности) |
+| `Problem()`, `ByteCount()`, `Clear()` | первая ошибка, сколько написано, начать заново |
+
+```flick
+var json = try JsonWriter.Create(frame, 4096, 2)
+json.BeginObject()
+json.AddKey("level")
+json.AddInteger(3)
+json.AddKey("position")
+json.BeginArray()
+json.AddNumber(1.5)
+json.AddNumber(-0.25)
+json.EndArray()
+json.EndObject()
+let saved = try json.Finish(frame)
+
+let document = try JsonDocument.Parse(frame, saved)
+let level = document.Root().Field("level")
+```
+
+Проверки: значения, раскрытие `\` и пар суррогатов, правила чисел, 44 неверных текста
+с видом ошибки и местом, предел вложенности, точный вид записи (одной строкой и с отступами),
+300 случайных `float64` пишутся и читаются обратно до бита, 300 испорченных копий документа
+программу не останавливают (а принятые читаются целиком).
+
 ## `standard.random`
 
 `RandomNumbers` — xorshift64*, 8 байт состояния: `RandomNumbers.Seeded(seed)`,
@@ -358,6 +413,7 @@ FreeType (в худшей точке — до нескольких ступен�
 | `Append(text)`, `AppendCharacter(code)` | текст, символ по коду Unicode; `false` — не поместилось (или не символ), ничего не добавлено |
 | `AppendInteger(int64)`, `AppendUnsigned(uint64)` | число десятичными цифрами, как у `Console.Print` |
 | `AppendDecimal(float32, digits)` | дробное с `digits` знаками после точки (0…9), до ближайшего, посередине — к чётному (`3.14`, `60.0`); одинаково на любом процессоре; `NaN`, `inf`, `-inf` |
+| `AppendFloat64(value)`, `AppendFloat32(value)` | дробное кратчайшими цифрами, которые читаются обратно в то же число до бита (`0.1`, а не `0.1000000000000000055…`; у `float32` — по его точности), в записи JavaScript и JSON: `100`, `1.5e-7`, `1e+21`, `-0`. Цифры ищутся точно (большие целые, алгоритм Бёргера — Дибвига), ровно посередине — чётная. Сверено с Python и numpy на 1254 числах |
 | `ByteCount()`, `ByteCapacity()`, `Clear()` | сколько собрано, сколько помещается, начать заново |
 | `ToText(frame)` | `Result<Text, TextError>`: копия собранного в регионе |
 

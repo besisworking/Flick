@@ -12,7 +12,7 @@ use syntax_tree::{
 };
 
 use crate::checker::{Checker, FieldInfo};
-use crate::literals::{parse_float, parse_integer};
+use crate::literals::{parse_float32, parse_integer};
 use crate::types::{Inference, Primitive, Type, TypeParameter};
 
 /// Наибольшее целое, которое `float32` и `float64` хранят без потери точности.
@@ -347,9 +347,11 @@ impl Checker<'_> {
             })
             .cloned()
             .unwrap_or(Type::Primitive(Primitive::Float32));
-        if let Some(value) = parse_float(text)
+        // Слишком большое — то, что округляется до бесконечности: `3.4028235e38` — это
+        // наибольший `float32`, хотя записанное число чуть больше него.
+        if let Some(value) = parse_float32(text)
             && self.underlying_primitive(&target) == Some(Primitive::Float32)
-            && value.abs() > f64::from(f32::MAX)
+            && value.is_infinite()
         {
             let written = if is_negative {
                 format!("-{text}")

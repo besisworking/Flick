@@ -1,0 +1,601 @@
+module standard.json
+
+import standard.random.RandomNumbers
+
+constant Text Sample = "{\"name\": \"Ann\", \"level\": 12, \"ratio\": -0.25e1, \"alive\": true,\n \"dead\": false, \"nothing\": null, \"items\": [1, [2, 3], {}, []],\n \"nested\": {\"deep\": {\"x\": 1E2}}, \"esc\\u0061ped\": \"x\\ty\"}"
+
+test ValuesAreRead
+{
+    region frame capacity 65536
+    {
+        let document = match (JsonDocument.Parse(frame, Sample))
+        {
+            Ok(document) => document
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        let root = document.Root()
+        Test.Expect(root.Kind() == JsonKind.Object)
+        Test.Expect(root.Count() == 9)
+        // 1 корень, 9 ключей, 9 значений, 4 + 2 + 1 + 1 внутри.
+        Test.Expect(document.ValueCount() == 1 + 18 + 4 + 2 + 2 + 2)
+        Test.Expect(TextOf(frame, root.Field("name")) == "Ann")
+        Test.Expect(root.Field("level").Or(root).Integer() == Option.Some(12))
+        let ratio = root.Field("ratio").Or(root)
+        Test.Expect(ratio.Number() == Option.Some(-2.5))
+        Test.Expect(ratio.Integer().IsNone())
+        Test.Expect(root.Field("alive").Or(root).Boolean() == Option.Some(true))
+        Test.Expect(root.Field("dead").Or(root).Boolean() == Option.Some(false))
+        Test.Expect(root.Field("nothing").Or(root).IsNull())
+        Test.Expect(root.Field("missing").IsNone())
+        let items = root.Field("items").Or(root)
+        Test.Expect(items.Kind() == JsonKind.Array && items.Count() == 4)
+        Test.Expect(items.Item(0).Or(root).Integer() == Option.Some(1))
+        Test.Expect(items.Item(1).Or(root).Item(1).Or(root).Integer() == Option.Some(3))
+        Test.Expect(items.Item(2).Or(root).Kind() == JsonKind.Object)
+        Test.Expect(items.Item(2).Or(root).Count() == 0)
+        Test.Expect(items.Item(3).Or(root).Kind() == JsonKind.Array)
+        Test.Expect(items.Item(4).IsNone())
+        Test.Expect(items.Field("name").IsNone())
+        let deep = root.Field("nested").Or(root).Field("deep").Or(root)
+        Test.Expect(deep.Field("x").Or(root).Number() == Option.Some(100.0))
+        // Ключ с `\u0061` находится по раскрытому имени; текст с `\t` раскрывается.
+        Test.Expect(TextOf(frame, root.Field("escaped")) == "x\ty")
+        Test.Expect(TextOf(frame, root.KeyAt(0)) == "name")
+        Test.Expect(TextOf(frame, root.KeyAt(8)) == "escaped")
+        Test.Expect(root.KeyAt(9).IsNone())
+        Test.Expect(TextOf(frame, root.Item(0)) == "Ann")
+        // Чужой вид — `None`, а не ошибка.
+        Test.Expect(root.Number().IsNone() && root.Boolean().IsNone())
+        Test.Expect(items.TextIn(frame).IsNone())
+        Test.Expect(root.Field("level").Or(root).Position() == 25)
+    }
+}
+
+function Text TextOf(shared Region frame, Option<JsonValue> value)
+{
+    return match (value)
+    {
+        Some(found) => found.TextIn(frame).Or("<не текст>")
+        None => "<нет значения>"
+    }
+}
+
+test EscapesAreDecoded
+{
+    region frame capacity 4096
+    {
+        // `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, BMP, пара суррогатов, UTF-8 как есть.
+        let text = "[\"a\\\"b\\\\c\\/d\\b\\f\\n\\r\\t\", \"\\u00e9\\u4E2D\\ud83d\\ude00\", \"é中😀\", \"\\u0000\"]"
+        let document = match (JsonDocument.Parse(frame, text))
+        {
+            Ok(document) => document
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        let root = document.Root()
+        let first = TextOf(frame, root.Item(0)).Bytes()
+        let expected = [97, 34, 98, 92, 99, 47, 100, 8, 12, 10, 13, 9]
+        Test.Expect(first.count == expected.count)
+        for (let position in 0..first.count)
+        {
+            Test.Expect(int32.From(first[position]) == expected[position])
+        }
+        Test.Expect(TextOf(frame, root.Item(1)) == "é中😀")
+        Test.Expect(TextOf(frame, root.Item(2)) == "é中😀")
+        Test.Expect(TextOf(frame, root.Item(3)) == "\0")
+        // Ключи с раскрытием сравниваются посимвольно с именем в UTF-8.
+        let keyed = "{\"\\u00e9\\ud83d\\ude00x\": 1, \"\\u0041\": 2}"
+        let keys = match (JsonDocument.Parse(frame, keyed))
+        {
+            Ok(parsed) => parsed
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        Test.Expect(keys.Root().Field("é😀x").Or(keys.Root()).Integer() == Option.Some(1))
+        Test.Expect(keys.Root().Field("é😀").IsNone())
+        Test.Expect(keys.Root().Field("é😀xy").IsNone())
+        Test.Expect(keys.Root().Field("A").Or(keys.Root()).Integer() == Option.Some(2))
+    }
+}
+
+test NumbersFollowJson
+{
+    region frame capacity 4096
+    {
+        Test.Expect(NumberOf(frame, "0") == Option.Some(0.0))
+        Test.Expect(NumberOf(frame, "-0").Or(1.0).Bits() == 0x8000000000000000)
+        Test.Expect(NumberOf(frame, "123.456e-2") == Option.Some(1.23456))
+        Test.Expect(NumberOf(frame, "1E+2") == Option.Some(100.0))
+        Test.Expect(NumberOf(frame, "0.1") == Option.Some(0.1))
+        Test.Expect(NumberOf(frame, "-9007199254740993") == Option.Some(-9007199254740992.0))
+        Test.Expect(NumberOf(frame, " 5 ") == Option.Some(5.0))
+        // Слишком большое — бесконечность (ближайшее `float64`), но не ошибка.
+        Test.Expect(NumberOf(frame, "1e400") == Option.Some(1e300 * 1e300))
+        let big = match (JsonDocument.Parse(
+            frame,
+            "[9007199254740992, 9007199254740994, 1.5, 1e300]"
+        ))
+        {
+            Ok(document) => document
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        let root = big.Root()
+        Test.Expect(root.Item(0).Or(root).Integer() == Option.Some(9007199254740992))
+        // Больше 2⁵³ целые в `float64` неточны — `None`.
+        Test.Expect(root.Item(1).Or(root).Integer().IsNone())
+        Test.Expect(root.Item(2).Or(root).Integer().IsNone())
+        Test.Expect(root.Item(3).Or(root).Integer().IsNone())
+    }
+}
+
+function Option<float64> NumberOf(shared Region frame, Text text)
+{
+    return match (JsonDocument.Parse(frame, text))
+    {
+        Ok(document) => document.Root().Number()
+        Error(_) => Option.None
+    }
+}
+
+test WrongTextIsRefusedWithAPlace
+{
+    region frame capacity 65536
+    {
+        Test.Expect(Refused(frame, "", JsonProblem.UnexpectedEnd, 0))
+        Test.Expect(Refused(frame, "   ", JsonProblem.UnexpectedEnd, 3))
+        Test.Expect(Refused(frame, "[", JsonProblem.UnexpectedEnd, 1))
+        Test.Expect(Refused(frame, "[1,", JsonProblem.UnexpectedEnd, 3))
+        Test.Expect(Refused(frame, "{\"a\"", JsonProblem.UnexpectedEnd, 4))
+        Test.Expect(Refused(frame, "{\"a\":", JsonProblem.UnexpectedEnd, 5))
+        Test.Expect(Refused(frame, "\"abc", JsonProblem.UnexpectedEnd, 4))
+        Test.Expect(Refused(frame, "\"\\", JsonProblem.UnexpectedEnd, 1))
+        Test.Expect(Refused(frame, "[1,]", JsonProblem.UnexpectedCharacter, 3))
+        Test.Expect(Refused(frame, "{,}", JsonProblem.UnexpectedCharacter, 1))
+        Test.Expect(Refused(frame, "{\"a\":1,}", JsonProblem.UnexpectedCharacter, 7))
+        Test.Expect(Refused(frame, "{1:2}", JsonProblem.UnexpectedCharacter, 1))
+        Test.Expect(Refused(frame, "{\"a\" 1}", JsonProblem.UnexpectedCharacter, 5))
+        Test.Expect(Refused(frame, "{\"a\":}", JsonProblem.UnexpectedCharacter, 5))
+        Test.Expect(Refused(frame, "[1 2]", JsonProblem.UnexpectedCharacter, 3))
+        Test.Expect(Refused(frame, "[1}", JsonProblem.UnexpectedCharacter, 2))
+        Test.Expect(Refused(frame, "{\"a\":1]", JsonProblem.UnexpectedCharacter, 6))
+        Test.Expect(Refused(frame, "[}", JsonProblem.UnexpectedCharacter, 1))
+        Test.Expect(Refused(frame, "tru", JsonProblem.UnexpectedCharacter, 0))
+        Test.Expect(Refused(frame, "nul", JsonProblem.UnexpectedCharacter, 0))
+        Test.Expect(Refused(frame, "True", JsonProblem.UnexpectedCharacter, 0))
+        Test.Expect(Refused(frame, "NaN", JsonProblem.UnexpectedCharacter, 0))
+        Test.Expect(Refused(frame, ".5", JsonProblem.UnexpectedCharacter, 0))
+        Test.Expect(Refused(frame, "+1", JsonProblem.UnexpectedCharacter, 0))
+        Test.Expect(Refused(frame, "'a'", JsonProblem.UnexpectedCharacter, 0))
+        Test.Expect(Refused(frame, "01", JsonProblem.BadNumber, 0))
+        Test.Expect(Refused(frame, "-", JsonProblem.BadNumber, 0))
+        Test.Expect(Refused(frame, "1.", JsonProblem.BadNumber, 0))
+        Test.Expect(Refused(frame, "1e", JsonProblem.BadNumber, 0))
+        Test.Expect(Refused(frame, "1e+", JsonProblem.BadNumber, 0))
+        Test.Expect(Refused(frame, "-01", JsonProblem.BadNumber, 0))
+        Test.Expect(Refused(frame, "[1.5.3]", JsonProblem.BadNumber, 1))
+        Test.Expect(Refused(frame, "\"a\\x\"", JsonProblem.BadEscape, 2))
+        Test.Expect(Refused(frame, "\"\\u12G4\"", JsonProblem.BadEscape, 1))
+        Test.Expect(Refused(frame, "\"\\u12\"", JsonProblem.BadEscape, 1))
+        Test.Expect(Refused(frame, "\"\\ud800\"", JsonProblem.BadEscape, 7))
+        Test.Expect(Refused(frame, "\"\\ud800\\u0041\"", JsonProblem.BadEscape, 7))
+        Test.Expect(Refused(frame, "\"\\udc00\"", JsonProblem.BadEscape, 1))
+        Test.Expect(Refused(frame, "\"a\nb\"", JsonProblem.ControlCharacter, 2))
+        Test.Expect(Refused(frame, "\"a\tb\"", JsonProblem.ControlCharacter, 2))
+        Test.Expect(Refused(frame, "1 2", JsonProblem.TrailingCharacters, 2))
+        Test.Expect(Refused(frame, "{} x", JsonProblem.TrailingCharacters, 3))
+        Test.Expect(Refused(frame, "[]]", JsonProblem.TrailingCharacters, 2))
+        // Пробелы JSON — только пробел, табуляция и переводы строк.
+        Test.Expect(Refused(frame, " 1", JsonProblem.UnexpectedCharacter, 0))
+    }
+}
+
+function boolean Refused(shared Region frame, Text text, JsonProblem problem, index position)
+{
+    return match (JsonDocument.Parse(frame, text))
+    {
+        Ok(_) => false
+        Error(found) => found.problem == problem && found.position == position
+    }
+}
+
+test NestingHasALimit
+{
+    region frame capacity 1048576
+    {
+        Test.Expect(Nested(frame, DeepestNesting).IsOk())
+        match (Nested(frame, DeepestNesting + 1))
+        {
+            Ok(_) => Test.Expect(false)
+            Error(found) => Test.Expect(found.problem == JsonProblem.TooDeep && found.position == DeepestNesting)
+        }
+    }
+}
+
+/// `depth` вложенных массивов с числом в середине.
+function Result<JsonDocument, JsonError> Nested(shared Region frame, index depth)
+{
+    uint8 blank = 0
+    var bytes = match (frame.NewArray(depth * 2 + 1, blank))
+    {
+        Ok(array) => array
+        Error(_) => return error(JsonError{problem: JsonProblem.RegionFull, position: 0})
+    }
+    for (let level in 0..depth)
+    {
+        bytes[level] = 91
+        bytes[depth * 2 - level] = 93
+    }
+    bytes[depth] = 55
+    let text = match (frame.TextFromBytes(bytes))
+    {
+        Ok(text) => text
+        Error(_) => return error(JsonError{problem: JsonProblem.RegionFull, position: 0})
+    }
+    return JsonDocument.Parse(frame, text)
+}
+
+test DocumentsAreWrittenCompactly
+{
+    region frame capacity 65536
+    {
+        var json = match (JsonWriter.Create(frame, 1024, 0))
+        {
+            Ok(writer) => writer
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        WriteSample(json)
+        Test.Expect(Finished(frame, json) ==
+            "{\"name\":\"A\\\"n\\\\n\\n\",\"level\":12,\"ratio\":-2.5,\"tiny\":1e-7,\"alive\":true,\"nothing\":null,\"items\":[1,[],{},[2,3]],\"empty\":{}}")
+    }
+}
+
+test DocumentsAreWrittenWithIndents
+{
+    region frame capacity 65536
+    {
+        var json = match (JsonWriter.Create(frame, 1024, 2))
+        {
+            Ok(writer) => writer
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        WriteSample(json)
+        let expected = "{\n  \"name\": \"A\\\"n\\\\n\\n\",\n  \"level\": 12,\n  \"ratio\": -2.5,\n  \"tiny\": 1e-7,\n  \"alive\": true,\n  \"nothing\": null,\n  \"items\": [\n    1,\n    [],\n    {},\n    [\n      2,\n      3\n    ]\n  ],\n  \"empty\": {}\n}"
+        Test.Expect(Finished(frame, json) == expected)
+    }
+}
+
+function void WriteSample(exclusive JsonWriter json)
+{
+    json.BeginObject()
+    json.AddKey("name")
+    json.AddText("A\"n\\n\n")
+    json.AddKey("level")
+    json.AddInteger(12)
+    json.AddKey("ratio")
+    json.AddNumber(-2.5)
+    json.AddKey("tiny")
+    json.AddNumber(0.0000001)
+    json.AddKey("alive")
+    json.AddBoolean(true)
+    json.AddKey("nothing")
+    json.AddNull()
+    json.AddKey("items")
+    json.BeginArray()
+    json.AddInteger(1)
+    json.BeginArray()
+    json.EndArray()
+    json.BeginObject()
+    json.EndObject()
+    json.BeginArray()
+    json.AddInteger(2)
+    json.AddInteger(3)
+    json.EndArray()
+    json.EndArray()
+    json.AddKey("empty")
+    json.BeginObject()
+    json.EndObject()
+    json.EndObject()
+}
+
+function Text Finished(shared Region frame, JsonWriter json)
+{
+    return match (json.Finish(frame))
+    {
+        Ok(text) => text
+        Error(_) => "<ошибка>"
+    }
+}
+
+test ControlCharactersAreEscaped
+{
+    region frame capacity 4096
+    {
+        var json = match (JsonWriter.Create(frame, 256, 0))
+        {
+            Ok(writer) => writer
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        uint8 blank = 0
+        var bytes = match (frame.NewArray(5, blank))
+        {
+            Ok(array) => array
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        bytes[0] = 1
+        bytes[1] = 8
+        bytes[2] = 12
+        bytes[3] = 31
+        bytes[4] = 127
+        // DEL (127) и всё, что не меньше пробела, пишется как есть.
+        let text = match (frame.TextFromBytes(bytes))
+        {
+            Ok(text) => text
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        json.AddText(text)
+        let written = Finished(frame, json).Bytes()
+        let expected = "\"\\u0001\\b\\f\\u001f?\"".Bytes()
+        Test.Expect(written.count == expected.count)
+        for (let position in 0..written.count.Minimum(expected.count))
+        {
+            Test.Expect(written[position] == expected[position] || (expected[position] == 63 && written[position] == 127))
+        }
+    }
+}
+
+test WritingMistakesAreReported
+{
+    region frame capacity 65536
+    {
+        var json = match (JsonWriter.Create(frame, 64, 0))
+        {
+            Ok(writer) => writer
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        // Значение без ключа в объекте.
+        json.BeginObject()
+        json.AddInteger(1)
+        Test.Expect(json.Problem() == Option.Some(JsonWriteProblem.Misplaced))
+        // Первая ошибка остаётся.
+        json.AddNumber(0.0 / 0.0)
+        Test.Expect(json.Finish(frame) == error(JsonWriteProblem.Misplaced))
+        json.Clear()
+        Test.Expect(json.Problem().IsNone())
+        // Ключ вне объекта, ключ без значения, не та скобка, два корня, незакрытая скобка.
+        json.AddKey("a")
+        Test.Expect(json.Problem() == Option.Some(JsonWriteProblem.Misplaced))
+        json.Clear()
+        json.BeginObject()
+        json.AddKey("a")
+        json.EndObject()
+        Test.Expect(json.Problem() == Option.Some(JsonWriteProblem.Misplaced))
+        json.Clear()
+        json.BeginArray()
+        json.EndObject()
+        Test.Expect(json.Problem() == Option.Some(JsonWriteProblem.Misplaced))
+        json.Clear()
+        json.AddInteger(1)
+        json.AddInteger(2)
+        Test.Expect(json.Problem() == Option.Some(JsonWriteProblem.Misplaced))
+        json.Clear()
+        json.BeginArray()
+        Test.Expect(json.Finish(frame) == error(JsonWriteProblem.Misplaced))
+        json.Clear()
+        Test.Expect(json.Finish(frame) == error(JsonWriteProblem.Misplaced))
+        // Не число и бесконечность.
+        json.AddNumber(1e300 * 1e300)
+        Test.Expect(json.Problem() == Option.Some(JsonWriteProblem.NotFinite))
+        json.Clear()
+        // Место кончилось.
+        json.BeginArray()
+        for (let _ in 0..40)
+        {
+            json.AddInteger(100)
+        }
+        json.EndArray()
+        Test.Expect(json.Finish(frame) == error(JsonWriteProblem.Full))
+        Test.Expect(json.ByteCount() <= 64)
+        // Слишком глубоко.
+        var deep = match (JsonWriter.Create(frame, 4096, 0))
+        {
+            Ok(writer) => writer
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        for (let _ in 0..DeepestNesting + 1)
+        {
+            deep.BeginArray()
+        }
+        Test.Expect(deep.Problem() == Option.Some(JsonWriteProblem.TooDeep))
+    }
+}
+
+test WrittenDocumentsReadBack
+{
+    region frame capacity 1048576
+    {
+        var random = RandomNumbers.Seeded(2026)
+        var json = match (JsonWriter.Create(frame, 65536, 1))
+        {
+            Ok(writer) => writer
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        json.BeginArray()
+        for (let _ in 0..300)
+        {
+            let bits = random.NextUInt64()
+            let value = float64.FromBits(bits)
+            if (value - value == 0.0)
+            {
+                json.AddNumber(value)
+            }
+            else
+            {
+                json.AddInteger(int64.WrappingFrom(bits))
+            }
+        }
+        json.EndArray()
+        let text = Finished(frame, json)
+        let document = match (JsonDocument.Parse(frame, text))
+        {
+            Ok(document) => document
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        // Те же числа в том же порядке: дробные — до бита, целые — как `float64`.
+        var again = RandomNumbers.Seeded(2026)
+        let root = document.Root()
+        Test.Expect(root.Count() == 300)
+        for (let position in 0..root.Count())
+        {
+            let bits = again.NextUInt64()
+            let value = float64.FromBits(bits)
+            let read = root.Item(position).Or(root).Number().Or(0.5)
+            if (value - value == 0.0)
+            {
+                Test.Expect(read.Bits() == bits)
+            }
+            else
+            {
+                Test.Expect(read == float64.NearestFrom(int64.WrappingFrom(bits)))
+            }
+        }
+    }
+}
+
+test DamagedDocumentsNeverStopTheProgram
+{
+    region frame capacity 1048576
+    {
+        var random = RandomNumbers.Seeded(7)
+        let source = Sample.Bytes()
+        uint8 blank = 0
+        var bytes = match (frame.NewArray(source.count, blank))
+        {
+            Ok(array) => array
+            Error(_) =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        mutable index accepted = 0
+        for (let _ in 0..300)
+        {
+            for (let position in 0..source.count)
+            {
+                bytes[position] = source[position]
+            }
+            // Несколько байтов заменяются на «опасные» для разбора или случайные ASCII.
+            let changes = index.WrappingFrom(random.NextBelow(4)) + 1
+            for (let _ in 0..changes)
+            {
+                let place = index.WrappingFrom(random.NextBelow(uint64.WrappingFrom(source.count)))
+                let choice = random.NextBelow(12)
+                uint64 replacement = match (choice)
+                {
+                    0 => 34
+                    1 => 92
+                    2 => 91
+                    3 => 93
+                    4 => 123
+                    5 => 125
+                    6 => 44
+                    7 => 58
+                    8 => 117
+                    9 => 48
+                    _ => 32 + random.NextBelow(95)
+                }
+                bytes[place] = uint8.WrappingFrom(replacement)
+            }
+            // Длина тоже обрезается.
+            let length = source.count - index.WrappingFrom(random.NextBelow(8))
+            let text = match (frame.TextFromBytes(bytes[0..length]))
+            {
+                Ok(text) => text
+                Error(_) =>
+                {
+                    Test.Expect(false)
+                    return
+                }
+            }
+            region scratch capacity 65536
+            {
+                match (JsonDocument.Parse(scratch, text))
+                {
+                    Ok(document) =>
+                    {
+                        accepted = accepted + 1
+                        // Принятый документ читается целиком.
+                        for (let node in 0..document.ValueCount())
+                        {
+                            let value = JsonValue{
+                                document: document,
+                                node: uint32.WrappingFrom(node)
+                            }
+                            for (let item in 0..value.Count())
+                            {
+                                Test.Expect(value.Item(item).IsSome())
+                            }
+                            if (value.Kind() == JsonKind.Text)
+                            {
+                                Test.Expect(value.TextIn(scratch).IsSome())
+                            }
+                            Test.Expect(value.Field("name").IsNone() || value.Kind() == JsonKind.Object)
+                        }
+                    }
+                    Error(found) => Test.Expect(found.position <= length)
+                }
+            }
+        }
+        Test.Expect(accepted > 0 && accepted < 300)
+    }
+}

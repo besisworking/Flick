@@ -1,0 +1,1022 @@
+module standard.json
+
+/// Вид значения JSON.
+public enum JsonKind
+{
+    Null
+    Boolean
+    Number
+    Text
+    Array
+    Object
+}
+
+/// Что не так с текстом JSON.
+public enum JsonProblem
+{
+    /// Текст кончился посреди значения.
+    UnexpectedEnd
+    /// Здесь такой символ не может стоять.
+    UnexpectedCharacter
+    /// Число записано не по правилам JSON (`01`, `1.`, `.5`, `+1`).
+    BadNumber
+    /// Неверная последовательность `\` в тексте (или одиночная половина суррогатной пары).
+    BadEscape
+    /// В тексте — управляющий символ (меньше 0x20) без `\`.
+    ControlCharacter
+    /// Вложенность глубже `DeepestNesting`.
+    TooDeep
+    /// После значения есть ещё что-то, кроме пробелов.
+    TrailingCharacters
+    /// Разобранное не поместилось в регион.
+    RegionFull
+}
+
+/// Ошибка разбора и номер байта, где она найдена.
+public struct JsonError
+{
+    public JsonProblem problem
+    public index position
+}
+
+/// Узел разобранного документа: вид, место в тексте, дети (у массива — значения, у объекта —
+/// ключ и значение подряд) и число (у `Number`, у `Boolean` — 0 или 1).
+struct JsonNode
+{
+    JsonKind kind
+    uint32 parent
+    uint32 count
+    uint32 firstSlot
+    uint32 start
+    uint32 end
+    boolean escaped
+    float64 number
+}
+
+/// Разобранный документ JSON: узлы в порядке текста и дети каждого узла подряд. Текст
+/// документа не копируется — строки без `\` отдаются частями исходного текста.
+public struct JsonDocument
+{
+    Text source
+    Array<JsonNode> nodes
+    Array<uint32> slots
+}
+
+/// Значение документа: документ и номер узла.
+public struct JsonValue
+{
+    JsonDocument document
+    uint32 node
+}
+
+/// Вложенность массивов и объектов — не глубже.
+public constant index DeepestNesting = 512
+
+constant uint8 Quote = 34
+constant uint8 Backslash = 92
+constant uint8 Slash = 47
+
+extend JsonDocument
+{
+    /// Разбирает текст JSON (RFC 8259). Узлы — в регионе `frame` (около 40 байтов на
+    /// значение); испорченный текст — ошибка с номером байта, а не остановка программы.
+    public function Result<JsonDocument, JsonError> Parse(shared Region frame, Text text)
+    {
+        // Первый проход проверяет текст и считает значения; второй — заполняет узлы ровно
+        // нужного числа.
+        let empty = JsonNode{
+            kind: JsonKind.Null,
+            parent: 0,
+            count: 0,
+            firstSlot: 0,
+            start: 0,
+            end: 0,
+            escaped: false,
+            number: 0.0
+        }
+        let bytes = text.Bytes()
+        if (bytes.count >= 0xFFFFFFFF)
+        {
+            return error(JsonError{problem: JsonProblem.RegionFull, position: 0})
+        }
+        mutable index count = 0
+        region counting capacity DeepestNesting * 8 + 64
+        {
+            uint32 none = 0
+            var stack = match (counting.NewArray(DeepestNesting * 2, none))
+            {
+                Ok(array) => array
+                Error(_) => return error(JsonError{problem: JsonProblem.RegionFull, position: 0})
+            }
+            var noNodes = match (counting.NewArray(0, empty))
+            {
+                Ok(array) => array
+                Error(_) => return error(JsonError{problem: JsonProblem.RegionFull, position: 0})
+            }
+            match (Scan(text, noNodes, stack, false))
+            {
+                Ok(found) => count = found
+                Error(problem) => return error(problem)
+            }
+        }
+        var nodes = match (frame.NewArray(count, empty))
+        {
+            Ok(array) => array
+            Error(_) => return error(JsonError{problem: JsonProblem.RegionFull, position: 0})
+        }
+        uint32 noSlot = 0
+        var slots = match (frame.NewArray(count.Maximum(1) - 1, noSlot))
+        {
+            Ok(array) => array
+            Error(_) => return error(JsonError{problem: JsonProblem.RegionFull, position: 0})
+        }
+        region filling capacity DeepestNesting * 8 + count * 4 + 64
+        {
+            uint32 none = 0
+            var stack = match (filling.NewArray(DeepestNesting * 2, none))
+            {
+                Ok(array) => array
+                Error(_) => return error(JsonError{problem: JsonProblem.RegionFull, position: 0})
+            }
+            match (Scan(text, nodes, stack, true))
+            {
+                Ok(_) => {}
+                Error(problem) => return error(problem)
+            }
+            // Дети каждого узла подряд: места — по сумме чисел детей, затем узлы по порядку
+            // текста (он же порядок детей).
+            mutable uint32 running = 0
+            for (let node in 0..count)
+            {
+                nodes[node].firstSlot = running
+                running = running + nodes[node].count
+            }
+            var filled = match (filling.NewArray(count, none))
+            {
+                Ok(array) => array
+                Error(_) => return error(JsonError{problem: JsonProblem.RegionFull, position: 0})
+            }
+            for (let node in 1..count)
+            {
+                let parent = index.From(nodes[node].parent)
+                let slot = index.From(nodes[parent].firstSlot + filled[parent])
+                slots[slot] = uint32.WrappingFrom(node)
+                filled[parent] = filled[parent] + 1
+            }
+        }
+        return ok(JsonDocument{source: text, nodes: nodes, slots: slots})
+    }
+
+    /// Корневое значение документа.
+    public realtime function JsonValue Root(this)
+    {
+        return JsonValue{document: this, node: 0}
+    }
+
+    /// Сколько значений в документе (с ключами объектов).
+    public realtime function index ValueCount(this)
+    {
+        return this.nodes.count
+    }
+}
+
+extend JsonValue
+{
+    public realtime function JsonKind Kind(this)
+    {
+        return this.document.nodes[index.From(this.node)].kind
+    }
+
+    public realtime function boolean IsNull(this)
+    {
+        return this.Kind() == JsonKind.Null
+    }
+
+    /// Значение `true`/`false`; `None` — это не `Boolean`.
+    public realtime function Option<boolean> Boolean(this)
+    {
+        let node = this.document.nodes[index.From(this.node)]
+        if (node.kind != JsonKind.Boolean)
+        {
+            return Option.None
+        }
+        return Option.Some(node.number != 0.0)
+    }
+
+    /// Число (`float64`, ближайшее к записанному); `None` — это не `Number`.
+    public realtime function Option<float64> Number(this)
+    {
+        let node = this.document.nodes[index.From(this.node)]
+        if (node.kind != JsonKind.Number)
+        {
+            return Option.None
+        }
+        return Option.Some(node.number)
+    }
+
+    /// Целое число: `None` — это не `Number`, у числа есть дробная часть или оно не
+    /// помещается в `int64` точно.
+    public realtime function Option<int64> Integer(this)
+    {
+        let node = this.document.nodes[index.From(this.node)]
+        if (node.kind != JsonKind.Number ||
+            node.number != node.number.Truncate() ||
+            !(node.number.Absolute() <= 9007199254740992.0))
+        {
+            return Option.None
+        }
+        return int64.TryFrom(node.number)
+    }
+
+    /// Сколько элементов (у массива) или пар (у объекта); у остальных — 0.
+    public realtime function index Count(this)
+    {
+        let node = this.document.nodes[index.From(this.node)]
+        if (node.kind == JsonKind.Object)
+        {
+            return index.From(node.count / 2)
+        }
+        return index.From(node.count)
+    }
+
+    /// Элемент массива номер `position` (или значение пары объекта номер `position`).
+    public realtime function Option<JsonValue> Item(this, index position)
+    {
+        let node = this.document.nodes[index.From(this.node)]
+        if (position >= this.Count())
+        {
+            return Option.None
+        }
+        mutable index slot = index.From(node.firstSlot) + position
+        if (node.kind == JsonKind.Object)
+        {
+            slot = index.From(node.firstSlot) + position * 2 + 1
+        }
+        return Option.Some(JsonValue{document: this.document, node: this.document.slots[slot]})
+    }
+
+    /// Ключ пары объекта номер `position` (значение вида `Text`).
+    public realtime function Option<JsonValue> KeyAt(this, index position)
+    {
+        let node = this.document.nodes[index.From(this.node)]
+        if (node.kind != JsonKind.Object || position >= this.Count())
+        {
+            return Option.None
+        }
+        let slot = index.From(node.firstSlot) + position * 2
+        return Option.Some(JsonValue{document: this.document, node: this.document.slots[slot]})
+    }
+
+    /// Значение поля объекта по имени (первое с таким ключом); `None` — не объект или
+    /// поля нет. Ключи сравниваются по смыслу: `"A"` — то же, что `"A"`.
+    public realtime function Option<JsonValue> Field(this, Text name)
+    {
+        let node = this.document.nodes[index.From(this.node)]
+        if (node.kind != JsonKind.Object)
+        {
+            return Option.None
+        }
+        for (let pair in 0..index.From(node.count / 2))
+        {
+            let key = this.document.slots[index.From(node.firstSlot) + pair * 2]
+            if (TextEquals(this.document, key, name))
+            {
+                let value = this.document.slots[index.From(node.firstSlot) + pair * 2 + 1]
+                return Option.Some(JsonValue{document: this.document, node: value})
+            }
+        }
+        return Option.None
+    }
+
+    /// Текст значения вида `Text`: без `\` — часть исходного текста (без копирования),
+    /// иначе — раскрытая копия в регионе `frame`. `None` — это не `Text` или нет места.
+    public function Option<Text> TextIn(this, shared Region frame)
+    {
+        let node = this.document.nodes[index.From(this.node)]
+        if (node.kind != JsonKind.Text)
+        {
+            return Option.None
+        }
+        let start = index.From(node.start) + 1
+        let end = index.From(node.end) - 1
+        if (!node.escaped)
+        {
+            return Option.Some(this.document.source.Part(start, end))
+        }
+        uint8 blank = 0
+        var decoded = match (frame.NewArray(end - start, blank))
+        {
+            Ok(array) => array
+            Error(_) => return Option.None
+        }
+        let length = Unescape(this.document.source.Bytes(), start, end, decoded)
+        return match (frame.TextFromBytes(decoded[0..length]))
+        {
+            Ok(text) => Option.Some(text)
+            Error(_) => Option.None
+        }
+    }
+
+    /// Номер байта значения в исходном тексте (для сообщений об ошибках данных).
+    public realtime function index Position(this)
+    {
+        return index.From(this.document.nodes[index.From(this.node)].start)
+    }
+}
+
+/// Проход по тексту: проверка по правилам JSON и (если `fill`) запись узлов. Ответ — число
+/// значений. Стек уровней — по два числа: номер узла скобки и номер её байта (при подсчёте
+/// узлов ещё нет, а вид скобки нужен).
+function Result<index, JsonError> Scan(
+    Text text,
+    exclusive Array<JsonNode> nodes,
+    exclusive Array<uint32> stack,
+    boolean fill
+)
+{
+    let bytes = text.Bytes()
+    let length = bytes.count
+    mutable index position = SkipSpace(bytes, 0)
+    mutable index count = 0
+    mutable index depth = 0
+    // Ждём значение (true) или запятую либо закрывающую скобку (false).
+    mutable boolean expectValue = true
+    // В объекте: следующее значение — ключ.
+    mutable boolean expectKey = false
+    // Только что открыта скобка (можно сразу закрыть её).
+    mutable boolean justOpened = false
+    // Каждый шаг съедает хотя бы байт, кроме закрытия пустой скобки сразу после открытия.
+    while (true) maximum_iterations 17179869184
+    {
+        if (!expectValue && depth == 0)
+        {
+            if (position < length)
+            {
+                return error(JsonError{problem: JsonProblem.TrailingCharacters, position: position})
+            }
+            return ok(count)
+        }
+        if (position >= length)
+        {
+            return error(JsonError{problem: JsonProblem.UnexpectedEnd, position: position})
+        }
+        let byte = bytes[position]
+        if (expectValue)
+        {
+            // Пустой массив или объект: сразу закрывающая скобка.
+            if (justOpened && (byte == 93 || byte == 125))
+            {
+                justOpened = false
+                expectValue = false
+                expectKey = false
+            }
+            else
+            {
+                justOpened = false
+                let parent = match (depth)
+                {
+                    0 => uint32.WrappingFrom(count)
+                    _ => stack[depth * 2 - 2]
+                }
+                let start = position
+                if (expectKey && byte != Quote)
+                {
+                    return error(JsonError{
+                        problem: JsonProblem.UnexpectedCharacter,
+                        position: position
+                    })
+                }
+                if (byte == 123 || byte == 91)
+                {
+                    if (depth == DeepestNesting)
+                    {
+                        return error(JsonError{problem: JsonProblem.TooDeep, position: position})
+                    }
+                    let kind = match (byte == 123)
+                    {
+                        true => JsonKind.Object
+                        false => JsonKind.Array
+                    }
+                    AddNode(nodes, fill, count, kind, parent, start, start + 1, false, 0.0)
+                    stack[depth * 2] = uint32.WrappingFrom(count)
+                    stack[depth * 2 + 1] = uint32.WrappingFrom(start)
+                    depth = depth + 1
+                    count = count + 1
+                    position = SkipSpace(bytes, position + 1)
+                    justOpened = true
+                    expectKey = kind == JsonKind.Object
+                    continue
+                }
+                if (byte == Quote)
+                {
+                    let scanned = match (ScanText(bytes, position))
+                    {
+                        Ok(found) => found
+                        Error(problem) => return error(problem)
+                    }
+                    AddNode(
+                        nodes,
+                        fill,
+                        count,
+                        JsonKind.Text,
+                        parent,
+                        start,
+                        scanned.end,
+                        scanned.escaped,
+                        0.0
+                    )
+                    count = count + 1
+                    position = SkipSpace(bytes, scanned.end)
+                    if (expectKey)
+                    {
+                        // После ключа — двоеточие и значение.
+                        if (position >= length)
+                        {
+                            return error(JsonError{
+                                problem: JsonProblem.UnexpectedEnd,
+                                position: position
+                            })
+                        }
+                        if (bytes[position] != 58)
+                        {
+                            return error(JsonError{
+                                problem: JsonProblem.UnexpectedCharacter,
+                                position: position
+                            })
+                        }
+                        position = SkipSpace(bytes, position + 1)
+                        expectKey = false
+                        continue
+                    }
+                }
+                else if (byte == 45 || (byte >= 48 && byte <= 57))
+                {
+                    let end = match (ScanNumber(bytes, position))
+                    {
+                        Ok(found) => found
+                        Error(problem) => return error(problem)
+                    }
+                    mutable float64 number = 0.0
+                    if (fill)
+                    {
+                        number = float64.Parse(text.Part(start, end)).Or(0.0)
+                    }
+                    AddNode(nodes, fill, count, JsonKind.Number, parent, start, end, false, number)
+                    count = count + 1
+                    position = end
+                }
+                else if (Matches(bytes, position, "true"))
+                {
+                    AddNode(
+                        nodes,
+                        fill,
+                        count,
+                        JsonKind.Boolean,
+                        parent,
+                        start,
+                        start + 4,
+                        false,
+                        1.0
+                    )
+                    count = count + 1
+                    position = position + 4
+                }
+                else if (Matches(bytes, position, "false"))
+                {
+                    AddNode(
+                        nodes,
+                        fill,
+                        count,
+                        JsonKind.Boolean,
+                        parent,
+                        start,
+                        start + 5,
+                        false,
+                        0.0
+                    )
+                    count = count + 1
+                    position = position + 5
+                }
+                else if (Matches(bytes, position, "null"))
+                {
+                    AddNode(nodes, fill, count, JsonKind.Null, parent, start, start + 4, false, 0.0)
+                    count = count + 1
+                    position = position + 4
+                }
+                else
+                {
+                    return error(JsonError{
+                        problem: JsonProblem.UnexpectedCharacter,
+                        position: position
+                    })
+                }
+                expectValue = false
+                position = SkipSpace(bytes, position)
+                continue
+            }
+        }
+        // После значения внутри скобок: запятая или закрывающая скобка.
+        let open = index.From(stack[depth * 2 - 2])
+        let inObject = bytes[index.From(stack[depth * 2 - 1])] == 123
+        if (byte == 44)
+        {
+            position = SkipSpace(bytes, position + 1)
+            expectValue = true
+            expectKey = inObject
+        }
+        else if ((byte == 93 && !inObject) || (byte == 125 && inObject))
+        {
+            if (fill)
+            {
+                nodes[open].end = uint32.WrappingFrom(position + 1)
+            }
+            depth = depth - 1
+            position = SkipSpace(bytes, position + 1)
+        }
+        else
+        {
+            return error(JsonError{problem: JsonProblem.UnexpectedCharacter, position: position})
+        }
+    }
+    return ok(count)
+}
+
+/// Новый узел (при заполнении) и счёт детей родителя.
+realtime function void AddNode(
+    exclusive Array<JsonNode> nodes,
+    boolean fill,
+    index number,
+    JsonKind kind,
+    uint32 parent,
+    index start,
+    index end,
+    boolean escaped,
+    float64 value
+)
+{
+    if (!fill)
+    {
+        return
+    }
+    nodes[number] = JsonNode{
+        kind: kind,
+        parent: parent,
+        count: 0,
+        firstSlot: 0,
+        start: uint32.WrappingFrom(start),
+        end: uint32.WrappingFrom(end),
+        escaped: escaped,
+        number: value
+    }
+    if (number > 0)
+    {
+        let owner = index.From(parent)
+        nodes[owner].count = nodes[owner].count + 1
+    }
+}
+
+/// Строка от кавычки: где она кончается (после закрывающей кавычки) и есть ли в ней `\`.
+struct ScannedText
+{
+    index end
+    boolean escaped
+}
+
+realtime function Result<ScannedText, JsonError> ScanText(Array<uint8> bytes, index start)
+{
+    mutable index position = start + 1
+    mutable boolean escaped = false
+    while (position < bytes.count) maximum_iterations 4294967296
+    {
+        let byte = bytes[position]
+        if (byte == Quote)
+        {
+            return ok(ScannedText{end: position + 1, escaped: escaped})
+        }
+        if (byte < 0x20)
+        {
+            return error(JsonError{problem: JsonProblem.ControlCharacter, position: position})
+        }
+        if (byte == Backslash)
+        {
+            escaped = true
+            if (position + 1 >= bytes.count)
+            {
+                return error(JsonError{problem: JsonProblem.UnexpectedEnd, position: position})
+            }
+            let next = bytes[position + 1]
+            if (next == 117)
+            {
+                // \uXXXX; половина суррогатной пары — только вместе со второй.
+                let code = match (HexCode(bytes, position + 2))
+                {
+                    Some(found) => found
+                    None => return error(JsonError{
+                        problem: JsonProblem.BadEscape,
+                        position: position
+                    })
+                }
+                position = position + 6
+                if (code >= 0xD800 && code <= 0xDBFF)
+                {
+                    if (!(position + 1 < bytes.count &&
+                        bytes[position] == Backslash &&
+                        bytes[position + 1] == 117))
+                    {
+                        return error(JsonError{problem: JsonProblem.BadEscape, position: position})
+                    }
+                    let low = match (HexCode(bytes, position + 2))
+                    {
+                        Some(found) => found
+                        None => return error(JsonError{
+                            problem: JsonProblem.BadEscape,
+                            position: position
+                        })
+                    }
+                    if (low < 0xDC00 || low > 0xDFFF)
+                    {
+                        return error(JsonError{problem: JsonProblem.BadEscape, position: position})
+                    }
+                    position = position + 6
+                }
+                else if (code >= 0xDC00 && code <= 0xDFFF)
+                {
+                    return error(JsonError{problem: JsonProblem.BadEscape, position: position - 6})
+                }
+            }
+            else if (next == Quote ||
+                next == Backslash ||
+                next == Slash ||
+                next == 98 ||
+                next == 102 ||
+                next == 110 ||
+                next == 114 ||
+                next == 116)
+            {
+                position = position + 2
+            }
+            else
+            {
+                return error(JsonError{problem: JsonProblem.BadEscape, position: position})
+            }
+        }
+        else
+        {
+            position = position + 1
+        }
+    }
+    return error(JsonError{problem: JsonProblem.UnexpectedEnd, position: bytes.count})
+}
+
+/// Число по правилам JSON: `-? (0 | [1-9][0-9]*) (.[0-9]+)? ([eE][+-]?[0-9]+)?`. Ответ —
+/// где число кончается.
+realtime function Result<index, JsonError> ScanNumber(Array<uint8> bytes, index start)
+{
+    mutable index position = start
+    if (bytes[position] == 45)
+    {
+        position = position + 1
+    }
+    if (position >= bytes.count || !IsDigit(bytes[position]))
+    {
+        return error(JsonError{problem: JsonProblem.BadNumber, position: start})
+    }
+    if (bytes[position] == 48)
+    {
+        position = position + 1
+    }
+    else
+    {
+        position = SkipDigits(bytes, position)
+    }
+    if (position < bytes.count && bytes[position] == 46)
+    {
+        let digits = position + 1
+        position = SkipDigits(bytes, digits)
+        if (position == digits)
+        {
+            return error(JsonError{problem: JsonProblem.BadNumber, position: start})
+        }
+    }
+    if (position < bytes.count && (bytes[position] == 101 || bytes[position] == 69))
+    {
+        position = position + 1
+        if (position < bytes.count && (bytes[position] == 43 || bytes[position] == 45))
+        {
+            position = position + 1
+        }
+        let digits = position
+        position = SkipDigits(bytes, digits)
+        if (position == digits)
+        {
+            return error(JsonError{problem: JsonProblem.BadNumber, position: start})
+        }
+    }
+    // Число не может сразу продолжаться цифрой («01») или буквой.
+    if (position < bytes.count && (IsDigit(bytes[position]) || bytes[position] == 46))
+    {
+        return error(JsonError{problem: JsonProblem.BadNumber, position: start})
+    }
+    return ok(position)
+}
+
+realtime function index SkipDigits(Array<uint8> bytes, index start)
+{
+    mutable index position = start
+    while (position < bytes.count && IsDigit(bytes[position])) maximum_iterations 4294967296
+    {
+        position = position + 1
+    }
+    return position
+}
+
+realtime function boolean IsDigit(uint8 byte)
+{
+    return byte >= 48 && byte <= 57
+}
+
+/// Пробелы JSON: пробел, табуляция, переводы строки.
+realtime function index SkipSpace(Array<uint8> bytes, index start)
+{
+    mutable index position = start
+    while (position < bytes.count) maximum_iterations 4294967296
+    {
+        let byte = bytes[position]
+        if (byte != 32 && byte != 9 && byte != 10 && byte != 13)
+        {
+            return position
+        }
+        position = position + 1
+    }
+    return position
+}
+
+/// Совпадает ли текст с `word` с этого места.
+realtime function boolean Matches(Array<uint8> bytes, index start, Text word)
+{
+    let letters = word.Bytes()
+    if (start + letters.count > bytes.count)
+    {
+        return false
+    }
+    for (let offset in 0..letters.count)
+    {
+        if (bytes[start + offset] != letters[offset])
+        {
+            return false
+        }
+    }
+    return true
+}
+
+/// Четыре шестнадцатеричные цифры с этого места.
+realtime function Option<uint32> HexCode(Array<uint8> bytes, index start)
+{
+    if (start + 4 > bytes.count)
+    {
+        return Option.None
+    }
+    mutable uint32 code = 0
+    for (let offset in 0..4)
+    {
+        let byte = bytes[start + offset]
+        mutable uint32 digit = 0
+        if (byte >= 48 && byte <= 57)
+        {
+            digit = uint32.From(byte - 48)
+        }
+        else if (byte >= 97 && byte <= 102)
+        {
+            digit = uint32.From(byte - 87)
+        }
+        else if (byte >= 65 && byte <= 70)
+        {
+            digit = uint32.From(byte - 55)
+        }
+        else
+        {
+            return Option.None
+        }
+        code = code * 16 + digit
+    }
+    return Option.Some(code)
+}
+
+/// Следующий символ строки JSON (уже проверенной) с места `position`: код и где он кончается.
+struct DecodedCharacter
+{
+    uint32 code
+    index next
+}
+
+realtime function DecodedCharacter DecodeCharacter(Array<uint8> bytes, index position)
+{
+    let byte = bytes[position]
+    if (byte != Backslash)
+    {
+        // Байт UTF-8: длина символа по первому байту.
+        mutable index length = 1
+        mutable uint32 code = uint32.From(byte)
+        if (byte >= 0xF0)
+        {
+            length = 4
+            code = code & 0x07
+        }
+        else if (byte >= 0xE0)
+        {
+            length = 3
+            code = code & 0x0F
+        }
+        else if (byte >= 0xC0)
+        {
+            length = 2
+            code = code & 0x1F
+        }
+        for (let offset in 1..length)
+        {
+            code = (code << 6) | uint32.From(bytes[position + offset] & 0x3F)
+        }
+        return DecodedCharacter{code: code, next: position + length}
+    }
+    let next = bytes[position + 1]
+    if (next == 117)
+    {
+        let high = HexCode(bytes, position + 2).Or(0xFFFD)
+        if (high >= 0xD800 && high <= 0xDBFF)
+        {
+            let low = HexCode(bytes, position + 8).Or(0xDC00)
+            uint32 code = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+            return DecodedCharacter{code: code, next: position + 12}
+        }
+        return DecodedCharacter{code: high, next: position + 6}
+    }
+    mutable uint32 code = uint32.From(next)
+    if (next == 98)
+    {
+        code = 8
+    }
+    else if (next == 102)
+    {
+        code = 12
+    }
+    else if (next == 110)
+    {
+        code = 10
+    }
+    else if (next == 114)
+    {
+        code = 13
+    }
+    else if (next == 116)
+    {
+        code = 9
+    }
+    return DecodedCharacter{code: code, next: position + 2}
+}
+
+/// Символ в UTF-8 — в `target` с места `at`; ответ — сколько байтов.
+realtime function index PutUtf8(exclusive Array<uint8> target, index at, uint32 code)
+{
+    if (code < 0x80)
+    {
+        target[at] = uint8.WrappingFrom(code)
+        return 1
+    }
+    if (code < 0x800)
+    {
+        target[at] = uint8.WrappingFrom(0xC0 | (code >> 6))
+        target[at + 1] = uint8.WrappingFrom(0x80 | (code & 0x3F))
+        return 2
+    }
+    if (code < 0x10000)
+    {
+        target[at] = uint8.WrappingFrom(0xE0 | (code >> 12))
+        target[at + 1] = uint8.WrappingFrom(0x80 | ((code >> 6) & 0x3F))
+        target[at + 2] = uint8.WrappingFrom(0x80 | (code & 0x3F))
+        return 3
+    }
+    target[at] = uint8.WrappingFrom(0xF0 | (code >> 18))
+    target[at + 1] = uint8.WrappingFrom(0x80 | ((code >> 12) & 0x3F))
+    target[at + 2] = uint8.WrappingFrom(0x80 | ((code >> 6) & 0x3F))
+    target[at + 3] = uint8.WrappingFrom(0x80 | (code & 0x3F))
+    return 4
+}
+
+/// Раскрывает `\` строки (байты `start..end` без кавычек) в `target`; ответ — длина. Раскрытая
+/// строка не длиннее записанной: `\uXXXX` (6 байтов) — не больше 3 байтов UTF-8, пара —
+/// 4 байта вместо 12.
+realtime function index Unescape(
+    Array<uint8> bytes,
+    index start,
+    index end,
+    exclusive Array<uint8> target
+)
+{
+    mutable index position = start
+    mutable index length = 0
+    while (position < end) maximum_iterations 4294967296
+    {
+        if (bytes[position] != Backslash)
+        {
+            target[length] = bytes[position]
+            length = length + 1
+            position = position + 1
+        }
+        else
+        {
+            let character = DecodeCharacter(bytes, position)
+            length = length + PutUtf8(target, length, character.code)
+            position = character.next
+        }
+    }
+    return length
+}
+
+/// Равен ли ключ (узел вида `Text`) тексту `name` — по раскрытым символам.
+realtime function boolean TextEquals(JsonDocument document, uint32 key, Text name)
+{
+    let node = document.nodes[index.From(key)]
+    if (node.kind != JsonKind.Text)
+    {
+        return false
+    }
+    let bytes = document.source.Bytes()
+    let start = index.From(node.start) + 1
+    let end = index.From(node.end) - 1
+    let wanted = name.Bytes()
+    if (!node.escaped)
+    {
+        if (end - start != wanted.count)
+        {
+            return false
+        }
+        for (let offset in 0..wanted.count)
+        {
+            if (bytes[start + offset] != wanted[offset])
+            {
+                return false
+            }
+        }
+        return true
+    }
+    // С `\`: символы ключа по одному — в UTF-8 и сравнение с байтами имени.
+    mutable index position = start
+    mutable index compared = 0
+    while (position < end) maximum_iterations 4294967296
+    {
+        let character = DecodeCharacter(bytes, position)
+        position = character.next
+        let code = character.code
+        mutable index length = 1
+        if (code >= 0x10000)
+        {
+            length = 4
+        }
+        else if (code >= 0x800)
+        {
+            length = 3
+        }
+        else if (code >= 0x80)
+        {
+            length = 2
+        }
+        if (compared + length > wanted.count)
+        {
+            return false
+        }
+        // Первый байт и продолжения.
+        mutable uint32 rest = code
+        for (let back in 0..length)
+        {
+            let place = compared + length - 1 - back
+            mutable uint32 expected = 0x80 | (rest & 0x3F)
+            if (back == length - 1)
+            {
+                mutable uint32 prefix = 0xF0
+                if (length == 1)
+                {
+                    prefix = 0
+                }
+                else if (length == 2)
+                {
+                    prefix = 0xC0
+                }
+                else if (length == 3)
+                {
+                    prefix = 0xE0
+                }
+                expected = prefix | rest
+            }
+            else
+            {
+                rest = rest >> 6
+            }
+            if (uint32.From(wanted[place]) != expected)
+            {
+                return false
+            }
+        }
+        compared = compared + length
+    }
+    return compared == wanted.count
+}

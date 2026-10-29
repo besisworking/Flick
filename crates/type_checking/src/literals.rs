@@ -12,8 +12,9 @@ pub(crate) fn parse_integer(text: &str) -> Option<u128> {
     }
 }
 
-/// Значение дробного литерала.
-pub(crate) fn parse_float(text: &str) -> Option<f64> {
+/// Значение дробного литерала в `float32` (ближайшее к записанному, бесконечность — если
+/// число больше всех `float32`).
+pub(crate) fn parse_float32(text: &str) -> Option<f32> {
     let digits: String = text.chars().filter(|character| *character != '_').collect();
     digits.parse().ok()
 }
@@ -35,7 +36,9 @@ mod tests {
 
     #[test]
     fn float_literals() {
-        assert_eq!(parse_float("1.5e-3"), Some(0.0015));
-        assert_eq!(parse_float("2.0"), Some(2.0));
+        assert_eq!(parse_float32("1.5e-3"), Some(0.0015));
+        assert_eq!(parse_float32("2.0"), Some(2.0));
+        assert_eq!(parse_float32("3.4028235e38"), Some(f32::MAX));
+        assert_eq!(parse_float32("3.5e38"), Some(f32::INFINITY));
     }
 }

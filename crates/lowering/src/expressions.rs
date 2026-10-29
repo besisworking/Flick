@@ -214,7 +214,14 @@ impl Lowerer<'_> {
         span: Span,
     ) -> LoweringResult<ValueId> {
         let digits: String = text.chars().filter(|character| *character != '_').collect();
-        let Ok(value) = digits.parse::<f64>() else {
+        // `float32` — сразу из десятичной записи: через `float64` округление двойное и в
+        // редких случаях даёт соседнее число.
+        let parsed = if value_type == IrType::Float32 {
+            digits.parse::<f32>().map(f64::from)
+        } else {
+            digits.parse::<f64>()
+        };
+        let Ok(value) = parsed else {
             return unsupported(span, format!("the number `{text}`"));
         };
         let value = if is_negative { -value } else { value };

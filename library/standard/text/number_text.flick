@@ -1,0 +1,492 @@
+module standard.text
+
+// Дробные числа — кратчайшими цифрами: из всех записей, которые читаются обратно в то же
+// самое число, берётся самая короткая (а из равных по длине — ближайшая к числу). Цифры
+// ищутся точно, большими целыми (алгоритм Бёргера и Дибвига, «free-format»), поэтому ответ
+// одинаков на любом процессоре и не зависит от округлений `float64`.
+
+/// Большое целое: 40 частей по 32 бита (1280 битов) — хватает для любого `float64`, умноженного
+/// на степень десяти, которая нужна для его цифр.
+constant index BigLimbs = 40
+
+/// Самая длинная запись числа: `-0.0000012345678901234567` — 25 байтов.
+constant index LongestNumber = 32
+
+extend TextBuilder
+{
+    /// Добавляет `float64` кратчайшими цифрами, которые читаются обратно в то же число
+    /// (`float64.Parse` вернёт его до бита), в записи как в JavaScript и JSON: `0.1`, `100`,
+    /// `1.5e-7`, `1e+21`, `-0`. Не число — `NaN`, бесконечности — `inf` и `-inf`. `false` —
+    /// не поместилось; тогда ничего не добавлено.
+    public function boolean AppendFloat64(exclusive this, float64 value)
+    {
+        let bits = value.Bits()
+        let biased = int32.WrappingFrom((bits >> 52) & 0x7FF)
+        let fraction = bits & 0xFFFFFFFFFFFFF
+        let isNegative = bits >> 63 != 0
+        if (biased == 0x7FF)
+        {
+            return this.AppendSpecial(fraction != 0, isNegative)
+        }
+        if (biased == 0 && fraction == 0)
+        {
+            return this.AppendZero(isNegative)
+        }
+        mutable uint64 mantissa = fraction
+        mutable int32 exponent = -1074
+        if (biased > 0)
+        {
+            mantissa = fraction | 0x10000000000000
+            exponent = biased - 1075
+        }
+        let shortest = ShortestDigits(mantissa, exponent, fraction == 0 && biased > 1)
+        return this.AppendDigitsAndExponent(shortest, isNegative)
+    }
+
+    /// То же для `float32`: кратчайшие цифры, которые читаются обратно в тот же `float32`
+    /// (`0.1`, а не `0.10000000149011612`, как у того же числа в `float64`).
+    public function boolean AppendFloat32(exclusive this, float32 value)
+    {
+        let bits = value.Bits()
+        let biased = int32.WrappingFrom((bits >> 23) & 0xFF)
+        let fraction = uint64.From(bits & 0x7FFFFF)
+        let isNegative = bits >> 31 != 0
+        if (biased == 0xFF)
+        {
+            return this.AppendSpecial(fraction != 0, isNegative)
+        }
+        if (biased == 0 && fraction == 0)
+        {
+            return this.AppendZero(isNegative)
+        }
+        mutable uint64 mantissa = fraction
+        mutable int32 exponent = -149
+        if (biased > 0)
+        {
+            mantissa = fraction | 0x800000
+            exponent = biased - 150
+        }
+        let shortest = ShortestDigits(mantissa, exponent, fraction == 0 && biased > 1)
+        return this.AppendDigitsAndExponent(shortest, isNegative)
+    }
+
+    realtime function boolean AppendSpecial(
+        exclusive this,
+        boolean isNotANumber,
+        boolean isNegative
+    )
+    {
+        if (isNotANumber)
+        {
+            return this.Append("NaN")
+        }
+        if (isNegative)
+        {
+            return this.Append("-inf")
+        }
+        return this.Append("inf")
+    }
+
+    realtime function boolean AppendZero(exclusive this, boolean isNegative)
+    {
+        if (isNegative)
+        {
+            return this.Append("-0")
+        }
+        return this.Append("0")
+    }
+
+    /// Цифры `0.d₁d₂…dₙ × 10ᵏ` — в записи JavaScript (`Number.prototype.toString`): без
+    /// показателя, если точка стоит не дальше 21 цифры влево и 6 нулей вправо, иначе
+    /// `d.ddde±x`.
+    realtime function boolean AppendDigitsAndExponent(
+        exclusive this,
+        DecimalDigits number,
+        boolean isNegative
+    )
+    {
+        let count = number.count
+        let point = number.exponent
+        let signedCount = int32.WrappingFrom(count)
+        let usesExponent = point > 21 || point <= -6
+        let shownExponent = point - 1
+        let exponentSize = uint64.WrappingFrom(shownExponent.Absolute())
+        mutable index width = count
+        if (usesExponent)
+        {
+            if (count > 1)
+            {
+                width = width + 1
+            }
+            // `e`, знак и цифры показателя.
+            width = width + 2 + DigitCount(exponentSize)
+        }
+        else if (point >= signedCount)
+        {
+            width = index.WrappingFrom(point)
+        }
+        else if (point > 0)
+        {
+            width = width + 1
+        }
+        else
+        {
+            width = width + 2 + index.WrappingFrom(-point)
+        }
+        if (isNegative)
+        {
+            width = width + 1
+        }
+        if (width > this.buffer.count - this.count)
+        {
+            return false
+        }
+        if (isNegative)
+        {
+            this.buffer[this.count] = 45
+            this.count = this.count + 1
+        }
+        if (usesExponent)
+        {
+            this.PutDigits(number.digits, count, 1)
+            this.buffer[this.count] = 101
+            this.buffer[this.count + 1] = 43
+            if (shownExponent < 0)
+            {
+                this.buffer[this.count + 1] = 45
+            }
+            this.count = this.count + 2
+            return this.AppendDigits(exponentSize, false)
+        }
+        if (point >= signedCount)
+        {
+            this.PutDigits(number.digits, count, count)
+            for (let _ in count..index.WrappingFrom(point))
+            {
+                this.buffer[this.count] = 48
+                this.count = this.count + 1
+            }
+            return true
+        }
+        if (point > 0)
+        {
+            this.PutDigits(number.digits, count, index.WrappingFrom(point))
+            return true
+        }
+        this.buffer[this.count] = 48
+        this.buffer[this.count + 1] = 46
+        this.count = this.count + 2
+        for (let _ in 0..index.WrappingFrom(-point))
+        {
+            this.buffer[this.count] = 48
+            this.count = this.count + 1
+        }
+        this.PutDigits(number.digits, count, count)
+        return true
+    }
+
+    /// `count` цифр числа `digits`; после первых `beforePoint` — точка (если цифры ещё есть).
+    /// Место уже проверено.
+    realtime function void PutDigits(exclusive this, uint64 digits, index count, index beforePoint)
+    {
+        mutable uint64 remaining = digits
+        mutable index position = this.count + count
+        if (beforePoint < count)
+        {
+            position = position + 1
+        }
+        let end = position
+        for (let step in 0..count)
+        {
+            let place = count - 1 - step
+            if (beforePoint < count && place + 1 == beforePoint)
+            {
+                position = position - 1
+                this.buffer[position] = 46
+            }
+            position = position - 1
+            this.buffer[position] = 48 + uint8.WrappingFrom(remaining % 10)
+            remaining = remaining / 10
+        }
+        this.count = end
+    }
+}
+
+/// Сколько десятичных цифр у числа.
+realtime function index DigitCount(uint64 value)
+{
+    mutable index count = 1
+    mutable uint64 rest = value / 10
+    while (rest > 0) maximum_iterations 20
+    {
+        count = count + 1
+        rest = rest / 10
+    }
+    return count
+}
+
+/// Число как `0.d₁d₂…dₙ × 10ᵉ`: цифры одним целым (не больше 17), их число и показатель.
+struct DecimalDigits
+{
+    uint64 digits
+    index count
+    int32 exponent
+}
+
+/// Кратчайшие цифры числа `mantissa × 2^exponent`. Границы, внутри которых любое число
+/// читается обратно в это же, — посередине до соседей; у степени двойки нижний сосед вдвое
+/// ближе (`narrowBelow`). При чётной мантиссе сами границы тоже годятся: чтение округляет
+/// середину к чётному.
+function DecimalDigits ShortestDigits(uint64 mantissa, int32 exponent, boolean narrowBelow)
+{
+    let inclusive = mantissa & 1 == 0
+    mutable uint64 digits = 0
+    mutable index count = 0
+    mutable int32 decimalExponent = 0
+    region scratch capacity BigLimbs * 4 * 6 + 512
+    {
+        uint32 zero = 0
+        // Сколько частей нужно: двоичный сдвиг и множитель 10ⁿ (меньше 4 битов на десятку)
+        // с запасом — обычные числа считаются шестью частями, а не сорока.
+        let shift = exponent - 2
+        let topBit = 63 - int32.WrappingFrom(mantissa.LeadingZeros()) + exponent
+        mutable int32 power = int32.WrappingFrom(
+            int64.TryFrom((float64.From(topBit) * 0.30102999566398114 - 0.0000000001).Ceiling()).Or(0)
+        )
+        let bits = 72 + shift.Absolute() + 4 * power.Absolute()
+        let limbs = (index.WrappingFrom(bits) / 32 + 1).Minimum(BigLimbs)
+        // Число — r/s, расстояния до границ — m⁺/s и m⁻/s; всё умножено на 4, чтобы
+        // половины и четверти шага были целыми.
+        var value = match (scratch.NewArray(BigLimbs, zero))
+        {
+            Ok(array) => array
+            Error(_) => return DecimalDigits{digits: 0, count: 1, exponent: 1}
+        }
+        var scale = match (scratch.NewArray(BigLimbs, zero))
+        {
+            Ok(array) => array
+            Error(_) => return DecimalDigits{digits: 0, count: 1, exponent: 1}
+        }
+        var above = match (scratch.NewArray(BigLimbs, zero))
+        {
+            Ok(array) => array
+            Error(_) => return DecimalDigits{digits: 0, count: 1, exponent: 1}
+        }
+        var below = match (scratch.NewArray(BigLimbs, zero))
+        {
+            Ok(array) => array
+            Error(_) => return DecimalDigits{digits: 0, count: 1, exponent: 1}
+        }
+        var sum = match (scratch.NewArray(BigLimbs, zero))
+        {
+            Ok(array) => array
+            Error(_) => return DecimalDigits{digits: 0, count: 1, exponent: 1}
+        }
+        BigSet(limbs, value, mantissa * 4)
+        BigSet(limbs, above, 2)
+        BigSet(limbs, below, 2)
+        if (narrowBelow)
+        {
+            BigSet(limbs, below, 1)
+        }
+        BigSet(limbs, scale, 1)
+        if (shift >= 0)
+        {
+            BigShiftLeft(limbs, value, index.WrappingFrom(shift))
+            BigShiftLeft(limbs, above, index.WrappingFrom(shift))
+            BigShiftLeft(limbs, below, index.WrappingFrom(shift))
+        }
+        else
+        {
+            BigShiftLeft(limbs, scale, index.WrappingFrom(-shift))
+        }
+        // Показатель (`power`, оценён выше по двоичному снизу): 10ᵏ ≥ верхней границы.
+        if (power >= 0)
+        {
+            BigMultiplyPowerOfTen(limbs, scale, power)
+        }
+        else
+        {
+            BigMultiplyPowerOfTen(limbs, value, -power)
+            BigMultiplyPowerOfTen(limbs, above, -power)
+            BigMultiplyPowerOfTen(limbs, below, -power)
+        }
+        mutable boolean tooLow = true
+        while (tooLow) maximum_iterations 4
+        {
+            BigAdd(limbs, sum, value, above)
+            let order = BigCompare(limbs, sum, scale)
+            tooLow = order > 0 || (inclusive && order == 0)
+            if (tooLow)
+            {
+                BigMultiplySmall(limbs, scale, 10)
+                power = power + 1
+            }
+        }
+        decimalExponent = power
+        mutable boolean finished = false
+        while (!finished) maximum_iterations 20
+        {
+            BigMultiplySmall(limbs, value, 10)
+            BigMultiplySmall(limbs, above, 10)
+            BigMultiplySmall(limbs, below, 10)
+            mutable uint64 digit = 0
+            while (BigCompare(limbs, value, scale) >= 0) maximum_iterations 10
+            {
+                BigSubtract(limbs, value, scale)
+                digit = digit + 1
+            }
+            let belowOrder = BigCompare(limbs, value, below)
+            let nearLow = belowOrder < 0 || (inclusive && belowOrder == 0)
+            BigAdd(limbs, sum, value, above)
+            let aboveOrder = BigCompare(limbs, sum, scale)
+            let nearHigh = aboveOrder > 0 || (inclusive && aboveOrder == 0)
+            if (nearLow && nearHigh)
+            {
+                // Обе цифры годятся: ближайшая к числу, ровно посередине — чётная (как
+                // в JavaScript и Python).
+                BigAdd(limbs, sum, value, value)
+                let middleOrder = BigCompare(limbs, sum, scale)
+                if (middleOrder > 0 || (middleOrder == 0 && digit % 2 == 1))
+                {
+                    digit = digit + 1
+                }
+                finished = true
+            }
+            else if (nearHigh)
+            {
+                digit = digit + 1
+                finished = true
+            }
+            else if (nearLow)
+            {
+                finished = true
+            }
+            digits = digits * 10 + digit
+            count = count + 1
+        }
+    }
+    return DecimalDigits{digits: digits, count: count, exponent: decimalExponent}
+}
+
+realtime function void BigSet(index limbs, exclusive Array<uint32> target, uint64 value)
+{
+    for (let limb in 0..limbs.Maximum(2))
+    {
+        target[limb] = 0
+    }
+    target[0] = uint32.WrappingFrom(value)
+    target[1] = uint32.WrappingFrom(value >> 32)
+}
+
+realtime function void BigShiftLeft(index limbs, exclusive Array<uint32> target, index bits)
+{
+    let limbShift = bits / 32
+    let bitShift = uint32.WrappingFrom(bits % 32)
+    for (let step in 0..limbs)
+    {
+        let limb = limbs - 1 - step
+        mutable uint32 shifted = 0
+        if (limb >= limbShift)
+        {
+            let source = limb - limbShift
+            shifted = target[source] << bitShift
+            if (bitShift > 0 && source > 0)
+            {
+                shifted = shifted | (target[source - 1] >> (32 - bitShift))
+            }
+        }
+        target[limb] = shifted
+    }
+}
+
+realtime function void BigMultiplySmall(index limbs, exclusive Array<uint32> target, uint32 factor)
+{
+    mutable uint64 carry = 0
+    for (let limb in 0..limbs)
+    {
+        let product = uint64.From(target[limb]) * uint64.From(factor) + carry
+        target[limb] = uint32.WrappingFrom(product)
+        carry = product >> 32
+    }
+}
+
+/// Умножает на 10ⁿ: по 10⁹ за раз.
+realtime function void BigMultiplyPowerOfTen(
+    index limbs,
+    exclusive Array<uint32> target,
+    int32 power
+)
+{
+    mutable int32 left = power
+    while (left >= 9) maximum_iterations 64
+    {
+        BigMultiplySmall(limbs, target, 1000000000)
+        left = left - 9
+    }
+    mutable uint32 factor = 1
+    for (let _ in 0..left)
+    {
+        factor = factor * 10
+    }
+    BigMultiplySmall(limbs, target, factor)
+}
+
+/// −1, 0 или 1: меньше, равно, больше.
+realtime function int32 BigCompare(index limbs, Array<uint32> left, Array<uint32> right)
+{
+    for (let step in 0..limbs)
+    {
+        let limb = limbs - 1 - step
+        if (left[limb] != right[limb])
+        {
+            if (left[limb] < right[limb])
+            {
+                return -1
+            }
+            return 1
+        }
+    }
+    return 0
+}
+
+realtime function void BigAdd(
+    index limbs,
+    exclusive Array<uint32> target,
+    Array<uint32> left,
+    Array<uint32> right
+)
+{
+    mutable uint64 carry = 0
+    for (let limb in 0..limbs)
+    {
+        let total = uint64.From(left[limb]) + uint64.From(right[limb]) + carry
+        target[limb] = uint32.WrappingFrom(total)
+        carry = total >> 32
+    }
+}
+
+/// `target -= amount`; `target` не меньше `amount`.
+realtime function void BigSubtract(
+    index limbs,
+    exclusive Array<uint32> target,
+    Array<uint32> amount
+)
+{
+    mutable uint64 borrow = 0
+    for (let limb in 0..limbs)
+    {
+        let taken = uint64.From(amount[limb]) + borrow
+        let have = uint64.From(target[limb])
+        if (have >= taken)
+        {
+            target[limb] = uint32.WrappingFrom(have - taken)
+            borrow = 0
+        }
+        else
+        {
+            target[limb] = uint32.WrappingFrom(have + 0x100000000 - taken)
+            borrow = 1
+        }
+    }
+}

@@ -1,0 +1,406 @@
+module standard.json
+
+import standard.text.TextBuilder
+
+/// Что пошло не так при записи JSON. Первая ошибка запоминается, дальнейшие вызовы ничего
+/// не пишут, а `Finish` её возвращает — проверять каждый вызов не нужно.
+public enum JsonWriteProblem
+{
+    /// Текст не поместился в отведённые байты.
+    Full
+    /// Вызов не на своём месте: значение вместо ключа в объекте, ключ вне объекта, `End…`
+    /// не той скобки, второе значение верхнего уровня, `Finish` при открытых скобках.
+    Misplaced
+    /// Вложенность глубже `DeepestNesting`.
+    TooDeep
+    /// `NaN` и бесконечности в JSON не записываются.
+    NotFinite
+}
+
+/// Пишет JSON в буфер постоянной ёмкости: значения, ключи и скобки по порядку, запятые
+/// и кавычки — сам. `indent` — сколько пробелов на уровень (0 — в одну строку).
+///
+/// ```flick
+/// var json = try JsonWriter.Create(frame, 4096, 2)
+/// json.BeginObject()
+/// json.AddKey("name")
+/// json.AddText("Ann")
+/// json.AddKey("scores")
+/// json.BeginArray()
+/// json.AddInteger(10)
+/// json.AddNumber(2.5)
+/// json.EndArray()
+/// json.EndObject()
+/// let text = try json.Finish(frame)
+/// ```
+public struct JsonWriter
+{
+    TextBuilder output
+    /// Открытые скобки: 1 — массив, 2 — объект; +4 — в ней уже есть элемент.
+    Array<uint8> levels
+    index depth
+    index indent
+    boolean expectKey
+    boolean rootWritten
+    Option<JsonWriteProblem> problem
+}
+
+constant uint8 ArrayLevel = 1
+constant uint8 ObjectLevel = 2
+constant uint8 HasItems = 4
+
+/// Отступ на уровень — не больше.
+constant index WidestIndent = 16
+
+extend JsonWriter
+{
+    /// Пустой писатель на `byteCapacity` байтов в регионе `frame`.
+    public function Result<JsonWriter, MemoryError> Create(
+        shared Region frame,
+        index byteCapacity,
+        index indent
+    )
+    {
+        let output = try TextBuilder.Create(frame, byteCapacity)
+        uint8 none = 0
+        let levels = try frame.NewArray(DeepestNesting, none)
+        return ok(JsonWriter{
+            output: output,
+            levels: levels,
+            depth: 0,
+            indent: indent.Minimum(WidestIndent),
+            expectKey: false,
+            rootWritten: false,
+            problem: Option.None
+        })
+    }
+
+    /// Начинает заново: написанное и ошибка забываются, буфер остаётся.
+    public realtime function void Clear(exclusive this)
+    {
+        this.output.Clear()
+        this.depth = 0
+        this.expectKey = false
+        this.rootWritten = false
+        this.problem = Option.None
+    }
+
+    /// Первая ошибка, если была.
+    public realtime function Option<JsonWriteProblem> Problem(this)
+    {
+        return this.problem
+    }
+
+    /// Сколько байтов уже написано.
+    public realtime function index ByteCount(this)
+    {
+        return this.output.ByteCount()
+    }
+
+    /// Готовый текст — копия в регионе `frame`. Ошибка — первая ошибка записи или
+    /// `Misplaced`, если значение не дописано (открытые скобки, ничего не записано).
+    public function Result<Text, JsonWriteProblem> Finish(this, shared Region frame)
+    {
+        match (this.problem)
+        {
+            Some(problem) => return error(problem)
+            None => {}
+        }
+        if (this.depth != 0 || !this.rootWritten)
+        {
+            return error(JsonWriteProblem.Misplaced)
+        }
+        return match (this.output.ToText(frame))
+        {
+            Ok(text) => ok(text)
+            Error(_) => error(JsonWriteProblem.Full)
+        }
+    }
+
+    public realtime function void AddNull(exclusive this)
+    {
+        if (this.BeforeValue())
+        {
+            this.Put("null")
+        }
+    }
+
+    public realtime function void AddBoolean(exclusive this, boolean value)
+    {
+        if (this.BeforeValue())
+        {
+            if (value)
+            {
+                this.Put("true")
+            }
+            else
+            {
+                this.Put("false")
+            }
+        }
+    }
+
+    /// Целое — точно, всеми цифрами.
+    public realtime function void AddInteger(exclusive this, int64 value)
+    {
+        if (this.BeforeValue() && !this.output.AppendInteger(value))
+        {
+            this.Fail(JsonWriteProblem.Full)
+        }
+    }
+
+    /// Дробное — кратчайшими цифрами, которые читаются обратно в то же число (`0.1`,
+    /// `1e+21`). `NaN` и бесконечности — ошибка `NotFinite`.
+    public function void AddNumber(exclusive this, float64 value)
+    {
+        if (!(value - value == 0.0))
+        {
+            this.Fail(JsonWriteProblem.NotFinite)
+            return
+        }
+        if (this.BeforeValue() && !this.output.AppendFloat64(value))
+        {
+            this.Fail(JsonWriteProblem.Full)
+        }
+    }
+
+    /// Текст в кавычках: `"` и `\` — с `\`, управляющие символы — `\n`, `\t`… или `\u00XX`,
+    /// остальное — как есть (UTF-8).
+    public realtime function void AddText(exclusive this, Text value)
+    {
+        if (this.BeforeValue())
+        {
+            this.PutQuoted(value)
+        }
+    }
+
+    /// Ключ следующего значения объекта.
+    public realtime function void AddKey(exclusive this, Text name)
+    {
+        if (this.problem.IsSome())
+        {
+            return
+        }
+        if (this.depth == 0 || !this.expectKey)
+        {
+            this.Fail(JsonWriteProblem.Misplaced)
+            return
+        }
+        this.Separate()
+        this.PutQuoted(name)
+        if (this.indent > 0)
+        {
+            this.Put(": ")
+        }
+        else
+        {
+            this.Put(":")
+        }
+        this.expectKey = false
+    }
+
+    public realtime function void BeginObject(exclusive this)
+    {
+        this.Begin(ObjectLevel, "{")
+    }
+
+    public realtime function void BeginArray(exclusive this)
+    {
+        this.Begin(ArrayLevel, "[")
+    }
+
+    public realtime function void EndObject(exclusive this)
+    {
+        this.End(ObjectLevel, "}")
+    }
+
+    public realtime function void EndArray(exclusive this)
+    {
+        this.End(ArrayLevel, "]")
+    }
+
+    realtime function void Begin(exclusive this, uint8 kind, Text bracket)
+    {
+        if (!this.BeforeValue())
+        {
+            return
+        }
+        if (this.depth == DeepestNesting)
+        {
+            this.Fail(JsonWriteProblem.TooDeep)
+            return
+        }
+        this.Put(bracket)
+        this.levels[this.depth] = kind
+        this.depth = this.depth + 1
+        this.expectKey = kind == ObjectLevel
+    }
+
+    realtime function void End(exclusive this, uint8 kind, Text bracket)
+    {
+        if (this.problem.IsSome())
+        {
+            return
+        }
+        // Объект закрывается только там, где ждали ключ (не после ключа без значения).
+        if (this.depth == 0 ||
+            (this.levels[this.depth - 1] & 3) != kind ||
+            (kind == ObjectLevel && !this.expectKey))
+        {
+            this.Fail(JsonWriteProblem.Misplaced)
+            return
+        }
+        let hadItems = (this.levels[this.depth - 1] & HasItems) != 0
+        this.depth = this.depth - 1
+        if (hadItems)
+        {
+            this.NewLine()
+        }
+        this.Put(bracket)
+        this.expectKey = this.depth > 0 && (this.levels[this.depth - 1] & 3) == ObjectLevel
+    }
+
+    /// Можно ли писать значение здесь; если да — запятая и перенос перед ним.
+    realtime function boolean BeforeValue(exclusive this)
+    {
+        if (this.problem.IsSome())
+        {
+            return false
+        }
+        if (this.depth == 0)
+        {
+            if (this.rootWritten)
+            {
+                this.Fail(JsonWriteProblem.Misplaced)
+                return false
+            }
+            this.rootWritten = true
+            return true
+        }
+        let level = this.levels[this.depth - 1] & 3
+        if (level == ObjectLevel)
+        {
+            if (this.expectKey)
+            {
+                this.Fail(JsonWriteProblem.Misplaced)
+                return false
+            }
+            // Следующим в объекте будет ключ.
+            this.expectKey = true
+            return true
+        }
+        this.Separate()
+        return true
+    }
+
+    /// Запятая перед вторым и дальнейшими элементами и перенос строки с отступом.
+    realtime function void Separate(exclusive this)
+    {
+        let level = this.depth - 1
+        if ((this.levels[level] & HasItems) != 0)
+        {
+            this.Put(",")
+        }
+        this.levels[level] = this.levels[level] | HasItems
+        this.NewLine()
+    }
+
+    realtime function void NewLine(exclusive this)
+    {
+        if (this.indent == 0)
+        {
+            return
+        }
+        this.Put("\n")
+        for (let _ in 0..this.depth * this.indent)
+        {
+            this.Put(" ")
+        }
+    }
+
+    realtime function void PutQuoted(exclusive this, Text value)
+    {
+        this.Put("\"")
+        let bytes = value.Bytes()
+        mutable index runStart = 0
+        for (let position in 0..bytes.count)
+        {
+            let byte = bytes[position]
+            if (byte == Quote || byte == Backslash || byte < 0x20)
+            {
+                this.Put(value.Part(runStart, position))
+                this.PutEscape(byte)
+                runStart = position + 1
+            }
+        }
+        this.Put(value.Part(runStart, bytes.count))
+        this.Put("\"")
+    }
+
+    realtime function void PutEscape(exclusive this, uint8 byte)
+    {
+        if (byte == Quote)
+        {
+            this.Put("\\\"")
+        }
+        else if (byte == Backslash)
+        {
+            this.Put("\\\\")
+        }
+        else if (byte == 10)
+        {
+            this.Put("\\n")
+        }
+        else if (byte == 13)
+        {
+            this.Put("\\r")
+        }
+        else if (byte == 9)
+        {
+            this.Put("\\t")
+        }
+        else if (byte == 8)
+        {
+            this.Put("\\b")
+        }
+        else if (byte == 12)
+        {
+            this.Put("\\f")
+        }
+        else
+        {
+            this.Put("\\u00")
+            this.PutHexDigit(byte >> 4)
+            this.PutHexDigit(byte & 15)
+        }
+    }
+
+    realtime function void PutHexDigit(exclusive this, uint8 digit)
+    {
+        mutable uint32 character = uint32.From(digit) + 48
+        if (digit >= 10)
+        {
+            character = uint32.From(digit) + 87
+        }
+        if (!this.output.AppendCharacter(character))
+        {
+            this.Fail(JsonWriteProblem.Full)
+        }
+    }
+
+    realtime function void Put(exclusive this, Text part)
+    {
+        if (this.problem.IsNone() && !this.output.Append(part))
+        {
+            this.Fail(JsonWriteProblem.Full)
+        }
+    }
+
+    realtime function void Fail(exclusive this, JsonWriteProblem problem)
+    {
+        if (this.problem.IsNone())
+        {
+            this.problem = Option.Some(problem)
+        }
+    }
+}

@@ -201,6 +201,8 @@ fn literal_values_must_fit_their_type() {
                 "float32 inexact = 16777217",
                 "int32 notWhole = 2.5",
                 "int32 huge = 99999999999999999999999999999999999999999",
+                "float32 largest = 3.4028235e38",
+                "float32 beyondLargest = 3.403e38",
             ]
         )
         .messages_with_help(),
@@ -212,6 +214,7 @@ fn literal_values_must_fit_their_type() {
              (help: write it as a fraction, for example `16777216.0`)",
             "error: expected `int32`, found `float32` (help: Flick has no implicit conversions between number types)",
             "error: `99999999999999999999999999999999999999999` is too large for any integer type",
+            "error: `3.403e38` is too large for `float32`",
         ]
     );
 }
