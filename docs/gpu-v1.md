@@ -563,7 +563,7 @@ Vulkan — тогда `GpuDevice::open` честно отвечает, чего 
 | 5н | массивы `GpuArray` в шейдерах (чтение) | готово, проверено на RTX 5060 |
 | 5о | рисование копиями: `vertex(instance: …)`, `Gpu.DrawInstances` | готово, проверено на RTX 5060 |
 | 5п | дробные текстуры `GpuFloatTexture` (HDR): ядра, шейдеры, цель рисования | готово, проверено на RTX 5060 |
-| 5р | способы чтения: `SampleNearest`, `SampleClamped`, `SampleNearestClamped` (сэмплер привязки) | готово, ждёт проверки на видеокарте |
+| 5р | способы чтения: `SampleNearest`, `SampleClamped`, `SampleNearestClamped` (сэмплер привязки) | готово, проверено на RTX 5060 |
 | 6 | атомарные операции: `GpuAtomicArray<T>` | готово |
 | 6а | общая память группы и барьеры: `thread.ShareWithGroup` | готово |
 | 6б | запись итога группы одним потоком (`array[thread.groupIndex]` у потока 0 группы) | готово |
