@@ -140,11 +140,13 @@ pub struct ArrayBinding {
 
 /// Текстура `GpuTexture` в привязке набора 0: `shared` — картинка со сэмплером
 /// (`COMBINED_IMAGE_SAMPLER`: билинейный, `repeat`), `exclusive` — картинка хранения
-/// формата `R8G8B8A8_UNORM` (`STORAGE_IMAGE`).
+/// (`STORAGE_IMAGE`). Формат — `R8G8B8A8_UNORM` или, у `GpuFloatTexture` (`is_float`),
+/// `R32G32B32A32_SFLOAT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextureBinding {
     pub binding: u32,
     pub is_written: bool,
+    pub is_float: bool,
 }
 
 /// Переводит ядра (функция и размер группы) и шейдеры в модуль SPIR-V. Ошибка — словами:

@@ -37,6 +37,23 @@ pub mod texture_functions {
     pub const HEIGHT: &str = "GpuTexture.Height";
     /// Цвет → четыре байта (только на процессоре: запись и заливка).
     pub const PACK: &str = "GpuTexture.Pack";
+
+    /// То же для `GpuFloatTexture` (точка — четыре `float32`, формат `R32G32B32A32_SFLOAT`).
+    pub const FLOAT_READ: &str = "GpuFloatTexture.Read";
+    pub const FLOAT_WRITE: &str = "GpuFloatTexture.Write";
+    pub const FLOAT_SAMPLE: &str = "GpuFloatTexture.Sample";
+    pub const FLOAT_WIDTH: &str = "GpuFloatTexture.Width";
+    pub const FLOAT_HEIGHT: &str = "GpuFloatTexture.Height";
+
+    /// Операция служебной функции текстуры любого вида (`Read`, `Write`, `Sample`, `Width`,
+    /// `Height`, `Pack`) и дробная ли текстура; `None` — это не функция текстуры.
+    pub fn operation(name: &str) -> Option<(&str, bool)> {
+        if let Some(operation) = name.strip_prefix("GpuTexture.") {
+            return Some((operation, false));
+        }
+        name.strip_prefix("GpuFloatTexture.")
+            .map(|operation| (operation, true))
+    }
 }
 pub use cleanup::{simplify_control_flow, simplify_module};
 pub use layout::{DataLayout, EnumPlacement, POINTER_SIZE, StructPlacement, TypeLayout};
@@ -479,13 +496,15 @@ pub enum Operation {
         arguments: Vec<ValueId>,
     },
     /// `Gpu.Draw` / `Gpu.DrawWithDepth` на видеокарте, если программа к ней подключена:
-    /// аргументы — вершины, цель, буфер глубины (если `has_depth`), затем значения
-    /// вершинного и пиксельного шейдеров. `bool`: выполнено ли — если нет, рисует эталонный
-    /// растеризатор на процессоре. Интерпретатор всегда отвечает `false`.
+    /// аргументы — вершины, (копии), цель, буфер глубины (если `has_depth`), затем значения
+    /// вершинного и пиксельного шейдеров; `float_target` — цель `GpuFloatTexture`. `bool`:
+    /// выполнено ли — если нет, рисует эталонный растеризатор на процессоре. Интерпретатор
+    /// всегда отвечает `false`.
     GpuDraw {
         vertex: FunctionId,
         fragment: FunctionId,
         has_depth: bool,
+        float_target: bool,
         arguments: Vec<ValueId>,
     },
     /// Возвращает память устройства системе.

@@ -126,7 +126,9 @@ impl EffectChecker<'_> {
                 ));
                 continue;
             }
-            if self.is_named_builtin(parameter_type, "GpuTexture") {
+            if self.is_named_builtin(parameter_type, "GpuTexture")
+                || self.is_named_builtin(parameter_type, "GpuFloatTexture")
+            {
                 if is_root {
                     walk.textures
                         .push((symbol, parameter.passing == Some(PassingMode::Exclusive)));
@@ -558,7 +560,7 @@ impl EffectChecker<'_> {
                         || (owner.name == "GroupValues" && walk.is_kernel)
                         // Текстура бывает только у ядра или шейдера (иначе уже сказано о
                         // параметре).
-                        || (owner.name == "GpuTexture"
+                        || ((owner.name == "GpuTexture" || owner.name == "GpuFloatTexture")
                             && !matches!(symbol.name.as_str(), "Release" | "WritePixels"))
                         || owner.name == "GpuThread")
             }
@@ -684,6 +686,7 @@ impl EffectChecker<'_> {
         self.is_named_builtin(value_type, "GpuArray")
             || self.is_named_builtin(value_type, "GpuAtomicArray")
             || self.is_named_builtin(value_type, "GpuTexture")
+            || self.is_named_builtin(value_type, "GpuFloatTexture")
     }
 
     /// Имя — значения группы (`let values = thread.ShareWithGroup(value)`).

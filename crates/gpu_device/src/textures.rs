@@ -67,7 +67,8 @@ impl Run<'_> {
                     texture.binding
                 ));
             };
-            let expected = size.width as usize * size.height as usize * 4;
+            let point_bytes = if texture.is_float { 16 } else { 4 };
+            let expected = size.width as usize * size.height as usize * point_bytes;
             if size.width == 0 || size.height == 0 {
                 return Err(format!(
                     "the texture at binding {} is empty",
@@ -107,7 +108,7 @@ impl Run<'_> {
                 }
             };
             let image = self.image(
-                vulkan::FORMAT_R8G8B8A8_UNORM,
+                texture_format(texture.is_float),
                 vulkan::IMAGE_USAGE_SAMPLED
                     | vulkan::IMAGE_USAGE_STORAGE
                     | vulkan::IMAGE_USAGE_TRANSFER_SOURCE
@@ -319,6 +320,15 @@ impl Run<'_> {
             Staging::Copied(index) => (self.buffers[index].buffer, 0),
             Staging::Shared(buffer, offset) => (buffer, offset),
         }
+    }
+}
+
+/// Формат картинки текстуры: RGBA8 или четыре `float32`.
+pub(crate) fn texture_format(is_float: bool) -> u32 {
+    if is_float {
+        vulkan::FORMAT_R32G32B32A32_SFLOAT
+    } else {
+        vulkan::FORMAT_R8G8B8A8_UNORM
     }
 }
 

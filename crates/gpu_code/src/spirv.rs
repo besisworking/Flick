@@ -164,6 +164,7 @@ pub(crate) mod storage {
 pub(crate) mod image {
     pub const DIMENSION_2D: u32 = 1;
     pub const FORMAT_RGBA8: u32 = 4;
+    pub const FORMAT_RGBA32F: u32 = 1;
     pub const LOD_OPERAND: u32 = 2;
     /// Возможность `ImageQuery`: размеры картинки.
     pub const IMAGE_QUERY_CAPABILITY: u32 = 50;

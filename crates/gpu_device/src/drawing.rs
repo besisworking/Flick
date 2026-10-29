@@ -46,9 +46,11 @@ pub struct DrawCall<'a> {
     pub faces: Faces,
     pub width: u32,
     pub height: u32,
-    /// Точки цели: по 4 байта RGBA, строками сверху вниз; меняются на месте. Пусто, если
-    /// цель в общей памяти (`shared.target`).
+    /// Точки цели: по 4 байта RGBA (у дробной цели, `float_target`, — по четыре `float32`),
+    /// строками сверху вниз; меняются на месте. Пусто, если цель в общей памяти
+    /// (`shared.target`).
     pub target: &'a mut [u8],
+    pub float_target: bool,
     /// Буфер глубины (`Gpu.DrawWithDepth`): по числу на точку; меняется на месте. Пусто, если
     /// он в общей памяти (`shared.depth`).
     pub depth: Option<&'a mut [f32]>,
@@ -106,14 +108,15 @@ impl GpuDevice {
             ));
         }
         let pixels = call.width as usize * call.height as usize;
+        let point_bytes = if call.float_target { 16 } else { 4 };
         if call.width == 0
             || call.height == 0
-            || (call.shared.target.is_none() && call.target.len() != pixels * 4)
+            || (call.shared.target.is_none() && call.target.len() != pixels * point_bytes)
         {
             return Err(format!(
                 "the target has {} bytes, not {} for {}×{}",
                 call.target.len(),
-                pixels * 4,
+                pixels * point_bytes,
                 call.width,
                 call.height
             ));
@@ -263,6 +266,8 @@ impl Run<'_> {
         let (width, height) = (call.width, call.height);
         let has_depth = call.depth.is_some() || call.shared.depth.is_some();
         let pixel_bytes = u64::from(width) * u64::from(height) * 4;
+        let target_bytes = pixel_bytes * if call.float_target { 4 } else { 1 };
+        let target_format = crate::textures::texture_format(call.float_target);
 
         // Буферы: вершины, точки цели, глубина, ловушки — общая память как есть, остальное —
         // копией байтов процессора. `Copied` — номер буфера запуска, чтобы прочитать ответ.
@@ -285,7 +290,7 @@ impl Run<'_> {
             })
         };
         let (color_place, color_copy) = match call.shared.target {
-            Some(span) => (self.shared_place(span, pixel_bytes)?, None),
+            Some(span) => (self.shared_place(span, target_bytes)?, None),
             None => {
                 let buffer = self.buffer(call.target)?;
                 ((self.buffers[buffer].buffer, 0), Some(buffer))
@@ -306,7 +311,7 @@ impl Run<'_> {
         let transfer =
             vulkan::IMAGE_USAGE_TRANSFER_SOURCE | vulkan::IMAGE_USAGE_TRANSFER_DESTINATION;
         let color_image = self.image(
-            vulkan::FORMAT_R8G8B8A8_UNORM,
+            target_format,
             transfer | vulkan::IMAGE_USAGE_COLOR_ATTACHMENT,
             vulkan::ASPECT_COLOR,
             width,
@@ -325,7 +330,7 @@ impl Run<'_> {
         };
 
         // Проход: цель (и глубина) загружаются и сохраняются.
-        let mut attachments = vec![attachment(vulkan::FORMAT_R8G8B8A8_UNORM)];
+        let mut attachments = vec![attachment(target_format)];
         if has_depth {
             attachments.push(attachment(vulkan::FORMAT_D32_FLOAT));
         }
@@ -517,6 +522,7 @@ impl Run<'_> {
             blending: call.blending,
             faces: call.faces,
             has_depth,
+            float_target: call.float_target,
             width,
             height,
             bindings: bindings.clone(),

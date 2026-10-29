@@ -699,7 +699,11 @@ impl<'a> EffectChecker<'a> {
             if owner.location.is_none()
                 && matches!(
                     owner.name.as_str(),
-                    "GpuArray" | "GpuAtomicArray" | "GpuTexture" | "GpuDepthBuffer"
+                    "GpuArray"
+                        | "GpuAtomicArray"
+                        | "GpuTexture"
+                        | "GpuFloatTexture"
+                        | "GpuDepthBuffer"
                 )
                 && symbol.name == "Release"
             {

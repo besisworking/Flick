@@ -186,7 +186,40 @@ may_block function Result<uint32, GpuError> Compute()
         total = total + measured.Read(i)
     }
     Console.PrintLine(total)
+
+    // Дробные текстуры (HDR): значения вне 0…1 — как есть; рисование во всю цель со
+    // сложением цветов — без обрезки.
+    var light = try Gpu.NewFloatTexture(4, 4, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0})
+    try Gpu.Run(Bright, 4, 4, light)
+    var glow = try Gpu.NewFloatTexture(4, 4, vector4_float32{x: 0.5, y: -2.0, z: 100.0, w: 1.0})
+    var cover = try Gpu.NewArray(3, Corner{place: vector4_float32{x: -1.0, y: -1.0, z: 0.5, w: 1.0}, tint: vector4_float32{x: 3.0, y: 0.25, z: -1.5, w: 8.0}})
+    cover.Write(1, Corner{place: vector4_float32{x: 3.0, y: -1.0, z: 0.5, w: 1.0}, tint: vector4_float32{x: 3.0, y: 0.25, z: -1.5, w: 8.0}})
+    cover.Write(2, Corner{place: vector4_float32{x: -1.0, y: 3.0, z: 0.5, w: 1.0}, tint: vector4_float32{x: 3.0, y: 0.25, z: -1.5, w: 8.0}})
+    try Gpu.Draw(Pass, Shine, cover, glow, 0.0, light)
+    uint32 side = 4
+    for (let y in 0..side)
+    {
+        for (let x in 0..side)
+        {
+            Console.PrintLine(glow.Read(x, y))
+        }
+    }
     return ok(0)
+}
+
+kernel(4, 4) function void Bright(GpuThread thread, exclusive GpuFloatTexture light)
+{
+    let x = float32.NearestFrom(thread.x)
+    let y = float32.NearestFrom(thread.y)
+    light.Write(thread.x, thread.y, vector4_float32{x: x * 2.5, y: y - 1.5, z: x * y * 10.0, w: 2.0})
+}
+
+/// Цвет вершин плюс точка дробной текстуры под пикселем — поверх прежнего цвета.
+fragment(blend: add) function vector4_float32 Shine(Painted pixel, shared GpuFloatTexture light)
+{
+    // Центр пикселя — центр точки текстуры того же размера: сглаживание берёт её одну.
+    let point = vector2_float32{x: pixel.position.x / 4.0, y: pixel.position.y / 4.0}
+    return pixel.tint + light.Sample(point)
 }
 
 may_block function uint32 Report()

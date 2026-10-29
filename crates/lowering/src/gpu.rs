@@ -169,9 +169,12 @@ impl Lowerer<'_> {
                 self.lower_gpu_depth_method(state, name, callee, arguments, expression, result_type)
             }
             ("Gpu", "NewTexture") => {
-                self.lower_gpu_new_texture(state, arguments, expression, result_type)
+                self.lower_gpu_new_texture(state, arguments, expression, result_type, false)
             }
-            ("GpuTexture", _) => self.lower_gpu_texture_method(
+            ("Gpu", "NewFloatTexture") => {
+                self.lower_gpu_new_texture(state, arguments, expression, result_type, true)
+            }
+            ("GpuTexture" | "GpuFloatTexture", _) => self.lower_gpu_texture_method(
                 state,
                 name,
                 callee,

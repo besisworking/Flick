@@ -762,7 +762,8 @@ impl Checker<'_> {
         if Some(owner) == self.library.gpu_atomic_array {
             return self.gpu_atomic_array_method_signature(method, owner);
         }
-        if Some(owner) == self.library.gpu_texture {
+        if Some(owner) == self.library.gpu_texture || Some(owner) == self.library.gpu_float_texture
+        {
             return self.gpu_texture_method_signature(method, owner);
         }
         if Some(owner) == self.library.gpu_depth_buffer {
@@ -810,8 +811,16 @@ impl Checker<'_> {
                 })?,
             });
         }
-        // `Gpu.NewTexture(width, height, color)`: текстура, залитая одним цветом.
-        if Some(owner) == self.library.gpu && self.symbol_name(method) == "NewTexture" {
+        // `Gpu.NewTexture(width, height, color)`: текстура, залитая одним цветом
+        // (`NewFloatTexture` — дробная).
+        if Some(owner) == self.library.gpu
+            && matches!(self.symbol_name(method), "NewTexture" | "NewFloatTexture")
+        {
+            let texture = if self.symbol_name(method) == "NewTexture" {
+                self.library.gpu_texture?
+            } else {
+                self.library.gpu_float_texture?
+            };
             let size = |name: &str| {
                 FieldInfo::new(Some(name.to_string()), Type::Primitive(Primitive::UInt32))
             };
@@ -828,7 +837,7 @@ impl Checker<'_> {
                     ),
                 ],
                 return_type: self.gpu_result(Type::Named {
-                    symbol: self.library.gpu_texture?,
+                    symbol: texture,
                     arguments: Vec::new(),
                 })?,
             });
@@ -1605,10 +1614,26 @@ impl Checker<'_> {
         else {
             return Type::Error;
         };
+        // Цель — `GpuTexture` или дробная `GpuFloatTexture` (HDR): вид — по переменной цели.
+        let target_position = 3 + usize::from(is_instanced);
+        let target_symbol = arguments
+            .get(target_position)
+            .and_then(|argument| match &argument.value.kind {
+                ExpressionKind::Name(name) => self.symbol_at(name.span),
+                _ => None,
+            })
+            .and_then(|symbol| self.local_types.get(&symbol))
+            .and_then(|target_type| match self.underlying(target_type) {
+                Type::Named { symbol, .. } if Some(symbol) == self.library.gpu_float_texture => {
+                    Some(symbol)
+                }
+                _ => None,
+            })
+            .unwrap_or(gpu_texture);
         let mut target = FieldInfo::new(
             Some("target".to_string()),
             Type::Named {
-                symbol: gpu_texture,
+                symbol: target_symbol,
                 arguments: Vec::new(),
             },
         );

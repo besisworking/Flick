@@ -45,6 +45,34 @@ impl Lowerer<'_> {
         id
     }
 
+    /// Раскладка `GpuFloatTexture`: точки — по четыре `float32` (`vector4_float32`).
+    pub(crate) fn gpu_float_texture_layout(&mut self) -> StructId {
+        if let Some(id) = self.gpu_float_texture_layout {
+            return id;
+        }
+        let id = StructId(self.module.structs.len());
+        self.module.structs.push(StructLayout {
+            name: "GpuFloatTexture".to_string(),
+            fields: vec![
+                ("region".to_string(), IrType::Region),
+                ("width".to_string(), UINT32),
+                ("height".to_string(), UINT32),
+                ("texels".to_string(), IrType::Array(Box::new(COLOR))),
+            ],
+        });
+        self.gpu_float_texture_layout = Some(id);
+        id
+    }
+
+    /// Раскладка текстуры одного из видов.
+    pub(crate) fn any_texture_layout(&mut self, float: bool) -> StructId {
+        if float {
+            self.gpu_float_texture_layout()
+        } else {
+            self.gpu_texture_layout()
+        }
+    }
+
     /// `Gpu.NewTexture(width, height, color)` и методы `GpuTexture`.
     pub(crate) fn lower_gpu_texture_method(
         &mut self,
@@ -58,11 +86,15 @@ impl Lowerer<'_> {
         let ExpressionKind::Member { object, .. } = &callee.kind else {
             return unsupported(callee.span, "a `GpuTexture` method without a value");
         };
+        let float = matches!(
+            self.expression_type(state, object),
+            Type::Named { symbol, .. } if Some(symbol) == self.gpu_float_texture_symbol
+        );
         let texture = if matches!(name, "Write" | "WritePixels") {
             // Запись — в ту же текстуру: её ручка (точки лежат в памяти, сама структура не
             // меняется).
             let place = self.lower_place(state, object)?;
-            let layout = self.gpu_texture_layout();
+            let layout = self.any_texture_layout(float);
             self.append(
                 state,
                 Operation::Load { pointer: place },
@@ -79,13 +111,18 @@ impl Lowerer<'_> {
         for argument in arguments {
             call_arguments.push(self.lower_expression(state, &argument.value)?);
         }
-        let helper = match name {
-            "Read" => texture_functions::READ,
-            "Write" => texture_functions::WRITE,
-            "Sample" => texture_functions::SAMPLE,
-            "Width" => texture_functions::WIDTH,
-            "Height" => texture_functions::HEIGHT,
-            "WritePixels" => WRITE_PIXELS,
+        let helper = match (name, float) {
+            ("Read", false) => texture_functions::READ,
+            ("Write", false) => texture_functions::WRITE,
+            ("Sample", false) => texture_functions::SAMPLE,
+            ("Width", false) => texture_functions::WIDTH,
+            ("Height", false) => texture_functions::HEIGHT,
+            ("WritePixels", false) => WRITE_PIXELS,
+            ("Read", true) => texture_functions::FLOAT_READ,
+            ("Write", true) => texture_functions::FLOAT_WRITE,
+            ("Sample", true) => texture_functions::FLOAT_SAMPLE,
+            ("Width", true) => texture_functions::FLOAT_WIDTH,
+            ("Height", true) => texture_functions::FLOAT_HEIGHT,
             _ => return unsupported(expression.span, format!("`GpuTexture.{name}`")),
         };
         let function = self.texture_function(helper);
@@ -99,13 +136,15 @@ impl Lowerer<'_> {
         ))
     }
 
-    /// `Gpu.NewTexture(width, height, color)`: регион ровно на все точки, залитые цветом.
+    /// `Gpu.NewTexture(width, height, color)` (и `Gpu.NewFloatTexture`): регион ровно на все
+    /// точки, залитые цветом.
     pub(crate) fn lower_gpu_new_texture(
         &mut self,
         state: &mut FunctionState,
         arguments: &[Argument],
         expression: &Expression,
         result_type: IrType,
+        float: bool,
     ) -> LoweringResult<ValueId> {
         let [width, height, color] = arguments else {
             return unsupported(
@@ -136,8 +175,12 @@ impl Lowerer<'_> {
             checked(BinaryOperator::Multiply, wide_width, wide_height),
             INDEX,
         );
-        let four = self.constant(state, Constant::Integer(4), INDEX);
-        let capacity = self.append(state, checked(BinaryOperator::Multiply, count, four), INDEX);
+        let point_size = self.constant(state, Constant::Integer(if float { 16 } else { 4 }), INDEX);
+        let capacity = self.append(
+            state,
+            checked(BinaryOperator::Multiply, count, point_size),
+            INDEX,
+        );
         // В общей памяти, если программа подключена к видеокарте: точки копирует сама
         // видеокарта, а не процессор.
         let region = self.append(
@@ -148,15 +191,28 @@ impl Lowerer<'_> {
             },
             IrType::Region,
         );
-        let pack = self.texture_function(texture_functions::PACK);
-        let initial = self.append(
-            state,
-            Operation::Call {
-                function: pack,
-                arguments: vec![color],
-            },
-            UINT32,
-        );
+        let (initial, element, element_type) = if float {
+            (
+                color,
+                COLOR,
+                Type::Primitive(type_checking::Primitive::Vector4Float32),
+            )
+        } else {
+            let pack = self.texture_function(texture_functions::PACK);
+            let packed = self.append(
+                state,
+                Operation::Call {
+                    function: pack,
+                    arguments: vec![color],
+                },
+                UINT32,
+            );
+            (
+                packed,
+                UINT32,
+                Type::Primitive(type_checking::Primitive::UInt32),
+            )
+        };
         let (Some(result_symbol), Some(memory_error), Some(array_symbol)) = (
             self.result_symbol,
             self.memory_error_symbol,
@@ -172,7 +228,7 @@ impl Lowerer<'_> {
             arguments: vec![
                 Type::Named {
                     symbol: array_symbol,
-                    arguments: vec![Type::Primitive(type_checking::Primitive::UInt32)],
+                    arguments: vec![element_type],
                 },
                 Type::Named {
                     symbol: memory_error,
@@ -200,9 +256,9 @@ impl Lowerer<'_> {
                 variant: ok_index,
                 field: 0,
             },
-            IrType::Array(Box::new(UINT32)),
+            IrType::Array(Box::new(element)),
         );
-        let layout = self.gpu_texture_layout();
+        let layout = self.any_texture_layout(float);
         let texture = self.append(
             state,
             Operation::MakeStruct {
@@ -228,20 +284,29 @@ impl Lowerer<'_> {
         if let Some(&id) = self.texture_functions.get(name) {
             return id;
         }
-        let layout = self.gpu_texture_layout();
+        let float = texture_functions::operation(name).is_some_and(|(_, float)| float);
+        let layout = self.any_texture_layout(float);
         let texture = IrType::Struct(layout);
         let function = match name {
             texture_functions::PACK => build_pack(),
             texture_functions::READ => build_read(texture),
+            texture_functions::FLOAT_READ => build_float_read(texture),
             texture_functions::WRITE => {
                 let pack = self.texture_function(texture_functions::PACK);
-                build_write(texture, pack)
+                build_write(texture, Some(pack), name)
             }
+            texture_functions::FLOAT_WRITE => build_write(texture, None, name),
             texture_functions::SAMPLE => {
                 let read = self.texture_function(texture_functions::READ);
-                build_sample(texture, read)
+                build_sample(texture, read, name)
             }
-            texture_functions::WIDTH => build_size(texture, 1, name),
+            texture_functions::FLOAT_SAMPLE => {
+                let read = self.texture_function(texture_functions::FLOAT_READ);
+                build_sample(texture, read, name)
+            }
+            texture_functions::WIDTH | texture_functions::FLOAT_WIDTH => {
+                build_size(texture, 1, name)
+            }
             WRITE_PIXELS => build_write_pixels(texture),
             _ => build_size(texture, 2, name),
         };
@@ -259,6 +324,20 @@ fn checked(operator: BinaryOperator, left: ValueId, right: ValueId) -> Operation
         left,
         right,
     }
+}
+
+/// `GpuFloatTexture.Read(texture, x, y) → цвет`: точка как есть.
+fn build_float_read(texture_type: IrType) -> intermediate_representation::Function {
+    let mut emit = Emit::new(
+        texture_functions::FLOAT_READ,
+        vec![texture_type, UINT32, UINT32],
+        COLOR,
+    );
+    let (texture, x, y) = (emit.parameter(0), emit.parameter(1), emit.parameter(2));
+    let address = emit.texel_address(texture, x, y, COLOR);
+    let color = emit.op(Operation::Load { pointer: address }, COLOR);
+    emit.builder.terminate(Terminator::Return(Some(color)));
+    emit.finish()
 }
 
 /// `GpuTexture.WritePixels(texture, pixels) → boolean`: вся картинка байтами RGBA (по
@@ -920,10 +999,15 @@ fn build_write_pixels(texture_type: IrType) -> intermediate_representation::Func
     emit.finish()
 }
 
-/// `GpuTexture.Write(texture, x, y, color)`.
-fn build_write(texture_type: IrType, pack: FunctionId) -> intermediate_representation::Function {
+/// `GpuTexture.Write(texture, x, y, color)`: цвет — четырьмя байтами (`pack`) или, у
+/// `GpuFloatTexture`, как есть.
+fn build_write(
+    texture_type: IrType,
+    pack: Option<FunctionId>,
+    name: &str,
+) -> intermediate_representation::Function {
     let mut emit = Emit::new(
-        texture_functions::WRITE,
+        name,
         vec![texture_type, UINT32, UINT32, COLOR],
         IrType::Unit,
     );
@@ -933,14 +1017,18 @@ fn build_write(texture_type: IrType, pack: FunctionId) -> intermediate_represent
         emit.parameter(2),
         emit.parameter(3),
     );
-    let address = emit.texel_address(texture, x, y, UINT32);
-    let packed = emit.op(
-        Operation::Call {
-            function: pack,
-            arguments: vec![color],
-        },
-        UINT32,
-    );
+    let element = if pack.is_some() { UINT32 } else { COLOR };
+    let address = emit.texel_address(texture, x, y, element.clone());
+    let packed = match pack {
+        Some(pack) => emit.op(
+            Operation::Call {
+                function: pack,
+                arguments: vec![color],
+            },
+            UINT32,
+        ),
+        None => color,
+    };
     emit.op(
         Operation::Store {
             pointer: address,
@@ -974,12 +1062,12 @@ fn build_size(
 /// `GpuTexture.Sample(texture, point) → цвет`: билинейное сглаживание по правилам Vulkan
 /// (центр точки `x` — `(x + 0.5) / ширина`), за краем картинка повторяется. Бесконечные и
 /// NaN-координаты читаются как 0. Порядок вычислений тот же, что у исполнителя SPIR-V.
-fn build_sample(texture_type: IrType, read: FunctionId) -> intermediate_representation::Function {
-    let mut emit = Emit::new(
-        texture_functions::SAMPLE,
-        vec![texture_type, IrType::Vector(2)],
-        COLOR,
-    );
+fn build_sample(
+    texture_type: IrType,
+    read: FunctionId,
+    name: &str,
+) -> intermediate_representation::Function {
+    let mut emit = Emit::new(name, vec![texture_type, IrType::Vector(2)], COLOR);
     let (texture, point) = (emit.parameter(0), emit.parameter(1));
     // По каждой оси: две соседние точки и вес второй.
     let mut axes = Vec::new();

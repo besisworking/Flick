@@ -134,6 +134,7 @@ impl Lowerer<'_> {
             if Some(*symbol) == self.gpu_array_symbol
                 || Some(*symbol) == self.gpu_atomic_array_symbol
                 || Some(*symbol) == self.gpu_texture_symbol
+                || Some(*symbol) == self.gpu_float_texture_symbol
                 || Some(*symbol) == self.gpu_depth_symbol
             {
                 self.release_gpu_array(state, value);

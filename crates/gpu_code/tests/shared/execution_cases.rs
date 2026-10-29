@@ -1233,6 +1233,7 @@ fn texture_size(binding: u32, width: u32, height: u32) -> ImageSize {
         binding,
         width,
         height,
+        float: false,
     }
 }
 
@@ -1461,6 +1462,7 @@ fn shaders_read_arrays() {
         binding: 0,
         width: 1,
         height: 1,
+        float: false,
     }];
     let push = shader_constants(&program, "game.Weighted", &[]);
     let pixel = simulator
@@ -1536,4 +1538,137 @@ fn copies_reach_the_vertex_shader() {
         .unwrap();
     assert_eq!(result.outputs[position], float_bits(&[0.625, 2.0, 0.25, 1.0]));
     assert_eq!(result.outputs[1 - position], vec![42]);
+}
+
+const FLOAT_TEXTURES: &[&str] = &[
+    "kernel(4, 4) function void Fill(GpuThread thread, exclusive GpuFloatTexture light)",
+    "{",
+    "    let x = float32.NearestFrom(thread.x)",
+    "    let y = float32.NearestFrom(thread.y)",
+    "    light.Write(thread.x, thread.y, vector4_float32{x: x * 3.5 - 2.0, y: y * 7.25 + 0.5, z: -x * y, w: 16.0})",
+    "}",
+    "",
+    "kernel(4, 4) function void Glow(GpuThread thread, shared GpuFloatTexture light, exclusive GpuFloatTexture result, float32 shift)",
+    "{",
+    "    let width = float32.NearestFrom(light.Width())",
+    "    let height = float32.NearestFrom(light.Height())",
+    "    let point = vector2_float32{x: (float32.NearestFrom(thread.x) + shift) / width, y: (float32.NearestFrom(thread.y) + 0.75) / height}",
+    "    let smooth = light.Sample(point)",
+    "    let exact = light.Read(thread.x, thread.y)",
+    "    result.Write(thread.x, thread.y, smooth + exact + exact)",
+    "}",
+    "",
+    "may_block function Result<uint64, GpuError> Run(uint32 width, uint32 height, float32 shift)",
+    "{",
+    "    var light = try Gpu.NewFloatTexture(width, height, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0})",
+    "    var result = try Gpu.NewFloatTexture(width, height, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0})",
+    "    try Gpu.Run(Fill, width, height, light)",
+    "    try Gpu.Run(Glow, width, height, light, result, shift)",
+    "    mutable uint64 total = 0",
+    "    for (let y in 0..height)",
+    "    {",
+    "        for (let x in 0..width)",
+    "        {",
+    "            let color = result.Read(x, y)",
+    "            total = Mix(total, color.x)",
+    "            total = Mix(total, color.y)",
+    "            total = Mix(total, color.z)",
+    "            total = Mix(total, color.w)",
+    "        }",
+    "    }",
+    "    return ok(total)",
+    "}",
+    "",
+    "function uint64 Mix(uint64 total, float32 lane)",
+    "{",
+    "    return total.WrappingMultiply(31).WrappingAdd(uint64.From(lane.Bits()))",
+    "}",
+    "",
+    "may_block function uint64 OnProcessor(uint32 width, uint32 height, float32 shift)",
+    "{",
+    "    return match (Run(width, height, shift))",
+    "    {",
+    "        Ok(total) => total",
+    "        Error(_) => 0",
+    "    }",
+    "}",
+];
+
+/// Дробные текстуры (`GpuFloatTexture`, `Rgba32f`): значения за пределами 0…1 хранятся как
+/// есть, сглаженное чтение и точная запись — те же, что у интерпретатора.
+#[test]
+fn float_textures_keep_any_values() {
+    let (module, program, simulator) = compile(FLOAT_TEXTURES);
+    let glow = program
+        .kernels
+        .iter()
+        .find(|kernel| kernel.name == "game.Glow")
+        .unwrap();
+    let textures: Vec<(u32, bool, bool)> = glow
+        .textures
+        .iter()
+        .map(|texture| (texture.binding, texture.is_written, texture.is_float))
+        .collect();
+    assert_eq!(textures, [(0, false, true), (1, true, true)]);
+    for (width, height, shift) in [(1u32, 1u32, 0.0f32), (5, 3, 0.25), (6, 7, -1.6)] {
+        let count = (width * height) as usize;
+        let size = |binding| ImageSize {
+            binding,
+            width,
+            height,
+            float: true,
+        };
+        let mut buffers = vec![vec![0u8; count * 16]];
+        let push = launch(&program, "game.Fill", [width, height, 1], &[]);
+        let trap = simulator
+            .run(Dispatch {
+                kernel: "game.Fill",
+                threads: [width, height, 1],
+                buffers: &mut buffers,
+                images: &[size(0)],
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        // Значения за пределами 0…1 не обрезаны.
+        let first = f32::from_le_bytes(buffers[0][..4].try_into().unwrap());
+        assert_eq!(first, -2.0);
+        buffers.push(vec![0u8; count * 16]);
+        let push = launch(
+            &program,
+            "game.Glow",
+            [width, height, 1],
+            &[shift.to_bits()],
+        );
+        let trap = simulator
+            .run(Dispatch {
+                kernel: "game.Glow",
+                threads: [width, height, 1],
+                buffers: &mut buffers,
+                images: &[size(0), size(1)],
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        let gpu_total = buffers[1].chunks_exact(4).fold(0u64, |total, lane| {
+            total
+                .wrapping_mul(31)
+                .wrapping_add(u64::from(u32::from_le_bytes(lane.try_into().unwrap())))
+        });
+        let processor = Machine::new(&module)
+            .call_by_name(
+                "game.OnProcessor",
+                vec![
+                    Value::Integer(width.into()),
+                    Value::Integer(height.into()),
+                    Value::Float(f64::from(shift)),
+                ],
+            )
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        assert_eq!(
+            processor,
+            Value::Integer(gpu_total.into()),
+            "{width}×{height}, shift {shift}"
+        );
+    }
 }

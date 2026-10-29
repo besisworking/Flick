@@ -141,7 +141,31 @@ mod engine {
             })?;
             assert_eq!(card_trap, trap, "{kernel}: the trap on the video card");
             for (binding, (card, exact)) in card_buffers.iter().zip(buffers.iter()).enumerate() {
-                let is_image = images.iter().any(|image| image.binding as usize == binding);
+                let image = images
+                    .iter()
+                    .find(|image| image.binding as usize == binding);
+                // Дробная картинка: числа сравниваются с допуском (веса сглаживания у
+                // видеокарты — до 1/256).
+                if image.is_some_and(|image| image.float) {
+                    let lanes = |bytes: &[u8]| -> Vec<f32> {
+                        bytes
+                            .chunks_exact(4)
+                            .map(|lane| f32::from_le_bytes([lane[0], lane[1], lane[2], lane[3]]))
+                            .collect()
+                    };
+                    let (card_lanes, exact_lanes) = (lanes(card), lanes(exact));
+                    let worst = card_lanes
+                        .iter()
+                        .zip(&exact_lanes)
+                        .map(|(left, right)| (left - right).abs() / (0.05 + 0.002 * right.abs()))
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        card.len() == exact.len() && worst <= 1.0,
+                        "{kernel}: float binding {binding} differs on the video card ({worst} of the limit)"
+                    );
+                    continue;
+                }
+                let is_image = image.is_some();
                 let worst = card
                     .iter()
                     .zip(exact)

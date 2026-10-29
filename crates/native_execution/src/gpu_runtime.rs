@@ -74,13 +74,14 @@ enum ParameterPlan {
         element_size: u64,
         is_written: bool,
     },
-    /// `GpuTexture`: где ширина, высота и точки.
+    /// `GpuTexture` (или дробная `GpuFloatTexture`, `is_float`): где ширина, высота и точки.
     Texture {
         binding: usize,
         width_offset: u64,
         height_offset: u64,
         texels_offset: u64,
         is_written: bool,
+        is_float: bool,
     },
     /// Значение: байты в константы запуска.
     Value {
@@ -114,7 +115,8 @@ impl GpuRunner {
                     }
                 })
         };
-        let texture_fields = image_fields("GpuTexture");
+        // У дробной текстуры поля лежат там же, где у обычной.
+        let texture_fields = image_fields("GpuTexture").or_else(|| image_fields("GpuFloatTexture"));
         let depth_fields = image_fields("GpuDepthBuffer");
         let mut shaders = HashMap::new();
         for interface in &program.shaders {
@@ -162,7 +164,7 @@ impl GpuRunner {
                     _ => None,
                 };
                 let name = structure.map(|id| module.structs[id.0].name.as_str());
-                if matches!(name, Some("GpuTexture" | "GpuArray")) {
+                if matches!(name, Some("GpuTexture" | "GpuFloatTexture" | "GpuArray")) {
                     let Some(binding) = resources.next() else {
                         return Err(format!(
                             "shader `{}`: more textures and arrays than the video card expects",
@@ -191,6 +193,7 @@ impl GpuRunner {
                         height_offset: fields.height,
                         texels_offset: fields.points,
                         is_written: false,
+                        is_float: name == Some("GpuFloatTexture"),
                     });
                 } else {
                     let Some(push_offset) = values.next() else {
@@ -266,7 +269,7 @@ impl GpuRunner {
                         });
                         binding += 1;
                     }
-                    (Some("GpuTexture"), Some(id)) => {
+                    (Some(texture_name @ ("GpuTexture" | "GpuFloatTexture")), Some(id)) => {
                         let offsets = &layout.structs[id.0].field_offsets;
                         let is_written = interface
                             .textures
@@ -279,6 +282,7 @@ impl GpuRunner {
                             height_offset: offsets[2],
                             texels_offset: offsets[3],
                             is_written,
+                            is_float: texture_name == "GpuFloatTexture",
                         });
                         binding += 1;
                     }
@@ -388,6 +392,7 @@ impl GpuRunner {
                     height_offset,
                     texels_offset,
                     is_written,
+                    is_float,
                 } => {
                     // SAFETY: поля структуры `GpuTexture` по смещениям раскладки.
                     let (width, height, data, count) = unsafe {
@@ -402,11 +407,12 @@ impl GpuRunner {
                         let (data, count) = array_parts(address.add(texels_offset as usize));
                         (width, height, data, count)
                     };
-                    let length = count as usize * 4;
+                    let length = count as usize * if is_float { 16 } else { 4 };
                     images.push(ImageSize {
                         binding: binding as u32,
                         width,
                         height,
+                        float: is_float,
                     });
                     // Текстура в общей памяти: её точки копирует видеокарта.
                     if let Some(span) = shared_span_of(data, length) {
@@ -467,7 +473,7 @@ impl GpuRunner {
         &self,
         vertex: usize,
         fragment: usize,
-        has_depth: bool,
+        (has_depth, float_target): (bool, bool),
         addresses: *const *const u8,
     ) -> Result<Option<GpuTrap>, String> {
         let (Some(vertex_plan), Some(fragment_plan)) =
@@ -528,12 +534,13 @@ impl GpuRunner {
         if target_count as usize != pixel_count {
             return Err("the target texture has the wrong number of points".to_string());
         }
-        shared.target = shared_span_of(target_data, pixel_count * 4);
+        let target_bytes = pixel_count * if float_target { 16 } else { 4 };
+        shared.target = shared_span_of(target_data, target_bytes);
         let target: &mut [u8] = if shared.target.is_some() {
             &mut []
         } else {
-            // SAFETY: точки цели — `pixel_count` чисел `uint32`; их меняет только этот вызов.
-            unsafe { std::slice::from_raw_parts_mut(target_data.cast_mut(), pixel_count * 4) }
+            // SAFETY: точки цели — `target_bytes` байтов; их меняет только этот вызов.
+            unsafe { std::slice::from_raw_parts_mut(target_data.cast_mut(), target_bytes) }
         };
         let mut next = target_position + 1;
         let depth = if has_depth {
@@ -580,11 +587,13 @@ impl GpuRunner {
                             write_value(&mut push, push_offset, size, is_boolean, value_address)
                         };
                     }
-                    ParameterPlan::Texture { binding, .. } => {
-                        // SAFETY: `GpuTexture` в памяти программы.
+                    ParameterPlan::Texture {
+                        binding, is_float, ..
+                    } => {
+                        // SAFETY: `GpuTexture` в памяти программы (у дробной поля там же).
                         let (texture_width, texture_height, data, count) =
                             unsafe { image_parts(value_address, texture_fields) };
-                        let length = count as usize * 4;
+                        let length = count as usize * if is_float { 16 } else { 4 };
                         if let Some(span) = shared_span_of(data, length) {
                             shared.bindings.push(SharedBinding {
                                 binding: binding as u32,
@@ -601,6 +610,7 @@ impl GpuRunner {
                             binding: binding as u32,
                             width: texture_width,
                             height: texture_height,
+                            float: is_float,
                         });
                     }
                     ParameterPlan::Array {
@@ -648,6 +658,7 @@ impl GpuRunner {
                 width,
                 height,
                 target,
+                float_target,
                 depth,
                 buffers: &textures,
                 images: &images,
@@ -790,7 +801,7 @@ pub(crate) extern "C" fn flick_runtime_gpu_run(
 pub(crate) extern "C" fn flick_runtime_gpu_draw(
     vertex: i64,
     fragment: i64,
-    has_depth: i8,
+    settings: i8,
     addresses: *const *const u8,
 ) -> i8 {
     let mut guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
@@ -802,7 +813,7 @@ pub(crate) extern "C" fn flick_runtime_gpu_draw(
         gpu.draw(
             vertex as usize,
             fragment as usize,
-            has_depth != 0,
+            (settings & 1 != 0, settings & 2 != 0),
             addresses,
         )
     } {

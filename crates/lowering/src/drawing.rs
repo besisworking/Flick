@@ -62,6 +62,8 @@ struct DrawContext {
     /// Настройки пиксельного шейдера: смешивание и стороны.
     blending: Blending,
     faces: Faces,
+    /// Цель — `GpuFloatTexture`: цвет пишется без обрезки до 0…1.
+    float_target: bool,
 }
 
 /// Вершина треугольника на экране: точка, глубина, `1 / w` и выход вершинного шейдера.
@@ -97,8 +99,20 @@ impl Lowerer<'_> {
         ) else {
             return unsupported(expression.span, "`Gpu.Draw` with unknown shaders");
         };
-        let draw = self.draw_function(vertex, fragment, with_depth, expression.span)?;
         let instanced = self.is_instanced(vertex);
+        let target_argument = arguments.get(3 + usize::from(instanced));
+        let float_target = target_argument.is_some_and(|target| {
+            matches!(
+                self.expression_type(state, &target.value),
+                Type::Named { symbol, .. } if Some(symbol) == self.gpu_float_texture_symbol
+            )
+        });
+        let draw = self.draw_function(
+            vertex,
+            fragment,
+            (with_depth, float_target),
+            expression.span,
+        )?;
         let rest = arguments.get(2..).unwrap_or_default();
         let (vertices, instances, rest) = match rest {
             [vertices, instances, rest @ ..] if instanced => (vertices, Some(instances), rest),
@@ -117,7 +131,7 @@ impl Lowerer<'_> {
             call_arguments.push(self.lower_expression(state, &instances.value)?);
         }
         let place = self.lower_place(state, &target.value)?;
-        let layout = self.gpu_texture_layout();
+        let layout = self.any_texture_layout(float_target);
         call_arguments.push(self.append(
             state,
             Operation::Load { pointer: place },
@@ -150,6 +164,7 @@ impl Lowerer<'_> {
                 vertex: vertex_function,
                 fragment: fragment_function,
                 has_depth: with_depth,
+                float_target,
                 arguments: call_arguments.clone(),
             },
             IrType::Boolean,
@@ -197,10 +212,13 @@ impl Lowerer<'_> {
         &mut self,
         vertex: SymbolId,
         fragment: SymbolId,
-        with_depth: bool,
+        (with_depth, float_target): (bool, bool),
         span: source_files::Span,
     ) -> LoweringResult<FunctionId> {
-        if let Some(&id) = self.draw_functions.get(&(vertex, fragment, with_depth)) {
+        if let Some(&id) = self
+            .draw_functions
+            .get(&(vertex, fragment, with_depth, float_target))
+        {
             return Ok(id);
         }
         let (Some(vertex_signature), Some(fragment_signature)) = (
@@ -245,7 +263,7 @@ impl Lowerer<'_> {
             )?);
         }
         let texture_index = parameter_types.len();
-        parameter_types.push(IrType::Struct(self.gpu_texture_layout()));
+        parameter_types.push(IrType::Struct(self.any_texture_layout(float_target)));
         if with_depth {
             parameter_types.push(IrType::Struct(self.gpu_depth_layout()));
         }
@@ -262,8 +280,9 @@ impl Lowerer<'_> {
             parameter_types.push(passed_type(parameter.passing, lowered));
         }
         let name = format!(
-            "draw{}.{}.{}",
+            "draw{}{}.{}.{}",
             if with_depth { ".depth" } else { "" },
+            if float_target { ".float" } else { "" },
             self.program.symbol(vertex).name,
             self.program.symbol(fragment).name
         );
@@ -279,7 +298,7 @@ impl Lowerer<'_> {
                 constructs: Vec::new(),
             });
         self.draw_functions
-            .insert((vertex, fragment, with_depth), id);
+            .insert((vertex, fragment, with_depth, float_target), id);
 
         let fragment_types = parameter_types[first_value + vertex_count..].to_vec();
         let settings = self
@@ -294,7 +313,7 @@ impl Lowerer<'_> {
             file,
             fragment_function,
             &fragment_types,
-            (varying, with_depth, settings),
+            (varying, (with_depth, float_target), settings),
             span,
         )?;
         let builder = FunctionBuilder::new(name, parameter_types, IrType::Unit);
@@ -647,15 +666,15 @@ impl Lowerer<'_> {
         file: source_files::FileId,
         fragment_function: FunctionId,
         fragment_types: &[IrType],
-        (varying, with_depth, (blending, faces)): (
+        (varying, (with_depth, float_target), (blending, faces)): (
             intermediate_representation::StructId,
-            bool,
+            (bool, bool),
             (Blending, Faces),
         ),
         span: source_files::Span,
     ) -> LoweringResult<FunctionId> {
         let name = format!("{draw_name}.triangle");
-        let texture_type = IrType::Struct(self.gpu_texture_layout());
+        let texture_type = IrType::Struct(self.any_texture_layout(float_target));
         let mut parameter_types = vec![texture_type];
         if with_depth {
             parameter_types.push(IrType::Struct(self.gpu_depth_layout()));
@@ -670,8 +689,16 @@ impl Lowerer<'_> {
         let mut state = FunctionState::new(builder, file, Type::Primitive(Primitive::Void));
         let texture = parameters[0];
         let fragment_count = fragment_types.len();
-        let width = self.texture_size(&mut state, texture, texture_functions::WIDTH);
-        let height = self.texture_size(&mut state, texture, texture_functions::HEIGHT);
+        let (width_function, height_function) = if float_target {
+            (
+                texture_functions::FLOAT_WIDTH,
+                texture_functions::FLOAT_HEIGHT,
+            )
+        } else {
+            (texture_functions::WIDTH, texture_functions::HEIGHT)
+        };
+        let width = self.texture_size(&mut state, texture, width_function);
+        let height = self.texture_size(&mut state, texture, height_function);
         let context = DrawContext {
             fragment_function,
             texture,
@@ -683,6 +710,7 @@ impl Lowerer<'_> {
             provoking: parameters[first_value + fragment_count],
             blending,
             faces,
+            float_target,
         };
         let outputs = &parameters[first_value + fragment_count + 1..];
         let position_field = self.module.structs[varying.0]
@@ -1038,7 +1066,11 @@ impl Lowerer<'_> {
                     IrType::Vector(4),
                 );
                 let color = lowerer.blend(state, context, color, (x, y));
-                let write = lowerer.texture_function(texture_functions::WRITE);
+                let write = lowerer.texture_function(if context.float_target {
+                    texture_functions::FLOAT_WRITE
+                } else {
+                    texture_functions::WRITE
+                });
                 lowerer.append(
                     state,
                     Operation::Call {
@@ -1054,7 +1086,8 @@ impl Lowerer<'_> {
 
     /// Смешивание с прежним цветом точки по правилам Vulkan для цели RGBA8: цвет шейдера
     /// сначала обрезается до 0…1 (NaN — 0); прозрачность — `цвет·a + прежний·(1 − a)`
-    /// (у самой прозрачности — `a + прежняя·(1 − a)`), сложение — `цвет + прежний`.
+    /// (у самой прозрачности — `a + прежняя·(1 − a)`), сложение — `цвет + прежний`. У дробной
+    /// цели цвет не обрезается.
     fn blend(
         &mut self,
         state: &mut FunctionState,
@@ -1068,6 +1101,10 @@ impl Lowerer<'_> {
         let mut lanes = Vec::new();
         for lane in 0..4 {
             let value = self.lane(state, color, lane);
+            if context.float_target {
+                lanes.push(value);
+                continue;
+            }
             let zero = self.float(state, 0.0);
             let one = self.float(state, 1.0);
             let positive = self.compare(state, Comparison::Greater, value, zero);
@@ -1081,7 +1118,11 @@ impl Lowerer<'_> {
             },
             IrType::Vector(4),
         );
-        let read = self.texture_function(texture_functions::READ);
+        let read = self.texture_function(if context.float_target {
+            texture_functions::FLOAT_READ
+        } else {
+            texture_functions::READ
+        });
         let previous = self.append(
             state,
             Operation::Call {

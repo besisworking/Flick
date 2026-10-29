@@ -151,12 +151,14 @@ pub struct Dispatch<'a> {
 }
 
 /// Картинка в привязке набора 0: ширина и высота. Её точки — в буфере той же привязки,
-/// по 4 байта RGBA (красный — первый), строками сверху вниз, как в `R8G8B8A8_UNORM`.
+/// строками сверху вниз: по 4 байта RGBA (красный — первый), как в `R8G8B8A8_UNORM`, или,
+/// у дробной (`float`), по четыре `float32`, как в `R32G32B32A32_SFLOAT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageSize {
     pub binding: u32,
     pub width: u32,
     pub height: u32,
+    pub float: bool,
 }
 
 /// Ловушка, записанная потоком: код (`trap_codes`) и номер потока.
@@ -389,7 +391,7 @@ impl Simulator {
                     // мультисэмпла; со сэмплером (формат любой) или хранения `Rgba8`.
                     let storage = match (operands[6], operands[7]) {
                         (1, 0) => false,
-                        (2, image::FORMAT_RGBA8) => true,
+                        (2, image::FORMAT_RGBA8 | image::FORMAT_RGBA32F) => true,
                         _ => return Err("an image that is neither sampled nor Rgba8".to_string()),
                     };
                     if operands[2] != image::DIMENSION_2D || operands[3..6] != [0, 0, 0] {
@@ -1642,13 +1644,21 @@ impl Machine<'_, '_> {
             .find(|image| image.binding == binding)
             .ok_or_else(|| format!("no image at binding {binding}"))?;
         let bytes = self.buffers.get(binding as usize).map_or(0, Vec::len);
-        if bytes != size.width as usize * size.height as usize * 4 {
+        let point_bytes = if size.float { 16 } else { 4 };
+        if bytes != size.width as usize * size.height as usize * point_bytes {
             return Err(format!(
-                "the image at binding {binding} has {bytes} bytes, not {}×{}×4",
+                "the image at binding {binding} has {bytes} bytes, not {}×{}×{point_bytes}",
                 size.width, size.height
             ));
         }
         Ok([size.width, size.height])
+    }
+
+    /// Дробная ли картинка (по четыре `float32` на точку).
+    fn is_float_image(&self, binding: u32) -> bool {
+        self.images
+            .iter()
+            .any(|image| image.binding == binding && image.float)
     }
 
     /// Точка картинки: вектор из двух `int32`.
@@ -1671,7 +1681,8 @@ impl Machine<'_, '_> {
                 "point ({x}, {y}) is outside the {width}×{height} image at binding {binding}"
             ));
         }
-        Ok((y as usize * width as usize + x as usize) * 4)
+        let point_bytes = if self.is_float_image(binding) { 16 } else { 4 };
+        Ok((y as usize * width as usize + x as usize) * point_bytes)
     }
 
     fn note_texel(&mut self, binding: u32, offset: usize, is_write: bool) -> SimulationResult<()> {
@@ -1689,6 +1700,17 @@ impl Machine<'_, '_> {
     fn read_texel(&mut self, binding: u32, point: [u32; 2]) -> SimulationResult<Value> {
         let offset = self.texel_offset(binding, point)?;
         self.note_texel(binding, offset, false)?;
+        if self.is_float_image(binding) {
+            let bytes = &self.buffers[binding as usize][offset..offset + 16];
+            return Ok(Value::Composite(
+                bytes
+                    .chunks_exact(4)
+                    .map(|lane| {
+                        Value::Float(f32::from_le_bytes([lane[0], lane[1], lane[2], lane[3]]))
+                    })
+                    .collect(),
+            ));
+        }
         let bytes = &self.buffers[binding as usize][offset..offset + 4];
         Ok(Value::Composite(
             bytes
@@ -1710,6 +1732,17 @@ impl Machine<'_, '_> {
         let Value::Composite(parts) = color else {
             return Err(format!("writing {color:?} into an image"));
         };
+        if self.is_float_image(binding) {
+            let mut bytes = [0u8; 16];
+            for (lane, part) in parts.iter().take(4).enumerate() {
+                let Value::Float(value) = part else {
+                    return Err(format!("writing {part:?} into an image"));
+                };
+                bytes[lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            self.buffers[binding as usize][offset..offset + 16].copy_from_slice(&bytes);
+            return Ok(());
+        }
         let mut bytes = [0u8; 4];
         for (lane, part) in parts.iter().take(4).enumerate() {
             let Value::Float(value) = part else {

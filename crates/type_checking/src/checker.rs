@@ -137,6 +137,7 @@ pub(crate) struct LibraryTypes {
     pub(crate) gpu_array: Option<SymbolId>,
     pub(crate) gpu_atomic_array: Option<SymbolId>,
     pub(crate) gpu_texture: Option<SymbolId>,
+    pub(crate) gpu_float_texture: Option<SymbolId>,
     pub(crate) gpu_depth_buffer: Option<SymbolId>,
     pub(crate) group_values: Option<SymbolId>,
     pub(crate) gpu_thread: Option<SymbolId>,
@@ -396,8 +397,12 @@ impl<'a> Checker<'a> {
                     1
                 }
                 // Текстура видеокарты — тоже ресурс.
-                "GpuTexture" => {
-                    self.library.gpu_texture = Some(symbol_id);
+                "GpuTexture" | "GpuFloatTexture" => {
+                    if symbol.name == "GpuTexture" {
+                        self.library.gpu_texture = Some(symbol_id);
+                    } else {
+                        self.library.gpu_float_texture = Some(symbol_id);
+                    }
                     self.resource_types.insert(symbol_id);
                     if let Some(&release) = self
                         .program
@@ -928,10 +933,11 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// `GpuTexture`.
+    /// `GpuTexture` или `GpuFloatTexture`.
     pub(crate) fn is_gpu_texture(&self, value_type: &Type) -> bool {
         matches!(self.underlying(value_type), Type::Named { symbol, .. }
-            if Some(symbol) == self.library.gpu_texture)
+            if Some(symbol) == self.library.gpu_texture
+                || Some(symbol) == self.library.gpu_float_texture)
     }
 
     /// Тип элементов `GpuAtomicArray<T>`.

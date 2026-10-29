@@ -1645,6 +1645,7 @@ impl Lowerer<'_> {
                     | "GpuAtomicArray"
                     | "GroupValues"
                     | "GpuTexture"
+                    | "GpuFloatTexture"
                     | "GpuDepthBuffer"
             )
         {

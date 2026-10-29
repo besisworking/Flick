@@ -27,11 +27,12 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 24] = [
+pub(crate) const LIBRARY_TYPES: [&str; 25] = [
     "Console",
     "Gpu",
     "GpuArray",
     "GpuTexture",
+    "GpuFloatTexture",
     "GpuDepthBuffer",
     "GpuAtomicArray",
     "GroupValues",
@@ -108,10 +109,11 @@ pub(crate) const FILE_METHODS: [&str; 4] = ["Write", "WriteText", "Exists", "Del
 
 /// Видеокарта (`gpu-v1.md`): `Gpu.NewArray(count, initial)` — массив в её памяти,
 /// `Gpu.Run(ядро, потоков, аргументы...)` — запуск ядра.
-pub(crate) const GPU_METHODS: [&str; 9] = [
+pub(crate) const GPU_METHODS: [&str; 10] = [
     "NewArray",
     "NewAtomicArray",
     "NewTexture",
+    "NewFloatTexture",
     "NewDepthBuffer",
     "Run",
     "Draw",
@@ -133,6 +135,10 @@ pub(crate) const GPU_TEXTURE_METHODS: [&str; 7] = [
     "WritePixels",
     "Release",
 ];
+/// Дробная текстура видеокарты (точка — четыре `float32`, без обрезки до 0…1: HDR): те же
+/// методы, кроме записи байтами.
+pub(crate) const GPU_FLOAT_TEXTURE_METHODS: [&str; 6] =
+    ["Read", "Write", "Sample", "Width", "Height", "Release"];
 /// Буфер глубины рисования: по числу `float32` на точку (1 — дальняя плоскость).
 pub(crate) const GPU_DEPTH_BUFFER_METHODS: [&str; 5] =
     ["Read", "Clear", "Width", "Height", "Release"];

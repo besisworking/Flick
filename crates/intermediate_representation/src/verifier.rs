@@ -712,6 +712,7 @@ impl FunctionVerifier<'_> {
                 fragment,
                 has_depth,
                 arguments,
+                ..
             } => {
                 let shaders = [vertex, fragment].map(|shader| self.module.functions.get(shader.0));
                 let [Some(vertex), Some(fragment)] = shaders else {

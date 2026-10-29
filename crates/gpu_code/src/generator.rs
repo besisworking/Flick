@@ -48,9 +48,11 @@ enum TypeKey {
     TrapBlock,
     /// Константы запуска ядра (по номеру ядра).
     PushBlock(usize),
-    /// Двумерная картинка `float`: для чтения через сэмплер или для хранения (`Rgba8`).
+    /// Двумерная картинка `float`: для чтения через сэмплер или для хранения (`Rgba8`,
+    /// у дробной текстуры — `Rgba32f`).
     Image {
         storage: bool,
+        float: bool,
     },
     /// Картинка со сэмплером.
     SampledImage,
@@ -105,6 +107,7 @@ enum ParameterKind {
 struct TextureVariable {
     variable: u32,
     storage: bool,
+    float: bool,
 }
 
 /// Ядро с обменом в своей функции: первая общая память ядра среди `Generator::tiles` и номер
@@ -407,14 +410,17 @@ impl<'m> Generator<'m> {
             TypeKey::Pointer { class, pointee } => {
                 instruction(&mut self.globals, op::TYPE_POINTER, &[id, *class, *pointee]);
             }
-            TypeKey::Image { storage } => {
+            TypeKey::Image {
+                storage,
+                float: is_float,
+            } => {
                 let float = self.type_id(TypeKey::Float);
                 // Глубины нет, не массив, не мультисэмпл; читается сэмплером (1) или
-                // хранится (2) в формате `Rgba8`.
-                let (sampled, format) = if *storage {
-                    (2, image::FORMAT_RGBA8)
-                } else {
-                    (1, 0)
+                // хранится (2) в формате `Rgba8` (`Rgba32f`).
+                let (sampled, format) = match (*storage, *is_float) {
+                    (true, false) => (2, image::FORMAT_RGBA8),
+                    (true, true) => (2, image::FORMAT_RGBA32F),
+                    (false, _) => (1, 0),
                 };
                 instruction(
                     &mut self.globals,
@@ -423,7 +429,10 @@ impl<'m> Generator<'m> {
                 );
             }
             TypeKey::SampledImage => {
-                let image_type = self.type_id(TypeKey::Image { storage: false });
+                let image_type = self.type_id(TypeKey::Image {
+                    storage: false,
+                    float: false,
+                });
                 instruction(&mut self.globals, op::TYPE_SAMPLED_IMAGE, &[id, image_type]);
             }
             TypeKey::IntVector2 => {
@@ -748,11 +757,13 @@ impl<'m> Generator<'m> {
                 other => (other, false),
             };
             if self.is_texture(pointee) {
-                let texture = self.texture_variable(is_pointer, next_binding, &name);
+                let is_float = self.is_float_texture(pointee);
+                let texture = self.texture_variable(is_pointer, is_float, next_binding, &name);
                 kinds.push(ParameterKind::Texture(texture, is_pointer));
                 textures.push(TextureBinding {
                     binding: next_binding,
                     is_written: is_pointer,
+                    is_float,
                 });
                 next_binding += 1;
                 continue;
@@ -1285,10 +1296,12 @@ impl<'m> Generator<'m> {
                     is_atomic: false,
                 });
             } else if is_texture {
-                let texture = self.texture_variable(false, binding, &name);
+                let is_float = self.is_float_texture(parameter_type);
+                let texture = self.texture_variable(false, is_float, binding, &name);
                 textures.push(TextureBinding {
                     binding,
                     is_written: false,
+                    is_float,
                 });
                 bindings.push(Some(Value::Texture(texture)));
             } else {
@@ -1576,15 +1589,23 @@ impl<'m> Generator<'m> {
         Ok((variable, stride))
     }
 
-    /// Структура IR `GpuTexture` (`{ region, width, height, texels }`).
+    /// Структура IR `GpuTexture` или `GpuFloatTexture` (`{ region, width, height, texels }`).
     fn is_texture(&self, value_type: &IrType) -> bool {
-        matches!(value_type, IrType::Struct(id) if self.module.structs[id.0].name == "GpuTexture")
+        matches!(value_type, IrType::Struct(id)
+            if matches!(self.module.structs[id.0].name.as_str(), "GpuTexture" | "GpuFloatTexture"))
+    }
+
+    fn is_float_texture(&self, value_type: &IrType) -> bool {
+        matches!(value_type, IrType::Struct(id) if self.module.structs[id.0].name == "GpuFloatTexture")
     }
 
     /// Переменная текстуры в привязке `binding` набора 0: картинка хранения (`exclusive`)
     /// или картинка со сэмплером. Ответ — номер в `textures`.
-    fn texture_variable(&mut self, storage: bool, binding: u32, entry: &str) -> usize {
-        let image_type = self.type_id(TypeKey::Image { storage });
+    fn texture_variable(&mut self, storage: bool, float: bool, binding: u32, entry: &str) -> usize {
+        let image_type = self.type_id(TypeKey::Image {
+            storage,
+            float: float && storage,
+        });
         let pointee = if storage {
             image_type
         } else {
@@ -1600,7 +1621,11 @@ impl<'m> Generator<'m> {
         self.decorate(variable, &[decoration::DESCRIPTOR_SET, 0]);
         self.decorate(variable, &[decoration::BINDING, binding]);
         self.name(variable, &format!("{entry}.texture{binding}"));
-        self.textures.push(TextureVariable { variable, storage });
+        self.textures.push(TextureVariable {
+            variable,
+            storage,
+            float,
+        });
         self.textures.len() - 1
     }
 
@@ -1622,13 +1647,21 @@ impl<'m> Generator<'m> {
         };
         let texture = self.textures[texture];
         let handle_type = if texture.storage {
-            self.type_id(TypeKey::Image { storage: true })
+            self.type_id(TypeKey::Image {
+                storage: true,
+                float: texture.float,
+            })
         } else {
             self.type_id(TypeKey::SampledImage)
         };
         let handle = self.emit(state, op::LOAD, handle_type, &[texture.variable]);
         let color_type = self.ir_type(&IrType::Vector(4))?;
-        if function_name == texture_functions::SAMPLE {
+        let Some((operation, _)) = texture_functions::operation(function_name) else {
+            return Err(format!(
+                "`{name}`: `{function_name}` is not a texture operation"
+            ));
+        };
+        if operation == "Sample" {
             if texture.storage {
                 return Err(format!("`{name}`: sampling a texture the kernel writes"));
             }
@@ -1646,7 +1679,10 @@ impl<'m> Generator<'m> {
         let image_id = if texture.storage {
             handle
         } else {
-            let image_type = self.type_id(TypeKey::Image { storage: false });
+            let image_type = self.type_id(TypeKey::Image {
+                storage: false,
+                float: false,
+            });
             self.emit(state, op::IMAGE, image_type, &[handle])
         };
         let int2 = self.type_id(TypeKey::IntVector2);
@@ -1663,10 +1699,10 @@ impl<'m> Generator<'m> {
             let signed = self.emit(state, op::COMPOSITE_EXTRACT, int, &[size, axis]);
             dimensions.push(self.emit(state, op::BITCAST, uint, &[signed]));
         }
-        match function_name {
-            texture_functions::WIDTH => return Ok(Value::Id(dimensions[0])),
-            texture_functions::HEIGHT => return Ok(Value::Id(dimensions[1])),
-            texture_functions::READ | texture_functions::WRITE => {}
+        match operation {
+            "Width" => return Ok(Value::Id(dimensions[0])),
+            "Height" => return Ok(Value::Id(dimensions[1])),
+            "Read" | "Write" => {}
             other => return Err(format!("`{name}`: unknown texture operation `{other}`")),
         }
         // Точка за краем — ловушка.
@@ -1690,7 +1726,7 @@ impl<'m> Generator<'m> {
         let signed_x = self.emit(state, op::BITCAST, int, &[x]);
         let signed_y = self.emit(state, op::BITCAST, int, &[y]);
         let point = self.emit(state, op::COMPOSITE_CONSTRUCT, int2, &[signed_x, signed_y]);
-        if function_name == texture_functions::WRITE {
+        if operation == "Write" {
             if !texture.storage {
                 return Err(format!("`{name}`: writing a texture it only reads"));
             }
@@ -3821,7 +3857,7 @@ impl<'m> Generator<'m> {
         result_type: &IrType,
     ) -> Result<Value> {
         let callee_name = self.module.functions[function.0].name.as_str();
-        if callee_name.starts_with("GpuTexture.") {
+        if texture_functions::operation(callee_name).is_some() {
             return self.emit_texture_call(state, callee_name, arguments);
         }
         let callee = self.function_id(function);
