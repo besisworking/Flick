@@ -1,0 +1,171 @@
+module standard.font
+
+// Кернинг, раскладка строк и атлас глифов на проверочном шрифте (`font_tests.flick`).
+// Ожидаемые места — по ширинам и парам кернинга, которые записал fontTools: ширина всех
+// букв 600, пары A·O −50, O·A −40, A·☺ +30, S·S −5; шаг строк 900 + 250 + 50.
+
+function boolean Near(float32 actual, float32 expected)
+{
+    return (actual - expected).Absolute() < 0.001
+}
+
+test KerningPairsAreFound
+{
+    Test.Expect(KerningWorks(TestFont))
+    Test.Expect(KerningWorks(TestFontLongOffsets))
+}
+
+function boolean KerningWorks(Array<uint8> bytes)
+{
+    let font = match (Font.Parse(bytes))
+    {
+        Ok(font) => font
+        Error(_) => return false
+    }
+    return font.Kerning(1, 2) == -50 &&
+        font.Kerning(2, 1) == -40 &&
+        font.Kerning(1, 6) == 30 &&
+        font.Kerning(3, 3) == -5 &&
+        font.Kerning(2, 3) == 0 &&
+        font.Kerning(0, 0) == 0
+}
+
+test TextIsLaidOutWithKerningAndLines
+{
+    let font = match (Font.Parse(TestFont))
+    {
+        Ok(font) => font
+        Error(_) => return
+    }
+    let scale = font.ScaleForPixelsPerEm(20.0)
+    let nowhere = PlacedGlyph{glyph: 0, character: 0, x: 0.0, y: 0.0}
+    region frame capacity 1024
+    {
+        var placed = match (frame.NewArray(8, nowhere))
+        {
+            Ok(array) => array
+            Error(_) => return
+        }
+        let count = font.PlaceText("AOA\nSSÁ", scale, placed)
+        Test.Expect(count == 6)
+        Test.Expect(font.LineStep() == 1200)
+        // Первая строка: A, O ближе на 50 единиц, A ближе на 40.
+        Test.Expect(placed[0].glyph == 1 && Near(placed[0].x, 0.0) && Near(placed[0].y, 0.0))
+        Test.Expect(placed[1].glyph == 2 && Near(placed[1].x, 11.0))
+        Test.Expect(placed[2].glyph == 1 && Near(placed[2].x, 22.2))
+        // Вторая строка — на шаг строк ниже.
+        Test.Expect(placed[3].glyph == 3 && Near(placed[3].x, 0.0) && Near(placed[3].y, 24.0))
+        Test.Expect(placed[4].glyph == 3 && Near(placed[4].x, 11.9))
+        Test.Expect(placed[5].glyph == 5 && placed[5].character == 0xC1 && Near(placed[5].x, 23.9))
+        Test.Expect(Near(font.TextWidth("AOA\nSSÁ", scale), 35.9))
+        Test.Expect(Near(font.TextWidth("", scale), 0.0))
+        // Места кончились — раскладывается столько, сколько помещается.
+        var two = match (frame.NewArray(2, nowhere))
+        {
+            Ok(array) => array
+            Error(_) => return
+        }
+        Test.Expect(font.PlaceText("AOA", scale, two) == 2)
+    }
+}
+
+test GlyphsAreCollectedInAnAtlas
+{
+    let font = match (Font.Parse(TestFont))
+    {
+        Ok(font) => font
+        Error(_) => return
+    }
+    let scale = font.ScaleForPixelsPerEm(20.0)
+    region frame capacity 65536
+    {
+        var atlas = match (GlyphAtlas.Create(frame, 64, 64, 16, scale))
+        {
+            Ok(atlas) => atlas
+            Error(_) => return
+        }
+        Test.Expect(atlas.AddText(font, "AOS Á|AO"))
+        // Повторы не добавляются: A, O, S, пробел, Á, |.
+        Test.Expect(atlas.Count() == 6)
+        // Картинка глифа в атласе — та же, что рисует шрифт.
+        for (let character in "AOSÁ|".Characters())
+        {
+            let glyph = font.GlyphOf(character)
+            let place = match (atlas.Find(glyph))
+            {
+                Some(place) => place
+                None => return
+            }
+            let bitmap = match (font.RenderGlyph(frame, glyph, scale))
+            {
+                Ok(bitmap) => bitmap
+                Error(_) => return
+            }
+            Test.Expect(place.width == bitmap.width && place.height == bitmap.height)
+            Test.Expect(place.left == bitmap.left && place.top == bitmap.top)
+            Test.Expect(place.x + place.width <= 64 && place.y + place.height <= 64)
+            mutable boolean same = true
+            for (let row in 0..index.From(place.height))
+            {
+                for (let column in 0..index.From(place.width))
+                {
+                    let inAtlas = atlas.Coverage()[(index.From(place.y) + row) * 64 + index.From(place.x) + column]
+                    if (inAtlas != bitmap.coverage[row * index.From(bitmap.width) + column])
+                    {
+                        same = false
+                    }
+                }
+            }
+            Test.Expect(same)
+        }
+        // Пробел — место 0×0.
+        match (atlas.Find(font.GlyphOf(32)))
+        {
+            Some(place) => Test.Expect(place.width == 0 && place.height == 0)
+            None => Test.Expect(false)
+        }
+        // RGBA для текстуры: белый, прозрачность — покрытие.
+        uint8 zero = 0
+        var pixels = match (frame.NewArray(64 * 64 * 4, zero))
+        {
+            Ok(array) => array
+            Error(_) => return
+        }
+        Test.Expect(atlas.ToRgba(pixels))
+        Test.Expect(pixels[0] == 255 && pixels[3] == atlas.Coverage()[0])
+        var wrong = match (frame.NewArray(3, zero))
+        {
+            Ok(array) => array
+            Error(_) => return
+        }
+        Test.Expect(!atlas.ToRgba(wrong))
+    }
+}
+
+test AFullAtlasSaysSo
+{
+    let font = match (Font.Parse(TestFont))
+    {
+        Ok(font) => font
+        Error(_) => return
+    }
+    region frame capacity 8192
+    {
+        // 16×16 точек: помещается одна буква, второй места нет.
+        var small = match (GlyphAtlas.Create(frame, 16, 16, 8, font.ScaleForPixelsPerEm(20.0)))
+        {
+            Ok(atlas) => atlas
+            Error(_) => return
+        }
+        Test.Expect(!small.AddText(font, "AOS"))
+        Test.Expect(small.Count() >= 1 && small.Count() < 3)
+        // Глифов больше, чем мест в списке.
+        var short = match (GlyphAtlas.Create(frame, 64, 64, 2, font.ScaleForPixelsPerEm(10.0)))
+        {
+            Ok(atlas) => atlas
+            Error(_) => return
+        }
+        Test.Expect(!short.AddText(font, "AOS"))
+        Test.Expect(short.Count() == 2)
+    }
+}

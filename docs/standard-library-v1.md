@@ -306,6 +306,30 @@ may_block function Result<GpuTexture, LoadError> LoadTexture(shared Region level
 целое с 32 битами дробной части: оно точное и одинаковое на любом процессоре, ошибка не
 копится и за час звучания. `Mix` — `realtime`, без выделения памяти.
 
+## `standard.font`
+
+Шрифты TrueType (`.ttf`) — для текста в играх и интерфейсе. Шрифт разбирается прямо в байтах
+файла (без копирования); глифы рисуются по контуру, без подсказок шрифта (hinting) —
+одинаково на любом процессоре.
+
+| Что | Что делает |
+|---|---|
+| `Font.Parse(bytes)` | `Result<Font, FontError>`: таблицы `head`, `hhea`, `maxp`, `cmap` (форматы 4 и 12 — символы и за пределами BMP), `loca` (обеих длин), `glyf`, `hmtx`, `kern`. `FontError`: `WrongFormat`, `Unsupported` (контуры CFF), `Damaged`, `RegionFull`. Испорченный файл — ошибка, а не остановка программы |
+| `font.GlyphOf(character)` | номер глифа символа Unicode (0 — нет в шрифте) |
+| `font.Advance(glyph)`, `LeftBearing(glyph)`, `Kerning(left, right)` | шаг глифа, отступ до него, поправка шага пары (таблица `kern`) — в единицах шрифта |
+| `font.UnitsPerEm()`, `Ascent()`, `Descent()`, `LineGap()`, `LineStep()` | размеры шрифта |
+| `font.ScaleForPixelsPerEm(pixels)`, `ScaleForPixelHeight(pixels)` | масштаб «точек на единицу» |
+| `font.RenderGlyph(frame, glyph, scale)` | `GlyphBitmap` (`width`, `height`, `left`, `top`, `coverage` 0…255): покрытие по точной площади контура; кривые — отрезками с отклонением меньше 1/64 точки; составные глифы со сдвигом, масштабом и поворотом |
+| `font.PlaceText(text, scale, placed)` | раскладка строк (`\n` — новая строка) с шагами и кернингом: `PlacedGlyph` (`glyph`, `character`, `x`, `y`) |
+| `font.TextWidth(text, scale)` | ширина самой длинной строки |
+| `GlyphAtlas.Create(frame, width, height, capacity, scale)` | атлас глифов одного размера на одной картинке покрытия (полками, с промежутком в точку) |
+| `atlas.Add(font, glyph)`, `AddText(font, text)`, `Find(glyph)` | положить глиф, все глифы текста, найти место (`AtlasGlyph`: прямоугольник и смещение от пера) |
+| `atlas.ToRgba(pixels)` | атлас как RGBA для `GpuTexture.WritePixels`: белый, прозрачность — покрытие |
+
+Проверки — на проверочном шрифте (`tools/font_tests`): картинки глифов совпадают с FreeType
+(в худшей точке — до нескольких ступеней из 255), метрики и номера — с fontTools; 300
+испорченных копий шрифта программу не останавливают. Кернинг из `GPOS` пока не читается.
+
 ## `standard.random`
 
 `RandomNumbers` — xorshift64*, 8 байт состояния: `RandomNumbers.Seeded(seed)`,

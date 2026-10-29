@@ -1,0 +1,97 @@
+module standard.font
+
+/// Глиф строки на своём месте: `x` — перо на линии строки, `y` — линия строки (ось вниз,
+/// первая строка — 0), в точках.
+public struct PlacedGlyph
+{
+    public uint32 glyph
+    public uint32 character
+    public float32 x
+    public float32 y
+}
+
+/// Код перевода строки.
+constant uint32 LineFeed = 10
+
+extend Font
+{
+    /// Шаг строк в единицах шрифта: `Ascent − Descent + LineGap`.
+    public realtime function int32 LineStep(this)
+    {
+        return this.ascent - this.descent + this.lineGap
+    }
+
+    /// Раскладывает текст в строку (`\n` — новая строка): глифы с шагами и кернингом при
+    /// масштабе `scale`. Места пишутся в `placed`; ответ — сколько глифов разложено (не
+    /// больше `placed.count`: лишние не помещаются).
+    public realtime function index PlaceText(
+        this,
+        Text text,
+        float32 scale,
+        exclusive Array<PlacedGlyph> placed
+    )
+    {
+        let lineStep = float32.NearestFrom(this.LineStep()) * scale
+        mutable float32 x = 0.0
+        mutable float32 y = 0.0
+        mutable uint32 previous = 0
+        mutable boolean hasPrevious = false
+        mutable index count = 0
+        for (let character in text.Characters())
+        {
+            if (character == LineFeed)
+            {
+                x = 0.0
+                y = y + lineStep
+                hasPrevious = false
+            }
+            else
+            {
+                let glyph = this.GlyphOf(character)
+                if (hasPrevious)
+                {
+                    x = x + float32.NearestFrom(this.Kerning(previous, glyph)) * scale
+                }
+                if (count < placed.count)
+                {
+                    placed[count] = PlacedGlyph{glyph: glyph, character: character, x: x, y: y}
+                    count = count + 1
+                }
+                x = x + float32.NearestFrom(this.Advance(glyph)) * scale
+                previous = glyph
+                hasPrevious = true
+            }
+        }
+        return count
+    }
+
+    /// Ширина текста в точках (самой длинной строки) при масштабе `scale`: шаги и кернинг.
+    public realtime function float32 TextWidth(this, Text text, float32 scale)
+    {
+        mutable float32 widest = 0.0
+        mutable float32 x = 0.0
+        mutable uint32 previous = 0
+        mutable boolean hasPrevious = false
+        for (let character in text.Characters())
+        {
+            if (character == LineFeed)
+            {
+                widest = widest.Maximum(x)
+                x = 0.0
+                hasPrevious = false
+            }
+            else
+            {
+                let glyph = this.GlyphOf(character)
+                if (hasPrevious)
+                {
+                    x = x + float32.NearestFrom(this.Kerning(previous, glyph)) * scale
+                }
+                x = x + float32.NearestFrom(this.Advance(glyph)) * scale
+                previous = glyph
+                hasPrevious = true
+            }
+        }
+        return widest.Maximum(x)
+    }
+}

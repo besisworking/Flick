@@ -23,6 +23,9 @@ public struct Font
     index glyphsEnd
     index metrics
     index metricsEnd
+    /// Пары кернинга (таблица `kern`, формат 0): место первой и их число (0 — нет).
+    index kerningPairs
+    index kerningCount
 }
 
 /// Почему шрифт не удалось прочитать или глиф — нарисовать.
@@ -55,6 +58,7 @@ constant uint32 OffsetsTable = 0x6C6F6361
 constant uint32 GlyphsTable = 0x676C7966
 constant uint32 HorizontalMetricsTable = 0x686D7478
 constant uint32 CompactFontTable = 0x43464620
+constant uint32 KerningTable = 0x6B65726E
 
 extend Font
 {
@@ -135,6 +139,7 @@ extend Font
             Ok(found) => found
             Error(problem) => return error(problem)
         }
+        let kerning = FindKerningPairs(bytes, FindTable(bytes, tableCount, KerningTable))
         return ok(Font{
             bytes: bytes,
             unitsPerEm: unitsPerEm,
@@ -151,7 +156,9 @@ extend Font
             glyphs: glyphs.start,
             glyphsEnd: glyphs.start + glyphs.length,
             metrics: metrics.start,
-            metricsEnd: metrics.start + metrics.length
+            metricsEnd: metrics.start + metrics.length,
+            kerningPairs: kerning.start,
+            kerningCount: kerning.length
         })
     }
 
@@ -236,6 +243,34 @@ extend Font
         return Signed16(this.bytes, rest + index.From(glyph - this.metricCount) * 2)
     }
 
+    /// Поправка шага между двумя глифами подряд (кернинг, «AV» ближе друг к другу) — в
+    /// единицах шрифта; 0 — пары нет. Таблица `kern` (формат 0); кернинг из `GPOS` не читается.
+    public realtime function int32 Kerning(this, uint32 left, uint32 right)
+    {
+        let key = left << 16 | right
+        mutable index low = 0
+        mutable index high = this.kerningCount
+        while (low < high) maximum_iterations 40
+        {
+            let middle = (low + high) / 2
+            let pair = this.kerningPairs + middle * 6
+            let found = Unsigned32(this.bytes, pair)
+            if (found == key)
+            {
+                return Signed16(this.bytes, pair + 4)
+            }
+            if (found < key)
+            {
+                low = middle + 1
+            }
+            else
+            {
+                high = middle
+            }
+        }
+        return 0
+    }
+
     /// Где данные глифа в `glyf`; длина 0 — пустой глиф (пробел).
     function Result<TableSpan, FontError> GlyphData(this, uint32 glyph)
     {
@@ -283,6 +318,45 @@ function TableSpan FindTable(Array<uint8> bytes, index tableCount, uint32 tag)
         }
     }
     return TableSpan{start: 0, length: 0}
+}
+
+/// Пары кернинга: первая горизонтальная подтаблица формата 0 (не «наименьшие значения» и не
+/// поперёк строки). В ответе `start` — место первой пары, `length` — число пар (0 — нет).
+function TableSpan FindKerningPairs(Array<uint8> bytes, TableSpan table)
+{
+    let none = TableSpan{start: 0, length: 0}
+    if (table.length < 4 || !Inside(bytes, table) || Unsigned16(bytes, table.start) != 0)
+    {
+        return none
+    }
+    let count = index.From(Unsigned16(bytes, table.start + 2))
+    let end = table.start + table.length
+    mutable index position = table.start + 4
+    for (let _ in 0..count)
+    {
+        if (position + 14 > end)
+        {
+            return none
+        }
+        let length = index.From(Unsigned16(bytes, position + 2))
+        let coverage = Unsigned16(bytes, position + 4)
+        // Формат — старший байт; бит 0 — горизонтальный, 1 — наименьшие, 2 — поперёк.
+        if (coverage >> 8 == 0 && coverage & 7 == 1)
+        {
+            let pairs = index.From(Unsigned16(bytes, position + 6))
+            if (position + 14 + pairs * 6 > end)
+            {
+                return none
+            }
+            return TableSpan{start: position + 14, length: pairs}
+        }
+        if (length < 6)
+        {
+            return none
+        }
+        position = position + length
+    }
+    return none
 }
 
 /// Подтаблица `cmap` с Unicode: формат 12 (все символы), иначе формат 4 (BMP). В ответе

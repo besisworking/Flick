@@ -1,0 +1,196 @@
+module standard.font
+
+/// Где глиф в атласе: прямоугольник `x, y, width, height` (точки атласа) и смещение его
+/// картинки от пера (`left`, `top` — как у `GlyphBitmap`).
+public struct AtlasGlyph
+{
+    public uint32 x
+    public uint32 y
+    public uint32 width
+    public uint32 height
+    public int32 left
+    public int32 top
+}
+
+/// Атлас глифов: картинки глифов одного шрифта и размера на одной картинке покрытия — для
+/// одной текстуры видеокарты на весь текст. Глифы укладываются полками (рядами одной
+/// высоты) с промежутком в точку: сглаживание текстуры не захватывает соседа.
+public struct GlyphAtlas
+{
+    uint32 width
+    uint32 height
+    float32 scale
+    /// Покрытие точек атласа (0…255), строками сверху вниз.
+    Array<uint8> coverage
+    /// Номер глифа и его место — по порядку добавления.
+    Array<uint32> glyphs
+    Array<AtlasGlyph> places
+    index count
+    /// Полка, на которую кладётся следующий глиф: её верх, высота и занятая ширина.
+    uint32 shelfTop
+    uint32 shelfHeight
+    uint32 shelfFilled
+}
+
+/// Промежуток между глифами атласа.
+constant uint32 AtlasGap = 1
+
+extend GlyphAtlas
+{
+    /// Пустой атлас `width × height` на `capacity` глифов для масштаба `scale`
+    /// (`font.ScaleForPixelsPerEm(...)`).
+    public function Result<GlyphAtlas, MemoryError> Create(
+        shared Region frame,
+        uint32 width,
+        uint32 height,
+        index capacity,
+        float32 scale
+    )
+    {
+        uint8 blank = 0
+        uint32 noGlyph = 0
+        let coverage = try frame.NewArray(index.From(width) * index.From(height), blank)
+        let glyphs = try frame.NewArray(capacity, noGlyph)
+        let empty = AtlasGlyph{x: 0, y: 0, width: 0, height: 0, left: 0, top: 0}
+        let places = try frame.NewArray(capacity, empty)
+        return ok(GlyphAtlas{
+            width: width,
+            height: height,
+            scale: scale,
+            coverage: coverage,
+            glyphs: glyphs,
+            places: places,
+            count: 0,
+            shelfTop: 0,
+            shelfHeight: 0,
+            shelfFilled: 0
+        })
+    }
+
+    public realtime function uint32 Width(this)
+    {
+        return this.width
+    }
+
+    public realtime function uint32 Height(this)
+    {
+        return this.height
+    }
+
+    public realtime function float32 Scale(this)
+    {
+        return this.scale
+    }
+
+    /// Сколько глифов в атласе.
+    public realtime function index Count(this)
+    {
+        return this.count
+    }
+
+    /// Покрытие точек атласа (0…255), строками сверху вниз.
+    public realtime function Array<uint8> Coverage(this)
+    {
+        return this.coverage
+    }
+
+    /// Место глифа в атласе, если он там есть.
+    public realtime function Option<AtlasGlyph> Find(this, uint32 glyph)
+    {
+        for (let number in 0..this.count)
+        {
+            if (this.glyphs[number] == glyph)
+            {
+                return Option.Some(this.places[number])
+            }
+        }
+        return Option.None
+    }
+
+    /// Рисует глиф шрифта и кладёт его в атлас (если его там ещё нет). `None` — места нет
+    /// (атлас полон) или шрифт испорчен. Пустой глиф (пробел) занимает место 0×0.
+    public function Option<AtlasGlyph> Add(exclusive this, Font font, uint32 glyph)
+    {
+        let known = this.Find(glyph)
+        if (known.IsSome() || this.count == this.glyphs.count)
+        {
+            return known
+        }
+        region scratch capacity 4 * 1024 * 1024
+        {
+            let bitmap = match (font.RenderGlyph(scratch, glyph, this.scale))
+            {
+                Ok(bitmap) => bitmap
+                Error(_) => return Option.None
+            }
+            // Место на полке: не помещается в ширину — новая полка ниже.
+            if (this.shelfFilled + bitmap.width > this.width)
+            {
+                this.shelfTop = this.shelfTop + this.shelfHeight + AtlasGap
+                this.shelfHeight = 0
+                this.shelfFilled = 0
+            }
+            if (bitmap.width > this.width || this.shelfTop + bitmap.height > this.height)
+            {
+                return Option.None
+            }
+            let place = AtlasGlyph{
+                x: this.shelfFilled,
+                y: this.shelfTop,
+                width: bitmap.width,
+                height: bitmap.height,
+                left: bitmap.left,
+                top: bitmap.top
+            }
+            let columns = index.From(this.width)
+            for (let row in 0..index.From(bitmap.height))
+            {
+                let target = (index.From(place.y) + row) * columns + index.From(place.x)
+                let source = row * index.From(bitmap.width)
+                for (let column in 0..index.From(bitmap.width))
+                {
+                    this.coverage[target + column] = bitmap.coverage[source + column]
+                }
+            }
+            this.shelfFilled = this.shelfFilled + bitmap.width + AtlasGap
+            this.shelfHeight = this.shelfHeight.Maximum(bitmap.height)
+            this.glyphs[this.count] = glyph
+            this.places[this.count] = place
+            this.count = this.count + 1
+            return Option.Some(place)
+        }
+    }
+
+    /// Кладёт в атлас глифы всех символов текста (повторы — один раз). Ответ — все ли
+    /// поместились.
+    public function boolean AddText(exclusive this, Font font, Text text)
+    {
+        mutable boolean all = true
+        for (let character in text.Characters())
+        {
+            if (character != LineFeed && this.Add(font, font.GlyphOf(character)).IsNone())
+            {
+                all = false
+            }
+        }
+        return all
+    }
+
+    /// Атлас как картинка RGBA для текстуры (`GpuTexture.WritePixels`): белый цвет,
+    /// прозрачность — покрытие. `false` — в `pixels` не `4 · ширина · высота` байтов.
+    public realtime function boolean ToRgba(this, exclusive Array<uint8> pixels)
+    {
+        if (pixels.count != this.coverage.count * 4)
+        {
+            return false
+        }
+        for (let place in 0..this.coverage.count)
+        {
+            pixels[place * 4] = 255
+            pixels[place * 4 + 1] = 255
+            pixels[place * 4 + 2] = 255
+            pixels[place * 4 + 3] = this.coverage[place]
+        }
+        return true
+    }
+}
