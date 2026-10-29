@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use intermediate_representation::{
     ArithmeticMode, BinaryOperator, BlockId, Comparison, Constant, Construct, ConversionMode,
     DataLayout, EnumId, Function, FunctionId, GroupKernel, IntegerType, IrType, MathFunction,
-    Module, Operation, ShaderStage, StructId, Terminator, TrapCode, UnaryOperator, ValueId,
+    Module, Operation, ShaderStage, StructId, Terminator, TrapCode, UnaryOperator, ValueId, srgb,
     texture_functions,
 };
 
@@ -113,6 +113,8 @@ struct TextureVariable {
     binding: u32,
     /// Как текстуру читают по координатам (`None` — не читают).
     sampling: Option<Sampling>,
+    /// Бит записываемой текстуры `GpuTexture` в слове sRGB ядра.
+    srgb_bit: Option<u32>,
 }
 
 /// Ядро с обменом в своей функции: первая общая память ядра среди `Generator::tiles` и номер
@@ -201,6 +203,8 @@ pub(crate) struct Generator<'m> {
     tiles: Vec<GroupTileVariable>,
     /// Жив ли поток ядра с обменом (не закончил и без ловушки) — переменная потока.
     active: u32,
+    /// Слово «какие записываемые текстуры ядра — sRGB» (переменная потока; 0 — ещё нет).
+    srgb_mask: u32,
     /// Отрезок: что из его параметров — массивы и общая память ядра (их не передают), и
     /// буферы ядра.
     segment_bindings: HashMap<FunctionId, (Vec<Option<Value>>, Vec<Buffer>)>,
@@ -244,6 +248,7 @@ impl<'m> Generator<'m> {
             segments: HashSet::new(),
             tiles: Vec::new(),
             active: 0,
+            srgb_mask: 0,
             segment_bindings: HashMap::new(),
             null_constants: HashMap::new(),
             textures: Vec::new(),
@@ -777,6 +782,7 @@ impl<'m> Generator<'m> {
         let mut kinds: Vec<ParameterKind> = Vec::new();
         // Привязки набора 0 — массивы и текстуры по порядку параметров.
         let mut next_binding = 0u32;
+        let mut srgb_bits = 0u32;
         for (position, parameter_type) in parameter_types.iter().enumerate().skip(1) {
             let (pointee, is_pointer) = match parameter_type {
                 IrType::Pointer(pointee) => (&**pointee, true),
@@ -785,6 +791,10 @@ impl<'m> Generator<'m> {
             if self.is_texture(pointee) {
                 let is_float = self.is_float_texture(pointee);
                 let texture = self.texture_variable(is_pointer, is_float, next_binding, &name);
+                if is_pointer && !is_float {
+                    self.textures[texture].srgb_bit = Some(srgb_bits);
+                    srgb_bits += 1;
+                }
                 kinds.push(ParameterKind::Texture(texture, is_pointer));
                 textures.push(TextureBinding {
                     binding: next_binding,
@@ -845,6 +855,14 @@ impl<'m> Generator<'m> {
             value_offsets.push(offset as u32);
             end = offset + layout.size;
         }
+        // Слово sRGB записываемых текстур — после значений.
+        let srgb_mask_offset = (srgb_bits > 0).then(|| {
+            let offset = end.div_ceil(4) * 4;
+            members.push(uint);
+            offsets.push(offset as u32);
+            end = offset + 4;
+            offset as u32
+        });
         let push_block = self.new_id();
         let mut operands = vec![push_block];
         operands.extend(&members);
@@ -1103,6 +1121,28 @@ impl<'m> Generator<'m> {
             }
             state.values.insert(parameter, Value::Id(loaded));
         }
+        if srgb_mask_offset.is_some() {
+            if self.srgb_mask == 0 {
+                let pointer = self.pointer_type(storage::PRIVATE, uint);
+                self.srgb_mask = self.new_id();
+                instruction(
+                    &mut self.globals,
+                    op::VARIABLE,
+                    &[pointer, self.srgb_mask, storage::PRIVATE],
+                );
+                self.name(self.srgb_mask, "srgbTextures");
+            }
+            let pointer_type = self.pointer_type(storage::PUSH_CONSTANT, uint);
+            let member_id = self.uint_constant(3 + values.len() as u32);
+            let pointer = self.new_id();
+            instruction(
+                &mut state.words,
+                op::ACCESS_CHAIN,
+                &[pointer_type, pointer, push_variable, member_id],
+            );
+            let mask = self.emit(&mut state, op::LOAD, uint, &[pointer]);
+            instruction(&mut state.words, op::STORE, &[self.srgb_mask, mask]);
+        }
         // Из пролога — в первый блок тела.
         let body_label = state.labels[0];
         instruction(&mut state.words, op::BRANCH, &[body_label]);
@@ -1125,6 +1165,7 @@ impl<'m> Generator<'m> {
             push_constant_size: (end.div_ceil(4) * 4) as u32,
             value_offsets,
             group_memory: group_memory as u32,
+            srgb_mask_offset,
         })
     }
 
@@ -1656,6 +1697,7 @@ impl<'m> Generator<'m> {
             entry: entry.to_string(),
             binding,
             sampling: None,
+            srgb_bit: None,
         });
         self.textures.len() - 1
     }
@@ -1775,12 +1817,19 @@ impl<'m> Generator<'m> {
             if !texture.storage {
                 return Err(format!("`{name}`: writing a texture it only reads"));
             }
-            let color = self.id(state, arguments[3])?;
+            let mut color = self.id(state, arguments[3])?;
+            if let Some(bit) = texture.srgb_bit {
+                color = self.srgb_storage_color(state, color, bit, false);
+            }
             instruction(&mut state.words, op::IMAGE_WRITE, &[image_id, point, color]);
             return Ok(Value::Unit);
         }
         Ok(Value::Id(if texture.storage {
-            self.emit(state, op::IMAGE_READ, color_type, &[image_id, point])
+            let raw = self.emit(state, op::IMAGE_READ, color_type, &[image_id, point]);
+            match texture.srgb_bit {
+                Some(bit) => self.srgb_storage_color(state, raw, bit, true),
+                None => raw,
+            }
         } else {
             self.emit(
                 state,
@@ -1789,6 +1838,112 @@ impl<'m> Generator<'m> {
                 &[image_id, point, image::LOD_OPERAND, int_zero],
             )
         }))
+    }
+
+    /// Цвет картинки хранения текстуры `GpuTexture`: если её бит в слове sRGB ядра стоит —
+    /// красный, зелёный и синий раскодируются (`decode`) или кодируются по шагам
+    /// `srgb::decode` / `srgb::encode`, как в эталоне.
+    fn srgb_storage_color(
+        &mut self,
+        state: &mut FunctionState,
+        color: u32,
+        bit: u32,
+        decode: bool,
+    ) -> u32 {
+        let uint = self.uint_type();
+        let float = self.type_id(TypeKey::Float);
+        let bool_type = self.bool_type();
+        let mask = self.emit(state, op::LOAD, uint, &[self.srgb_mask]);
+        let shift = self.uint_constant(bit);
+        let shifted = self.emit(state, op::SHIFT_RIGHT_LOGICAL, uint, &[mask, shift]);
+        let one = self.uint_constant(1);
+        let flag = self.emit(state, op::BITWISE_AND, uint, &[shifted, one]);
+        let zero = self.uint_constant(0);
+        let flagged = self.emit(state, op::I_NOT_EQUAL, bool_type, &[flag, zero]);
+        let mut lanes = Vec::new();
+        for lane in 0..4 {
+            let value = self.emit(state, op::COMPOSITE_EXTRACT, float, &[color, lane]);
+            if lane == 3 {
+                lanes.push(value);
+                continue;
+            }
+            let converted = if decode {
+                self.emit_srgb_decode(state, value)
+            } else {
+                self.emit_srgb_encode(state, value)
+            };
+            lanes.push(self.emit(state, op::SELECT, float, &[flagged, converted, value]));
+        }
+        let color_type = self.type_id(TypeKey::Vector(4));
+        self.emit(state, op::COMPOSITE_CONSTRUCT, color_type, &lanes)
+    }
+
+    fn float_value(&mut self, value: f32) -> u32 {
+        let float = self.type_id(TypeKey::Float);
+        self.constant_bits(float, value.to_bits())
+    }
+
+    /// Шаги `srgb::decode`.
+    fn emit_srgb_decode(&mut self, state: &mut FunctionState, c: u32) -> u32 {
+        let float = self.type_id(TypeKey::Float);
+        let bool_type = self.bool_type();
+        let offset = self.float_value(srgb::OFFSET);
+        let scale = self.float_value(srgb::SCALE);
+        let shifted = self.emit_exact(state, op::F_ADD, float, &[c, offset]);
+        let a = self.emit_exact(state, op::F_DIV, float, &[shifted, scale]);
+        let s = self.emit_exact(state, op::F_MUL, float, &[a, a]);
+        let mut y = self.float_value(1.0);
+        let four = self.float_value(4.0);
+        let five = self.float_value(5.0);
+        for _ in 0..srgb::ROOT_STEPS {
+            let square = self.emit_exact(state, op::F_MUL, float, &[y, y]);
+            let fourth = self.emit_exact(state, op::F_MUL, float, &[square, square]);
+            let scaled = self.emit_exact(state, op::F_MUL, float, &[four, y]);
+            let ratio = self.emit_exact(state, op::F_DIV, float, &[s, fourth]);
+            let sum = self.emit_exact(state, op::F_ADD, float, &[scaled, ratio]);
+            y = self.emit_exact(state, op::F_DIV, float, &[sum, five]);
+        }
+        let curve = self.emit_exact(state, op::F_MUL, float, &[s, y]);
+        let slope = self.float_value(srgb::LINEAR_SLOPE);
+        let linear = self.emit_exact(state, op::F_DIV, float, &[c, slope]);
+        let edge = self.float_value(srgb::DECODE_EDGE);
+        let dark = self.emit(state, op::F_ORD_LESS_THAN_EQUAL, bool_type, &[c, edge]);
+        self.emit(state, op::SELECT, float, &[dark, linear, curve])
+    }
+
+    /// Шаги `srgb::encode`.
+    fn emit_srgb_encode(&mut self, state: &mut FunctionState, x: u32) -> u32 {
+        let float = self.type_id(TypeKey::Float);
+        let bool_type = self.bool_type();
+        let one = self.float_value(1.0);
+        let zero = self.float_value(0.0);
+        let below = self.emit(state, op::F_ORD_LESS_THAN, bool_type, &[x, one]);
+        let below_one = self.emit(state, op::SELECT, float, &[below, x, one]);
+        let positive = self.emit(state, op::F_ORD_GREATER_THAN, bool_type, &[x, zero]);
+        let v = self.emit(state, op::SELECT, float, &[positive, below_one, zero]);
+        let mut y = self.float_value(1.0);
+        let two = self.float_value(2.0);
+        let three = self.float_value(3.0);
+        for _ in 0..srgb::ROOT_STEPS {
+            let square = self.emit_exact(state, op::F_MUL, float, &[y, y]);
+            let scaled = self.emit_exact(state, op::F_MUL, float, &[two, y]);
+            let ratio = self.emit_exact(state, op::F_DIV, float, &[v, square]);
+            let sum = self.emit_exact(state, op::F_ADD, float, &[scaled, ratio]);
+            y = self.emit_exact(state, op::F_DIV, float, &[sum, three]);
+        }
+        let square = self.emit_exact(state, op::F_MUL, float, &[y, y]);
+        let product = self.emit_exact(state, op::F_MUL, float, &[v, square]);
+        let root = self.glsl_call(state, float, glsl::SQRT, &[product]);
+        let root = self.glsl_call(state, float, glsl::SQRT, &[root]);
+        let scale = self.float_value(srgb::SCALE);
+        let scaled = self.emit_exact(state, op::F_MUL, float, &[scale, root]);
+        let offset = self.float_value(srgb::OFFSET);
+        let curve = self.emit_exact(state, op::F_SUB, float, &[scaled, offset]);
+        let slope = self.float_value(srgb::LINEAR_SLOPE);
+        let linear = self.emit_exact(state, op::F_MUL, float, &[slope, v]);
+        let edge = self.float_value(srgb::ENCODE_EDGE);
+        let dark = self.emit(state, op::F_ORD_LESS_THAN_EQUAL, bool_type, &[v, edge]);
+        self.emit(state, op::SELECT, float, &[dark, linear, curve])
     }
 
     /// Элемент `GpuArray<T>` по раскладке IR `{ region, items: array<T> }`.

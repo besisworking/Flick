@@ -697,6 +697,7 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
                 height: *height,
                 float: false,
                 sampling: binding.sampling,
+                srgb: false,
             });
             match &shared {
                 // Точки — только в общей памяти.
@@ -771,6 +772,7 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
                     width: scene.width,
                     height: scene.height,
                     float_target: false,
+                    srgb_target: false,
                     target: if is_shared {
                         &mut no_target
                     } else {

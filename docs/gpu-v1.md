@@ -227,7 +227,7 @@ fragment function vector4_float32 Shade(Painted pixel, shared GpuTexture albedo)
 
 | Где | Что можно |
 |---|---|
-| процессор | `Gpu.NewTexture(width, height, color)` → `Result<GpuTexture, GpuError>`; `Read(x, y)`, `Write(x, y, color)`, `Sample(point)`, `Width()`, `Height()`, `Release()` (освобождается и сама); `WritePixels(pixels)` — вся картинка байтами RGBA (`Array<uint8>`, по 4 на точку; `false`, если байтов не столько) — например, из `standard.image` |
+| процессор | `Gpu.NewTexture(width, height, color)` (или `Gpu.NewSrgbTexture` — цвета sRGB) → `Result<GpuTexture, GpuError>`; `Read(x, y)`, `Write(x, y, color)`, `Sample(point)`, `Width()`, `Height()`, `Release()` (освобождается и сама); `WritePixels(pixels)` — вся картинка байтами RGBA (`Array<uint8>`, по 4 на точку; `false`, если байтов не столько) — например, из `standard.image` |
 | ядро, `shared GpuTexture` | `Read(x, y)` — любая точка, `Sample(point)`, `Width()`, `Height()` |
 | ядро, `exclusive GpuTexture` | `Write(thread.x, thread.y, color)` и `Read(thread.x, thread.y)` — только своя точка (номера записаны именно так), `Width()`, `Height()` |
 | шейдеры | только `shared`: `Read`, `Sample`, `Width`, `Height` |
@@ -256,7 +256,19 @@ fragment function vector4_float32 Shade(Painted pixel, shared GpuTexture albedo)
   `⌊u · ширина⌋`), `SampleClamped(point)` — сглаженно, за краем — крайняя точка,
   `SampleNearestClamped(point)`. Способ — сэмплер привязки, поэтому одна текстура в ядре или
   шейдере читается одним способом (иначе — ошибка с советом передать её двумя параметрами).
-- Пока нет: цвета sRGB (гамма), mipmap, загрузка картинки из файла.
+- **Цвета sRGB: `Gpu.NewSrgbTexture(width, height, color)`.** Тот же тип `GpuTexture`, но
+  ступени хранятся в гамме sRGB — как в PNG и на экране: тёмным тонам достаётся больше
+  ступеней. Всё, что видит программа, — линейная яркость: `Read` и `Sample…` раскодируют
+  (сглаживание — уже в линейной яркости), `Write` и заливка кодируют, `WritePixels` кладёт
+  байты как есть (байты PNG — уже sRGB). Рисование в такую цель смешивает цвета в линейной
+  яркости и кодирует итог. На видеокарте читаемая текстура — картинка `R8G8B8A8_SRGB`
+  (раскодирует сама видеокарта), цель рисования — того же формата. Картинки хранения sRGB
+  у видеокарт не бывает, поэтому записываемую текстуру ядро кодирует само: слово «какие
+  записываемые текстуры — sRGB» лежит в константах запуска (`srgb_mask_offset`), шаги — те
+  же, что у эталона (`srgb::decode` / `srgb::encode`: корни шагами Ньютона, без степеней и
+  таблиц, ошибка меньше 5·10⁻⁷). Альбедо и интерфейс — sRGB; карты нормалей, высоты и
+  прочие данные — обычные текстуры.
+- Пока нет: mipmap, загрузка картинки из файла.
 
 **SPIR-V.** `shared`-текстура — `OpTypeSampledImage` (картинка со своим сэмплером:
 билинейный или ближайшая точка, `repeat` или край — по тому, каким `Sample…` её читают;
@@ -564,6 +576,7 @@ Vulkan — тогда `GpuDevice::open` честно отвечает, чего 
 | 5о | рисование копиями: `vertex(instance: …)`, `Gpu.DrawInstances` | готово, проверено на RTX 5060 |
 | 5п | дробные текстуры `GpuFloatTexture` (HDR): ядра, шейдеры, цель рисования | готово, проверено на RTX 5060 |
 | 5р | способы чтения: `SampleNearest`, `SampleClamped`, `SampleNearestClamped` (сэмплер привязки) | готово, проверено на RTX 5060 |
+| 5с | цвета sRGB: `Gpu.NewSrgbTexture` — чтение, сглаживание, запись, ядра, цель рисования | готово, ждёт проверки на видеокарте |
 | 6 | атомарные операции: `GpuAtomicArray<T>` | готово |
 | 6а | общая память группы и барьеры: `thread.ShareWithGroup` | готово |
 | 6б | запись итога группы одним потоком (`array[thread.groupIndex]` у потока 0 группы) | готово |

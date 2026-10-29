@@ -1418,6 +1418,11 @@ fn write_gpu_module(
             "  push constants: {} bytes (thread counts at 0, 4, 8; values at {:?})\n",
             kernel.push_constant_size, kernel.value_offsets
         ));
+        if let Some(offset) = kernel.srgb_mask_offset {
+            text.push_str(&format!(
+                "  sRGB mask at {offset}: bit n set if the n-th written texture is sRGB\n"
+            ));
+        }
         if kernel.group_memory > 0 {
             text.push_str(&format!(
                 "  group memory: {} bytes (ShareWithGroup)\n",

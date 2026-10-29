@@ -51,6 +51,13 @@ pub mod texture_functions {
     pub const FLOAT_WIDTH: &str = "GpuFloatTexture.Width";
     pub const FLOAT_HEIGHT: &str = "GpuFloatTexture.Height";
 
+    /// Цвета sRGB (`Gpu.NewSrgbTexture`): ступени красного, зелёного и синего → линейная
+    /// яркость и обратно (прозрачность не меняется). Имена — не текстурные: генератор
+    /// SPIR-V переводит их как обычные функции. Алгоритм — `srgb` ниже: тот же в эталоне,
+    /// в коде видеокарты и в исполнителе SPIR-V, поэтому они совпадают до бита.
+    pub const SRGB_DECODE: &str = "GpuSrgb.Decode";
+    pub const SRGB_ENCODE: &str = "GpuSrgb.Encode";
+
     /// Операция служебной функции текстуры любого вида (`Read`, `Write`, `Sample`, `Width`,
     /// `Height`, `Pack`) и дробная ли текстура; `None` — это не функция текстуры.
     pub fn operation(name: &str) -> Option<(&str, bool)> {
@@ -73,6 +80,53 @@ pub mod texture_functions {
         }
     }
 }
+/// Переход sRGB ↔ линейная яркость без степеней и таблиц: корни — по 10 шагов Ньютона от
+/// единицы, порядок действий записан здесь и повторяется буквально в эталоне (IR), в коде
+/// видеокарты (SPIR-V) и в исполнителе SPIR-V. Ошибка — меньше 5·10⁻⁷ от точной формулы.
+pub mod srgb {
+    /// Шагов Ньютона у корня пятой степени (раскодирование) и кубического (кодирование).
+    pub const ROOT_STEPS: usize = 10;
+    pub const OFFSET: f32 = 0.055;
+    pub const SCALE: f32 = 1.055;
+    pub const LINEAR_SLOPE: f32 = 12.92;
+    /// Граница прямого участка: ступень (раскодирование) и яркость (кодирование).
+    pub const DECODE_EDGE: f32 = 0.04045;
+    pub const ENCODE_EDGE: f32 = 0.003_130_8;
+
+    /// Ступень `c` (0…1) → яркость: `((c + 0,055) / 1,055)^2,4`, у тёмных — `c / 12,92`.
+    /// `a^2,4 = a² · (a²)^(1/5)`; корень пятой степени `y ← (4y + s / y⁴) / 5`.
+    pub fn decode(c: f32) -> f32 {
+        let a = (c + OFFSET) / SCALE;
+        let s = a * a;
+        let mut y = 1.0f32;
+        for _ in 0..ROOT_STEPS {
+            let square = y * y;
+            let fourth = square * square;
+            y = (4.0 * y + s / fourth) / 5.0;
+        }
+        let curve = s * y;
+        let linear = c / LINEAR_SLOPE;
+        if c <= DECODE_EDGE { linear } else { curve }
+    }
+
+    /// Яркость → ступень (0…1): сначала ограничивается 0…1 (NaN — 0), затем
+    /// `1,055 · x^(1/2,4) − 0,055`, у тёмных — `12,92 · x`. `x^(5/12) = √√(x · ∛x²)`,
+    /// кубический корень `y ← (2y + x / y²) / 3`.
+    pub fn encode(x: f32) -> f32 {
+        let below_one = if x < 1.0 { x } else { 1.0 };
+        let v = if x > 0.0 { below_one } else { 0.0 };
+        let mut y = 1.0f32;
+        for _ in 0..ROOT_STEPS {
+            let square = y * y;
+            y = (2.0 * y + v / square) / 3.0;
+        }
+        let square = y * y;
+        let curve = SCALE * (v * square).sqrt().sqrt() - OFFSET;
+        let linear = LINEAR_SLOPE * v;
+        if v <= ENCODE_EDGE { linear } else { curve }
+    }
+}
+
 pub use cleanup::{simplify_control_flow, simplify_module};
 pub use layout::{DataLayout, EnumPlacement, POINTER_SIZE, StructPlacement, TypeLayout};
 pub use printer::{render_module, render_type};

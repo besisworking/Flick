@@ -814,9 +814,12 @@ impl Checker<'_> {
         // `Gpu.NewTexture(width, height, color)`: текстура, залитая одним цветом
         // (`NewFloatTexture` — дробная).
         if Some(owner) == self.library.gpu
-            && matches!(self.symbol_name(method), "NewTexture" | "NewFloatTexture")
+            && matches!(
+                self.symbol_name(method),
+                "NewTexture" | "NewSrgbTexture" | "NewFloatTexture"
+            )
         {
-            let texture = if self.symbol_name(method) == "NewTexture" {
+            let texture = if self.symbol_name(method) != "NewFloatTexture" {
                 self.library.gpu_texture?
             } else {
                 self.library.gpu_float_texture?

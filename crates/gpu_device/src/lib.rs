@@ -60,6 +60,7 @@ pub(crate) enum PipelineKey {
         faces: Faces,
         has_depth: bool,
         float_target: bool,
+        srgb_target: bool,
         width: u32,
         height: u32,
         bindings: Vec<(u32, u32)>,

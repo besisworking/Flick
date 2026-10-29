@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use crate::Sampling;
 use crate::spirv::{built_in, decoration, glsl, image, op, storage};
+use intermediate_representation::srgb;
 
 /// Ошибка модуля или исполнения.
 pub type SimulationResult<T> = Result<T, String>;
@@ -162,6 +163,9 @@ pub struct ImageSize {
     pub float: bool,
     /// Сэмплер привязки (как у `TextureBinding`).
     pub sampling: Sampling,
+    /// Точки — в гамме sRGB (`Gpu.NewSrgbTexture`): картинка со сэмплером раскодирует их
+    /// (`srgb::decode`, как эталон), картинка хранения отдаёт как есть.
+    pub srgb: bool,
 }
 
 /// Ловушка, записанная потоком: код (`trap_codes`) и номер потока.
@@ -1221,7 +1225,7 @@ impl Machine<'_, '_> {
                     return Err("`OpImageFetch` without level 0".to_string());
                 }
                 let point = self.image_point(operands[3])?;
-                let color = self.read_texel(binding, point)?;
+                let color = self.read_texel(binding, point, !storage)?;
                 self.set(operands[1], color);
             }
             op::IMAGE_WRITE => {
@@ -1700,7 +1704,12 @@ impl Machine<'_, '_> {
     }
 
     /// Цвет точки: ступень `n` канала — `n / 255`.
-    fn read_texel(&mut self, binding: u32, point: [u32; 2]) -> SimulationResult<Value> {
+    fn read_texel(
+        &mut self,
+        binding: u32,
+        point: [u32; 2],
+        sampled: bool,
+    ) -> SimulationResult<Value> {
         let offset = self.texel_offset(binding, point)?;
         self.note_texel(binding, offset, false)?;
         if self.is_float_image(binding) {
@@ -1714,11 +1723,24 @@ impl Machine<'_, '_> {
                     .collect(),
             ));
         }
+        let decode = sampled
+            && self
+                .images
+                .iter()
+                .any(|image| image.binding == binding && image.srgb);
         let bytes = &self.buffers[binding as usize][offset..offset + 4];
         Ok(Value::Composite(
             bytes
                 .iter()
-                .map(|byte| Value::Float(f32::from(*byte) / 255.0))
+                .enumerate()
+                .map(|(lane, byte)| {
+                    let value = f32::from(*byte) / 255.0;
+                    Value::Float(if decode && lane < 3 {
+                        srgb::decode(value)
+                    } else {
+                        value
+                    })
+                })
                 .collect(),
         ))
     }
@@ -1802,7 +1824,7 @@ impl Machine<'_, '_> {
         }
         let [(x0, x1, alpha), (y0, y1, beta)] = axes;
         if sampling.nearest {
-            return self.read_texel(binding, [x0, y0]);
+            return self.read_texel(binding, [x0, y0], true);
         }
         let corners = [
             (x0, y0, (1.0 - alpha) * (1.0 - beta)),
@@ -1812,7 +1834,7 @@ impl Machine<'_, '_> {
         ];
         let mut total = [0.0f32; 4];
         for (number, (x, y, weight)) in corners.into_iter().enumerate() {
-            let Value::Composite(color) = self.read_texel(binding, [x, y])? else {
+            let Value::Composite(color) = self.read_texel(binding, [x, y], true)? else {
                 return Err("a texel that is not a color".to_string());
             };
             for lane in 0..4 {

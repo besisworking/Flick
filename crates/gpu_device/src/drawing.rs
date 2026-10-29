@@ -51,6 +51,9 @@ pub struct DrawCall<'a> {
     /// (`shared.target`).
     pub target: &'a mut [u8],
     pub float_target: bool,
+    /// Цель sRGB (`Gpu.NewSrgbTexture`): видеокарта смешивает в линейной яркости и кодирует
+    /// цвет при записи.
+    pub srgb_target: bool,
     /// Буфер глубины (`Gpu.DrawWithDepth`): по числу на точку; меняется на месте. Пусто, если
     /// он в общей памяти (`shared.depth`).
     pub depth: Option<&'a mut [f32]>,
@@ -267,7 +270,7 @@ impl Run<'_> {
         let has_depth = call.depth.is_some() || call.shared.depth.is_some();
         let pixel_bytes = u64::from(width) * u64::from(height) * 4;
         let target_bytes = pixel_bytes * if call.float_target { 4 } else { 1 };
-        let target_format = crate::textures::texture_format(call.float_target);
+        let target_format = crate::textures::texture_format(call.float_target, call.srgb_target);
 
         // Буферы: вершины, точки цели, глубина, ловушки — общая память как есть, остальное —
         // копией байтов процессора. `Copied` — номер буфера запуска, чтобы прочитать ответ.
@@ -523,6 +526,7 @@ impl Run<'_> {
             faces: call.faces,
             has_depth,
             float_target: call.float_target,
+            srgb_target: call.srgb_target,
             width,
             height,
             bindings: bindings.clone(),

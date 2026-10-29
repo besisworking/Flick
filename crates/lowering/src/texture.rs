@@ -11,7 +11,7 @@
 use intermediate_representation::{
     ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, FunctionBuilder,
     FunctionId, IntegerType, IrType, MathFunction, Operation, StructId, StructLayout, Terminator,
-    TrapCode, ValueId, texture_functions,
+    TrapCode, ValueId, srgb, texture_functions,
 };
 use syntax_tree::{Argument, Expression, ExpressionKind};
 use type_checking::Type;
@@ -39,6 +39,9 @@ impl Lowerer<'_> {
                 ("width".to_string(), UINT32),
                 ("height".to_string(), UINT32),
                 ("texels".to_string(), IrType::Array(Box::new(UINT32))),
+                // Цвета sRGB (`Gpu.NewSrgbTexture`): ступени — в гамме sRGB, чтение и
+                // сглаживание дают линейную яркость, запись кодирует обратно.
+                ("srgb".to_string(), IrType::Boolean),
             ],
         });
         self.gpu_texture_layout = Some(id);
@@ -151,6 +154,7 @@ impl Lowerer<'_> {
         expression: &Expression,
         result_type: IrType,
         float: bool,
+        srgb: bool,
     ) -> LoweringResult<ValueId> {
         let [width, height, color] = arguments else {
             return unsupported(
@@ -204,6 +208,19 @@ impl Lowerer<'_> {
                 Type::Primitive(type_checking::Primitive::Vector4Float32),
             )
         } else {
+            let color = if srgb {
+                let encode = self.texture_function(texture_functions::SRGB_ENCODE);
+                self.append(
+                    state,
+                    Operation::Call {
+                        function: encode,
+                        arguments: vec![color],
+                    },
+                    COLOR,
+                )
+            } else {
+                color
+            };
             let pack = self.texture_function(texture_functions::PACK);
             let packed = self.append(
                 state,
@@ -265,12 +282,13 @@ impl Lowerer<'_> {
             IrType::Array(Box::new(element)),
         );
         let layout = self.any_texture_layout(float);
+        let mut fields = vec![region, width, height, texels];
+        if !float {
+            fields.push(self.constant(state, Constant::Boolean(srgb), IrType::Boolean));
+        }
         let texture = self.append(
             state,
-            Operation::MakeStruct {
-                layout,
-                fields: vec![region, width, height, texels],
-            },
+            Operation::MakeStruct { layout, fields },
             IrType::Struct(layout),
         );
         let ok_variant = self.result_variant(result_layout, "Ok");
@@ -295,11 +313,17 @@ impl Lowerer<'_> {
         let texture = IrType::Struct(layout);
         let function = match name {
             texture_functions::PACK => build_pack(),
-            texture_functions::READ => build_read(texture),
+            texture_functions::SRGB_DECODE => build_srgb(true),
+            texture_functions::SRGB_ENCODE => build_srgb(false),
+            texture_functions::READ => {
+                let decode = self.texture_function(texture_functions::SRGB_DECODE);
+                build_read(texture, decode)
+            }
             texture_functions::FLOAT_READ => build_float_read(texture),
             texture_functions::WRITE => {
                 let pack = self.texture_function(texture_functions::PACK);
-                build_write(texture, Some(pack), name)
+                let encode = self.texture_function(texture_functions::SRGB_ENCODE);
+                build_write(texture, Some((pack, encode)), name)
             }
             texture_functions::FLOAT_WRITE => build_write(texture, None, name),
             _ if texture_functions::sampling(name).is_some() => {
@@ -785,6 +809,41 @@ impl Emit {
         result
     }
 
+    /// Цвет через `GpuSrgb.Decode` / `Encode`, если у текстуры (`GpuTexture`) отмечено sRGB;
+    /// иначе — как есть (без лишней работы).
+    fn srgb_if_flagged(
+        &mut self,
+        texture: ValueId,
+        color: ValueId,
+        convert: FunctionId,
+    ) -> ValueId {
+        let flagged = self.op(
+            Operation::ExtractField {
+                value: texture,
+                field: 4,
+            },
+            IrType::Boolean,
+        );
+        let yes = self.builder.create_block();
+        let no = self.builder.create_block();
+        let merge = self.builder.create_block();
+        let result = self.builder.add_block_parameter(merge, COLOR);
+        self.builder.branch(flagged, yes, no, merge);
+        self.builder.switch_to(yes);
+        let converted = self.op(
+            Operation::Call {
+                function: convert,
+                arguments: vec![color],
+            },
+            COLOR,
+        );
+        self.builder.jump(merge, vec![converted]);
+        self.builder.switch_to(no);
+        self.builder.jump(merge, vec![color]);
+        self.builder.switch_to(merge);
+        result
+    }
+
     /// Остановка программы, если `condition` ложно.
     fn trap_unless(&mut self, condition: ValueId, code: TrapCode) {
         let trap = self.builder.create_block();
@@ -878,8 +937,9 @@ fn build_pack() -> intermediate_representation::Function {
     emit.finish()
 }
 
-/// `GpuTexture.Read(texture, x, y) → цвет`: ступень `n` канала — `n / 255`.
-fn build_read(texture_type: IrType) -> intermediate_representation::Function {
+/// `GpuTexture.Read(texture, x, y) → цвет`: ступень `n` канала — `n / 255`; у текстуры
+/// sRGB красный, зелёный и синий затем раскодируются в линейную яркость.
+fn build_read(texture_type: IrType, decode: FunctionId) -> intermediate_representation::Function {
     let mut emit = Emit::new(
         texture_functions::READ,
         vec![texture_type, UINT32, UINT32],
@@ -899,8 +959,100 @@ fn build_read(texture_type: IrType) -> intermediate_representation::Function {
         lanes.push(emit.binary(BinaryOperator::Divide, value, scale, IrType::Float32));
     }
     let color = emit.op(Operation::MakeVector { lanes }, COLOR);
+    let color = emit.srgb_if_flagged(texture, color, decode);
     emit.builder.terminate(Terminator::Return(Some(color)));
     emit.finish()
+}
+
+/// `GpuSrgb.Decode(цвет) → цвет` и `GpuSrgb.Encode` — по шагам `srgb::decode` и
+/// `srgb::encode` для красного, зелёного и синего; прозрачность — как есть.
+fn build_srgb(decode: bool) -> intermediate_representation::Function {
+    let name = if decode {
+        texture_functions::SRGB_DECODE
+    } else {
+        texture_functions::SRGB_ENCODE
+    };
+    let mut emit = Emit::new(name, vec![COLOR], COLOR);
+    let color = emit.parameter(0);
+    let mut lanes = Vec::new();
+    for lane in 0..4 {
+        let value = emit.op(
+            Operation::VectorLane {
+                vector: color,
+                lane,
+            },
+            IrType::Float32,
+        );
+        lanes.push(match (lane, decode) {
+            (3, _) => value,
+            (_, true) => srgb_decode(&mut emit, value),
+            (_, false) => srgb_encode(&mut emit, value),
+        });
+    }
+    let result = emit.op(Operation::MakeVector { lanes }, COLOR);
+    emit.builder.terminate(Terminator::Return(Some(result)));
+    emit.finish()
+}
+
+/// Шаги `srgb::decode`.
+fn srgb_decode(emit: &mut Emit, c: ValueId) -> ValueId {
+    let float = IrType::Float32;
+    let offset = emit.float(srgb::OFFSET);
+    let scale = emit.float(srgb::SCALE);
+    let shifted = emit.binary(BinaryOperator::Add, c, offset, float.clone());
+    let a = emit.binary(BinaryOperator::Divide, shifted, scale, float.clone());
+    let s = emit.binary(BinaryOperator::Multiply, a, a, float.clone());
+    let mut y = emit.float(1.0);
+    let four = emit.float(4.0);
+    let five = emit.float(5.0);
+    for _ in 0..srgb::ROOT_STEPS {
+        let square = emit.binary(BinaryOperator::Multiply, y, y, float.clone());
+        let fourth = emit.binary(BinaryOperator::Multiply, square, square, float.clone());
+        let scaled = emit.binary(BinaryOperator::Multiply, four, y, float.clone());
+        let ratio = emit.binary(BinaryOperator::Divide, s, fourth, float.clone());
+        let sum = emit.binary(BinaryOperator::Add, scaled, ratio, float.clone());
+        y = emit.binary(BinaryOperator::Divide, sum, five, float.clone());
+    }
+    let curve = emit.binary(BinaryOperator::Multiply, s, y, float.clone());
+    let slope = emit.float(srgb::LINEAR_SLOPE);
+    let linear = emit.binary(BinaryOperator::Divide, c, slope, float.clone());
+    let edge = emit.float(srgb::DECODE_EDGE);
+    let dark = emit.compare(Comparison::LessOrEqual, c, edge);
+    emit.select(dark, linear, curve, float)
+}
+
+/// Шаги `srgb::encode`.
+fn srgb_encode(emit: &mut Emit, x: ValueId) -> ValueId {
+    let float = IrType::Float32;
+    let one = emit.float(1.0);
+    let zero = emit.float(0.0);
+    let below = emit.compare(Comparison::Less, x, one);
+    let below_one = emit.select(below, x, one, float.clone());
+    let positive = emit.compare(Comparison::Greater, x, zero);
+    let v = emit.select(positive, below_one, zero, float.clone());
+    let mut y = emit.float(1.0);
+    let two = emit.float(2.0);
+    let three = emit.float(3.0);
+    for _ in 0..srgb::ROOT_STEPS {
+        let square = emit.binary(BinaryOperator::Multiply, y, y, float.clone());
+        let scaled = emit.binary(BinaryOperator::Multiply, two, y, float.clone());
+        let ratio = emit.binary(BinaryOperator::Divide, v, square, float.clone());
+        let sum = emit.binary(BinaryOperator::Add, scaled, ratio, float.clone());
+        y = emit.binary(BinaryOperator::Divide, sum, three, float.clone());
+    }
+    let square = emit.binary(BinaryOperator::Multiply, y, y, float.clone());
+    let product = emit.binary(BinaryOperator::Multiply, v, square, float.clone());
+    let root = emit.math(MathFunction::SquareRoot, vec![product]);
+    let root = emit.math(MathFunction::SquareRoot, vec![root]);
+    let scale = emit.float(srgb::SCALE);
+    let scaled = emit.binary(BinaryOperator::Multiply, scale, root, float.clone());
+    let offset = emit.float(srgb::OFFSET);
+    let curve = emit.binary(BinaryOperator::Subtract, scaled, offset, float.clone());
+    let slope = emit.float(srgb::LINEAR_SLOPE);
+    let linear = emit.binary(BinaryOperator::Multiply, slope, v, float.clone());
+    let edge = emit.float(srgb::ENCODE_EDGE);
+    let dark = emit.compare(Comparison::LessOrEqual, v, edge);
+    emit.select(dark, linear, curve, float)
 }
 
 /// `GpuTexture.WritePixels(texture, pixels) → boolean`: байтов ровно `4 × точек` — каждые
@@ -1010,7 +1162,7 @@ fn build_write_pixels(texture_type: IrType) -> intermediate_representation::Func
 /// `GpuFloatTexture`, как есть.
 fn build_write(
     texture_type: IrType,
-    pack: Option<FunctionId>,
+    pack: Option<(FunctionId, FunctionId)>,
     name: &str,
 ) -> intermediate_representation::Function {
     let mut emit = Emit::new(
@@ -1027,13 +1179,16 @@ fn build_write(
     let element = if pack.is_some() { UINT32 } else { COLOR };
     let address = emit.texel_address(texture, x, y, element.clone());
     let packed = match pack {
-        Some(pack) => emit.op(
-            Operation::Call {
-                function: pack,
-                arguments: vec![color],
-            },
-            UINT32,
-        ),
+        Some((pack, encode)) => {
+            let color = emit.srgb_if_flagged(texture, color, encode);
+            emit.op(
+                Operation::Call {
+                    function: pack,
+                    arguments: vec![color],
+                },
+                UINT32,
+            )
+        }
         None => color,
     };
     emit.op(

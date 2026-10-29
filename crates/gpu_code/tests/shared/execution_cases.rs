@@ -1235,6 +1235,7 @@ fn texture_size(binding: u32, width: u32, height: u32) -> ImageSize {
         height,
         float: false,
         sampling: Sampling::default(),
+        srgb: false,
     }
 }
 
@@ -1465,6 +1466,7 @@ fn shaders_read_arrays() {
         height: 1,
         float: false,
         sampling: Sampling::default(),
+        srgb: false,
     }];
     let push = shader_constants(&program, "game.Weighted", &[]);
     let pixel = simulator
@@ -1620,6 +1622,7 @@ fn float_textures_keep_any_values() {
             height,
             float: true,
             sampling: Sampling::default(),
+            srgb: false,
         };
         let mut buffers = vec![vec![0u8; count * 16]];
         let push = launch(&program, "game.Fill", [width, height, 1], &[]);
@@ -1880,4 +1883,186 @@ fn sampling_modes_match_the_processor() {
         error.contains("reads one texture with both `Sample` and `SampleNearest`"),
         "{error}"
     );
+}
+
+const SRGB: &[&str] = &[
+    "/// Пишет в текстуру sRGB: её точки ядро раскодирует при чтении и кодирует при записи.",
+    "kernel(8, 8) function void Light(GpuThread thread, exclusive GpuTexture image)",
+    "{",
+    "    let own = image.Read(thread.x, thread.y)",
+    "    let red = float32.NearestFrom(thread.x) / float32.NearestFrom(image.Width())",
+    "    let green = float32.NearestFrom(thread.y) / float32.NearestFrom(image.Height())",
+    "    image.Write(thread.x, thread.y, vector4_float32{x: red, y: green * green, z: own.z * 0.5 + 0.01, w: 0.75})",
+    "}",
+    "",
+    "/// Читает текстуру sRGB сглаженно и точно, пишет в обычную и в sRGB.",
+    "kernel(16) function void Look(GpuThread thread, shared GpuTexture image, exclusive GpuTexture plain, exclusive GpuTexture coded)",
+    "{",
+    "    let width = image.Width()",
+    "    let point = vector2_float32{x: float32.NearestFrom(thread.x) * 0.173 - 0.4, y: float32.NearestFrom(thread.x) * 0.091 - 0.2}",
+    "    let exact = image.Read(thread.x % width, thread.x / width % image.Height())",
+    "    let color = image.Sample(point) + exact.Scaled(0.25)",
+    "    plain.Write(thread.x, thread.y, color)",
+    "    coded.Write(thread.x, thread.y, color)",
+    "}",
+    "",
+    "function uint64 Whole(float32 value)",
+    "{",
+    "    return match (uint32.TryFrom(value.Round()))",
+    "    {",
+    "        Some(number) => uint64.From(number)",
+    "        None => 999",
+    "    }",
+    "}",
+    "",
+    "function uint64 MixColor(uint64 start, vector4_float32 color)",
+    "{",
+    "    mutable uint64 total = start",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.x * 255.0))",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.y * 255.0))",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.z * 255.0))",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.w * 255.0))",
+    "    return total",
+    "}",
+    "",
+    "may_block function Result<uint64, GpuError> Run(uint32 width, uint32 height, uint32 count)",
+    "{",
+    "    var image = try Gpu.NewSrgbTexture(width, height, vector4_float32{x: 0.3, y: 0.3, z: 0.3, w: 1.0})",
+    "    try Gpu.Run(Light, width, height, image)",
+    "    let zero = vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0}",
+    "    var plain = try Gpu.NewTexture(count, 1, zero)",
+    "    var coded = try Gpu.NewSrgbTexture(count, 1, zero)",
+    "    try Gpu.Run(Look, count, image, plain, coded)",
+    "    mutable uint64 total = 0",
+    "    for (let y in 0..height)",
+    "    {",
+    "        for (let x in 0..width)",
+    "        {",
+    "            total = MixColor(total, image.Read(x, y))",
+    "        }",
+    "    }",
+    "    for (let place in 0..count)",
+    "    {",
+    "        total = MixColor(total, plain.Read(place, 0))",
+    "        total = MixColor(total, coded.Read(place, 0))",
+    "    }",
+    "    return ok(total)",
+    "}",
+    "",
+    "may_block function uint64 OnProcessor(uint32 width, uint32 height, uint32 count)",
+    "{",
+    "    return match (Run(width, height, count))",
+    "    {",
+    "        Ok(total) => total",
+    "        Error(_) => 0",
+    "    }",
+    "}",
+];
+
+/// Ступени точки → цвет, как `Read` у текстуры (`srgb` — с раскодированием), затем свёртка
+/// как у `MixColor` программы.
+fn mix_texel(total: u64, bytes: &[u8], srgb: bool) -> u64 {
+    bytes.iter().enumerate().fold(total, |total, (lane, byte)| {
+        let value = f32::from(*byte) / 255.0;
+        let value = if srgb && lane < 3 {
+            intermediate_representation::srgb::decode(value)
+        } else {
+            value
+        };
+        let whole = (value * 255.0).round_ties_even();
+        total.wrapping_mul(31).wrapping_add(whole as u64)
+    })
+}
+
+/// Текстуры sRGB: ядро пишет и читает картинку хранения (кодирование — в самом ядре по
+/// слову sRGB в константах), второе сглаженно читает её как картинку sRGB. Исполнитель
+/// SPIR-V совпадает с процессором до бита.
+#[test]
+fn srgb_textures_match_the_processor() {
+    let (module, program, simulator) = compile(SRGB);
+    let kernel = |name: &str| {
+        program
+            .kernels
+            .iter()
+            .find(|kernel| kernel.name == name)
+            .unwrap_or_else(|| panic!("no kernel {name}"))
+            .clone()
+    };
+    let light = kernel("game.Light");
+    let look = kernel("game.Look");
+    assert_eq!(light.srgb_mask_offset, Some(12));
+    let mask_offset = look.srgb_mask_offset.expect("Look writes textures") as usize;
+    let count = 40u32;
+    // Заливка 0,3 → ступень sRGB, как у `Gpu.NewSrgbTexture`.
+    let gray = (intermediate_representation::srgb::encode(0.3) * 255.0).round_ties_even() as u8;
+    for (width, height) in [(1u32, 1u32), (5, 3), (9, 7)] {
+        let texels = (width * height) as usize;
+        let mut buffers = vec![[gray, gray, gray, 255].repeat(texels)];
+        let mut push = launch(&program, "game.Light", [width, height, 1], &[]);
+        push[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let image = ImageSize {
+            srgb: true,
+            ..texture_size(0, width, height)
+        };
+        let trap = simulator
+            .run(Dispatch {
+                kernel: "game.Light",
+                threads: [width, height, 1],
+                buffers: &mut buffers,
+                images: &[image],
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        let painted = buffers.remove(0);
+        let mut buffers = vec![painted.clone(), vec![0u8; count as usize * 4], vec![
+            0u8;
+            count as usize
+                * 4
+        ]];
+        let mut push = launch(&program, "game.Look", [count, 1, 1], &[]);
+        push[mask_offset..mask_offset + 4].copy_from_slice(&0b10u32.to_le_bytes());
+        let images = [
+            ImageSize {
+                srgb: true,
+                ..texture_size(0, width, height)
+            },
+            texture_size(1, count, 1),
+            ImageSize {
+                srgb: true,
+                ..texture_size(2, count, 1)
+            },
+        ];
+        let trap = simulator
+            .run(Dispatch {
+                kernel: "game.Look",
+                threads: [count, 1, 1],
+                buffers: &mut buffers,
+                images: &images,
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        let mut total = 0u64;
+        for texel in painted.chunks_exact(4) {
+            total = mix_texel(total, texel, true);
+        }
+        for place in 0..count as usize {
+            total = mix_texel(total, &buffers[1][place * 4..place * 4 + 4], false);
+            total = mix_texel(total, &buffers[2][place * 4..place * 4 + 4], true);
+        }
+        let processor = Machine::new(&module)
+            .call_by_name(
+                "game.OnProcessor",
+                vec![
+                    Value::Integer(width.into()),
+                    Value::Integer(height.into()),
+                    Value::Integer(count.into()),
+                ],
+            )
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        assert_eq!(processor, Value::Integer(total.into()), "{width}×{height}");
+        // Кодирование заметно: обычная и sRGB-текстура хранят один цвет разными ступенями.
+        assert_ne!(buffers[1], buffers[2]);
+    }
 }

@@ -333,7 +333,8 @@ may_block function Result<uint32, GpuError> Scene()
     let red = vector4_float32{x: 1.0, y: 0.0, z: 0.0, w: 1.0}
     let green = vector4_float32{x: 0.0, y: 1.0, z: 0.0, w: 1.0}
     let blue = vector4_float32{x: 0.0, y: 0.0, z: 1.0, w: 1.0}
-    var frame = try Gpu.NewTexture(width, height, vector4_float32{x: 0.2, y: 0.4, z: 0.6, w: 0.8})
+    // Цель sRGB: смешивание — в линейной яркости, запись кодирует.
+    var frame = try Gpu.NewSrgbTexture(width, height, vector4_float32{x: 0.2, y: 0.4, z: 0.6, w: 0.8})
     var depth = try Gpu.NewDepthBuffer(width, height)
     var near = try Gpu.NewArray(3, At(-1.0, -1.0, 0.25, 1.0, red))
     near.Write(1, At(0.9, -0.8, 0.75, 3.0, green))
@@ -347,7 +348,7 @@ may_block function Result<uint32, GpuError> Scene()
     glass.Write(1, At(0.8, -0.2, 0.1, 1.0, vector4_float32{x: 0.0, y: 1.0, z: 1.0, w: 0.3}))
     glass.Write(2, At(0.1, 0.9, 0.1, 1.0, vector4_float32{x: 1.0, y: 0.0, z: 1.0, w: 0.9}))
     try Gpu.Draw(Pass, Glass, glass, frame, 0.0, 0.8)
-    var picture = try Gpu.NewTexture(4, 4, red)
+    var picture = try Gpu.NewSrgbTexture(4, 4, red)
     uint32 side = 4
     for (let y in 0..side)
     {
@@ -384,17 +385,33 @@ may_block function Result<uint32, GpuError> Scene()
     {
         for (let x in 0..width)
         {
+            // Ступени sRGB, как они лежат в цели (одна ступень — одна единица).
             let color = frame.Read(x, y)
-            Console.Print(Byte(color.x))
+            Console.Print(Byte(Encoded(color.x)))
             Console.Print(" ")
-            Console.Print(Byte(color.y))
+            Console.Print(Byte(Encoded(color.y)))
             Console.Print(" ")
-            Console.Print(Byte(color.z))
+            Console.Print(Byte(Encoded(color.z)))
             Console.Print(" ")
             Console.PrintLine(Byte(color.w))
         }
     }
     return ok(0)
+}
+
+/// Линейная яркость → ступень sRGB (0…1); кубический корень — шагами Ньютона.
+function float32 Encoded(float32 value)
+{
+    if (value <= 0.0031308)
+    {
+        return value * 12.92
+    }
+    mutable float32 root = 1.0
+    for (let _ in 0..12)
+    {
+        root = (2.0 * root + value / (root * root)) / 3.0
+    }
+    return 1.055 * (value * root * root).SquareRoot().SquareRoot() - 0.055
 }
 
 may_block function uint32 Draw()

@@ -108,10 +108,18 @@ impl Run<'_> {
                     Staging::Copied(self.buffer(points)?)
                 }
             };
+            // Картинка хранения sRGB у видеокарт не бывает: записываемая текстура sRGB —
+            // RGBA8 как есть, ядро само кодирует точки (`KernelInterface::srgb_mask_offset`).
+            let sampled_srgb = size.srgb && !texture.is_written;
+            let storage = if sampled_srgb {
+                0
+            } else {
+                vulkan::IMAGE_USAGE_STORAGE
+            };
             let image = self.image(
-                texture_format(texture.is_float),
+                texture_format(texture.is_float, sampled_srgb),
                 vulkan::IMAGE_USAGE_SAMPLED
-                    | vulkan::IMAGE_USAGE_STORAGE
+                    | storage
                     | vulkan::IMAGE_USAGE_TRANSFER_SOURCE
                     | vulkan::IMAGE_USAGE_TRANSFER_DESTINATION,
                 vulkan::ASPECT_COLOR,
@@ -336,12 +344,13 @@ impl Run<'_> {
     }
 }
 
-/// Формат картинки текстуры: RGBA8 или четыре `float32`.
-pub(crate) fn texture_format(is_float: bool) -> u32 {
-    if is_float {
-        vulkan::FORMAT_R32G32B32A32_SFLOAT
-    } else {
-        vulkan::FORMAT_R8G8B8A8_UNORM
+/// Формат картинки текстуры: RGBA8 (у `srgb` — в гамме sRGB: видеокарта раскодирует при
+/// чтении и кодирует при рисовании) или четыре `float32`.
+pub(crate) fn texture_format(is_float: bool, srgb: bool) -> u32 {
+    match (is_float, srgb) {
+        (true, _) => vulkan::FORMAT_R32G32B32A32_SFLOAT,
+        (false, true) => vulkan::FORMAT_R8G8B8A8_SRGB,
+        (false, false) => vulkan::FORMAT_R8G8B8A8_UNORM,
     }
 }
 
