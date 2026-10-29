@@ -26,6 +26,8 @@ public struct Font
     /// Пары кернинга (таблица `kern`, формат 0): место первой и их число (0 — нет).
     index kerningPairs
     index kerningCount
+    /// Таблица `GPOS` (длина 0 — нет): кернинг из неё важнее таблицы `kern`.
+    TableSpan positioning
 }
 
 /// Почему шрифт не удалось прочитать или глиф — нарисовать.
@@ -140,6 +142,11 @@ extend Font
             Error(problem) => return error(problem)
         }
         let kerning = FindKerningPairs(bytes, FindTable(bytes, tableCount, KerningTable))
+        mutable TableSpan positioning = FindTable(bytes, tableCount, PositioningTable)
+        if (!Inside(bytes, positioning))
+        {
+            positioning = TableSpan{start: 0, length: 0}
+        }
         return ok(Font{
             bytes: bytes,
             unitsPerEm: unitsPerEm,
@@ -158,7 +165,8 @@ extend Font
             metrics: metrics.start,
             metricsEnd: metrics.start + metrics.length,
             kerningPairs: kerning.start,
-            kerningCount: kerning.length
+            kerningCount: kerning.length,
+            positioning: positioning
         })
     }
 
@@ -244,9 +252,15 @@ extend Font
     }
 
     /// Поправка шага между двумя глифами подряд (кернинг, «AV» ближе друг к другу) — в
-    /// единицах шрифта; 0 — пары нет. Таблица `kern` (формат 0); кернинг из `GPOS` не читается.
+    /// единицах шрифта; 0 — пары нет. Из `GPOS` (возможность `kern`: пары глифов и классов),
+    /// а если её там нет — из таблицы `kern` (формат 0).
     public realtime function int32 Kerning(this, uint32 left, uint32 right)
     {
+        match (PositioningKerning(this.bytes, this.positioning, left, right))
+        {
+            Some(value) => return value
+            None => {}
+        }
         let key = left << 16 | right
         mutable index low = 0
         mutable index high = this.kerningCount

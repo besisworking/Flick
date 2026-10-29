@@ -23,6 +23,8 @@ out = ['module standard.font', '',
        '// (растеризатор с точной площадью, без подсказок).', '']
 out += array('TestFont', list(short), 'Шрифт с короткой таблицей `loca`.')
 out += array('TestFontLongOffsets', list(long_), 'Тот же шрифт с длинной таблицей `loca`.')
+positioning = open('test_positioning.ttf', 'rb').read()
+out += array('TestFontPositioning', list(positioning), 'Тот же шрифт с кернингом в `GPOS` (пары глифов, классов, расширение) вместо `kern`.')
 
 face = freetype.Face('test.ttf')
 cases = [('A', 0x41, 20), ('O', 0x4F, 20), ('S', 0x53, 20), ('Aacute', 0xC1, 20),
@@ -118,6 +120,25 @@ out += ['may_block function boolean GlyphMatches(Array<uint8> bytes, uint32 char
         '{', font_value('bytes'),
         '    return MatchesReference(font, character, pixels, expected, width, height, left, top)', '}', '']
 
+# Кернинг из GPOS: эталон — HarfBuzz (сдвиг шага первого глифа пары).
+import uharfbuzz as hb
+hb_font = hb.Font(hb.Face(hb.Blob.from_file_path('test_positioning.ttf')))
+characters = [0x41, 0x4F, 0x53, 0x7C, 0x1F600, 0x20, 0x42]
+pairs = []
+for left in characters:
+    for right in characters:
+        buf = hb.Buffer(); buf.add_codepoints([left, right]); buf.guess_segment_properties()
+        hb.shape(hb_font, buf, {'kern': True})
+        first = buf.glyph_infos[0].codepoint
+        pairs.append((left, right, buf.glyph_positions[0].x_advance - hb_font.get_glyph_h_advance(first)))
+out += ['/// Кернинг из `GPOS` — как у HarfBuzz для всех пар символов «A O S | ☺ пробел B».',
+        'test KerningFromPositioningMatchesHarfBuzz', '{',
+        '    let font = match (Font.Parse(TestFontPositioning))', '    {', '        Ok(font) => font',
+        '        Error(_) =>', '        {', '            Test.Expect(false)', '            return', '        }', '    }']
+for left, right, value in pairs:
+    out.append(f'    Test.Expect(font.Kerning(font.GlyphOf({left}), font.GlyphOf({right})) == {value})')
+out += ['}', '']
+
 # Ошибки разбора.
 out += ['test DamagedFontsAreRefused', '{',
         '    uint8 zero = 0',
@@ -204,5 +225,43 @@ out += ['/// Испорченный шрифт не останавливает �
         '    // Большая часть копий всё ещё шрифт: испорчены глифы и метрики, а не заголовок.',
         '    Test.Expect(parsed > 100)',
         '}', '']
+# Испорченный GPOS: байты меняются только внутри таблицы GPOS, кернинг всех пар глифов.
+from fontTools.ttLib.sfnt import SFNTReader
+import io
+reader = SFNTReader(io.BytesIO(positioning))
+gpos_start = reader.tables['GPOS'].offset
+gpos_length = reader.tables['GPOS'].length
+out += ['/// Испорченная таблица `GPOS` не останавливает программу: 20 копий, в каждой изменены',
+        '/// 2 байта таблицы; кернинг пар первых глифов отвечает каким-то числом.',
+        'test DamagedPositioningNeverStopsTheProgram', '{',
+        '    uint8 zero = 0',
+        '    uint32 rounds = 20',
+        f'    index start = {gpos_start}',
+        f'    index length = {gpos_length}',
+        '    mutable uint32 seed = 777',
+        '    mutable int64 total = 0',
+        '    region frame capacity 65536', '    {',
+        '        var copy = match (frame.NewArray(TestFontPositioning.count, zero))', '        {',
+        '            Ok(array) => array', '            Error(_) => return', '        }',
+        '        for (let place in 0..TestFontPositioning.count)', '        {',
+        '            copy[place] = TestFontPositioning[place]', '        }',
+        '        for (let _ in 0..rounds)', '        {',
+        '            seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)',
+        '            let first = start + index.From(seed >> 8) % length',
+        '            seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)',
+        '            let second = start + index.From(seed >> 8) % length',
+        '            seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)',
+        '            copy[first] = uint8.WrappingFrom(seed >> 24)',
+        '            copy[second] = uint8.WrappingFrom(seed >> 16)',
+        '            match (Font.Parse(copy))', '            {',
+        '                Ok(font) =>', '                {',
+        '                    for (let left in 0..font.GlyphCount().Minimum(3))', '                    {',
+        '                        for (let right in 0..font.GlyphCount().Minimum(3))', '                        {',
+        '                            total = total + int64.From(font.Kerning(left, right))', '                        }', '                    }',
+        '                }',
+        '                Error(_) => {}', '            }',
+        '            copy[first] = TestFontPositioning[first]',
+        '            copy[second] = TestFontPositioning[second]', '        }', '    }',
+        '    Test.Expect(total != 1)', '}', '']
 open(sys.argv[1], 'w').write('\n'.join(out))
 for item in rendered: print(item)

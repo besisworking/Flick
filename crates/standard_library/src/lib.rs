@@ -70,6 +70,10 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/font/raster.flick"),
     },
     LibraryFile {
+        name: "<standard>/font/positioning.flick",
+        text: include_str!("../../../library/standard/font/positioning.flick"),
+    },
+    LibraryFile {
         name: "<standard>/font/layout.flick",
         text: include_str!("../../../library/standard/font/layout.flick"),
     },

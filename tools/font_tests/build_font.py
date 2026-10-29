@@ -90,7 +90,33 @@ subtable.coverage = 1
 subtable.format = 0
 subtable.kernTable = {('A', 'O'): -50, ('O', 'A'): -40, ('A', 'smile'): 30, ('S', 'S'): -5}
 kern.kernTables = [subtable]
-fb.font['kern'] = kern
+if len(sys.argv) > 2 and sys.argv[2] == "positioning":
+    # Кернинг в GPOS вместо kern: пары глифов (формат 1), пары классов (формат 2) и поиск
+    # через расширение (тип 9).
+    from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+    addOpenTypeFeaturesFromString(fb.font, """
+languagesystem DFLT dflt;
+@Round = [O S];
+@Tall = [A bar];
+lookup Pairs {
+    pos A O -60;
+    pos A smile 25;
+    pos O A -45;
+} Pairs;
+lookup Classes {
+    pos @Round @Tall -20;
+} Classes;
+lookup Extended useExtension {
+    pos S S -7;
+} Extended;
+feature kern {
+    lookup Pairs;
+    lookup Classes;
+    lookup Extended;
+} kern;
+""")
+else:
+    fb.font['kern'] = kern
 if len(sys.argv) > 2 and sys.argv[2] == "long":
     # Глифы без выравнивания по 2 байта: смещения нечётные — таблица loca длинная.
     fb.font["glyf"].padding = 1

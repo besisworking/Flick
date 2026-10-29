@@ -316,7 +316,7 @@ may_block function Result<GpuTexture, LoadError> LoadTexture(shared Region level
 |---|---|
 | `Font.Parse(bytes)` | `Result<Font, FontError>`: таблицы `head`, `hhea`, `maxp`, `cmap` (форматы 4 и 12 — символы и за пределами BMP), `loca` (обеих длин), `glyf`, `hmtx`, `kern`. `FontError`: `WrongFormat`, `Unsupported` (контуры CFF), `Damaged`, `RegionFull`. Испорченный файл — ошибка, а не остановка программы |
 | `font.GlyphOf(character)` | номер глифа символа Unicode (0 — нет в шрифте) |
-| `font.Advance(glyph)`, `LeftBearing(glyph)`, `Kerning(left, right)` | шаг глифа, отступ до него, поправка шага пары (таблица `kern`) — в единицах шрифта |
+| `font.Advance(glyph)`, `LeftBearing(glyph)`, `Kerning(left, right)` | шаг глифа, отступ до него, поправка шага пары — в единицах шрифта. Кернинг — из `GPOS` (возможность `kern`: пары глифов и классов, расширения), а если её нет — из таблицы `kern`; совпадает с HarfBuzz на всех проверенных парах |
 | `font.UnitsPerEm()`, `Ascent()`, `Descent()`, `LineGap()`, `LineStep()` | размеры шрифта |
 | `font.ScaleForPixelsPerEm(pixels)`, `ScaleForPixelHeight(pixels)` | масштаб «точек на единицу» |
 | `font.RenderGlyph(frame, glyph, scale)` | `GlyphBitmap` (`width`, `height`, `left`, `top`, `coverage` 0…255): покрытие по точной площади контура; кривые — отрезками с отклонением меньше 1/64 точки; составные глифы со сдвигом, масштабом и поворотом |
@@ -332,7 +332,10 @@ FreeType (в худшей точке — до нескольких ступен�
 300 испорченных копий шрифта программу не останавливают. Сверка на настоящих шрифтах
 (DejaVu Sans и Serif, Caladea, Carlito — около 8000 глифов в размерах 9–40 точек): среднее
 расхождение с FreeType — около одной ступени из 255, рамка совпадает у 98–100% глифов
-(остальные — на 1/64 точки у частей составных глифов). Кернинг из `GPOS` пока не читается.
+(остальные — на 1/64 точки у частей составных глифов). Кернинг тех же шрифтов (5476 пар,
+из них 1016 с поправкой) совпадает с HarfBuzz полностью. Испорченная `GPOS` не превращает
+вызов в долгий цикл: один вызов просматривает не больше 8 возможностей `kern` и 2048
+подтаблиц.
 
 Пример — `examples/text`: строка шрифтом TrueType в картинку PNG
 (`flick run examples/text -- шрифт.ttf "текст" картинка.png 48`).

@@ -1,0 +1,328 @@
+module standard.font
+
+// Кернинг из таблицы `GPOS` (OpenType): возможность `kern`, поиски типа 2 (пары) и 9
+// (расширение, ведущее к паре). Пара задаётся глифами (формат 1) или классами глифов
+// (формат 2). Каждое чтение проверяет границы таблицы: испорченная таблица даёт неверный
+// сдвиг, но не останавливает программу.
+
+/// Таблица `GPOS`.
+constant uint32 PositioningTable = 0x47504F53
+
+/// Поиск пары и расширение.
+constant uint32 PairLookup = 2
+constant uint32 ExtensionLookup = 9
+
+/// Сколько записей списков читается самое большее (защита от испорченных счётчиков).
+constant index LongestList = 4096
+
+/// Работа одного вызова — не больше: возможностей `kern` и подтаблиц всего. Испорченные
+/// счётчики не превращают вызов в долгий цикл (вложенные списки иначе перемножаются).
+constant index MostKerningFeatures = 8
+constant index MostSubtables = 2048
+
+/// Поправка шага пары из `GPOS`: `None` — в таблице нет возможности `kern` (тогда кернинг
+/// берётся из таблицы `kern`). Берётся первая возможность `kern`, у которой нашлась пара;
+/// значения её поисков складываются.
+realtime function Option<int32> PositioningKerning(
+    Array<uint8> bytes,
+    TableSpan table,
+    uint32 left,
+    uint32 right
+)
+{
+    if (table.length < 10)
+    {
+        return Option.None
+    }
+    let features = index.From(Read16(bytes, table, 6))
+    let lookups = index.From(Read16(bytes, table, 8))
+    let featureCount = index.From(Read16(bytes, table, features)).Minimum(LongestList)
+    let lookupCount = index.From(Read16(bytes, table, lookups))
+    mutable boolean hasKerning = false
+    mutable index kerningFeatures = 0
+    mutable index budget = MostSubtables
+    for (let number in 0..featureCount)
+    {
+        let record = features + 2 + number * 6
+        if (Read32(bytes, table, record) == KerningTable && kerningFeatures < MostKerningFeatures)
+        {
+            hasKerning = true
+            kerningFeatures = kerningFeatures + 1
+            let feature = features + index.From(Read16(bytes, table, record + 4))
+            let indexCount = index.From(Read16(bytes, table, feature + 2)).Minimum(LongestList)
+            mutable boolean matched = false
+            mutable int32 total = 0
+            mutable index position = 0
+            while (position < indexCount && budget > 0) maximum_iterations 4096
+            {
+                let lookupNumber = index.From(Read16(bytes, table, feature + 4 + position * 2))
+                if (lookupNumber < lookupCount && budget > 0)
+                {
+                    let lookup = lookups +
+                        index.From(Read16(bytes, table, lookups + 2 + lookupNumber * 2))
+                    let subtables = index.From(Read16(bytes, table, lookup + 4)).Minimum(budget)
+                    budget = budget - subtables
+                    match (PairInLookup(bytes, table, lookup, subtables, left, right))
+                    {
+                        Some(value) =>
+                        {
+                            matched = true
+                            total = total.WrappingAdd(value)
+                        }
+                        None => {}
+                    }
+                }
+                position = position + 1
+            }
+            if (matched)
+            {
+                return Option.Some(total)
+            }
+        }
+    }
+    if (hasKerning)
+    {
+        return Option.Some(0)
+    }
+    return Option.None
+}
+
+/// Пара в поиске: первая из `subtableCount` подтаблиц, которая применяется к первому глифу.
+realtime function Option<int32> PairInLookup(
+    Array<uint8> bytes,
+    TableSpan table,
+    index lookup,
+    index subtableCount,
+    uint32 left,
+    uint32 right
+)
+{
+    let lookupType = Read16(bytes, table, lookup)
+    for (let number in 0..subtableCount)
+    {
+        mutable index subtable = lookup + index.From(Read16(bytes, table, lookup + 6 + number * 2))
+        mutable uint32 kind = lookupType
+        if (kind == ExtensionLookup)
+        {
+            kind = Read16(bytes, table, subtable + 2)
+            subtable = subtable + index.From(Read32(bytes, table, subtable + 4))
+        }
+        if (kind == PairLookup)
+        {
+            match (PairInSubtable(bytes, table, subtable, left, right))
+            {
+                Some(value) => return Option.Some(value)
+                None => {}
+            }
+        }
+    }
+    return Option.None
+}
+
+/// Подтаблица пар: формат 1 — пары глифов, формат 2 — пары классов. `None` — к паре не
+/// применяется.
+realtime function Option<int32> PairInSubtable(
+    Array<uint8> bytes,
+    TableSpan table,
+    index subtable,
+    uint32 left,
+    uint32 right
+)
+{
+    let format = Read16(bytes, table, subtable)
+    let coverage = subtable + index.From(Read16(bytes, table, subtable + 2))
+    let firstFormat = Read16(bytes, table, subtable + 4)
+    let secondFormat = Read16(bytes, table, subtable + 6)
+    let coverageIndex = match (CoverageIndex(bytes, table, coverage, left))
+    {
+        Some(found) => found
+        None => return Option.None
+    }
+    let firstSize = index.From(firstFormat & 0xFF).CountOnes() * 2
+    let secondSize = index.From(secondFormat & 0xFF).CountOnes() * 2
+    if (format == 1)
+    {
+        let setCount = index.From(Read16(bytes, table, subtable + 8))
+        if (coverageIndex >= setCount)
+        {
+            return Option.None
+        }
+        let set = subtable + index.From(Read16(bytes, table, subtable + 10 + coverageIndex * 2))
+        let pairCount = index.From(Read16(bytes, table, set))
+        let recordSize = 2 + firstSize + secondSize
+        mutable index low = 0
+        mutable index high = pairCount
+        while (low < high) maximum_iterations 40
+        {
+            let middle = (low + high) / 2
+            let record = set + 2 + middle * recordSize
+            let second = Read16(bytes, table, record)
+            if (second == right)
+            {
+                return Option.Some(AdvanceIn(bytes, table, record + 2, firstFormat))
+            }
+            if (second < right)
+            {
+                low = middle + 1
+            }
+            else
+            {
+                high = middle
+            }
+        }
+        return Option.None
+    }
+    if (format == 2)
+    {
+        let firstClasses = subtable + index.From(Read16(bytes, table, subtable + 8))
+        let secondClasses = subtable + index.From(Read16(bytes, table, subtable + 10))
+        let firstClassCount = index.From(Read16(bytes, table, subtable + 12))
+        let secondClassCount = index.From(Read16(bytes, table, subtable + 14))
+        let firstClass = ClassOf(bytes, table, firstClasses, left)
+        let secondClass = ClassOf(bytes, table, secondClasses, right)
+        if (firstClass >= firstClassCount || secondClass >= secondClassCount)
+        {
+            return Option.None
+        }
+        let recordSize = firstSize + secondSize
+        let record = subtable + 16 + (firstClass * secondClassCount + secondClass) * recordSize
+        return Option.Some(AdvanceIn(bytes, table, record, firstFormat))
+    }
+    return Option.None
+}
+
+/// Сдвиг шага (`XAdvance`) из записи значений: поля идут по битам формата — `XPlacement`
+/// (1), `YPlacement` (2), `XAdvance` (4)…
+realtime function int32 AdvanceIn(Array<uint8> bytes, TableSpan table, index record, uint32 format)
+{
+    if (format & 4 == 0)
+    {
+        return 0
+    }
+    let before = index.From(format & 3).CountOnes() * 2
+    let value = int32.WrappingFrom(Read16(bytes, table, record + before))
+    if (value >= 32768)
+    {
+        return value - 65536
+    }
+    return value
+}
+
+/// Номер глифа в таблице покрытия (формат 1 — список, 2 — отрезки); `None` — его там нет.
+realtime function Option<index> CoverageIndex(
+    Array<uint8> bytes,
+    TableSpan table,
+    index coverage,
+    uint32 glyph
+)
+{
+    let format = Read16(bytes, table, coverage)
+    let count = index.From(Read16(bytes, table, coverage + 2))
+    mutable index low = 0
+    mutable index high = count
+    if (format == 1)
+    {
+        while (low < high) maximum_iterations 40
+        {
+            let middle = (low + high) / 2
+            let found = Read16(bytes, table, coverage + 4 + middle * 2)
+            if (found == glyph)
+            {
+                return Option.Some(middle)
+            }
+            if (found < glyph)
+            {
+                low = middle + 1
+            }
+            else
+            {
+                high = middle
+            }
+        }
+        return Option.None
+    }
+    if (format == 2)
+    {
+        while (low < high) maximum_iterations 40
+        {
+            let middle = (low + high) / 2
+            let range = coverage + 4 + middle * 6
+            let start = Read16(bytes, table, range)
+            let end = Read16(bytes, table, range + 2)
+            if (glyph < start)
+            {
+                high = middle
+            }
+            else if (glyph > end)
+            {
+                low = middle + 1
+            }
+            else
+            {
+                let first = index.From(Read16(bytes, table, range + 4))
+                return Option.Some(first + index.From(glyph - start))
+            }
+        }
+    }
+    return Option.None
+}
+
+/// Класс глифа (формат 1 — подряд от первого глифа, 2 — отрезки); не названный — класс 0.
+realtime function index ClassOf(Array<uint8> bytes, TableSpan table, index classes, uint32 glyph)
+{
+    let format = Read16(bytes, table, classes)
+    if (format == 1)
+    {
+        let start = Read16(bytes, table, classes + 2)
+        let count = Read16(bytes, table, classes + 4)
+        if (glyph < start || glyph - start >= count)
+        {
+            return 0
+        }
+        return index.From(Read16(bytes, table, classes + 6 + index.From(glyph - start) * 2))
+    }
+    if (format == 2)
+    {
+        mutable index low = 0
+        mutable index high = index.From(Read16(bytes, table, classes + 2))
+        while (low < high) maximum_iterations 40
+        {
+            let middle = (low + high) / 2
+            let range = classes + 4 + middle * 6
+            let start = Read16(bytes, table, range)
+            let end = Read16(bytes, table, range + 2)
+            if (glyph < start)
+            {
+                high = middle
+            }
+            else if (glyph > end)
+            {
+                low = middle + 1
+            }
+            else
+            {
+                return index.From(Read16(bytes, table, range + 4))
+            }
+        }
+    }
+    return 0
+}
+
+/// Числа таблицы по смещению от её начала; за её пределами — 0.
+realtime function uint32 Read16(Array<uint8> bytes, TableSpan table, index offset)
+{
+    if (offset >= table.length || table.length - offset < 2)
+    {
+        return 0
+    }
+    return Unsigned16(bytes, table.start + offset)
+}
+
+realtime function uint32 Read32(Array<uint8> bytes, TableSpan table, index offset)
+{
+    if (offset >= table.length || table.length - offset < 4)
+    {
+        return 0
+    }
+    return Unsigned32(bytes, table.start + offset)
+}
