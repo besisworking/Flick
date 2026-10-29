@@ -179,35 +179,8 @@ function Result<VorbisSetup, AudioError> ReadVorbisHeaders(shared Region work, O
         return error(AudioError.Damaged)
     }
     var identification = PacketBits(packets, 0)
-    if (!HeaderOfKind(identification, 1))
-    {
-        return error(AudioError.WrongFormat)
-    }
-    if (identification.Read(32) != 0)
-    {
-        return error(AudioError.Unsupported)
-    }
-    let channels = identification.Read(8)
-    let sampleRate = identification.Read(32)
-    let _ = identification.Read(32)
-    let _ = identification.Read(32)
-    let _ = identification.Read(32)
-    uint32 one = 1
-    let shortExponent = identification.Read(4)
-    let longExponent = identification.Read(4)
-    let framing = identification.Read(1)
-    if (identification.exhausted || framing != 1 || channels == 0 || sampleRate == 0)
-    {
-        return error(AudioError.Damaged)
-    }
-    if (shortExponent < 6 || longExponent > 13 || shortExponent > longExponent)
-    {
-        return error(AudioError.Damaged)
-    }
-    if (channels > 2)
-    {
-        return error(AudioError.Unsupported)
-    }
+    let shape = try ReadIdentification(identification)
+    let channels = shape.channels
     var comments = PacketBits(packets, 1)
     if (!HeaderOfKind(comments, 3))
     {
@@ -341,15 +314,166 @@ function Result<VorbisSetup, AudioError> ReadVorbisHeaders(shared Region work, O
     }
     return ok(VorbisSetup{
         channels: channels,
-        sampleRate: sampleRate,
-        shortBlock: index.From(one << shortExponent),
-        longBlock: index.From(one << longExponent),
+        sampleRate: shape.sampleRate,
+        shortBlock: shape.shortBlock,
+        longBlock: shape.longBlock,
         books: books,
         floors: floors,
         residues: residues,
         mappings: mappings,
         modes: modes
     })
+}
+
+/// Главное из первого заголовка: каналы, частота, размеры блоков.
+struct VorbisShape
+{
+    uint32 channels
+    uint32 sampleRate
+    index shortBlock
+    index longBlock
+}
+
+/// Первый заголовок (вид 1) с начала пакета.
+function Result<VorbisShape, AudioError> ReadIdentification(exclusive VorbisBits identification)
+{
+    if (!HeaderOfKind(identification, 1))
+    {
+        return error(AudioError.WrongFormat)
+    }
+    if (identification.Read(32) != 0)
+    {
+        return error(AudioError.Unsupported)
+    }
+    let channels = identification.Read(8)
+    let sampleRate = identification.Read(32)
+    let _ = identification.Read(32)
+    let _ = identification.Read(32)
+    let _ = identification.Read(32)
+    uint32 one = 1
+    let shortExponent = identification.Read(4)
+    let longExponent = identification.Read(4)
+    let framing = identification.Read(1)
+    if (identification.exhausted || framing != 1 || channels == 0 || sampleRate == 0)
+    {
+        return error(AudioError.Damaged)
+    }
+    if (shortExponent < 6 || longExponent > 13 || shortExponent > longExponent)
+    {
+        return error(AudioError.Damaged)
+    }
+    if (channels > 2)
+    {
+        return error(AudioError.Unsupported)
+    }
+    return ok(VorbisShape{
+        channels: channels,
+        sampleRate: sampleRate,
+        shortBlock: index.From(one << shortExponent),
+        longBlock: index.From(one << longExponent)
+    })
+}
+
+/// Память, которую займёт разбор третьего заголовка (вид 5), — с запасом. Книги кодов
+/// проходятся без сохранения (их размер зависит от данных); полы, остатки, карты и режимы
+/// малы и ограничены спецификацией — на них берётся постоянный запас.
+function Result<index, AudioError> MeasureVorbisSetup(exclusive VorbisBits bits)
+{
+    if (!HeaderOfKind(bits, 5))
+    {
+        return error(AudioError.Damaged)
+    }
+    // Каждому массиву — запас на выравнивание.
+    index slack = 16
+    let bookCount = bits.Read(8) + 1
+    mutable index total = 512 * 1024 + index.From(bookCount) * (32 + 6 * slack + 33 * 4)
+    for (let _ in 0..bookCount)
+    {
+        if (bits.Read(24) != 0x564342)
+        {
+            return error(AudioError.Damaged)
+        }
+        let dimensions = bits.Read(16)
+        let entries = bits.Read(24)
+        if (dimensions == 0 || entries == 0 || bits.exhausted)
+        {
+            return error(AudioError.Damaged)
+        }
+        if (entries > MostCodebookEntries)
+        {
+            return error(AudioError.Unsupported)
+        }
+        if (!bits.Flag())
+        {
+            let sparse = bits.Flag()
+            for (let _ in 0..entries)
+            {
+                if (!sparse || bits.Flag())
+                {
+                    let _ = bits.Read(5)
+                }
+            }
+        }
+        else
+        {
+            mutable uint32 current = 0
+            let _ = bits.Read(5)
+            mutable uint32 length = 1
+            while (current < entries) maximum_iterations 40
+            {
+                let number = bits.Read(BitLength(entries - current))
+                if (number > entries - current || length > 32)
+                {
+                    return error(AudioError.Damaged)
+                }
+                current = current + number
+                length = length + 1
+                if (bits.exhausted)
+                {
+                    return error(AudioError.Damaged)
+                }
+            }
+        }
+        if (bits.exhausted)
+        {
+            return error(AudioError.Damaged)
+        }
+        // Длины кодов и дерево.
+        let entryCount = index.From(entries)
+        total = total + entryCount + (entryCount + 1) * 8
+        let lookup = bits.Read(4)
+        if (lookup == 1 || lookup == 2)
+        {
+            let _ = bits.Read(32)
+            let _ = bits.Read(32)
+            let valueBits = bits.Read(4) + 1
+            let _ = bits.Flag()
+            mutable uint64 lookupValues = uint64.From(entries) * uint64.From(dimensions)
+            if (lookup == 1)
+            {
+                lookupValues = uint64.From(LatticeValues(entries, dimensions))
+            }
+            let values = uint64.From(entries) * uint64.From(dimensions)
+            if (lookupValues > MostCodebookValues || values > MostCodebookValues)
+            {
+                return error(AudioError.Unsupported)
+            }
+            for (let _ in 0..lookupValues)
+            {
+                let _ = bits.Read(valueBits)
+            }
+            if (bits.exhausted)
+            {
+                return error(AudioError.Damaged)
+            }
+            total = total + index.From(lookupValues) * 4 + index.From(values) * 4
+        }
+        else if (lookup != 0)
+        {
+            return error(AudioError.Damaged)
+        }
+    }
+    return ok(total)
 }
 
 /// Массив в регионе; нет места — `RegionFull`.

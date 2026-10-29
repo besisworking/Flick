@@ -405,3 +405,76 @@ function boolean IsOggPageHeader(Array<uint8> bytes, index place)
     }
     return false
 }
+
+/// Поток кусками неудобной длины даёт те же отсчёты, что чтение целиком; по кругу — те же
+/// отсчёты снова; памяти хватает ровно столько, сколько говорит `OggVorbisMemory`.
+test VorbisStreamsInPieces
+{
+    region frame capacity 1024 * 1024
+    {
+        match (HexBytes(frame, TinyVorbisHex))
+        {
+            Ok(bytes) =>
+            {
+                let whole = match (DecodeOggVorbis(frame, bytes))
+                {
+                    Ok(sound) => sound.samples
+                    Error(_) => return
+                }
+                let memory = match (OggVorbisMemory(bytes))
+                {
+                    Ok(found) => found
+                    Error(_) => return
+                }
+                region music capacity memory
+                {
+                    match (OpenOggVorbis(music, bytes))
+                    {
+                        Ok(opened) =>
+                        {
+                            var stream = opened
+                            Test.ExpectEqual(stream.FrameCount(), 2400)
+                            var piece = match (frame.NewArray(97 * 2, float32.From(0.0)))
+                            {
+                                Ok(array) => array
+                                Error(_) => return
+                            }
+                            mutable boolean same = true
+                            mutable index position = 0
+                            index rounds = 30
+                            for (let _ in 0..rounds)
+                            {
+                                let got = stream.Read(piece)
+                                for (let place in 0..got * 2)
+                                {
+                                    same = same && piece[place] == whole[position * 2 + place]
+                                }
+                                position = position + got
+                            }
+                            Test.Expect(same)
+                            Test.ExpectEqual(position, 2400)
+                            Test.ExpectEqual(stream.Position(), 2400)
+                            // По кругу: конец потока и сразу его начало.
+                            stream.Rewind()
+                            var looped = match (frame.NewArray(3000 * 2, float32.From(0.0)))
+                            {
+                                Ok(array) => array
+                                Error(_) => return
+                            }
+                            Test.ExpectEqual(stream.ReadLooping(looped), 3000)
+                            mutable boolean repeated = true
+                            for (let place in 0..looped.count)
+                            {
+                                repeated = repeated && looped[place] == whole[place % whole.count]
+                            }
+                            Test.Expect(repeated)
+                            Test.ExpectEqual(stream.Position(), 600)
+                        }
+                        Error(_) => Test.Expect(false)
+                    }
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

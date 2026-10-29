@@ -118,63 +118,225 @@ struct VorbisState
     Array<float32> longSlope
 }
 
-/// Читает звук Ogg Vorbis: моно или стерео, любые размеры блоков, полы вида 1, остатки всех
-/// трёх видов, связанные пары каналов. Отсчёты — `float32` в регионе `frame`, длина — по
-/// отметке времени последней страницы (как у libvorbis). Полы вида 0 (устаревшие) и
-/// больше двух каналов — `Unsupported`; испорченный файл — ошибка, а не остановка.
+/// Поток Ogg Vorbis: сжатые пакеты лежат в памяти, звук декодируется кусками по запросу —
+/// для музыки и длинных звуков, которые целиком в `float32` заняли бы в 10–20 раз больше.
+/// Всё нужное для декодирования выделяется при открытии; `Read` память не выделяет.
+public struct VorbisStream
+{
+    OggPackets packets
+    VorbisSetup setup
+    VorbisState state
+    /// Читатель битов нынешнего пакета (поле, а не переменная: правило C видит, что он и
+    /// состояние — разные части потока).
+    VorbisBits bits
+    /// Готовые моменты, ещё не отданные `Read` (по каналам подряд).
+    Array<float32> pending
+    index pendingStart
+    index pendingCount
+    index nextPacket
+    /// Моментов в потоке и сколько уже декодировано.
+    index frameCount
+    index framesDecoded
+}
+
+/// Открывает поток Ogg Vorbis: пакеты, настройка и состояние — в регионе `frame`, байты
+/// файла после открытия не нужны. Сколько памяти нужно — `OggVorbisMemory(bytes)`.
+public function Result<VorbisStream, AudioError> OpenOggVorbis(
+    shared Region frame,
+    Array<uint8> bytes
+)
+{
+    let packets = try ReadOggPackets(frame, bytes)
+    let setup = try ReadVorbisHeaders(frame, packets)
+    if (packets.lastGranule < 0)
+    {
+        return error(AudioError.Damaged)
+    }
+    let frameCount = index.WrappingFrom(packets.lastGranule)
+    if (frameCount > 0x40000000)
+    {
+        return error(AudioError.Unsupported)
+    }
+    let state = try NewVorbisState(frame, setup)
+    let pending = try NewArrayIn(
+        frame,
+        state.longHalf * index.From(setup.channels),
+        float32.From(0.0)
+    )
+    return ok(VorbisStream{
+        packets: packets,
+        setup: setup,
+        state: state,
+        bits: PacketBits(packets, 0),
+        pending: pending,
+        pendingStart: 0,
+        pendingCount: 0,
+        nextPacket: 3,
+        frameCount: frameCount,
+        framesDecoded: 0
+    })
+}
+
+/// Сколько байтов региона займёт `OpenOggVorbis` для этого файла (с запасом на
+/// выравнивание). Считается по заголовкам, без декодирования звука.
+public function Result<index, AudioError> OggVorbisMemory(Array<uint8> bytes)
+{
+    region probe capacity bytes.count + 64 * 1024
+    {
+        let packets = try ReadOggPackets(probe, bytes)
+        if (packets.count < 3)
+        {
+            return error(AudioError.Damaged)
+        }
+        var identification = PacketBits(packets, 0)
+        let shape = try ReadIdentification(identification)
+        var bits = PacketBits(packets, 2)
+        let setup = try MeasureVorbisSetup(bits)
+        let longHalf = shape.longBlock / 2
+        let channels = index.From(shape.channels)
+        // Пакеты — копия байтов и концы пакетов; состояние — буферы и таблицы MDCT.
+        let packetBytes = packets.data.count + packets.ends.count * 4 + 1024 + 256 * 4
+        let stateBytes = channels * longHalf * 4 * 7 + channels * 65 * 5 + 65 * 5 +
+            longHalf * 4 * 3 + 16 * 4 + (shape.longBlock + shape.shortBlock) * 7 + 4096
+        return ok(packetBytes + setup + stateBytes + 64 * 1024)
+    }
+}
+
+extend VorbisStream
+{
+    public realtime function uint32 SampleRate(this)
+    {
+        return this.setup.sampleRate
+    }
+
+    public realtime function uint32 Channels(this)
+    {
+        return this.setup.channels
+    }
+
+    /// Моментов (отсчётов на канал) во всём потоке.
+    public realtime function index FrameCount(this)
+    {
+        return this.frameCount
+    }
+
+    /// Сколько моментов уже отдано `Read`.
+    public realtime function index Position(this)
+    {
+        return this.framesDecoded - this.pendingCount
+    }
+
+    /// Следующие моменты — в `output` (по каналам подряд, `output.count / Channels()`
+    /// моментов). Ответ — сколько моментов записано; меньше запрошенного — поток кончился.
+    public realtime function index Read(exclusive this, exclusive Array<float32> output)
+    {
+        let channels = this.state.channels
+        let wanted = output.count / channels
+        mutable index done = 0
+        // Каждый шаг либо отдаёт готовое, либо декодирует пакет.
+        let steps = 2 * this.packets.count + 2
+        for (let _ in 0..steps)
+        {
+            if (done >= wanted)
+            {
+                break
+            }
+            if (this.pendingCount > 0)
+            {
+                let taken = this.pendingCount.Minimum(wanted - done)
+                let from = this.pendingStart * channels
+                for (let place in 0..taken * channels)
+                {
+                    output[done * channels + place] = this.pending[from + place]
+                }
+                this.pendingStart = this.pendingStart + taken
+                this.pendingCount = this.pendingCount - taken
+                done = done + taken
+            }
+            else
+            {
+                if (this.nextPacket >= this.packets.count || this.framesDecoded >= this.frameCount)
+                {
+                    break
+                }
+                this.bits = PacketBits(this.packets, this.nextPacket)
+                this.nextPacket = this.nextPacket + 1
+                let size = this.state.DecodeAudioPacket(this.bits, this.setup)
+                if (size > 0)
+                {
+                    let remaining = this.frameCount - this.framesDecoded
+                    let produced = this.state.Emit(size, this.pending, 0, remaining)
+                    this.pendingStart = 0
+                    this.pendingCount = produced
+                    this.framesDecoded = this.framesDecoded + produced
+                }
+            }
+        }
+        return done
+    }
+
+    /// Как `Read`, но в конце поток начинается сначала: `output` заполняется всегда (если в
+    /// потоке есть хоть один момент). Для музыки по кругу.
+    public realtime function index ReadLooping(exclusive this, exclusive Array<float32> output)
+    {
+        let channels = this.state.channels
+        let wanted = output.count / channels
+        mutable index done = this.Read(output)
+        if (this.frameCount == 0)
+        {
+            return done
+        }
+        // Каждый круг отдаёт весь поток или заполняет остаток.
+        let rounds = wanted / this.frameCount + 2
+        for (let _ in 0..rounds)
+        {
+            if (done >= wanted)
+            {
+                break
+            }
+            this.Rewind()
+            done = done + this.Read(output[done * channels..wanted * channels])
+        }
+        return done
+    }
+
+    /// В начало: дальше `Read` отдаёт поток с первого момента, точно так же, как в первый раз.
+    public realtime function void Rewind(exclusive this)
+    {
+        this.state.previousSize = 0
+        this.nextPacket = 3
+        this.pendingStart = 0
+        this.pendingCount = 0
+        this.framesDecoded = 0
+    }
+}
+
+/// Читает звук Ogg Vorbis целиком: моно или стерео, любые размеры блоков, полы вида 1,
+/// остатки всех трёх видов, связанные пары каналов. Отсчёты — `float32` в регионе `frame`,
+/// длина — по отметке времени последней страницы (как у libvorbis). Полы вида 0
+/// (устаревшие) и больше двух каналов — `Unsupported`; испорченный файл — ошибка, а не
+/// остановка.
 public function Result<Sound, AudioError> DecodeOggVorbis(
     shared Region frame,
     shared Array<uint8> bytes
 )
 {
-    // Пакеты, настройка и состояние — в своих регионах: правило C видит, что это разные
-    // данные.
-    region stream capacity bytes.count + 16 * 1024
+    let memory = try OggVorbisMemory(bytes)
+    region decoding capacity memory
     {
-        let packets = try ReadOggPackets(stream, bytes)
-        region codec capacity bytes.count * 24 + 4 * 1024 * 1024
+        var stream = try OpenOggVorbis(decoding, bytes)
+        let channels = index.From(stream.Channels())
+        var samples = match (frame.NewArray(stream.FrameCount() * channels, float32.From(0.0)))
         {
-            let setup = try ReadVorbisHeaders(codec, packets)
-            if (packets.lastGranule < 0)
-            {
-                return error(AudioError.Damaged)
-            }
-            let frames = index.WrappingFrom(packets.lastGranule)
-            let channels = index.From(setup.channels)
-            if (frames > 0x40000000)
-            {
-                return error(AudioError.Unsupported)
-            }
-            var samples = match (frame.NewArray(frames * channels, float32.From(0.0)))
-            {
-                Ok(array) => array
-                Error(_) => return error(AudioError.RegionFull)
-            }
-            region decoding capacity setup.longBlock * 64 + 64 * 1024
-            {
-                var state = try NewVorbisState(decoding, setup)
-                mutable index written = 0
-                for (let packet in 3..packets.count)
-                {
-                    if (written >= frames)
-                    {
-                        break
-                    }
-                    var bits = PacketBits(packets, packet)
-                    let size = state.DecodeAudioPacket(bits, setup)
-                    if (size == 0)
-                    {
-                        continue
-                    }
-                    written = state.Emit(size, samples, written, frames)
-                }
-            }
-            return ok(Sound{
-                sampleRate: setup.sampleRate,
-                channels: setup.channels,
-                samples: samples
-            })
+            Ok(array) => array
+            Error(_) => return error(AudioError.RegionFull)
         }
+        let _ = stream.Read(samples)
+        return ok(Sound{
+            sampleRate: stream.SampleRate(),
+            channels: stream.Channels(),
+            samples: samples
+        })
     }
 }
 
@@ -280,7 +442,11 @@ extend VorbisState
 {
     /// Звуковой пакет: размер блока (0 — пакет не звуковой или испорчен до начала). Выход
     /// блока каждого канала после окна — в `blocks`.
-    function index DecodeAudioPacket(exclusive this, exclusive VorbisBits bits, VorbisSetup setup)
+    realtime function index DecodeAudioPacket(
+        exclusive this,
+        exclusive VorbisBits bits,
+        VorbisSetup setup
+    )
     {
         if (bits.Read(1) != 0)
         {
