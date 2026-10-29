@@ -145,6 +145,7 @@ pub const IMAGE_TILING_OPTIMAL: u32 = 0;
 pub const COLOR_WRITE_ALL: u32 = 0xF;
 pub const BLEND_OPERATION_ADD: u32 = 0;
 pub const VERTEX_INPUT_RATE_VERTEX: u32 = 0;
+pub const VERTEX_INPUT_RATE_INSTANCE: u32 = 1;
 pub const POLYGON_MODE_FILL: u32 = 0;
 pub const FILTER_LINEAR: u32 = 1;
 pub const MIPMAP_NEAREST: u32 = 0;

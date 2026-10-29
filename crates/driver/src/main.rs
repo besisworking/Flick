@@ -1372,6 +1372,7 @@ fn write_gpu_module(
     shaders: &[(
         intermediate_representation::FunctionId,
         intermediate_representation::ShaderStage,
+        bool,
     )],
     groups: &[intermediate_representation::GroupKernel],
     fragment_settings: &[(
@@ -1443,6 +1444,20 @@ fn write_gpu_module(
                     slot.field
                 ));
             }
+        }
+        for slot in &shader.instance_inputs {
+            text.push_str(&format!(
+                "  in  location {} (per copy): {} {}\n",
+                slot.location.unwrap_or(0),
+                intermediate_representation::render_type(module, &slot.value_type),
+                slot.field
+            ));
+        }
+        if shader.instance_stride > 0 {
+            text.push_str(&format!(
+                "  copies: array elements of {} bytes (vertex input rate INSTANCE)\n",
+                shader.instance_stride
+            ));
         }
         text.push_str(&resource_lines(module, &shader.textures, &shader.arrays));
         // Настройки конвейера: смешивание цвета и стороны треугольников.

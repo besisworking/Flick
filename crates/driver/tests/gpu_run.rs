@@ -243,6 +243,19 @@ fragment(blend: alpha) function vector4_float32 Glass(Painted pixel, float32 str
     return vector4_float32{x: pixel.tint.x, y: pixel.tint.y, z: pixel.tint.z, w: pixel.tint.w * strength}
 }
 
+struct Unit
+{
+    vector2_float32 offset
+    vector4_float32 tint
+}
+
+/// Копии одного треугольника: сдвиг и цвет — из данных копии.
+vertex(instance: unit) function Painted Stamp(Corner corner, Unit unit, float32 size)
+{
+    let place = corner.place
+    return Painted{position: vector4_float32{x: place.x * size + unit.offset.x * place.w, y: place.y * size + unit.offset.y * place.w, z: place.z, w: place.w}, tint: unit.tint}
+}
+
 /// Подъём из массива вершинного шейдера (длина массива — из привязки).
 vertex function Painted Moved(Corner corner, shared GpuArray<float32> lifts)
 {
@@ -327,6 +340,13 @@ may_block function Result<uint32, GpuError> Scene()
     moved.Write(1, At(0.6, -0.9, 0.01, 1.0, vector4_float32{x: 0.1, y: 0.8, z: 0.9, w: 1.0}))
     moved.Write(2, At(0.2, -0.5, 0.01, 1.0, vector4_float32{x: 0.5, y: 0.2, z: 0.5, w: 1.0}))
     try Gpu.Draw(Moved, Fill, moved, frame, lifts)
+    var stamps = try Gpu.NewArray(3, Unit{offset: vector2_float32{x: -0.6, y: 0.6}, tint: vector4_float32{x: 1.0, y: 1.0, z: 0.0, w: 1.0}})
+    stamps.Write(1, Unit{offset: vector2_float32{x: -0.2, y: 0.7}, tint: vector4_float32{x: 0.0, y: 1.0, z: 1.0, w: 1.0}})
+    stamps.Write(2, Unit{offset: vector2_float32{x: 0.3, y: 0.5}, tint: vector4_float32{x: 1.0, y: 0.0, z: 1.0, w: 1.0}})
+    var shape = try Gpu.NewArray(3, At(0.0, 0.0, 0.03, 1.0, red))
+    shape.Write(1, At(0.5, 0.0, 0.03, 1.0, red))
+    shape.Write(2, At(0.0, 0.5, 0.03, 1.0, red))
+    try Gpu.DrawInstances(Stamp, Fill, shape, stamps, frame, 0.4)
     for (let y in 0..height)
     {
         for (let x in 0..width)

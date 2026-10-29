@@ -1227,8 +1227,16 @@ fn fragment_shaders_take_drawing_settings() {
         "{",
         "    return pixel.tint",
         "}",
+        "vertex(instance: unit) function Pixel Stamp(Corner corner, Unit unit)",
+        "{",
+        "    return Pixel{}",
+        "}",
     ]);
     let rendered = tree(&text);
+    assert!(
+        rendered.contains("vertex(instance: unit) function Pixel Stamp"),
+        "{rendered}"
+    );
     assert!(
         rendered.contains("fragment(blend: alpha, faces: front) function"),
         "{rendered}"
@@ -1254,7 +1262,7 @@ fn fragment_shaders_take_drawing_settings() {
             "unknown blending `alfa`",
             "`faces` is set twice",
             "unknown drawing setting `depth`",
-            "a vertex shader has no drawing settings",
+            "a vertex shader has no setting `faces`",
         ]
     );
 }

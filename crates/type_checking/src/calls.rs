@@ -382,11 +382,15 @@ impl Checker<'_> {
         if Some(owner) == self.library.gpu && method_name == "Run" {
             return self.gpu_run_call(arguments, expected, span);
         }
-        if Some(owner) == self.library.gpu && method_name == "Draw" {
-            return self.gpu_draw_call(arguments, expected, span, false);
-        }
-        if Some(owner) == self.library.gpu && method_name == "DrawWithDepth" {
-            return self.gpu_draw_call(arguments, expected, span, true);
+        if Some(owner) == self.library.gpu
+            && let Some(with_depth) = match method_name {
+                "Draw" | "DrawInstances" => Some(false),
+                "DrawWithDepth" | "DrawInstancesWithDepth" => Some(true),
+                _ => None,
+            }
+        {
+            let instanced = method_name.starts_with("DrawInstances");
+            return self.gpu_draw_call(arguments, expected, span, with_depth, instanced);
         }
         let Some(signature) = self.method_signature(method, owner) else {
             self.check_loose_arguments(arguments);
@@ -1504,18 +1508,22 @@ impl Checker<'_> {
     /// `Gpu.Draw(Place, Shade, corners, frame, значения вершинного…, значения пиксельного…)`:
     /// треугольники из вершин массива (по три подряд) рисуются в текстуру. Вершинный шейдер
     /// берёт элемент массива, пиксельный — то, что вершинный возвращает. Массив и текстуры
-    /// рисование одалживает на время вызова.
+    /// рисование одалживает на время вызова. `Gpu.DrawInstances(Place, Shade, corners, units,
+    /// frame, …)` рисует треугольники столько раз, сколько элементов в `units`: вершинный
+    /// шейдер (`vertex(instance: unit)`) получает вторым параметром данные своей копии.
     fn gpu_draw_call(
         &mut self,
         arguments: &[Argument],
         expected: Option<&Type>,
         span: Span,
         with_depth: bool,
+        instanced: bool,
     ) -> Type {
-        let call_name = if with_depth {
-            "Gpu.DrawWithDepth"
-        } else {
-            "Gpu.Draw"
+        let call_name = match (instanced, with_depth) {
+            (false, false) => "Gpu.Draw",
+            (false, true) => "Gpu.DrawWithDepth",
+            (true, false) => "Gpu.DrawInstances",
+            (true, true) => "Gpu.DrawInstancesWithDepth",
         };
         let vertex = self.named_shader(arguments.first());
         let fragment = self.named_shader(arguments.get(1));
@@ -1529,7 +1537,8 @@ impl Checker<'_> {
                     "`{call_name}` draws with two shaders: first a `vertex function`, then a `fragment function`"
                 ),
                 Some(format!(
-                    "`{call_name}(Place, Shade, corners, frame{})`",
+                    "`{call_name}(Place, Shade, corners{}, frame{})`",
+                    if instanced { ", units" } else { "" },
                     if with_depth { ", depth" } else { "" }
                 )),
             );
@@ -1546,6 +1555,27 @@ impl Checker<'_> {
         };
         let vertex_name = self.symbol_name(vertex).to_string();
         let fragment_name = self.symbol_name(fragment).to_string();
+        let is_instanced = self.instanced_shaders.contains(&vertex);
+        if is_instanced != instanced {
+            let (message, help) = if instanced {
+                (
+                    format!("`{call_name}` needs a vertex shader with the data of a copy: `{vertex_name}` has none"),
+                    "declare it `vertex(instance: unit) function Painted Place(Corner corner, Unit unit)`, or draw with `Gpu.Draw`".to_string(),
+                )
+            } else {
+                (
+                    format!(
+                        "`{vertex_name}` takes the data of a copy, so it draws with `Gpu.DrawInstances`"
+                    ),
+                    format!(
+                        "`Gpu.DrawInstances({vertex_name}, …, corners, units, frame)`: `units` — one element per copy"
+                    ),
+                )
+            };
+            self.error(arguments[0].value.span, message, Some(help));
+            self.check_loose_arguments(arguments.get(2..).unwrap_or_default());
+            return Type::Error;
+        }
         let (Some(vertex_input), Some(fragment_input)) = (
             vertex_signature.parameters.first(),
             fragment_signature.parameters.first(),
@@ -1583,16 +1613,26 @@ impl Checker<'_> {
             },
         );
         target.passing = Some(PassingMode::Exclusive);
-        let mut parameters = vec![
-            FieldInfo::new(
-                Some("vertices".to_string()),
+        let mut parameters = vec![FieldInfo::new(
+            Some("vertices".to_string()),
+            Type::Named {
+                symbol: gpu_array,
+                arguments: vec![vertex_input.field_type.clone()],
+            },
+        )];
+        // Данные копий — массив элементов типа второго параметра вершинного шейдера.
+        let mut vertex_values = 1;
+        if is_instanced && let Some(unit) = vertex_signature.parameters.get(1) {
+            parameters.push(FieldInfo::new(
+                Some("instances".to_string()),
                 Type::Named {
                     symbol: gpu_array,
-                    arguments: vec![vertex_input.field_type.clone()],
+                    arguments: vec![unit.field_type.clone()],
                 },
-            ),
-            target,
-        ];
+            ));
+            vertex_values = 2;
+        }
+        parameters.push(target);
         if with_depth {
             let Some(depth_buffer) = self.library.gpu_depth_buffer else {
                 return Type::Error;
@@ -1607,7 +1647,13 @@ impl Checker<'_> {
             depth.passing = Some(PassingMode::Exclusive);
             parameters.push(depth);
         }
-        parameters.extend(vertex_signature.parameters.iter().skip(1).cloned());
+        parameters.extend(
+            vertex_signature
+                .parameters
+                .iter()
+                .skip(vertex_values)
+                .cloned(),
+        );
         parameters.extend(fragment_signature.parameters.iter().skip(1).cloned());
         let Some(return_type) = self.gpu_result(Type::void()) else {
             return Type::Error;

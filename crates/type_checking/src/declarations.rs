@@ -93,7 +93,7 @@ impl<'a> Checker<'a> {
                         if let Some(kernel) = &function.kernel {
                             self.check_kernel_declaration(function, kernel);
                         }
-                        if let Some(shader) = function.shader {
+                        if let Some(shader) = &function.shader {
                             self.check_shader_declaration(function, shader);
                         }
                     }
@@ -106,7 +106,7 @@ impl<'a> Checker<'a> {
                                 .kernel
                                 .as_ref()
                                 .map(|kernel| kernel.span)
-                                .or(function.shader.map(|shader| shader.span));
+                                .or(function.shader.as_ref().map(|shader| shader.span));
                             if let Some(span) = span {
                                 self.error(
                                     span,
@@ -130,7 +130,7 @@ impl<'a> Checker<'a> {
     fn check_shader_declaration(
         &mut self,
         function: &syntax_tree::FunctionDeclaration,
-        shader: syntax_tree::ShaderDeclaration,
+        shader: &syntax_tree::ShaderDeclaration,
     ) {
         let Some(symbol) = self.symbol_at(function.name.span) else {
             return;
@@ -178,11 +178,34 @@ impl<'a> Checker<'a> {
                 }),
             ),
         }
+        // `vertex(instance: unit)`: второй параметр — данные копии (как вход вершины).
+        let mut first_value = 1;
+        if let Some(instance) = &shader.instance {
+            let second = function.parameters.get(1).zip(signature.parameters.get(1));
+            match second {
+                Some((parameter, info))
+                    if parameter.name.text == instance.text
+                        && parameter.passing.is_none()
+                        && self.is_shader_interface(&info.field_type) =>
+                {
+                    first_value = 2;
+                    self.instanced_shaders.insert(symbol);
+                }
+                _ => self.error(
+                    instance.span,
+                    format!(
+                        "`instance: {}` names the second parameter of vertex shader `{name}`: a struct of 32-bit numbers and vectors, the data of one copy",
+                        instance.text
+                    ),
+                    Some("for example `vertex(instance: unit) function Painted Place(Corner corner, Unit unit)`".to_string()),
+                ),
+            }
+        }
         for (parameter, info) in function
             .parameters
             .iter()
             .zip(&signature.parameters)
-            .skip(1)
+            .skip(first_value)
         {
             let passing_fits = matches!(
                 parameter.passing,

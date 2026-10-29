@@ -143,6 +143,8 @@ impl GpuRunner {
             let mut parameters = Vec::new();
             let mut binding_end = 0usize;
             let mut values = interface.value_offsets.iter();
+            // Данные копии — не значение рисунка: их даёт массив копий.
+            let skipped = 1 + usize::from(interface.instance_stride > 0);
             // Привязки текстур и массивов — из генератора: по порядку параметров (у вершинного
             // шейдера — со своего начала).
             let mut resource_bindings: Vec<u32> = interface
@@ -153,7 +155,7 @@ impl GpuRunner {
                 .collect();
             resource_bindings.sort_unstable();
             let mut resources = resource_bindings.into_iter();
-            for parameter in function.parameters.iter().skip(1) {
+            for parameter in function.parameters.iter().skip(skipped) {
                 let parameter_type = function.value_type(*parameter);
                 let structure = match parameter_type {
                     IrType::Struct(id) => Some(*id),
@@ -499,10 +501,29 @@ impl GpuRunner {
             // SAFETY: элементы массива вершин — `vertex_bytes` байтов.
             unsafe { std::slice::from_raw_parts(vertex_data, vertex_bytes) }
         };
+        // Копии (`Gpu.DrawInstances`): массив после вершин.
+        let instanced = vertex_interface.instance_stride > 0;
+        let (instances, instance_count) = if instanced {
+            // SAFETY: `GpuArray` копий в памяти программы (раскладка та же, что у вершин).
+            let (data, count) =
+                unsafe { array_parts(address(1).add(vertex_plan.items_offset as usize)) };
+            let bytes = count as usize * vertex_interface.instance_stride as usize;
+            shared.instances = shared_span_of(data, bytes);
+            let instances: &[u8] = if shared.instances.is_some() || bytes == 0 {
+                &[]
+            } else {
+                // SAFETY: элементы массива копий — `bytes` байтов.
+                unsafe { std::slice::from_raw_parts(data, bytes) }
+            };
+            (instances, count as u32)
+        } else {
+            (&[][..], 1)
+        };
+        let target_position = 1 + usize::from(instanced);
         // Цель.
         // SAFETY: поля `GpuTexture` по смещениям раскладки.
         let (width, height, target_data, target_count) =
-            unsafe { image_parts(address(1), texture_fields) };
+            unsafe { image_parts(address(target_position), texture_fields) };
         let pixel_count = width as usize * height as usize;
         if target_count as usize != pixel_count {
             return Err("the target texture has the wrong number of points".to_string());
@@ -514,7 +535,7 @@ impl GpuRunner {
             // SAFETY: точки цели — `pixel_count` чисел `uint32`; их меняет только этот вызов.
             unsafe { std::slice::from_raw_parts_mut(target_data.cast_mut(), pixel_count * 4) }
         };
-        let mut next = 2;
+        let mut next = target_position + 1;
         let depth = if has_depth {
             let Some(depth_fields) = self.depth_fields else {
                 return Err("`GpuDepthBuffer` is not in the program".to_string());
@@ -619,6 +640,8 @@ impl GpuRunner {
                 fragment_shader: &fragment_plan.name,
                 vertices,
                 vertex_count: vertex_count as u32,
+                instances,
+                instance_count,
                 push_constants: &push,
                 blending: fragment_plan.blending,
                 faces: fragment_plan.faces,

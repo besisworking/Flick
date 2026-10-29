@@ -3274,3 +3274,66 @@ fn a_counter_used_as_an_index_counts_in_index() {
     // Граница с типом задаёт тип сама.
     analysis.assert_type("other", "int32");
 }
+
+#[test]
+fn copies_are_drawn_by_their_own_call() {
+    assert_eq!(
+        analyze_one(&[
+            "struct Corner",
+            "{",
+            "    vector4_float32 place",
+            "}",
+            "",
+            "struct Unit",
+            "{",
+            "    vector2_float32 offset",
+            "}",
+            "",
+            "struct Painted",
+            "{",
+            "    vector4_float32 position",
+            "}",
+            "",
+            "vertex(instance: unit) function Painted Stamp(Corner corner, Unit unit, float32 size)",
+            "{",
+            "    return Painted{position: corner.place.Scaled(size)}",
+            "}",
+            "",
+            "vertex function Painted Place(Corner corner)",
+            "{",
+            "    return Painted{position: corner.place}",
+            "}",
+            "",
+            "vertex(instance: size) function Painted Wrong(Corner corner, Unit unit, float32 size)",
+            "{",
+            "    return Painted{position: corner.place}",
+            "}",
+            "",
+            "fragment function vector4_float32 Fill(Painted pixel)",
+            "{",
+            "    return pixel.position",
+            "}",
+            "",
+            "may_block function Result<void, GpuError> Start()",
+            "{",
+            "    var frame = try Gpu.NewTexture(4, 4, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 1.0})",
+            "    var depth = try Gpu.NewDepthBuffer(4, 4)",
+            "    var corners = try Gpu.NewArray(3, Corner{place: vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 1.0}})",
+            "    var units = try Gpu.NewArray(2, Unit{offset: vector2_float32{x: 0.0, y: 0.0}})",
+            "    try Gpu.DrawInstances(Stamp, Fill, corners, units, frame, 2.0)",
+            "    try Gpu.DrawInstancesWithDepth(Stamp, Fill, corners, units, frame, depth, 2.0)",
+            "    try Gpu.Draw(Stamp, Fill, corners, frame, 2.0)",
+            "    try Gpu.DrawInstances(Place, Fill, corners, units, frame)",
+            "    try Gpu.DrawInstances(Stamp, Fill, corners, corners, frame, 2.0)",
+            "    return ok()",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `instance: size` names the second parameter of vertex shader `Wrong`: a struct of 32-bit numbers and vectors, the data of one copy",
+            "error: `Stamp` takes the data of a copy, so it draws with `Gpu.DrawInstances`",
+            "error: `Gpu.DrawInstances` needs a vertex shader with the data of a copy: `Place` has none",
+            "error: expected `GpuArray<Unit>`, found `GpuArray<Corner>`",
+        ]
+    );
+}

@@ -126,6 +126,8 @@ pub struct SharedSpan {
 #[derive(Debug, Clone, Default)]
 pub struct SharedDrawing {
     pub vertices: Option<SharedSpan>,
+    /// Данные копий (`Gpu.DrawInstances`).
+    pub instances: Option<SharedSpan>,
     pub target: Option<SharedSpan>,
     pub depth: Option<SharedSpan>,
     /// Текстуры и массивы шейдеров по привязкам набора 0.

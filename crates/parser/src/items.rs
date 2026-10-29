@@ -385,6 +385,7 @@ impl Parser<'_> {
             stage,
             blending: Blending::default(),
             faces: Faces::default(),
+            instance: None,
             span: word.span,
         };
         if self.current().kind != TokenKind::LeftParenthesis {
@@ -398,7 +399,7 @@ impl Parser<'_> {
             |parser| {
                 let name = parser.expect(
                     TokenKind::Identifier,
-                    "a drawing setting (`blend`, `faces`)",
+                    "a drawing setting (`blend`, `faces`, `instance`)",
                 )?;
                 parser.expect(TokenKind::Colon, "`:`")?;
                 let value = parser.expect(TokenKind::Identifier, "the value of the setting")?;
@@ -406,25 +407,33 @@ impl Parser<'_> {
                     parser.text_of(name).to_string(),
                     parser.text_of(value).to_string(),
                     name.span.join(value.span),
+                    value.span,
                 ))
             },
         )?;
         declaration.span = word.span.join(span);
-        if stage == ShaderStage::Vertex {
-            self.report_error(
-                span,
-                "a vertex shader has no drawing settings",
-                Some("blending and faces are settings of the fragment shader: `fragment(blend: alpha)`"),
-            );
-            return Ok(declaration);
-        }
         let mut seen: Vec<String> = Vec::new();
-        for (name, value, setting_span) in settings {
+        for (name, value, setting_span, value_span) in settings {
             if seen.contains(&name) {
                 self.report_error(setting_span, format!("`{name}` is set twice"), None);
                 continue;
             }
             seen.push(name.clone());
+            if stage == ShaderStage::Vertex {
+                if name == "instance" {
+                    declaration.instance = Some(syntax_tree::Name {
+                        text: value,
+                        span: value_span,
+                    });
+                } else {
+                    self.report_error(
+                        setting_span,
+                        format!("a vertex shader has no setting `{name}`"),
+                        Some("a vertex shader has only `instance: parameter` (drawing with copies); blending and faces are settings of the fragment shader"),
+                    );
+                }
+                continue;
+            }
             match (name.as_str(), value.as_str()) {
                 ("blend", "replace") => declaration.blending = Blending::Replace,
                 ("blend", "alpha") => declaration.blending = Blending::Alpha,

@@ -274,12 +274,15 @@ impl ShaderStage {
 }
 
 /// `fragment(blend: alpha, faces: front) function ...`: настройки рисования пиксельного
-/// шейдера (часть конвейера Vulkan, известны при сборке).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// шейдера (часть конвейера Vulkan, известны при сборке). `vertex(instance: unit)` —
+/// вершинный шейдер для рисования копиями: параметр `unit` — данные своей копии
+/// (`Gpu.DrawInstances`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShaderDeclaration {
     pub stage: ShaderStage,
     pub blending: Blending,
     pub faces: Faces,
+    pub instance: Option<Name>,
     pub span: Span,
 }
 

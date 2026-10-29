@@ -93,6 +93,22 @@ fragment function vector4_float32 Weighted(Painted pixel, shared GpuTexture pict
     return vector4_float32{x: pixel.tint.x * weight, y: pixel.tint.y * weight + corner.y * 0.25, z: pixel.tint.z, w: 1.0}
 }
 
+struct Unit
+{
+    vector2_float32 offset
+    float32 shade
+    uint32 layer
+}
+
+/// Рисование копиями: сдвиг, яркость и слой — из данных копии.
+vertex(instance: unit) function Painted Copied(Corner corner, Unit unit, vector2_float32 shift)
+{
+    let place = corner.place
+    let moved = vector4_float32{x: place.x + (shift.x + unit.offset.x) * place.w, y: place.y + (shift.y + unit.offset.y) * place.w, z: place.z, w: place.w}
+    let tint = corner.tint
+    return Painted{position: moved, tint: vector4_float32{x: tint.x * unit.shade, y: tint.y * unit.shade, z: tint.z, w: tint.w}, layer: corner.layer + unit.layer}
+}
+
 fragment function vector4_float32 Fill(Painted pixel)
 {
     return pixel.tint
@@ -163,12 +179,22 @@ fn corner(x: f32, y: f32, z: f32, w: f32, tint: [f32; 4], layer: u32) -> Corner 
 }
 
 /// Одно рисование сцены.
+/// Копия рисунка (`Gpu.DrawInstances`): сдвиг, яркость, прибавка к слою.
+#[derive(Clone, Copy)]
+struct Unit {
+    offset: [f32; 2],
+    shade: f32,
+    layer: u32,
+}
+
 struct Draw {
     vertex: &'static str,
     fragment: &'static str,
     corners: Vec<Corner>,
     shift: [f32; 2],
     scale: f32,
+    /// Копии — у вершинного шейдера `Copied`.
+    units: Vec<Unit>,
 }
 
 impl Draw {
@@ -179,6 +205,7 @@ impl Draw {
             corners,
             shift: [0.0, 0.0],
             scale: 1.0,
+            units: Vec::new(),
         }
     }
 }
@@ -278,6 +305,35 @@ fn program_text(scene: &Scene) -> String {
     }
     for (number, draw) in scene.draws.iter().enumerate() {
         let corners = format!("corners{number}");
+        let units = format!("units{number}");
+        for (index, unit) in draw.units.iter().enumerate() {
+            let value = format!(
+                "Unit{{offset: vector2_float32{{x: {}, y: {}}}, shade: {}, layer: {}}}",
+                literal(unit.offset[0]),
+                literal(unit.offset[1]),
+                literal(unit.shade),
+                unit.layer
+            );
+            if index == 0 {
+                lines.push(format!(
+                    "    var {units} = try Gpu.NewArray({}, {value})",
+                    draw.units.len()
+                ));
+            } else {
+                lines.push(format!("    {units}.Write({index}, {value})"));
+            }
+        }
+        if draw.vertex == "Copied" && draw.units.is_empty() {
+            // Ни одной копии: рисунок пуст.
+            lines.push(format!(
+                "    var {units} = try Gpu.NewArray(0, Unit{{offset: vector2_float32{{x: 0.0, y: 0.0}}, shade: 0.0, layer: 0}})"
+            ));
+        }
+        let (call, copies) = if draw.vertex == "Copied" {
+            ("DrawInstances", format!(", {units}"))
+        } else {
+            ("Draw", String::new())
+        };
         for (index, corner) in draw.corners.iter().enumerate() {
             let value = format!(
                 "Corner{{place: {}, tint: {}, layer: {}}}",
@@ -312,12 +368,12 @@ fn program_text(scene: &Scene) -> String {
         };
         if scene.with_depth {
             lines.push(format!(
-                "    try Gpu.DrawWithDepth({}, {}, {corners}, frame, depth, {shift}{vertex_values}{fragment_values})",
+                "    try Gpu.{call}WithDepth({}, {}, {corners}{copies}, frame, depth, {shift}{vertex_values}{fragment_values})",
                 draw.vertex, draw.fragment
             ));
         } else {
             lines.push(format!(
-                "    try Gpu.Draw({}, {}, {corners}, frame, {shift}{vertex_values}{fragment_values})",
+                "    try Gpu.{call}({}, {}, {corners}{copies}, frame, {shift}{vertex_values}{fragment_values})",
                 draw.vertex, draw.fragment
             ));
         }
@@ -464,6 +520,28 @@ fn vertex_bytes(vertex: &ShaderInterface, corners: &[Corner]) -> Vec<u8> {
     bytes
 }
 
+/// Копии — байтами массива: поля по смещениям `instance_inputs` (шаг — `instance_stride`).
+fn unit_bytes(vertex: &ShaderInterface, units: &[Unit]) -> Vec<u8> {
+    let stride = vertex.instance_stride as usize;
+    let mut bytes = vec![0u8; stride * units.len()];
+    for (index, unit) in units.iter().enumerate() {
+        for slot in &vertex.instance_inputs {
+            let words: Vec<u32> = match slot.field.as_str() {
+                "offset" => unit.offset.iter().map(|value| value.to_bits()).collect(),
+                "shade" => vec![unit.shade.to_bits()],
+                "layer" => vec![unit.layer],
+                other => panic!("unknown field {other}"),
+            };
+            let start = index * stride + slot.offset as usize;
+            for (number, word) in words.iter().enumerate() {
+                bytes[start + number * 4..start + number * 4 + 4]
+                    .copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+    bytes
+}
+
 fn byte_of(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8
 }
@@ -478,6 +556,8 @@ struct SharedLayout {
     /// Массивы `offsets` и `weights`.
     arrays: [u64; 2],
     vertices: u64,
+    /// Копии рисования.
+    units: u64,
 }
 
 impl SharedLayout {
@@ -544,8 +624,15 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
         let offsets_at = heights_at + align(texture_bytes(&scene.heights));
         let weights_at = offsets_at + align(scene.offsets.len() * 16);
         let vertices_at = weights_at + align(scene.weights.len() * 4);
+        let most_units = scene
+            .draws
+            .iter()
+            .map(|draw| draw.units.len() * 32)
+            .max()
+            .unwrap_or(0);
+        let units_at = vertices_at + align(most_vertices);
         let memory = device
-            .allocate_shared(vertices_at + align(most_vertices))
+            .allocate_shared(units_at + align(most_units))
             .unwrap_or_else(|error| panic!("{error}"));
         let layout = SharedLayout {
             memory,
@@ -554,6 +641,7 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
             textures: [picture_at, heights_at],
             arrays: [offsets_at, weights_at],
             vertices: vertices_at,
+            units: units_at,
         };
         layout.bytes(target_at, pixels * 4).copy_from_slice(&target);
         let depth_bytes: Vec<u8> = depth.iter().flat_map(|value| value.to_le_bytes()).collect();
@@ -590,6 +678,7 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
             _ => (Blending::Replace, Faces::Both),
         };
         let vertices = vertex_bytes(vertex, &draw.corners);
+        let units = unit_bytes(vertex, &draw.units);
         // Текстуры: `picture` — у пиксельного шейдера, `heights` — у вершинного; привязки —
         // из генератора (у вершинного — свои, с `VERTEX_TEXTURE_FIRST_BINDING`).
         let used = [(0, fragment.textures.first()), (1, vertex.textures.first())];
@@ -644,6 +733,12 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
                 .bytes(layout.vertices, vertices.len())
                 .copy_from_slice(&vertices);
             shared_drawing.vertices = Some(layout.span(layout.vertices, vertices.len()));
+            if !units.is_empty() {
+                layout
+                    .bytes(layout.units, units.len())
+                    .copy_from_slice(&units);
+                shared_drawing.instances = Some(layout.span(layout.units, units.len()));
+            }
             shared_drawing.target = Some(layout.span(layout.target, pixels * 4));
             if scene.with_depth {
                 shared_drawing.depth = Some(layout.span(layout.depth, pixels * 4));
@@ -661,6 +756,12 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
                     fragment_shader: &fragment.name,
                     vertices: if is_shared { &[] } else { &vertices },
                     vertex_count: draw.corners.len() as u32,
+                    instances: if is_shared { &[] } else { &units },
+                    instance_count: if vertex.instance_stride > 0 {
+                        draw.units.len() as u32
+                    } else {
+                        1
+                    },
                     push_constants: &push,
                     blending,
                     faces,
@@ -1159,5 +1260,60 @@ fn arrays_in_shaders_match_the_processor() {
         },
         3,
         4,
+    );
+}
+
+/// Рисование копиями: один треугольник, четыре копии со своими сдвигом, яркостью и слоем;
+/// с буфером глубины копии перекрываются по порядку и по глубине.
+#[test]
+fn copies_match_the_processor() {
+    let mut copies = Draw::new(
+        "Describe",
+        vec![
+            corner(-0.9, -0.9, 0.4, 1.0, [0.8, 0.6, 0.2, 1.0], 1),
+            corner(-0.3, -0.9, 0.6, 1.0, [0.4, 1.0, 0.6, 1.0], 1),
+            corner(-0.9, -0.3, 0.5, 1.0, [1.0, 0.2, 0.9, 1.0], 1),
+        ],
+    );
+    copies.vertex = "Copied";
+    copies.scale = 0.5;
+    copies.units = vec![
+        Unit {
+            offset: [0.0, 0.0],
+            shade: 1.0,
+            layer: 0,
+        },
+        Unit {
+            offset: [0.5, 0.1],
+            shade: 0.5,
+            layer: 2,
+        },
+        Unit {
+            offset: [0.2, 0.6],
+            shade: 0.25,
+            layer: 4,
+        },
+        Unit {
+            offset: [0.9, 0.9],
+            shade: 0.75,
+            layer: 6,
+        },
+    ];
+    let mut none = Draw::new("Fill", copies.corners.clone());
+    none.vertex = "Copied";
+    check(
+        Scene {
+            width: 32,
+            height: 32,
+            background: BACKGROUND,
+            with_depth: true,
+            picture: None,
+            heights: None,
+            offsets: Vec::new(),
+            weights: Vec::new(),
+            draws: vec![copies, none],
+        },
+        3,
+        6,
     );
 }

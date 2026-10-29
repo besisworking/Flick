@@ -83,6 +83,11 @@ pub struct ShaderInterface {
     pub value_offsets: Vec<u32>,
     /// Размер структуры входа в раскладке процессора — шаг массива вершин.
     pub input_stride: u32,
+    /// Данные копии (`vertex(instance: …)`, `Gpu.DrawInstances`): поля второго параметра —
+    /// входы со своими местами после входов вершины, смещения — в элементе массива копий;
+    /// шаг массива копий. Пусто и 0 — шейдер без копий.
+    pub instance_inputs: Vec<ShaderSlot>,
+    pub instance_stride: u32,
 }
 
 /// Граница констант рисунка: вершинный шейдер — до неё, пиксельный — после.
@@ -147,7 +152,7 @@ pub struct TextureBinding {
 pub fn generate(
     module: &Module,
     kernels: &[(FunctionId, [u32; 3])],
-    shaders: &[(FunctionId, ShaderStage)],
+    shaders: &[(FunctionId, ShaderStage, bool)],
     groups: &[GroupKernel],
 ) -> Result<GpuProgram, String> {
     generator::Generator::new(module).generate(kernels, shaders, groups)

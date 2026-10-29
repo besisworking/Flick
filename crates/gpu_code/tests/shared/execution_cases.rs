@@ -1475,3 +1475,65 @@ fn shaders_read_arrays() {
     assert_eq!(pixel.trap, None);
     assert_eq!(pixel.outputs, vec![float_bits(&[6.0, 1.2, 0.5, 3.0])]);
 }
+
+/// Вершинный шейдер с данными копии: поля копии — входы со своими местами после входов
+/// вершины; шейдер получает их вторым параметром.
+#[test]
+fn copies_reach_the_vertex_shader() {
+    use gpu_code::simulator::ShaderCall;
+    let (_, program, simulator) = compile(&[
+        "struct Corner",
+        "{",
+        "    vector4_float32 place",
+        "}",
+        "",
+        "struct Unit",
+        "{",
+        "    vector2_float32 offset",
+        "    uint32 layer",
+        "}",
+        "",
+        "struct Painted",
+        "{",
+        "    vector4_float32 position",
+        "    uint32 layer",
+        "}",
+        "",
+        "vertex(instance: unit) function Painted Stamp(Corner corner, Unit unit, float32 size)",
+        "{",
+        "    let place = corner.place",
+        "    return Painted{position: vector4_float32{x: place.x * size + unit.offset.x, y: place.y * size + unit.offset.y, z: place.z, w: place.w}, layer: unit.layer * 2}",
+        "}",
+    ]);
+    let vertex = &program.shaders[0];
+    let locations: Vec<(Option<u32>, &str)> = vertex
+        .instance_inputs
+        .iter()
+        .map(|slot| (slot.location, slot.field.as_str()))
+        .collect();
+    assert_eq!(locations, [(Some(1), "offset"), (Some(2), "layer")]);
+    assert_eq!(vertex.instance_stride, 16);
+    assert_eq!(vertex.instance_inputs[1].offset, 8);
+    let push = shader_constants(&program, "game.Stamp", &[vec![0.5f32.to_bits()]]);
+    let result = simulator
+        .run_shader(ShaderCall {
+            shader: "game.Stamp",
+            inputs: &[
+                float_bits(&[1.0, -2.0, 0.25, 1.0]),
+                float_bits(&[0.125, 3.0]),
+                vec![21],
+            ],
+            push_constants: &push,
+            buffers: &[],
+            images: &[],
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(result.trap, None);
+    let position = vertex
+        .outputs
+        .iter()
+        .position(|slot| slot.field == "position")
+        .unwrap();
+    assert_eq!(result.outputs[position], float_bits(&[0.625, 2.0, 0.25, 1.0]));
+    assert_eq!(result.outputs[1 - position], vec![42]);
+}

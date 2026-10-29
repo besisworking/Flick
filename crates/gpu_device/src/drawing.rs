@@ -37,6 +37,10 @@ pub struct DrawCall<'a> {
     pub fragment_shader: &'a str,
     pub vertices: &'a [u8],
     pub vertex_count: u32,
+    /// Данные копий (у вершинного шейдера `vertex(instance: …)`: элементы по
+    /// `instance_stride`) и число копий; без копий — пусто и 1.
+    pub instances: &'a [u8],
+    pub instance_count: u32,
     pub push_constants: &'a [u8],
     pub blending: Blending,
     pub faces: Faces,
@@ -82,6 +86,23 @@ impl GpuDevice {
         if given < needed {
             return Err(format!(
                 "{needed} bytes of vertices are needed, {given} given"
+            ));
+        }
+        if vertex.instance_stride > 0 {
+            let needed = u64::from(call.instance_count) * u64::from(vertex.instance_stride);
+            let given = match call.shared.instances {
+                Some(span) => span.length,
+                None => call.instances.len() as u64,
+            };
+            if given < needed {
+                return Err(format!(
+                    "{needed} bytes of copies are needed, {given} given"
+                ));
+            }
+        } else if call.instance_count != 1 {
+            return Err(format!(
+                "`{}` takes no copies, but {} are drawn",
+                vertex.name, call.instance_count
             ));
         }
         let pixels = call.width as usize * call.height as usize;
@@ -251,6 +272,17 @@ impl Run<'_> {
                 let buffer = self.buffer(call.vertices)?;
                 (self.buffers[buffer].buffer, 0)
             }
+        };
+        let instance_place = if vertex.instance_stride == 0 {
+            None
+        } else {
+            Some(match call.shared.instances {
+                Some(span) => self.shared_place(span, span.length)?,
+                None => {
+                    let buffer = self.buffer(call.instances)?;
+                    (self.buffers[buffer].buffer, 0)
+                }
+            })
         };
         let (color_place, color_copy) = match call.shared.target {
             Some(span) => (self.shared_place(span, pixel_bytes)?, None),
@@ -541,29 +573,39 @@ impl Run<'_> {
                     stage(vulkan::STAGE_VERTEX, module, &vertex_entry),
                     stage(vulkan::STAGE_FRAGMENT, module, &fragment_entry),
                 ];
-                let binding = vulkan::VertexInputBindingDescription {
+                // Привязка 0 — вершины, 1 — копии (шаг — раз на копию).
+                let mut vertex_bindings = vec![vulkan::VertexInputBindingDescription {
                     binding: 0,
                     stride: vertex.input_stride,
                     inputRate: vulkan::VERTEX_INPUT_RATE_VERTEX,
-                };
-                let mut attributes = Vec::new();
-                for slot in &vertex.inputs {
-                    let Some(location) = slot.location else {
-                        continue;
-                    };
-                    attributes.push(vulkan::VertexInputAttributeDescription {
-                        location,
-                        binding: 0,
-                        format: attribute_format(&slot.value_type)?,
-                        offset: slot.offset,
+                }];
+                if vertex.instance_stride > 0 {
+                    vertex_bindings.push(vulkan::VertexInputBindingDescription {
+                        binding: 1,
+                        stride: vertex.instance_stride,
+                        inputRate: vulkan::VERTEX_INPUT_RATE_INSTANCE,
                     });
+                }
+                let mut attributes = Vec::new();
+                for (binding, slots) in [(0, &vertex.inputs), (1, &vertex.instance_inputs)] {
+                    for slot in slots {
+                        let Some(location) = slot.location else {
+                            continue;
+                        };
+                        attributes.push(vulkan::VertexInputAttributeDescription {
+                            location,
+                            binding,
+                            format: attribute_format(&slot.value_type)?,
+                            offset: slot.offset,
+                        });
+                    }
                 }
                 let vertex_input = vulkan::PipelineVertexInputStateCreateInfo {
                     sType: structure::PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
                     pNext: std::ptr::null(),
                     flags: 0,
-                    vertexBindingDescriptionCount: 1,
-                    pVertexBindingDescriptions: &binding,
+                    vertexBindingDescriptionCount: vertex_bindings.len() as u32,
+                    pVertexBindingDescriptions: vertex_bindings.as_ptr(),
                     vertexAttributeDescriptionCount: attributes.len() as u32,
                     pVertexAttributeDescriptions: attributes.as_ptr(),
                 };
@@ -846,11 +888,22 @@ impl Run<'_> {
                 half,
                 push_bytes[half as usize..].as_ptr().cast(),
             );
-            let (vertex_buffer, vertex_offset) = vertex_place;
-            (functions.CmdBindVertexBuffers)(command_buffer, 0, 1, &vertex_buffer, &vertex_offset);
+            let mut vertex_buffers = vec![vertex_place.0];
+            let mut vertex_offsets = vec![vertex_place.1];
+            if let Some((buffer, offset)) = instance_place {
+                vertex_buffers.push(buffer);
+                vertex_offsets.push(offset);
+            }
+            (functions.CmdBindVertexBuffers)(
+                command_buffer,
+                0,
+                vertex_buffers.len() as u32,
+                vertex_buffers.as_ptr(),
+                vertex_offsets.as_ptr(),
+            );
             let vertex_count = call.vertex_count / 3 * 3;
             if vertex_count > 0 {
-                (functions.CmdDraw)(command_buffer, vertex_count, 1, 0, 0);
+                (functions.CmdDraw)(command_buffer, vertex_count, call.instance_count, 0, 0);
             }
             (functions.CmdEndRenderPass)(command_buffer);
             // Картинки → байты процессора.

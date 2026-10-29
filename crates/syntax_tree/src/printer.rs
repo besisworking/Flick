@@ -583,8 +583,11 @@ fn render_function_signature(declaration: &FunctionDeclaration) -> String {
         let sizes: Vec<String> = kernel.group_size.iter().map(u32::to_string).collect();
         format!("kernel({}) ", sizes.join(", "))
     });
-    let shader = declaration.shader.map_or(String::new(), |shader| {
+    let shader = declaration.shader.as_ref().map_or(String::new(), |shader| {
         let mut settings = Vec::new();
+        if let Some(instance) = &shader.instance {
+            settings.push(format!("instance: {}", instance.text));
+        }
         if shader.blending != Blending::default() {
             settings.push(format!("blend: {}", shader.blending.keyword()));
         }

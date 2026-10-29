@@ -51,10 +51,12 @@ pub struct LoweredProgram {
     pub benchmarks: Vec<intermediate_representation::FunctionId>,
     /// Ядра видеокарты: функция и размер группы потоков (недостающие измерения — 1).
     pub kernels: Vec<(intermediate_representation::FunctionId, [u32; 3])>,
-    /// Шейдеры видеокарты: функция и вид.
+    /// Шейдеры видеокарты: функция, вид и есть ли у вершинного данные копий
+    /// (`vertex(instance: …)`).
     pub shaders: Vec<(
         intermediate_representation::FunctionId,
         intermediate_representation::ShaderStage,
+        bool,
     )>,
     /// Настройки рисования пиксельных шейдеров (`fragment(blend: alpha, faces: front)`) —
     /// часть конвейера Vulkan.

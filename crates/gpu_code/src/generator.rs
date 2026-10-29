@@ -283,7 +283,7 @@ impl<'m> Generator<'m> {
     pub(crate) fn generate(
         mut self,
         kernels: &[(FunctionId, [u32; 3])],
-        shaders: &[(FunctionId, ShaderStage)],
+        shaders: &[(FunctionId, ShaderStage, bool)],
         groups: &[GroupKernel],
     ) -> Result<GpuProgram> {
         self.declare_trap_state();
@@ -296,8 +296,13 @@ impl<'m> Generator<'m> {
             interfaces.push(self.emit_kernel(index, *kernel, *group_size)?);
         }
         let mut shader_interfaces = Vec::new();
-        for (index, (shader, stage)) in shaders.iter().enumerate() {
-            shader_interfaces.push(self.emit_shader(kernels.len() + index, *shader, *stage)?);
+        for (index, (shader, stage, instanced)) in shaders.iter().enumerate() {
+            shader_interfaces.push(self.emit_shader(
+                kernels.len() + index,
+                *shader,
+                *stage,
+                *instanced,
+            )?);
         }
         while let Some(function) = self.pending.pop() {
             if self.emitted.insert(function) {
@@ -1206,6 +1211,7 @@ impl<'m> Generator<'m> {
         block_index: usize,
         shader: FunctionId,
         stage: ShaderStage,
+        instanced: bool,
     ) -> Result<ShaderInterface> {
         let module = self.module;
         let function = &module.functions[shader.0];
@@ -1233,7 +1239,21 @@ impl<'m> Generator<'m> {
             ShaderStage::Vertex => crate::VERTEX_TEXTURE_FIRST_BINDING,
             ShaderStage::Fragment => 0,
         };
-        for parameter_type in &parameter_types[1..] {
+        // Данные копии — второй параметр вершинного шейдера `vertex(instance: …)`: входы.
+        let instance_struct = match (instanced, parameter_types.get(1)) {
+            (false, _) => None,
+            (true, Some(IrType::Struct(id))) => Some(*id),
+            (true, _) => {
+                return Err(format!(
+                    "shader `{name}`: the data of a copy is not a struct"
+                ));
+            }
+        };
+        for (position, parameter_type) in parameter_types.iter().enumerate().skip(1) {
+            if position == 1 && instance_struct.is_some() {
+                bindings.push(None);
+                continue;
+            }
             if matches!(parameter_type, IrType::Pointer(_)) {
                 return Err(format!(
                     "shader `{name}`: a shader only reads its parameters"
@@ -1330,6 +1350,33 @@ impl<'m> Generator<'m> {
                 offset: input_offsets.get(field_number).copied().unwrap_or(0) as u32,
             });
         }
+        // Входы копии: места — после входов вершины, видеокарта меняет их раз на копию.
+        let mut instance_inputs = Vec::new();
+        let mut instance_variables = Vec::new();
+        let mut instance_stride = 0;
+        if let Some(instance_struct) = instance_struct {
+            let offsets = self.layout.structs[instance_struct.0].field_offsets.clone();
+            instance_stride = self.layout.layout_of(&IrType::Struct(instance_struct)).size as u32;
+            for (field_number, (field, field_type)) in module.structs[instance_struct.0]
+                .fields
+                .clone()
+                .into_iter()
+                .enumerate()
+            {
+                let location = Some(next_location);
+                next_location += 1;
+                let variable =
+                    self.interface_variable(storage::INPUT, &field_type, location, 0, false)?;
+                interface.push(variable);
+                instance_variables.push((variable, field_type.clone()));
+                instance_inputs.push(ShaderSlot {
+                    location,
+                    field,
+                    value_type: field_type,
+                    offset: offsets.get(field_number).copied().unwrap_or(0) as u32,
+                });
+            }
+        }
         let mut outputs = Vec::new();
         let mut output_variables = Vec::new();
         match (&function.return_type, stage) {
@@ -1411,6 +1458,15 @@ impl<'m> Generator<'m> {
         let input_type = self.ir_type(&IrType::Struct(input_struct))?;
         let input = self.emit(&mut state, op::COMPOSITE_CONSTRUCT, input_type, &parts);
         let mut arguments = vec![input];
+        if let Some(instance_struct) = instance_struct {
+            let mut parts = Vec::new();
+            for (variable, field_type) in &instance_variables {
+                let type_id = self.ir_type(field_type)?;
+                parts.push(self.emit(&mut state, op::LOAD, type_id, &[*variable]));
+            }
+            let instance_type = self.ir_type(&IrType::Struct(instance_struct))?;
+            arguments.push(self.emit(&mut state, op::COMPOSITE_CONSTRUCT, instance_type, &parts));
+        }
         if let Some(variable) = push_variable {
             for (member, value_type) in values.iter().enumerate() {
                 arguments.push(self.load_push_value(
@@ -1462,6 +1518,8 @@ impl<'m> Generator<'m> {
             push_constant_size: (end.div_ceil(4) * 4) as u32,
             value_offsets,
             input_stride,
+            instance_inputs,
+            instance_stride,
         })
     }
 

@@ -137,7 +137,7 @@ pub(crate) struct Lowerer<'a> {
     benchmarks: Vec<FunctionId>,
     tests_that_stop: Vec<FunctionId>,
     kernels: Vec<(FunctionId, [u32; 3])>,
-    shaders: Vec<(FunctionId, intermediate_representation::ShaderStage)>,
+    shaders: Vec<(FunctionId, intermediate_representation::ShaderStage, bool)>,
     fragment_settings: Vec<(FunctionId, syntax_tree::Blending, syntax_tree::Faces)>,
     /// Раскладка `dynamic Contract` для каждого контракта.
     pub(crate) dynamic_layouts: HashMap<SymbolId, intermediate_representation::StructId>,
@@ -350,11 +350,12 @@ impl<'a> Lowerer<'a> {
                         intermediate_representation::ShaderStage::Fragment
                     }
                 };
-                self.shaders.push((id, stage));
+                let instanced = self.is_instanced(symbol);
+                self.shaders.push((id, stage, instanced));
                 if let Some(shader) = self
                     .functions
                     .get(&symbol)
-                    .and_then(|(_, declaration)| declaration.shader)
+                    .and_then(|(_, declaration)| declaration.shader.clone())
                     && shader.stage == syntax_tree::ShaderStage::Fragment
                 {
                     self.fragment_settings

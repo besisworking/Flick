@@ -211,6 +211,9 @@ pub(crate) struct Checker<'a> {
     /// Проверяется тело ядра видеокарты.
     pub(crate) in_kernel: bool,
     /// Проверяется тело шейдера: элементы его `GpuArray` читаются по номеру.
+    /// Вершинные шейдеры с данными копий (`vertex(instance: …)`): их рисует
+    /// `Gpu.DrawInstances`.
+    pub(crate) instanced_shaders: std::collections::HashSet<SymbolId>,
     pub(crate) in_shader: bool,
     /// Шейдеры видеокарты.
     pub(crate) shaders: HashMap<SymbolId, syntax_tree::ShaderStage>,
@@ -271,6 +274,7 @@ impl<'a> Checker<'a> {
             gpu_draws: BTreeMap::new(),
             in_kernel: false,
             in_shader: false,
+            instanced_shaders: std::collections::HashSet::new(),
             shaders: HashMap::new(),
         };
         checker.declare_library_types();

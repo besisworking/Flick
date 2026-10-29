@@ -31,9 +31,12 @@ const INDEX: IrType = IrType::Integer(IntegerType::INDEX);
 const FLOAT: IrType = IrType::Float32;
 
 /// Вершины рисунка: массив, вершинный шейдер и его значения.
+#[derive(Clone)]
 struct VertexContext {
     vertex_function: FunctionId,
     items: ValueId,
+    /// Данные текущей копии (`Gpu.DrawInstances`): второй аргумент вершинного шейдера.
+    instance: Option<ValueId>,
     vertex_values: Vec<ValueId>,
     input_type: IrType,
     varying: intermediate_representation::StructId,
@@ -95,15 +98,24 @@ impl Lowerer<'_> {
             return unsupported(expression.span, "`Gpu.Draw` with unknown shaders");
         };
         let draw = self.draw_function(vertex, fragment, with_depth, expression.span)?;
+        let instanced = self.is_instanced(vertex);
         let rest = arguments.get(2..).unwrap_or_default();
-        let [vertices, target, values @ ..] = rest else {
-            return unsupported(expression.span, "`Gpu.Draw` without vertices and a target");
+        let (vertices, instances, rest) = match rest {
+            [vertices, instances, rest @ ..] if instanced => (vertices, Some(instances), rest),
+            [vertices, rest @ ..] => (vertices, None, rest),
+            [] => return unsupported(expression.span, "`Gpu.Draw` without vertices"),
+        };
+        let [target, values @ ..] = rest else {
+            return unsupported(expression.span, "`Gpu.Draw` without a target");
         };
         let (depth, values) = match values {
             [depth, values @ ..] if with_depth => (Some(depth), values),
             _ => (None, values),
         };
         let mut call_arguments = vec![self.lower_expression(state, &vertices.value)?];
+        if let Some(instances) = instances {
+            call_arguments.push(self.lower_expression(state, &instances.value)?);
+        }
         let place = self.lower_place(state, &target.value)?;
         let layout = self.gpu_texture_layout();
         call_arguments.push(self.append(
@@ -123,7 +135,7 @@ impl Lowerer<'_> {
         let parameters = vertex_signature
             .parameters
             .iter()
-            .skip(1)
+            .skip(1 + usize::from(instanced))
             .chain(fragment_signature.parameters.iter().skip(1));
         for (argument, parameter) in values.iter().zip(parameters) {
             call_arguments.push(self.lower_argument(state, &argument.value, parameter.passing)?);
@@ -171,7 +183,16 @@ impl Lowerer<'_> {
         ))
     }
 
-    /// Функция рисования пары шейдеров (одна на пару).
+    /// Вершинный шейдер с данными копий (`vertex(instance: …)`).
+    pub(crate) fn is_instanced(&self, vertex: SymbolId) -> bool {
+        self.functions
+            .get(&vertex)
+            .and_then(|(_, declaration)| declaration.shader.as_ref())
+            .is_some_and(|shader| shader.instance.is_some())
+    }
+
+    /// Функция рисования пары шейдеров (одна на пару). У вершинного шейдера с данными копий
+    /// второй параметр функции — массив копий: треугольники рисуются для каждой копии.
     fn draw_function(
         &mut self,
         vertex: SymbolId,
@@ -209,18 +230,32 @@ impl Lowerer<'_> {
             },
             span,
         )?;
-        let texture_type = IrType::Struct(self.gpu_texture_layout());
-        let mut parameter_types = vec![vertices_type, texture_type];
+        let instanced = self.is_instanced(vertex);
+        let mut parameter_types = vec![vertices_type];
+        if instanced {
+            let Some(unit) = vertex_signature.parameters.get(1) else {
+                return unsupported(span, "a vertex shader without the data of a copy");
+            };
+            parameter_types.push(self.lower_type(
+                &Type::Named {
+                    symbol: gpu_array,
+                    arguments: vec![unit.field_type.clone()],
+                },
+                span,
+            )?);
+        }
+        let texture_index = parameter_types.len();
+        parameter_types.push(IrType::Struct(self.gpu_texture_layout()));
         if with_depth {
             parameter_types.push(IrType::Struct(self.gpu_depth_layout()));
         }
         // Значения шейдеров — после цели (и буфера глубины).
         let first_value = parameter_types.len();
-        let vertex_count = vertex_signature.parameters.len() - 1;
+        let vertex_count = vertex_signature.parameters.len() - 1 - usize::from(instanced);
         for parameter in vertex_signature
             .parameters
             .iter()
-            .skip(1)
+            .skip(1 + usize::from(instanced))
             .chain(fragment_signature.parameters.iter().skip(1))
         {
             let lowered = self.lower_type(&parameter.field_type, span)?;
@@ -250,7 +285,7 @@ impl Lowerer<'_> {
         let settings = self
             .functions
             .get(&fragment)
-            .and_then(|(_, declaration)| declaration.shader)
+            .and_then(|(_, declaration)| declaration.shader.clone())
             .map_or((Blending::default(), Faces::default()), |shader| {
                 (shader.blending, shader.faces)
             });
@@ -269,12 +304,13 @@ impl Lowerer<'_> {
         let context = VertexContext {
             vertex_function,
             items,
+            instance: None,
             vertex_values: parameters[first_value..first_value + vertex_count].to_vec(),
             input_type,
             varying,
             triangle_function,
-            texture: parameters[1],
-            depth: with_depth.then(|| parameters[2]),
+            texture: parameters[texture_index],
+            depth: with_depth.then(|| parameters[texture_index + 1]),
             fragment_values: parameters[first_value + vertex_count..].to_vec(),
         };
         // Треугольников — по три вершины (лишние в конце не рисуются).
@@ -293,12 +329,54 @@ impl Lowerer<'_> {
             },
             UINT32,
         );
-        self.counted_loop(
-            &mut state,
-            triangles,
-            span,
-            &mut |lowerer, state, triangle| lowerer.draw_triangle(state, &context, triangle),
-        )?;
+        if instanced {
+            // Копии по порядку: каждая рисует все треугольники со своими данными.
+            let units = self.gpu_items(&mut state, parameters[1]);
+            let IrType::Array(unit_type) = state.builder.value_type(units).clone() else {
+                return unsupported(span, "copies that are not an array");
+            };
+            let unit_type = *unit_type;
+            let count = self.append(&mut state, Operation::ArrayCount { array: units }, INDEX);
+            let copies = self.append(
+                &mut state,
+                Operation::Convert {
+                    value: count,
+                    mode: ConversionMode::Wrapping,
+                },
+                UINT32,
+            );
+            self.counted_loop(&mut state, copies, span, &mut |lowerer, state, copy| {
+                let index = lowerer.append(
+                    state,
+                    Operation::Convert {
+                        value: copy,
+                        mode: ConversionMode::Exact,
+                    },
+                    INDEX,
+                );
+                let pointer = lowerer.append(
+                    state,
+                    Operation::ArrayElementAddress {
+                        array: units,
+                        index,
+                    },
+                    IrType::pointer_to(unit_type.clone()),
+                );
+                let unit = lowerer.append(state, Operation::Load { pointer }, unit_type.clone());
+                let mut with_unit = context.clone();
+                with_unit.instance = Some(unit);
+                lowerer.counted_loop(state, triangles, span, &mut |lowerer, state, triangle| {
+                    lowerer.draw_triangle(state, &with_unit, triangle)
+                })
+            })?;
+        } else {
+            self.counted_loop(
+                &mut state,
+                triangles,
+                span,
+                &mut |lowerer, state, triangle| lowerer.draw_triangle(state, &context, triangle),
+            )?;
+        }
         state.builder.terminate(Terminator::Return(None));
         self.module.functions[id.0] = state.builder.finish();
         Ok(id)
@@ -362,6 +440,7 @@ impl Lowerer<'_> {
                 context.input_type.clone(),
             );
             let mut arguments = vec![input];
+            arguments.extend(context.instance);
             arguments.extend(&context.vertex_values);
             let output = self.append(
                 state,
