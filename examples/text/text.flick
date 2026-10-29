@@ -1,0 +1,138 @@
+module text
+
+import standard.font.Font
+import standard.font.PlacedGlyph
+import standard.image.EncodePng
+import standard.image.Image
+
+// Строка текста шрифтом TrueType — в картинку PNG (чёрным по белому):
+//   flick run examples/text -- C:\Windows\Fonts\arial.ttf "Привет, Flick!" hello.png 48
+// Аргументы: файл шрифта, текст (`\n` — новая строка), файл картинки, размер в точках
+// на эм (по умолчанию 48).
+
+/// Отступ вокруг текста в точках.
+constant int32 Margin = 8
+
+public may_block function int32 Main(Array<Text> arguments)
+{
+    if (arguments.count < 3)
+    {
+        Console.PrintLine("usage: font.ttf text output.png [pixels per em]")
+        return 2
+    }
+    mutable float32 size = 48.0
+    if (arguments.count > 3)
+    {
+        match (int32.Parse(arguments[3]))
+        {
+            Some(number) => size = float32.NearestFrom(number)
+            None =>
+            {
+                Console.PrintLine("the size is not a number")
+                return 2
+            }
+        }
+    }
+    region files capacity 64 * 1024 * 1024
+    {
+        let bytes = match (files.ReadFile(arguments[0]))
+        {
+            Ok(bytes) => bytes
+            Error(_) =>
+            {
+                Console.PrintLine("cannot read the font")
+                return 1
+            }
+        }
+        let font = match (Font.Parse(bytes))
+        {
+            Ok(font) => font
+            Error(_) =>
+            {
+                Console.PrintLine("not a TrueType font")
+                return 1
+            }
+        }
+        let scale = font.ScaleForPixelsPerEm(size)
+        let nowhere = PlacedGlyph{glyph: 0, character: 0, x: 0.0, y: 0.0}
+        var placed = match (files.NewArray(4096, nowhere))
+        {
+            Ok(array) => array
+            Error(_) => return 1
+        }
+        let count = font.PlaceText(arguments[1], scale, placed)
+        // Размер картинки: ширина текста, строки по шагу, отступы.
+        let ascent = float32.NearestFrom(font.Ascent()) * scale
+        let lineStep = float32.NearestFrom(font.LineStep()) * scale
+        mutable float32 lowest = 0.0
+        for (let number in 0..count)
+        {
+            lowest = lowest.Maximum(placed[number].y)
+        }
+        let width = int32.TryFrom(font.TextWidth(arguments[1], scale).Ceiling()).Or(0) + 2 * Margin
+        let height = int32.TryFrom((lowest + lineStep).Ceiling()).Or(0) + 2 * Margin
+        let pixelCount = index.From(uint32.WrappingFrom(width)) *
+            index.From(uint32.WrappingFrom(height))
+        uint8 white = 255
+        var pixels = match (files.NewArray(pixelCount * 4, white))
+        {
+            Ok(array) => array
+            Error(_) => return 1
+        }
+        // Каждый глиф — в картинку: покрытие темнит точку (чёрный текст).
+        for (let number in 0..count)
+        {
+            let glyph = placed[number]
+            region scratch capacity 4 * 1024 * 1024
+            {
+                let bitmap = match (font.RenderGlyph(scratch, glyph.glyph, scale))
+                {
+                    Ok(bitmap) => bitmap
+                    Error(_) => return 1
+                }
+                let penX = int32.TryFrom((glyph.x).Floor()).Or(0) + Margin
+                let baseline = int32.TryFrom((glyph.y + ascent).Floor()).Or(0) + Margin
+                for (let row in 0..bitmap.height)
+                {
+                    for (let column in 0..bitmap.width)
+                    {
+                        let x = penX + bitmap.left + int32.WrappingFrom(column)
+                        let y = baseline - bitmap.top + int32.WrappingFrom(row)
+                        if (x >= 0 && y >= 0 && x < width && y < height)
+                        {
+                            let at = (index.From(uint32.WrappingFrom(y)) * index.From(uint32.WrappingFrom(width)) + index.From(uint32.WrappingFrom(x))) *
+                                4
+                            let coverage = bitmap.coverage[index.From(row) * index.From(bitmap.width) + index.From(column)]
+                            let shade = pixels[at].Minimum(255 - coverage)
+                            pixels[at] = shade
+                            pixels[at + 1] = shade
+                            pixels[at + 2] = shade
+                        }
+                    }
+                }
+            }
+        }
+        let image = Image{
+            width: uint32.WrappingFrom(width),
+            height: uint32.WrappingFrom(height),
+            pixels: pixels
+        }
+        let encoded = match (EncodePng(files, image))
+        {
+            Ok(png) => png
+            Error(_) => return 1
+        }
+        match (File.Write(arguments[2], encoded))
+        {
+            Ok(_) => {}
+            Error(_) =>
+            {
+                Console.PrintLine("cannot write the picture")
+                return 1
+            }
+        }
+        Console.Print(count)
+        Console.PrintLine(" glyphs")
+    }
+    return 0
+}

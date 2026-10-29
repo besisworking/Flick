@@ -22,7 +22,8 @@ struct Edges
     int32 bottom
 }
 
-/// Перевод единиц шрифта в точки картинки: `x' = a·x + c·y + dx`, `y' = b·x + d·y + dy`.
+/// Перевод единиц шрифта в точки картинки: `x' = a·x + c·y + dx`, `y' = b·x + d·y + dy`,
+/// округлённые до 1/64 точки (как у FreeType), затем сдвиг картинки `originX`, `originY`.
 struct Placement
 {
     float32 a
@@ -31,6 +32,8 @@ struct Placement
     float32 d
     float32 dx
     float32 dy
+    float32 originX
+    float32 originY
 }
 
 /// Сторона картинки — не больше этого (защита от испорченных рамок и огромных размеров).
@@ -64,17 +67,48 @@ extend Font
         {
             return ok(empty)
         }
-        // Рамка глифа из его заголовка → края картинки в точках (y вниз).
-        let bytes = this.bytes
-        let xMin = float32.NearestFrom(Signed16(bytes, data.start + 2)) * scale
-        let yMin = float32.NearestFrom(Signed16(bytes, data.start + 4)) * scale
-        let xMax = float32.NearestFrom(Signed16(bytes, data.start + 6)) * scale
-        let yMax = float32.NearestFrom(Signed16(bytes, data.start + 8)) * scale
+        // Рамка по самим точкам контура (с управляющими), округлённым до 1/64 точки, —
+        // как у FreeType. Замер — тот же обход контуров, без рисования (`width` 0).
+        let measure = Placement{
+            a: scale,
+            b: 0.0,
+            c: 0.0,
+            d: -scale,
+            dx: 0.0,
+            dy: 0.0,
+            originX: 0.0,
+            originY: 0.0
+        }
+        mutable float32 lowestX = 0.0
+        mutable float32 lowestY = 0.0
+        mutable float32 highestX = 0.0
+        mutable float32 highestY = 0.0
+        region measuring capacity 256
+        {
+            var bounds = match (measuring.NewArray(5, 0.0))
+            {
+                Ok(array) => array
+                Error(_) => return error(FontError.RegionFull)
+            }
+            match (DrawGlyph(this, glyph, measure, bounds, 0, 0, 0))
+            {
+                Ok(_) => {}
+                Error(problem) => return error(problem)
+            }
+            if (bounds[4] == 0.0)
+            {
+                return ok(empty)
+            }
+            lowestX = bounds[0]
+            lowestY = bounds[1]
+            highestX = bounds[2]
+            highestY = bounds[3]
+        }
         let edges = match (
-            int32.TryFrom(xMin.Floor()),
-            int32.TryFrom(xMax.Ceiling()),
-            int32.TryFrom((-yMax).Floor()),
-            int32.TryFrom((-yMin).Ceiling())
+            int32.TryFrom(lowestX.Floor()),
+            int32.TryFrom(highestX.Ceiling()),
+            int32.TryFrom(lowestY.Floor()),
+            int32.TryFrom(highestY.Ceiling())
         )
         {
             (Some(left), Some(right), Some(top), Some(bottom)) =>
@@ -112,8 +146,10 @@ extend Font
                 b: 0.0,
                 c: 0.0,
                 d: -scale,
-                dx: -float32.NearestFrom(left),
-                dy: -float32.NearestFrom(top)
+                dx: 0.0,
+                dy: 0.0,
+                originX: -float32.NearestFrom(left),
+                originY: -float32.NearestFrom(top)
             }
             match (DrawGlyph(this, glyph, placement, area, width, height, 0))
             {
@@ -267,14 +303,20 @@ function Result<boolean, FontError> DrawCompositeGlyph(
             d = Fixed2Dot14(bytes, position + 6)
             position = position + 8
         }
+        // Сдвиг части в точках. Флаг `ROUND_XY_TO_GRID` (округлить до целой точки) — для
+        // подсказок шрифта; без них его не применяет и FreeType.
+        let shiftX = placement.a * offsetX + placement.c * offsetY
+        let shiftY = placement.b * offsetX + placement.d * offsetY
         // Перевод части, затем перевод всего глифа.
         let combined = Placement{
             a: placement.a * a + placement.c * b,
             b: placement.b * a + placement.d * b,
             c: placement.a * c + placement.c * d,
             d: placement.b * c + placement.d * d,
-            dx: placement.a * offsetX + placement.c * offsetY + placement.dx,
-            dy: placement.b * offsetX + placement.d * offsetY + placement.dy
+            dx: shiftX + placement.dx,
+            dy: shiftY + placement.dy,
+            originX: placement.originX,
+            originY: placement.originY
         }
         match (DrawGlyph(font, part, combined, area, width, height, depth + 1))
         {
@@ -408,13 +450,36 @@ function Result<boolean, FontError> DrawSimpleGlyph(
                 }
             }
         }
-        // Точки → точки картинки.
+        // Точки → точки картинки: с точностью 1/64 точки, затем сдвиг картинки.
         for (let point in 0..pointCount)
         {
             let x = xs[point]
             let y = ys[point]
-            xs[point] = placement.a * x + placement.c * y + placement.dx
-            ys[point] = placement.b * x + placement.d * y + placement.dy
+            let placedX = placement.a * x + placement.c * y + placement.dx
+            let placedY = placement.b * x + placement.d * y + placement.dy
+            xs[point] = (placedX * 64.0).Round() / 64.0 + placement.originX
+            ys[point] = (placedY * 64.0).Round() / 64.0 + placement.originY
+        }
+        // Замер (`width` 0): рамка точек — в `area` (наименьшие x, y, наибольшие x, y, есть ли
+        // точки).
+        if (width == 0)
+        {
+            for (let point in 0..pointCount)
+            {
+                if (area[4] == 0.0)
+                {
+                    area[0] = xs[point]
+                    area[1] = ys[point]
+                    area[2] = xs[point]
+                    area[3] = ys[point]
+                    area[4] = 1.0
+                }
+                area[0] = area[0].Minimum(xs[point])
+                area[1] = area[1].Minimum(ys[point])
+                area[2] = area[2].Maximum(xs[point])
+                area[3] = area[3].Maximum(ys[point])
+            }
+            return ok(true)
         }
         // Контуры.
         mutable index first = 0
