@@ -75,6 +75,24 @@ vertex function Painted Lifted(Corner corner, vector2_float32 shift, shared GpuT
     return Painted{position: moved, tint: vector4_float32{x: smooth.x, y: smooth.y, z: exact.y, w: 1.0}, layer: corner.layer}
 }
 
+/// Сдвиг вершины — из массива по номеру слоя (массив вершинного шейдера).
+vertex function Painted Offset(Corner corner, vector2_float32 shift, shared GpuArray<vector4_float32> offsets)
+{
+    let offset = offsets[corner.layer % offsets.Count()]
+    let place = corner.place
+    let moved = vector4_float32{x: place.x + (shift.x + offset.x) * place.w, y: place.y + (shift.y + offset.y) * place.w, z: place.z, w: place.w}
+    return Painted{position: moved, tint: corner.tint, layer: corner.layer}
+}
+
+/// Цвет, умноженный на вес слоя из массива, плюс точка текстуры: у пиксельного шейдера
+/// текстура и массив делят привязки по порядку параметров.
+fragment function vector4_float32 Weighted(Painted pixel, shared GpuTexture picture, shared GpuArray<float32> weights)
+{
+    let weight = weights[pixel.layer % weights.Count()]
+    let corner = picture.Read(1, 1)
+    return vector4_float32{x: pixel.tint.x * weight, y: pixel.tint.y * weight + corner.y * 0.25, z: pixel.tint.z, w: 1.0}
+}
+
 fragment function vector4_float32 Fill(Painted pixel)
 {
     return pixel.tint
@@ -175,6 +193,9 @@ struct Scene {
     picture: Option<(u32, u32, Vec<[u8; 4]>)>,
     /// Текстура для вершинного шейдера `Lifted`.
     heights: Option<(u32, u32, Vec<[u8; 4]>)>,
+    /// Массивы шейдеров `Offset` и `Weighted`.
+    offsets: Vec<[f32; 4]>,
+    weights: Vec<f32>,
 }
 
 /// Число дробью Flick (всегда с точкой).
@@ -229,6 +250,32 @@ fn program_text(scene: &Scene) -> String {
             ));
         }
     }
+    if !scene.offsets.is_empty() {
+        for (index, offset) in scene.offsets.iter().enumerate() {
+            if index == 0 {
+                lines.push(format!(
+                    "    var offsets = try Gpu.NewArray({}, {})",
+                    scene.offsets.len(),
+                    vector4(*offset)
+                ));
+            } else {
+                lines.push(format!("    offsets.Write({index}, {})", vector4(*offset)));
+            }
+        }
+    }
+    if !scene.weights.is_empty() {
+        for (index, weight) in scene.weights.iter().enumerate() {
+            if index == 0 {
+                lines.push(format!(
+                    "    var weights = try Gpu.NewArray({}, {})",
+                    scene.weights.len(),
+                    literal(*weight)
+                ));
+            } else {
+                lines.push(format!("    weights.Write({index}, {})", literal(*weight)));
+            }
+        }
+    }
     for (number, draw) in scene.draws.iter().enumerate() {
         let corners = format!("corners{number}");
         for (index, corner) in draw.corners.iter().enumerate() {
@@ -254,11 +301,13 @@ fn program_text(scene: &Scene) -> String {
         );
         let vertex_values = match draw.vertex {
             "Lifted" => ", heights",
+            "Offset" => ", offsets",
             _ => "",
         };
         let fragment_values = match draw.fragment {
             "Describe" => format!(", {}", literal(draw.scale)),
             "Textured" => ", picture".to_string(),
+            "Weighted" => ", picture, weights".to_string(),
             _ => String::new(),
         };
         if scene.with_depth {
@@ -426,6 +475,8 @@ struct SharedLayout {
     target: u64,
     depth: u64,
     textures: [u64; 2],
+    /// Массивы `offsets` и `weights`.
+    arrays: [u64; 2],
     vertices: u64,
 }
 
@@ -465,6 +516,19 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
     // У всех вершинных шейдеров сцены вход — `Corner`: шаг один.
     let stride = shader(program, "Pass", ShaderStage::Vertex).input_stride as usize;
     let scene_textures = [&scene.picture, &scene.heights];
+    let array_bytes: [Vec<u8>; 2] = [
+        scene
+            .offsets
+            .iter()
+            .flatten()
+            .flat_map(|value| value.to_le_bytes())
+            .collect(),
+        scene
+            .weights
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect(),
+    ];
     let shared = in_shared_memory.then(|| {
         let align = |size: usize| (size as u64).next_multiple_of(256);
         let most_vertices = scene
@@ -477,7 +541,9 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
         let depth_at = target_at + align(pixels * 4);
         let picture_at = depth_at + align(pixels * 4);
         let heights_at = picture_at + align(texture_bytes(&scene.picture));
-        let vertices_at = heights_at + align(texture_bytes(&scene.heights));
+        let offsets_at = heights_at + align(texture_bytes(&scene.heights));
+        let weights_at = offsets_at + align(scene.offsets.len() * 16);
+        let vertices_at = weights_at + align(scene.weights.len() * 4);
         let memory = device
             .allocate_shared(vertices_at + align(most_vertices))
             .unwrap_or_else(|error| panic!("{error}"));
@@ -486,6 +552,7 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
             target: target_at,
             depth: depth_at,
             textures: [picture_at, heights_at],
+            arrays: [offsets_at, weights_at],
             vertices: vertices_at,
         };
         layout.bytes(target_at, pixels * 4).copy_from_slice(&target);
@@ -499,6 +566,9 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
                     .bytes(offset, texture_bytes(texture))
                     .copy_from_slice(&points.concat());
             }
+        }
+        for (offset, bytes) in layout.arrays.iter().zip(&array_bytes) {
+            layout.bytes(*offset, bytes.len()).copy_from_slice(bytes);
         }
         layout
     });
@@ -541,7 +611,7 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
                 Some(layout) => {
                     let span =
                         layout.span(layout.textures[which], texture_bytes(scene_textures[which]));
-                    shared_drawing.textures.push(SharedBinding {
+                    shared_drawing.bindings.push(SharedBinding {
                         binding: binding.binding,
                         memory: span.memory,
                         offset: span.offset,
@@ -549,6 +619,24 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
                     });
                 }
                 None => textures[binding.binding as usize] = points.concat(),
+            }
+        }
+        // Массивы: `offsets` — у вершинного шейдера, `weights` — у пиксельного.
+        for (which, binding) in [(0, vertex.arrays.first()), (1, fragment.arrays.first())] {
+            let Some(binding) = binding else {
+                continue;
+            };
+            match &shared {
+                Some(layout) => {
+                    let span = layout.span(layout.arrays[which], array_bytes[which].len());
+                    shared_drawing.bindings.push(SharedBinding {
+                        binding: binding.binding,
+                        memory: span.memory,
+                        offset: span.offset,
+                        length: span.length,
+                    });
+                }
+                None => textures[binding.binding as usize] = array_bytes[which].clone(),
             }
         }
         if let Some(layout) = &shared {
@@ -583,7 +671,7 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
                     } else {
                         &mut target
                     },
-                    textures: &textures,
+                    buffers: &textures,
                     images: &images,
                     depth: match (scene.with_depth, is_shared) {
                         (false, _) => None,
@@ -772,6 +860,8 @@ fn colored_triangles_match_the_processor() {
             with_depth: false,
             picture: None,
             heights: None,
+            offsets: Vec::new(),
+            weights: Vec::new(),
             draws: vec![Draw::new("Fill", corners), shifted],
         },
         2,
@@ -801,6 +891,8 @@ fn shader_values_and_flat_fields_match_the_processor() {
             with_depth: false,
             picture: None,
             heights: None,
+            offsets: Vec::new(),
+            weights: Vec::new(),
             draws: vec![draw],
         },
         2,
@@ -835,6 +927,8 @@ fn depth_testing_matches_the_processor() {
             with_depth: true,
             picture: None,
             heights: None,
+            offsets: Vec::new(),
+            weights: Vec::new(),
             draws: vec![near, far],
         },
         2,
@@ -887,6 +981,8 @@ fn blending_and_faces_match_the_processor() {
             with_depth: false,
             picture: None,
             heights: None,
+            offsets: Vec::new(),
+            weights: Vec::new(),
             draws: vec![glass, glow, clockwise, counter_clockwise],
         },
         2,
@@ -925,6 +1021,8 @@ fn clipping_at_the_camera_matches_the_processor() {
             with_depth: true,
             picture: None,
             heights: None,
+            offsets: Vec::new(),
+            weights: Vec::new(),
             draws: vec![floor],
         },
         2,
@@ -959,6 +1057,8 @@ fn textures_in_shaders_match_the_processor() {
             with_depth: false,
             picture: Some((4, 4, points)),
             heights: None,
+            offsets: Vec::new(),
+            weights: Vec::new(),
             draws: vec![draw],
         },
         3,
@@ -1007,7 +1107,55 @@ fn textures_in_vertex_shaders_match_the_processor() {
             with_depth: false,
             picture: Some((4, 4, picture)),
             heights: Some((4, 2, heights)),
+            offsets: Vec::new(),
+            weights: Vec::new(),
             draws: vec![lifted, both],
+        },
+        3,
+        4,
+    );
+}
+
+/// Массивы в шейдерах: вершины сдвигаются по массиву вершинного шейдера, цвет умножается на
+/// вес из массива пиксельного (вместе с текстурой); номер слоя выбирает элемент.
+#[test]
+fn arrays_in_shaders_match_the_processor() {
+    let picture: Vec<[u8; 4]> = (0..16u8)
+        .map(|index| [index * 15, 255 - index * 15, index * 8, 255])
+        .collect();
+    let mut first = Draw::new(
+        "Weighted",
+        vec![
+            corner(-0.9, -0.9, 0.5, 1.0, [1.0, 0.5, 0.25, 1.0], 0),
+            corner(0.2, -0.9, 0.5, 1.0, [0.2, 1.0, 0.0, 1.0], 0),
+            corner(-0.9, 0.2, 0.5, 1.0, [0.5, 0.5, 1.0, 1.0], 0),
+        ],
+    );
+    first.vertex = "Offset";
+    let mut second = Draw::new(
+        "Weighted",
+        vec![
+            corner(-0.4, -0.4, 0.5, 1.0, [0.9, 0.9, 0.1, 1.0], 2),
+            corner(0.6, -0.4, 0.5, 1.0, [0.3, 0.6, 0.9, 1.0], 2),
+            corner(-0.4, 0.6, 0.5, 1.0, [0.6, 0.3, 0.6, 1.0], 2),
+        ],
+    );
+    second.vertex = "Offset";
+    check(
+        Scene {
+            width: 32,
+            height: 24,
+            background: BACKGROUND,
+            with_depth: false,
+            picture: Some((4, 4, picture)),
+            heights: None,
+            offsets: vec![
+                [0.0, 0.0, 0.0, 0.0],
+                [0.5, 0.5, 0.0, 0.0],
+                [0.25, 0.3, 0.0, 0.0],
+            ],
+            weights: vec![0.25, 0.5, 1.0],
+            draws: vec![first, second],
         },
         3,
         4,

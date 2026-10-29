@@ -188,15 +188,16 @@ impl<'a> Checker<'a> {
                 parameter.passing,
                 None | Some(syntax_tree::PassingMode::Shared)
             );
-            // Текстуру шейдер только читает.
+            // Текстуру и массив видеокарты шейдер только читает.
             let is_resource = matches!(self.underlying(&info.field_type),
                 Type::Named { symbol, .. } if self.resource_types.contains(&symbol))
-                && !self.is_gpu_texture(&info.field_type);
+                && !self.is_gpu_texture(&info.field_type)
+                && self.gpu_array_element(&info.field_type).is_none();
             if !passing_fits || is_resource {
                 self.error(
                     parameter.span,
                     format!(
-                        "shader parameter `{}` is a value for the whole drawing: a plain or `shared` value (or a `shared GpuTexture`), not a resource",
+                        "shader parameter `{}` is a value for the whole drawing: a plain or `shared` value (or a `shared GpuTexture` or `GpuArray`), not a resource",
                         parameter.name.text
                     ),
                     Some("the same value reaches every vertex and pixel of the drawing".to_string()),

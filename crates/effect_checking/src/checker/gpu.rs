@@ -146,6 +146,9 @@ impl EffectChecker<'_> {
                 } else if is_kernel {
                     walk.arrays
                         .push((symbol, parameter.passing == Some(PassingMode::Exclusive)));
+                } else if is_root && !self.is_named_builtin(parameter_type, "GpuAtomicArray") {
+                    // Шейдер читает свой массив по любому номеру (писать — нельзя: он `shared`).
+                    walk.arrays.push((symbol, false));
                 } else {
                     let array_word = if self.is_named_builtin(parameter_type, "GpuAtomicArray") {
                         "GpuAtomicArray"
@@ -155,7 +158,7 @@ impl EffectChecker<'_> {
                     errors.push((
                         Some(parameter.span),
                         format!("`{name}` runs on the GPU ({root_word} `{kernel_name}` calls it), so it cannot take a `{array_word}`"),
-                        "only the kernel itself indexes its arrays; pass the elements instead".to_string(),
+                        "only the kernel or shader itself indexes its arrays; pass the elements instead".to_string(),
                         Vec::new(),
                     ));
                 }
@@ -358,8 +361,11 @@ impl EffectChecker<'_> {
                         found.push((
                             expression.span,
                             format!(
-                                "kernel `{name}` uses `{}` only by its elements: `{}[thread.index]`",
-                                path_name.text, path_name.text
+                                "{} `{name}` uses `{}` only by its elements: `{}[{}]`",
+                                walk.root_word,
+                                path_name.text,
+                                path_name.text,
+                                if walk.is_kernel { "thread.index" } else { "i" }
                             ),
                             "a `GpuArray` cannot be copied or passed on inside the GPU code"
                                 .to_string(),
@@ -545,7 +551,7 @@ impl EffectChecker<'_> {
                 let owner = self.program.symbol(owner);
                 owner.location.is_none()
                     && (PRIMITIVE_NAMES.contains(&owner.name.as_str())
-                        || (owner.name == "GpuArray" && symbol.name == "Count" && walk.is_kernel)
+                        || (owner.name == "GpuArray" && symbol.name == "Count" && walk.is_root)
                         || (owner.name == "GpuAtomicArray"
                             && symbol.name != "Release"
                             && walk.is_kernel)

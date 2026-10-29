@@ -2795,7 +2795,7 @@ fn kernels_are_declared_and_started_by_rules() {
             "error: the first parameter of kernel `NoThread` is `GpuThread thread`",
             "error: `numbers` is passed to `Copy` twice, and the kernel writes into it",
             "error: `Gpu.Run` starts a kernel: its first argument is a function declared `kernel(...)`",
-            "error: elements of a `GpuArray` are indexed only inside a kernel",
+            "error: elements of a `GpuArray` are indexed only inside a kernel or shader",
         ]
     );
 }
@@ -2831,6 +2831,11 @@ fn shaders_are_declared_by_rules() {
             "    return pixel.position",
             "}",
             "",
+            "fragment function vector4_float32 Lookup(Painted pixel, shared GpuArray<vector4_float32> colors)",
+            "{",
+            "    return colors[colors.Count() - 1]",
+            "}",
+            "",
             "vertex function Corner NoPosition(Wide wide, exclusive GpuArray<float32> numbers)",
             "{",
             "    return Corner{place: vector3_float32{x: 0.0, y: 0.0, z: 0.0}, layer: 0}",
@@ -2845,7 +2850,7 @@ fn shaders_are_declared_by_rules() {
         vec![
             "error: the first parameter of vertex shader `NoPosition` is a struct of 32-bit numbers and vectors: its inputs",
             "error: vertex shader `NoPosition` returns a struct with `vector4_float32 position` (the place on the screen) and the data for pixels",
-            "error: shader parameter `numbers` is a value for the whole drawing: a plain or `shared` value (or a `shared GpuTexture`), not a resource",
+            "error: shader parameter `numbers` is a value for the whole drawing: a plain or `shared` value (or a `shared GpuTexture` or `GpuArray`), not a resource",
             "error: fragment shader `NotColor` returns the color: `vector4_float32`",
         ]
     );
@@ -3060,7 +3065,7 @@ fn textures_are_created_lent_and_shaded_by_rules() {
         .messages(),
         vec![
             "error: kernel parameter `image` can only be `shared` or `exclusive`",
-            "error: shader parameter `canvas` is a value for the whole drawing: a plain or `shared` value (or a `shared GpuTexture`), not a resource",
+            "error: shader parameter `canvas` is a value for the whole drawing: a plain or `shared` value (or a `shared GpuTexture` or `GpuArray`), not a resource",
             "error: `image` is passed to `Copy` twice, and the kernel writes into it",
             "error: expected `uint32`, found `float32`",
         ]

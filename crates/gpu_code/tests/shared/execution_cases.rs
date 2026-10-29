@@ -1371,3 +1371,107 @@ fn textures_match_the_processor() {
     );
     assert_eq!(read_words(&buffers[1])[0], (7.0f32 / 255.0).to_bits());
 }
+
+const ARRAY_SHADERS: &[&str] = &[
+    "struct Corner",
+    "{",
+    "    vector4_float32 place",
+    "    uint32 index",
+    "}",
+    "",
+    "struct Painted",
+    "{",
+    "    vector4_float32 position",
+    "    vector4_float32 tint",
+    "}",
+    "",
+    "vertex function Painted Placed(Corner corner, shared GpuArray<vector4_float32> offsets, float32 scale)",
+    "{",
+    "    let offset = offsets[corner.index]",
+    "    let count = float32.NearestFrom(offsets.Count())",
+    "    return Painted{position: corner.place + offset.Scaled(scale), tint: vector4_float32{x: count, y: 0.5, z: 0.25, w: 1.0}}",
+    "}",
+    "",
+    "fragment function vector4_float32 Weighted(Painted pixel, shared GpuTexture picture, shared GpuArray<float32> weights)",
+    "{",
+    "    let color = picture.Read(0, 0)",
+    "    return pixel.tint.Scaled(weights[1]) + color",
+    "}",
+];
+
+/// Шейдеры читают массивы видеокарты: привязки — вместе с текстурами по порядку параметров
+/// (у вершинного — с 16), длина — из привязки, номер за концом — ловушка.
+#[test]
+fn shaders_read_arrays() {
+    use gpu_code::simulator::ShaderCall;
+    let (_, program, simulator) = compile(ARRAY_SHADERS);
+    let vertex = &program.shaders[0];
+    let fragment = &program.shaders[1];
+    assert_eq!(vertex.arrays.len(), 1);
+    assert_eq!(vertex.arrays[0].binding, gpu_code::VERTEX_TEXTURE_FIRST_BINDING);
+    assert!(!vertex.arrays[0].is_written);
+    assert_eq!(fragment.textures[0].binding, 0);
+    assert_eq!(fragment.arrays[0].binding, 1);
+
+    let offsets: Vec<u8> = [[1.0f32, 2.0, 3.0, 0.0], [0.5, -0.5, 0.25, 0.0], [9.0, 9.0, 9.0, 9.0]]
+        .iter()
+        .flatten()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let mut buffers = vec![Vec::new(); 17];
+    buffers[16] = offsets;
+    let push = shader_constants(&program, "game.Placed", &[vec![2.0f32.to_bits()]]);
+    let place = [0.25f32, 0.5, 0.75, 1.0];
+    let position = vertex
+        .outputs
+        .iter()
+        .position(|slot| slot.field == "position")
+        .unwrap();
+    let run = |index: u32| {
+        simulator
+            .run_shader(ShaderCall {
+                shader: "game.Placed",
+                inputs: &[float_bits(&place), vec![index]],
+                push_constants: &push,
+                buffers: &buffers,
+                images: &[],
+            })
+            .unwrap_or_else(|error| panic!("{error}"))
+    };
+    let placed = run(1);
+    assert_eq!(placed.trap, None);
+    assert_eq!(placed.outputs[position], float_bits(&[1.25, -0.5, 1.25, 1.0]));
+    let tint = 1 - position;
+    assert_eq!(placed.outputs[tint], float_bits(&[3.0, 0.5, 0.25, 1.0]));
+    assert_eq!(
+        run(3).trap,
+        Some(GpuTrap {
+            code: trap_codes::INDEX_OUT_OF_BOUNDS,
+            thread: 0
+        })
+    );
+
+    // Пиксель: цвет вершины, умноженный на `weights[1]`, плюс точка текстуры.
+    let weights: Vec<u8> = [0.5f32, 2.0]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let pixel_buffers = vec![vec![0, 51, 0, 255], weights];
+    let images = [ImageSize {
+        binding: 0,
+        width: 1,
+        height: 1,
+    }];
+    let push = shader_constants(&program, "game.Weighted", &[]);
+    let pixel = simulator
+        .run_shader(ShaderCall {
+            shader: "game.Weighted",
+            inputs: &placed.outputs,
+            push_constants: &push,
+            buffers: &pixel_buffers,
+            images: &images,
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(pixel.trap, None);
+    assert_eq!(pixel.outputs, vec![float_bits(&[6.0, 1.2, 0.5, 3.0])]);
+}

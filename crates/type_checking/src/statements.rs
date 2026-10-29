@@ -82,11 +82,13 @@ impl Checker<'_> {
             self.check_interrupt_handler_signature(declaration, &signature);
         }
         self.in_kernel = declaration.kernel.is_some();
+        self.in_shader = declaration.shader.is_some();
         self.check_block(&declaration.body);
         if self.in_kernel {
             self.plan_group_sharing(declaration);
         }
         self.in_kernel = false;
+        self.in_shader = false;
 
         let return_type = &signature.return_type;
         if !return_type.is_void()

@@ -1412,33 +1412,7 @@ fn write_gpu_module(
     for kernel in &program.kernels {
         let [x, y, z] = kernel.group_size;
         text.push_str(&format!("\nkernel {} (group {x}×{y}×{z})\n", kernel.name));
-        // Массивы и текстуры — по номерам привязок.
-        let mut resources: Vec<(u32, String)> = Vec::new();
-        for texture in &kernel.textures {
-            resources.push((texture.binding, texture_line(texture)));
-        }
-        for array in &kernel.arrays {
-            resources.push((
-                array.binding,
-                format!(
-                    "  set 0, binding {}: array of {} (stride {} bytes){}\n",
-                    array.binding,
-                    intermediate_representation::render_type(module, &array.element),
-                    array.stride,
-                    if array.is_atomic {
-                        ", atomic counters"
-                    } else if array.is_written {
-                        ", written"
-                    } else {
-                        ", read only"
-                    }
-                ),
-            ));
-        }
-        resources.sort_by_key(|(binding, _)| *binding);
-        for (_, line) in resources {
-            text.push_str(&line);
-        }
+        text.push_str(&resource_lines(module, &kernel.textures, &kernel.arrays));
         text.push_str(&format!(
             "  push constants: {} bytes (thread counts at 0, 4, 8; values at {:?})\n",
             kernel.push_constant_size, kernel.value_offsets
@@ -1470,9 +1444,7 @@ fn write_gpu_module(
                 ));
             }
         }
-        for texture in &shader.textures {
-            text.push_str(&texture_line(texture));
-        }
+        text.push_str(&resource_lines(module, &shader.textures, &shader.arrays));
         // Настройки конвейера: смешивание цвета и стороны треугольников.
         if let Some((_, blending, faces)) = fragment_settings
             .iter()
@@ -1500,6 +1472,38 @@ fn write_gpu_module(
         text.push_str("  set 1, binding 0: trap record {code, thread}\n");
     }
     print_to_standard_output(&text).unwrap_or(ExitCode::SUCCESS)
+}
+
+/// Массивы и текстуры набора 0 — строками по номерам привязок.
+fn resource_lines(
+    module: &intermediate_representation::Module,
+    textures: &[gpu_code::TextureBinding],
+    arrays: &[gpu_code::ArrayBinding],
+) -> String {
+    let mut resources: Vec<(u32, String)> = Vec::new();
+    for texture in textures {
+        resources.push((texture.binding, texture_line(texture)));
+    }
+    for array in arrays {
+        resources.push((
+            array.binding,
+            format!(
+                "  set 0, binding {}: array of {} (stride {} bytes){}\n",
+                array.binding,
+                intermediate_representation::render_type(module, &array.element),
+                array.stride,
+                if array.is_atomic {
+                    ", atomic counters"
+                } else if array.is_written {
+                    ", written"
+                } else {
+                    ", read only"
+                }
+            ),
+        ));
+    }
+    resources.sort_by_key(|(binding, _)| *binding);
+    resources.into_iter().map(|(_, line)| line).collect()
 }
 
 /// Строка `flick gpu` о текстуре: что привязать в Vulkan.

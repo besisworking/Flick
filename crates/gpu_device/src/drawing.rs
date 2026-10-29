@@ -48,9 +48,9 @@ pub struct DrawCall<'a> {
     /// Буфер глубины (`Gpu.DrawWithDepth`): по числу на точку; меняется на месте. Пусто, если
     /// он в общей памяти (`shared.depth`).
     pub depth: Option<&'a mut [f32]>,
-    /// Текстуры шейдеров: точки по привязкам набора 0 и размеры (как у `Dispatch`;
-    /// вершинного — с привязки `gpu_code::VERTEX_TEXTURE_FIRST_BINDING`).
-    pub textures: &'a [Vec<u8>],
+    /// Текстуры и массивы шейдеров: байты по привязкам набора 0 (вершинного — с
+    /// `gpu_code::VERTEX_TEXTURE_FIRST_BINDING`) и размеры текстур (как у `Dispatch`).
+    pub buffers: &'a [Vec<u8>],
     pub images: &'a [ImageSize],
     /// Что уже лежит в общей памяти: оно не копируется процессором.
     pub shared: SharedDrawing,
@@ -413,13 +413,71 @@ impl Run<'_> {
         let textures = self.textures(
             &shader_textures,
             call.images,
-            call.textures,
-            &call.shared.textures,
+            call.buffers,
+            &call.shared.bindings,
         )?;
-        let bindings: Vec<(u32, u32)> = textures
+        // Массивы шейдеров (только чтение): общая память — как есть (начало кратно 256),
+        // остальное — копией байтов. Привязывается ровно длина массива: по ней шейдер
+        // узнаёт `Count()`.
+        let mut arrays: Vec<(u32, vulkan::DescriptorBufferInfo)> = Vec::new();
+        for array in fragment.arrays.iter().chain(&vertex.arrays) {
+            let info = match call
+                .shared
+                .bindings
+                .iter()
+                .find(|binding| binding.binding == array.binding)
+            {
+                Some(binding) => {
+                    let Some(buffer) = self.device.shared_buffer(binding.memory) else {
+                        return Err(format!("no shared memory {}", binding.memory));
+                    };
+                    if binding.length == 0
+                        || !binding
+                            .offset
+                            .is_multiple_of(crate::SHARED_OFFSET_ALIGNMENT)
+                    {
+                        return Err(format!(
+                            "the shared array at binding {} is empty or not aligned",
+                            array.binding
+                        ));
+                    }
+                    vulkan::DescriptorBufferInfo {
+                        buffer,
+                        offset: binding.offset,
+                        range: binding.length,
+                    }
+                }
+                None => {
+                    let bytes = call
+                        .buffers
+                        .get(array.binding as usize)
+                        .ok_or_else(|| format!("no bytes for binding {}", array.binding))?;
+                    if bytes.is_empty() {
+                        return Err(format!(
+                            "the array at binding {} is empty: the video card has no empty buffers",
+                            array.binding
+                        ));
+                    }
+                    let buffer = self.buffer(bytes)?;
+                    vulkan::DescriptorBufferInfo {
+                        buffer: self.buffers[buffer].buffer,
+                        offset: 0,
+                        range: bytes.len() as u64,
+                    }
+                }
+            };
+            arrays.push((array.binding, info));
+        }
+        let mut bindings: Vec<(u32, u32)> = textures
             .iter()
             .map(|texture| (texture.binding, texture.descriptor_type()))
             .collect();
+        bindings.extend(
+            arrays
+                .iter()
+                .map(|(binding, _)| (*binding, vulkan::DESCRIPTOR_STORAGE_BUFFER)),
+        );
+        bindings.sort_unstable();
         let key = PipelineKey::Graphics {
             program: program_hash(&program.words),
             vertex: vertex.name.clone(),
@@ -677,6 +735,9 @@ impl Run<'_> {
         };
         let image_infos = self.texture_infos(&textures)?;
         let mut writes = vec![crate::storage_write(sets[1], 0, &trap_info)];
+        for (binding, info) in &arrays {
+            writes.push(crate::storage_write(sets[0], *binding, info));
+        }
         for (texture, info) in textures.iter().zip(&image_infos) {
             writes.push(crate::image_write(
                 sets[0],

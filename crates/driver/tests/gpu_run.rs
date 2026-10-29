@@ -243,6 +243,14 @@ fragment(blend: alpha) function vector4_float32 Glass(Painted pixel, float32 str
     return vector4_float32{x: pixel.tint.x, y: pixel.tint.y, z: pixel.tint.z, w: pixel.tint.w * strength}
 }
 
+/// Подъём из массива вершинного шейдера (длина массива — из привязки).
+vertex function Painted Moved(Corner corner, shared GpuArray<float32> lifts)
+{
+    let place = corner.place
+    let lift = lifts[lifts.Count() - 1]
+    return Painted{position: vector4_float32{x: place.x + lift * place.w, y: place.y - lift * place.w, z: place.z, w: place.w}, tint: corner.tint}
+}
+
 /// Подъём из текстуры вершинного шейдера (у него свои привязки текстур).
 vertex function Painted Raised(Corner corner, shared GpuTexture heights)
 {
@@ -313,6 +321,12 @@ may_block function Result<uint32, GpuError> Scene()
     raised.Write(1, At(-0.3, 0.9, 0.02, 1.0, vector4_float32{x: 0.9, y: 0.2, z: 0.0, w: 1.0}))
     raised.Write(2, At(-0.9, 0.9, 0.02, 1.0, vector4_float32{x: 0.3, y: 0.8, z: 0.0, w: 1.0}))
     try Gpu.Draw(Raised, Pattern, raised, frame, heights, picture)
+    var lifts = try Gpu.NewArray(3, 0.0)
+    lifts.Write(2, 0.3)
+    var moved = try Gpu.NewArray(3, At(0.2, -0.9, 0.01, 1.0, vector4_float32{x: 0.9, y: 0.8, z: 0.1, w: 1.0}))
+    moved.Write(1, At(0.6, -0.9, 0.01, 1.0, vector4_float32{x: 0.1, y: 0.8, z: 0.9, w: 1.0}))
+    moved.Write(2, At(0.2, -0.5, 0.01, 1.0, vector4_float32{x: 0.5, y: 0.2, z: 0.5, w: 1.0}))
+    try Gpu.Draw(Moved, Fill, moved, frame, lifts)
     for (let y in 0..height)
     {
         for (let x in 0..width)

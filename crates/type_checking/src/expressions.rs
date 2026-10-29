@@ -70,13 +70,14 @@ impl Checker<'_> {
                     return Type::Error;
                 }
                 if let Some(element) = self.gpu_array_element(&object_type) {
-                    // Элементы массива видеокарты — по номеру `uint32`, и только в ядре: на
-                    // процессоре массив читают и пишут `Read`/`Write`.
+                    // Элементы массива видеокарты — по номеру `uint32`, и только в ядре или
+                    // шейдере: на процессоре массив читают и пишут `Read`/`Write`.
                     self.check_expression_against(index, &Type::Primitive(Primitive::UInt32));
-                    if !self.in_kernel {
+                    if !self.in_kernel && !self.in_shader {
                         self.error(
                             expression.span,
-                            "elements of a `GpuArray` are indexed only inside a kernel".to_string(),
+                            "elements of a `GpuArray` are indexed only inside a kernel or shader"
+                                .to_string(),
                             Some(
                                 "on the processor use `array.Read(i)` and `array.Write(i, value)`"
                                     .to_string(),

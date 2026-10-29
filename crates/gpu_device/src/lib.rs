@@ -128,7 +128,8 @@ pub struct SharedDrawing {
     pub vertices: Option<SharedSpan>,
     pub target: Option<SharedSpan>,
     pub depth: Option<SharedSpan>,
-    pub textures: Vec<SharedBinding>,
+    /// Текстуры и массивы шейдеров по привязкам набора 0.
+    pub bindings: Vec<SharedBinding>,
 }
 
 /// Наибольшее требование Vulkan к выравниванию начала привязки буфера хранения

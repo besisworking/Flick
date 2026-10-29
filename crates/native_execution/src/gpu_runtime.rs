@@ -141,32 +141,55 @@ impl GpuRunner {
                 })
                 .map_or(8, |(id, _)| layout.structs[id].field_offsets[1]);
             let mut parameters = Vec::new();
-            let mut textures = 0usize;
             let mut binding_end = 0usize;
             let mut values = interface.value_offsets.iter();
+            // Привязки текстур и массивов — из генератора: по порядку параметров (у вершинного
+            // шейдера — со своего начала).
+            let mut resource_bindings: Vec<u32> = interface
+                .textures
+                .iter()
+                .map(|texture| texture.binding)
+                .chain(interface.arrays.iter().map(|array| array.binding))
+                .collect();
+            resource_bindings.sort_unstable();
+            let mut resources = resource_bindings.into_iter();
             for parameter in function.parameters.iter().skip(1) {
                 let parameter_type = function.value_type(*parameter);
-                let is_texture = matches!(parameter_type, IrType::Struct(id) if module.structs[id.0].name == "GpuTexture");
-                if is_texture {
-                    let Some(fields) = texture_fields else {
-                        return Err("`GpuTexture` is not in the program".to_string());
-                    };
-                    // Привязка — из генератора (у вершинного шейдера — со своего начала).
-                    let Some(texture) = interface.textures.get(textures) else {
+                let structure = match parameter_type {
+                    IrType::Struct(id) => Some(*id),
+                    _ => None,
+                };
+                let name = structure.map(|id| module.structs[id.0].name.as_str());
+                if matches!(name, Some("GpuTexture" | "GpuArray")) {
+                    let Some(binding) = resources.next() else {
                         return Err(format!(
-                            "shader `{}`: more textures than the video card expects",
+                            "shader `{}`: more textures and arrays than the video card expects",
                             interface.name
                         ));
                     };
-                    binding_end = binding_end.max(texture.binding as usize + 1);
+                    binding_end = binding_end.max(binding as usize + 1);
+                    if let (Some("GpuArray"), Some(id)) = (name, structure) {
+                        let IrType::Array(element) = &module.structs[id.0].fields[1].1 else {
+                            return Err("`GpuArray` without its items".to_string());
+                        };
+                        parameters.push(ParameterPlan::Array {
+                            binding: binding as usize,
+                            items_offset: layout.structs[id.0].field_offsets[1],
+                            element_size: layout.layout_of(element).size,
+                            is_written: false,
+                        });
+                        continue;
+                    }
+                    let Some(fields) = texture_fields else {
+                        return Err("`GpuTexture` is not in the program".to_string());
+                    };
                     parameters.push(ParameterPlan::Texture {
-                        binding: texture.binding as usize,
+                        binding: binding as usize,
                         width_offset: fields.width,
                         height_offset: fields.height,
                         texels_offset: fields.points,
                         is_written: false,
                     });
-                    textures += 1;
                 } else {
                     let Some(push_offset) = values.next() else {
                         return Err(format!(
@@ -542,7 +565,7 @@ impl GpuRunner {
                             unsafe { image_parts(value_address, texture_fields) };
                         let length = count as usize * 4;
                         if let Some(span) = shared_span_of(data, length) {
-                            shared.textures.push(SharedBinding {
+                            shared.bindings.push(SharedBinding {
                                 binding: binding as u32,
                                 memory: span.memory,
                                 offset: span.offset,
@@ -559,11 +582,32 @@ impl GpuRunner {
                             height: texture_height,
                         });
                     }
-                    _ => {
-                        return Err(
-                            "a shader takes an array, which the video card does not pass"
-                                .to_string(),
-                        );
+                    ParameterPlan::Array {
+                        binding,
+                        items_offset,
+                        element_size,
+                        ..
+                    } => {
+                        // SAFETY: `GpuArray` в памяти программы: адрес элементов и их число.
+                        let (data, count) =
+                            unsafe { array_parts(value_address.add(items_offset as usize)) };
+                        let length = count as usize * element_size as usize;
+                        // Массив в общей памяти — привязка без копирования.
+                        if let Some((memory, offset)) = shared_memory_of(data, length)
+                            && offset.is_multiple_of(gpu_device::SHARED_OFFSET_ALIGNMENT)
+                            && length > 0
+                        {
+                            shared.bindings.push(SharedBinding {
+                                binding: binding as u32,
+                                memory,
+                                offset,
+                                length: length as u64,
+                            });
+                        } else {
+                            // SAFETY: элементы массива — `length` байтов по адресу `data`.
+                            textures[binding] =
+                                unsafe { std::slice::from_raw_parts(data, length) }.to_vec();
+                        }
                     }
                 }
             }
@@ -582,7 +626,7 @@ impl GpuRunner {
                 height,
                 target,
                 depth,
-                textures: &textures,
+                buffers: &textures,
                 images: &images,
                 shared,
             },

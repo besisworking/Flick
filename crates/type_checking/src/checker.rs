@@ -210,6 +210,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) gpu_draws: BTreeMap<Location, (SymbolId, SymbolId)>,
     /// Проверяется тело ядра видеокарты.
     pub(crate) in_kernel: bool,
+    /// Проверяется тело шейдера: элементы его `GpuArray` читаются по номеру.
+    pub(crate) in_shader: bool,
     /// Шейдеры видеокарты.
     pub(crate) shaders: HashMap<SymbolId, syntax_tree::ShaderStage>,
 }
@@ -268,6 +270,7 @@ impl<'a> Checker<'a> {
             gpu_runs: BTreeMap::new(),
             gpu_draws: BTreeMap::new(),
             in_kernel: false,
+            in_shader: false,
             shaders: HashMap::new(),
         };
         checker.declare_library_types();

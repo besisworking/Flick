@@ -756,29 +756,10 @@ impl<'m> Generator<'m> {
                 let is_atomic = matches!(pointee, IrType::Struct(id)
                     if module.structs[id.0].name == "GpuAtomicArray");
                 let is_written = is_pointer || is_atomic;
-                let stride = self.layout.layout_of(&element).size as u32;
-                self.require_buffer_type(&element, &name)?;
-                let element_id = self.external_type(&element)?;
-                let array = self.type_id(TypeKey::RuntimeArray {
-                    element: element_id,
-                    stride,
-                });
-                let block = self.type_id(TypeKey::BufferBlock { array });
-                let pointer = self.pointer_type(storage::STORAGE_BUFFER, block);
-                let variable = self.new_id();
-                instruction(
-                    &mut self.globals,
-                    op::VARIABLE,
-                    &[pointer, variable, storage::STORAGE_BUFFER],
-                );
                 let binding = next_binding;
                 next_binding += 1;
-                self.decorate(variable, &[decoration::DESCRIPTOR_SET, 0]);
-                self.decorate(variable, &[decoration::BINDING, binding]);
-                if !is_written {
-                    self.decorate(variable, &[decoration::NON_WRITABLE]);
-                }
-                self.name(variable, &format!("{name}.array{binding}"));
+                let (variable, stride) =
+                    self.buffer_variable(&element, binding, is_written, &name)?;
                 kinds.push(ParameterKind::Buffer(buffers.len(), is_pointer));
                 buffers.push(Buffer {
                     variable,
@@ -1240,29 +1221,50 @@ impl<'m> Generator<'m> {
                 "shader `{name}`: the first parameter is not a struct"
             ));
         };
-        // Текстуры — переменные картинок (функция шейдера видит их сразу, их не передают);
-        // остальное — константы рисунка.
+        // Текстуры и массивы — переменные набора 0 (функция шейдера видит их сразу, их не
+        // передают); остальное — константы рисунка. Привязки — по порядку параметров, у
+        // вершинного шейдера — со своего начала.
         let mut values: Vec<IrType> = Vec::new();
         let mut textures = Vec::new();
+        let mut arrays = Vec::new();
+        let mut buffers = Vec::new();
         let mut bindings: Vec<Option<Value>> = vec![None];
+        let first_binding = match stage {
+            ShaderStage::Vertex => crate::VERTEX_TEXTURE_FIRST_BINDING,
+            ShaderStage::Fragment => 0,
+        };
         for parameter_type in &parameter_types[1..] {
             if matches!(parameter_type, IrType::Pointer(_)) {
                 return Err(format!(
                     "shader `{name}`: a shader only reads its parameters"
                 ));
             }
-            if self.is_texture(parameter_type) {
-                if textures.len() == crate::SHADER_TEXTURE_LIMIT {
-                    return Err(format!(
-                        "shader `{name}`: more than {} textures",
-                        crate::SHADER_TEXTURE_LIMIT
-                    ));
-                }
-                let first = match stage {
-                    ShaderStage::Vertex => crate::VERTEX_TEXTURE_FIRST_BINDING,
-                    ShaderStage::Fragment => 0,
-                };
-                let binding = first + textures.len() as u32;
+            let is_texture = self.is_texture(parameter_type);
+            let array_element = self.gpu_array_element(parameter_type);
+            if (is_texture || array_element.is_some())
+                && textures.len() + arrays.len() == crate::SHADER_RESOURCE_LIMIT
+            {
+                return Err(format!(
+                    "shader `{name}`: more than {} textures and arrays",
+                    crate::SHADER_RESOURCE_LIMIT
+                ));
+            }
+            let binding = first_binding + (textures.len() + arrays.len()) as u32;
+            if let Some(element) = array_element {
+                let (variable, stride) = self.buffer_variable(&element, binding, false, &name)?;
+                bindings.push(Some(Value::Buffer(buffers.len())));
+                buffers.push(Buffer {
+                    variable,
+                    element: element.clone(),
+                });
+                arrays.push(ArrayBinding {
+                    binding,
+                    element,
+                    stride,
+                    is_written: false,
+                    is_atomic: false,
+                });
+            } else if is_texture {
                 let texture = self.texture_variable(false, binding, &name);
                 textures.push(TextureBinding {
                     binding,
@@ -1274,8 +1276,8 @@ impl<'m> Generator<'m> {
                 bindings.push(None);
             }
         }
-        if !textures.is_empty() {
-            self.segment_bindings.insert(shader, (bindings, Vec::new()));
+        if !textures.is_empty() || !arrays.is_empty() {
+            self.segment_bindings.insert(shader, (bindings, buffers));
         }
         // Константы рисунка: вершинного шейдера — байты 0…63, пиксельного — 64…127, чтобы
         // оба жили в одном конвейере (128 байтов Vulkan гарантирует на любой видеокарте).
@@ -1456,6 +1458,7 @@ impl<'m> Generator<'m> {
             inputs,
             outputs,
             textures,
+            arrays,
             push_constant_size: (end.div_ceil(4) * 4) as u32,
             value_offsets,
             input_stride,
@@ -1480,6 +1483,39 @@ impl<'m> Generator<'m> {
         (variable, value_type): (u32, u32),
     ) -> u32 {
         self.emit(state, op::LOAD, value_type, &[variable])
+    }
+
+    /// Переменная массива видеокарты в привязке `binding` набора 0 (буфер хранения
+    /// с массивом элементов без длины: её даёт привязка). Ответ — переменная и шаг.
+    fn buffer_variable(
+        &mut self,
+        element: &IrType,
+        binding: u32,
+        is_written: bool,
+        entry: &str,
+    ) -> Result<(u32, u32)> {
+        let stride = self.layout.layout_of(element).size as u32;
+        self.require_buffer_type(element, entry)?;
+        let element_id = self.external_type(element)?;
+        let array = self.type_id(TypeKey::RuntimeArray {
+            element: element_id,
+            stride,
+        });
+        let block = self.type_id(TypeKey::BufferBlock { array });
+        let pointer = self.pointer_type(storage::STORAGE_BUFFER, block);
+        let variable = self.new_id();
+        instruction(
+            &mut self.globals,
+            op::VARIABLE,
+            &[pointer, variable, storage::STORAGE_BUFFER],
+        );
+        self.decorate(variable, &[decoration::DESCRIPTOR_SET, 0]);
+        self.decorate(variable, &[decoration::BINDING, binding]);
+        if !is_written {
+            self.decorate(variable, &[decoration::NON_WRITABLE]);
+        }
+        self.name(variable, &format!("{entry}.array{binding}"));
+        Ok((variable, stride))
     }
 
     /// Структура IR `GpuTexture` (`{ region, width, height, texels }`).

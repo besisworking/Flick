@@ -815,6 +815,16 @@ fn textures_follow_the_own_point_rule() {
             "{",
             "    return albedo.Sample(pixel.surface) * albedo.Read(0, 0)",
             "}",
+            "",
+            "realtime function vector4_float32 Pick(GpuArray<vector4_float32> colors)",
+            "{",
+            "    return vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 1.0}",
+            "}",
+            "",
+            "fragment function vector4_float32 Palette(Painted pixel, shared GpuArray<vector4_float32> colors)",
+            "{",
+            "    return colors[colors.Count() - 1] + Pick(colors)",
+            "}",
         ])),
         vec![
             "error: `Helper` runs on the GPU (kernel `Bad` calls it), so it cannot take a `GpuTexture`",
@@ -822,6 +832,8 @@ fn textures_follow_the_own_point_rule() {
             "error: kernel `Bad` writes into `target`, so each thread uses only its own point: `target.Read(thread.x, thread.y)`",
             "error: kernel `Bad` writes into `target`, so it cannot `Sample` it: smoothing reads the neighbouring points",
             "error: kernel `Bad` uses `target` only through its methods: `target.Read(x, y)`, `target.Sample(point)`",
+            "error: `Pick` runs on the GPU (shader `Palette` calls it), so it cannot take a `GpuArray`",
+            "error: shader `Palette` uses `colors` only by its elements: `colors[i]`",
         ]
     );
 }
