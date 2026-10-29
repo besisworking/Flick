@@ -341,11 +341,47 @@ ffmpeg совпадают с декодером libvorbis с точностью 
 | `mixer.Stop(handle)`, `mixer.StopAll()`, `mixer.IsPlaying(handle)`, `mixer.PlayingCount()` | старый дескриптор не находит голос, занявший то же место |
 | `mixer.SetVolume(handle, volume, pan)`, `mixer.SetSpeed(handle, speed)` | менять на ходу |
 | `mixer.Mix(output)` | следующие `output.count / 2` моментов в стерео-буфер; итог ограничен от −1 до 1; доигравшие голоса освобождаются |
+| `mixer.MixOnto(output)` | то же, но голоса добавляются к тому, что уже в `output` (к музыке), и ограничивается всё вместе |
 | `ConvertToSigned16(samples, output)` | в 16-битные целые для звуковой карты |
 
 Звук любой частоты пересчитывается к частоте вывода линейной интерполяцией. Место в звуке —
 целое с 32 битами дробной части: оно точное и одинаковое на любом процессоре, ошибка не
 копится и за час звучания. `Mix` — `realtime`, без выделения памяти.
+
+### `MusicPlayer` — музыка из потока
+
+| Метод | Что делает |
+|---|---|
+| `MusicPlayer.Create(frame, stream, outputRate)` | `Result<MusicPlayer, MemoryError>`: музыка из `VorbisStream`; в `frame` — буфер куска (1025 моментов) |
+| `music.Play(volume, pan, looping)` | с начала; `looping` — по кругу без паузы на стыке |
+| `music.Pause()`, `Resume()`, `Stop()`, `IsPlaying()` | пауза с того же места, остановка |
+| `music.SetVolume(volume, pan)`, `FadeTo(volume, pan, seconds)`, `FadeOut(seconds)` | громкость сразу, плавно (прямой линией) и затихание с остановкой |
+| `music.PlayedFrames()` | сколько моментов потока прозвучало |
+| `music.Add(output)` | следующие моменты музыки — добавкой к стерео-буферу, без ограничения итога. `realtime`, память не выделяет |
+
+Кадр звука с музыкой и сменой дорожки:
+
+```flick
+realtime function void SoundFrame(
+    exclusive Mixer mixer,
+    exclusive MusicPlayer calm,
+    exclusive MusicPlayer battle,
+    exclusive Array<float32> output
+)
+{
+    for (let place in 0..output.count)
+    {
+        output[place] = 0.0
+    }
+    calm.Add(output)
+    battle.Add(output)
+    mixer.MixOnto(output)
+}
+```
+
+Переход: `calm.FadeOut(2.0)` и `battle.Play(0.0, 0.0, true)` с `battle.FadeTo(1.0, 0.0, 2.0)`.
+Пересчёт частоты — та же линейная интерполяция, что у голосов микшера: музыка из потока
+совпадает до бита с тем же звуком целиком в голосе `Mixer` (проверено на стыке повтора).
 
 ## `standard.font`
 

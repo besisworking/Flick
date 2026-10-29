@@ -177,6 +177,13 @@ extend Mixer
         {
             output[place] = 0.0
         }
+        this.MixOnto(output)
+    }
+
+    /// Как `Mix`, но голоса добавляются к тому, что уже лежит в `output` (например, к
+    /// музыке `MusicPlayer.Add`), и лишь потом всё вместе ограничивается от −1 до 1.
+    public realtime function void MixOnto(exclusive this, exclusive Array<float32> output)
+    {
         for (let slot in 0..this.voices.count)
         {
             if (this.generations[slot] & 1 == 1)

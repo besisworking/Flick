@@ -1,0 +1,262 @@
+module standard.audio
+
+/// Сколько моментов потока декодируется за раз (плюс один, оставленный от прошлого куска
+/// для интерполяции).
+constant index MusicChunkFrames = 1024
+
+/// Музыка: поток Ogg Vorbis, пересчитанный к частоте вывода (линейная интерполяция, как у
+/// голосов `Mixer`), с громкостью, панорамой и плавным изменением громкости. Звук
+/// декодируется кусками по мере игры; `Add` — `realtime` и память не выделяет.
+///
+/// Кадр звука: `output` обнуляется, `music.Add(output)` (одна или две музыки — для смены
+/// дорожки с переходом), затем `mixer.MixOnto(output)` добавляет звуки и ограничивает итог.
+public struct MusicPlayer
+{
+    VorbisStream stream
+    /// Декодированный кусок: моменты по каналам подряд; `position` — место в нём.
+    Array<float32> source
+    index sourceFrames
+    /// Поток кончился (без повтора): новых моментов не будет.
+    boolean ended
+    uint64 position
+    uint64 step
+    uint32 outputRate
+    boolean looping
+    boolean playing
+    float32 leftGain
+    float32 rightGain
+    /// Плавное изменение: к каким громкостям, сколько моментов вывода осталось и надо ли
+    /// остановиться в конце.
+    float32 leftTarget
+    float32 rightTarget
+    index fadeFrames
+    boolean stopAfterFade
+}
+
+extend MusicPlayer
+{
+    /// Музыка из открытого потока (`OpenOggVorbis`); буфер куска — в регионе `frame`.
+    /// Сначала она молчит: запускает `Play`.
+    public function Result<MusicPlayer, MemoryError> Create(
+        shared Region frame,
+        VorbisStream stream,
+        uint32 outputRate
+    )
+    {
+        let channels = index.From(stream.Channels())
+        let source = try frame.NewArray((MusicChunkFrames + 1) * channels, float32.From(0.0))
+        return ok(MusicPlayer{
+            stream: stream,
+            source: source,
+            sourceFrames: 0,
+            ended: false,
+            position: 0,
+            step: StepOf(stream.SampleRate(), outputRate, 1.0),
+            outputRate: outputRate,
+            looping: false,
+            playing: false,
+            leftGain: 0.0,
+            rightGain: 0.0,
+            leftTarget: 0.0,
+            rightTarget: 0.0,
+            fadeFrames: 0,
+            stopAfterFade: false
+        })
+    }
+
+    /// Играет с начала. `volume` и `pan` — как у `Mixer.Play`; `looping` — по кругу без
+    /// паузы на стыке.
+    public realtime function void Play(exclusive this, float32 volume, float32 pan, boolean looping)
+    {
+        this.stream.Rewind()
+        this.sourceFrames = 0
+        this.ended = false
+        this.position = 0
+        this.looping = looping
+        this.playing = true
+        let gains = GainsOf(volume, pan)
+        this.leftGain = gains.x
+        this.rightGain = gains.y
+        this.leftTarget = gains.x
+        this.rightTarget = gains.y
+        this.fadeFrames = 0
+        this.stopAfterFade = false
+    }
+
+    public realtime function boolean IsPlaying(this)
+    {
+        return this.playing
+    }
+
+    /// Пауза и продолжение с того же места.
+    public realtime function void Pause(exclusive this)
+    {
+        this.playing = false
+    }
+
+    public realtime function void Resume(exclusive this)
+    {
+        if (!this.ended || this.position >> 32 < uint64.From(this.sourceFrames))
+        {
+            this.playing = true
+        }
+    }
+
+    public realtime function void Stop(exclusive this)
+    {
+        this.playing = false
+        this.ended = true
+        this.sourceFrames = 0
+    }
+
+    /// Громкость и панорама сразу.
+    public realtime function void SetVolume(exclusive this, float32 volume, float32 pan)
+    {
+        let gains = GainsOf(volume, pan)
+        this.leftGain = gains.x
+        this.rightGain = gains.y
+        this.leftTarget = gains.x
+        this.rightTarget = gains.y
+        this.fadeFrames = 0
+        this.stopAfterFade = false
+    }
+
+    /// Громкость и панорама плавно, за `seconds` секунд (прямой линией).
+    public realtime function void FadeTo(
+        exclusive this,
+        float32 volume,
+        float32 pan,
+        float32 seconds
+    )
+    {
+        let gains = GainsOf(volume, pan)
+        this.leftTarget = gains.x
+        this.rightTarget = gains.y
+        this.fadeFrames = FramesOf(seconds, this.outputRate)
+        this.stopAfterFade = false
+        if (this.fadeFrames == 0)
+        {
+            this.leftGain = gains.x
+            this.rightGain = gains.y
+        }
+    }
+
+    /// Затихает за `seconds` секунд и останавливается.
+    public realtime function void FadeOut(exclusive this, float32 seconds)
+    {
+        this.leftTarget = 0.0
+        this.rightTarget = 0.0
+        this.fadeFrames = FramesOf(seconds, this.outputRate)
+        this.stopAfterFade = true
+        if (this.fadeFrames == 0)
+        {
+            this.Stop()
+        }
+    }
+
+    /// Сколько моментов потока уже прозвучало (для показа времени и синхронизации).
+    public realtime function index PlayedFrames(this)
+    {
+        let buffered = this.sourceFrames -
+            index.From(this.position >> 32).Minimum(this.sourceFrames)
+        let read = this.stream.Position()
+        if (read < buffered)
+        {
+            return 0
+        }
+        return read - buffered
+    }
+
+    /// Добавляет следующие `output.count / 2` моментов музыки в стерео-буфер `output` (не
+    /// ограничивая итог: это делает `Mixer.MixOnto`).
+    public realtime function void Add(exclusive this, exclusive Array<float32> output)
+    {
+        if (!this.playing)
+        {
+            return
+        }
+        let channels = index.From(this.stream.Channels())
+        for (let outputFrame in 0..output.count / 2)
+        {
+            mutable index frame = index.From(this.position >> 32)
+            // Нужны этот момент и следующий: иначе — следующий кусок потока.
+            while (frame + 1 >= this.sourceFrames && !this.ended) maximum_iterations 4
+            {
+                this.Refill(channels)
+                frame = index.From(this.position >> 32)
+            }
+            if (frame >= this.sourceFrames)
+            {
+                this.playing = false
+                return
+            }
+            let next = (frame + 1).Minimum(this.sourceFrames - 1)
+            let fraction = float32.NearestFrom(this.position & 0xFFFF_FFFF) / 4294967296.0
+            let left = Between(
+                this.source[frame * channels],
+                this.source[next * channels],
+                fraction
+            )
+            mutable float32 right = left
+            if (channels == 2)
+            {
+                right = Between(this.source[frame * 2 + 1], this.source[next * 2 + 1], fraction)
+            }
+            if (this.fadeFrames > 0)
+            {
+                let remaining = float32.NearestFrom(this.fadeFrames)
+                this.leftGain = this.leftGain + (this.leftTarget - this.leftGain) / remaining
+                this.rightGain = this.rightGain + (this.rightTarget - this.rightGain) / remaining
+                this.fadeFrames = this.fadeFrames - 1
+                if (this.fadeFrames == 0 && this.stopAfterFade)
+                {
+                    this.Stop()
+                    return
+                }
+            }
+            let place = outputFrame * 2
+            output[place] = output[place] + left * this.leftGain
+            output[place + 1] = output[place + 1] + right * this.rightGain
+            this.position = this.position + this.step
+        }
+    }
+
+    /// Следующий кусок потока; последний момент прошлого куска остаётся первым.
+    realtime function void Refill(exclusive this, index channels)
+    {
+        mutable index kept = 0
+        if (this.sourceFrames > 0)
+        {
+            let last = (this.sourceFrames - 1) * channels
+            for (let channel in 0..channels)
+            {
+                this.source[channel] = this.source[last + channel]
+            }
+            this.position = this.position - (uint64.From(this.sourceFrames - 1) << 32)
+            kept = 1
+        }
+        let start = kept * channels
+        let end = this.source.count
+        mutable index got = 0
+        if (this.looping)
+        {
+            got = this.stream.ReadLooping(this.source[start..end])
+        }
+        else
+        {
+            got = this.stream.Read(this.source[start..end])
+        }
+        if (got == 0)
+        {
+            this.ended = true
+        }
+        this.sourceFrames = kept + got
+    }
+}
+
+/// Секунды в моменты вывода (не меньше нуля).
+realtime function index FramesOf(float32 seconds, uint32 rate)
+{
+    let frames = (float64.From(seconds.Maximum(0.0)) * float64.From(rate)).Round()
+    return index.TryFrom(uint64.TryFrom(frames).Or(0)).Or(0)
+}

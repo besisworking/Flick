@@ -478,3 +478,93 @@ test VorbisStreamsInPieces
         }
     }
 }
+
+/// Музыка из потока звучит так же, как тот же звук целиком в голосе микшера: те же места,
+/// та же интерполяция, стык повтора без щелчка.
+test MusicSoundsLikeAMixerVoice
+{
+    region frame capacity 2 * 1024 * 1024
+    {
+        match (HexBytes(frame, TinyVorbisHex))
+        {
+            Ok(bytes) =>
+            {
+                let sound = match (DecodeOggVorbis(frame, bytes))
+                {
+                    Ok(found) => found
+                    Error(_) => return
+                }
+                let stream = match (OpenOggVorbis(frame, bytes))
+                {
+                    Ok(found) => found
+                    Error(_) => return
+                }
+                // 8000 Гц → 11025 Гц: шаг дробный, круг — 3307,5 момента вывода.
+                var mixer = match (Mixer.Create(frame, 2, 11025))
+                {
+                    Ok(found) => found
+                    Error(_) => return
+                }
+                var quiet = match (Mixer.Create(frame, 2, 11025))
+                {
+                    Ok(found) => found
+                    Error(_) => return
+                }
+                var music = match (MusicPlayer.Create(frame, stream, 11025))
+                {
+                    Ok(found) => found
+                    Error(_) => return
+                }
+                let _ = mixer.Play(sound, volume: 0.7, pan: 0.25, speed: 1.0, looping: true)
+                music.Play(0.7, 0.25, true)
+                var expected = match (frame.NewArray(2 * 500, float32.From(0.0)))
+                {
+                    Ok(array) => array
+                    Error(_) => return
+                }
+                var found = match (frame.NewArray(2 * 500, float32.From(0.0)))
+                {
+                    Ok(array) => array
+                    Error(_) => return
+                }
+                mutable boolean same = true
+                index chunks = 18
+                for (let _ in 0..chunks)
+                {
+                    mixer.Mix(expected)
+                    for (let place in 0..found.count)
+                    {
+                        found[place] = 0.0
+                    }
+                    music.Add(found)
+                    quiet.MixOnto(found)
+                    for (let place in 0..found.count)
+                    {
+                        same = same && found[place] == expected[place]
+                    }
+                }
+                Test.Expect(same)
+                Test.Expect(music.IsPlaying())
+                // Затихание за 0,01 с (110 моментов): дальше тишина, музыка остановлена.
+                music.FadeOut(0.01)
+                for (let place in 0..found.count)
+                {
+                    found[place] = 0.0
+                }
+                music.Add(found)
+                Test.Expect(!music.IsPlaying())
+                Test.Expect(found[2 * 120] == 0.0 && found[2 * 499 + 1] == 0.0)
+                Test.Expect(found[0] != 0.0 || found[2] != 0.0)
+                // Без повтора музыка доигрывает до конца и замолкает сама.
+                music.Play(1.0, 0.0, false)
+                index longEnough = 8
+                for (let _ in 0..longEnough)
+                {
+                    music.Add(found)
+                }
+                Test.Expect(!music.IsPlaying())
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
