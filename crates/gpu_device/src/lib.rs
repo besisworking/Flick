@@ -100,13 +100,35 @@ pub struct SharedMemory {
 // Адрес — память видеокарты, отображённая на всё время жизни; переносить его безопасно.
 unsafe impl Send for SharedMemory {}
 
-/// Привязка массива ядра к общей памяти: `length` байтов от `offset` (кратно 256).
+/// Привязка массива или текстуры к общей памяти: `length` байтов от `offset` (у массива —
+/// кратно 256, у текстуры — кратно 4). Текстура не может быть картинкой прямо в общей памяти
+/// (у картинок видеокарты своё расположение точек), поэтому её точки копируются в картинку
+/// и обратно на самой видеокарте — процессор их не копирует.
 #[derive(Debug, Clone, Copy)]
 pub struct SharedBinding {
     pub binding: u32,
     pub memory: u64,
     pub offset: u64,
     pub length: u64,
+}
+
+/// Байты в общей памяти: номер памяти, смещение и длина.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedSpan {
+    pub memory: u64,
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// Что из рисования уже лежит в общей памяти (остальное приходит байтами в `DrawCall`):
+/// вершины привязываются как есть, цель, глубина и текстуры копируются в картинки и обратно
+/// на видеокарте.
+#[derive(Debug, Clone, Default)]
+pub struct SharedDrawing {
+    pub vertices: Option<SharedSpan>,
+    pub target: Option<SharedSpan>,
+    pub depth: Option<SharedSpan>,
+    pub textures: Vec<SharedBinding>,
 }
 
 /// Наибольшее требование Vulkan к выравниванию начала привязки буфера хранения
@@ -615,6 +637,25 @@ impl<'d> Run<'d> {
         &self.device.functions
     }
 
+    /// Буфер общей памяти и смещение для `length` байтов (копирования между буфером
+    /// и картинкой требуют смещения, кратного 4).
+    fn shared_place(
+        &self,
+        span: SharedSpan,
+        length: u64,
+    ) -> Result<(NonDispatchable, u64), String> {
+        let Some(buffer) = self.device.shared_buffer(span.memory) else {
+            return Err(format!("no shared memory {}", span.memory));
+        };
+        if span.length != length || !span.offset.is_multiple_of(4) {
+            return Err(format!(
+                "shared bytes: {} from {}, but {length} aligned to 4 are needed",
+                span.length, span.offset
+            ));
+        }
+        Ok((buffer, span.offset))
+    }
+
     /// Буфер хранения с этими байтами (не меньше 16 байтов: пустой буфер Vulkan не принимает).
     fn buffer(&mut self, bytes: &[u8]) -> Result<usize, String> {
         let functions = self.functions();
@@ -847,7 +888,8 @@ impl<'d> Run<'d> {
             array_buffers.push((array.binding, self.buffer(bytes)?));
             array_lengths.push(bytes.len() as u64);
         }
-        let textures = self.textures(&kernel.textures, dispatch.images, dispatch.buffers)?;
+        let textures =
+            self.textures(&kernel.textures, dispatch.images, dispatch.buffers, shared)?;
         let trap_buffer = self.buffer(&gpu_code::NO_TRAP)?;
         let mut bindings: Vec<(u32, u32)> = kernel
             .arrays

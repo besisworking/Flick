@@ -79,6 +79,56 @@ mod engine {
                     push_constants: dispatch.push_constants,
                 },
             )?;
+            // Те же текстуры из общей памяти: их копирует сама видеокарта, ответ — тот же до
+            // бита.
+            let mut shared_buffers = dispatch.buffers.to_vec();
+            let mut shared = Vec::new();
+            for image in dispatch.images {
+                let bytes = &mut shared_buffers[image.binding as usize];
+                let memory = device.allocate_shared(bytes.len() as u64)?;
+                // SAFETY: общая память не меньше `bytes.len()` байтов, отображена.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), memory.address, bytes.len())
+                };
+                shared.push((image.binding, memory, bytes.len()));
+                bytes.clear();
+            }
+            let bindings: Vec<gpu_device::SharedBinding> = shared
+                .iter()
+                .map(|&(binding, memory, length)| gpu_device::SharedBinding {
+                    binding,
+                    memory: memory.id,
+                    offset: 0,
+                    length: length as u64,
+                })
+                .collect();
+            let shared_trap = device.run_kernel_sharing(
+                program,
+                Dispatch {
+                    kernel: dispatch.kernel,
+                    threads: dispatch.threads,
+                    buffers: &mut shared_buffers,
+                    images: dispatch.images,
+                    push_constants: dispatch.push_constants,
+                },
+                &bindings,
+            )?;
+            for &(binding, memory, length) in &shared {
+                // SAFETY: те же `length` байтов общей памяти.
+                shared_buffers[binding as usize] =
+                    unsafe { std::slice::from_raw_parts(memory.address, length) }.to_vec();
+                device.release_shared(memory.id);
+            }
+            assert_eq!(
+                shared_trap, card_trap,
+                "{}: the trap from shared memory",
+                dispatch.kernel
+            );
+            assert!(
+                shared_buffers == card_buffers,
+                "{}: textures in shared memory give other points",
+                dispatch.kernel
+            );
             let images = dispatch.images;
             let kernel = dispatch.kernel;
             let buffers = &mut *dispatch.buffers;

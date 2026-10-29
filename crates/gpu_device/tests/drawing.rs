@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 
 use gpu_code::simulator::ImageSize;
 use gpu_code::{GpuProgram, ShaderInterface, generate};
-use gpu_device::{Blending, DrawCall, Faces, GpuDevice};
+use gpu_device::{Blending, DrawCall, Faces, GpuDevice, SharedBinding, SharedDrawing, SharedSpan};
 use intermediate_representation::{Module, ShaderStage};
 use interpreter::Machine;
 use name_resolution::{ProgramFile, resolve_names};
@@ -396,8 +396,35 @@ fn byte_of(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8
 }
 
-/// Сцена на видеокарте; `None` — видеокарты нет.
-fn on_the_card(program: &GpuProgram, scene: &Scene) -> Option<Vec<Point>> {
+/// Части одной общей памяти: цель, глубина, текстура и вершины — каждая с начала, кратного
+/// 256 (цель — не с нуля, чтобы смещения проверялись).
+struct SharedLayout {
+    memory: gpu_device::SharedMemory,
+    target: u64,
+    depth: u64,
+    texture: u64,
+    vertices: u64,
+}
+
+impl SharedLayout {
+    fn bytes(&self, offset: u64, length: usize) -> &'static mut [u8] {
+        // SAFETY: общая память отображена до `release_shared`; части не пересекаются,
+        // а проверка пользуется ими по очереди.
+        unsafe { std::slice::from_raw_parts_mut(self.memory.address.add(offset as usize), length) }
+    }
+
+    fn span(&self, offset: u64, length: usize) -> SharedSpan {
+        SharedSpan {
+            memory: self.memory.id,
+            offset,
+            length: length as u64,
+        }
+    }
+}
+
+/// Сцена на видеокарте; `None` — видеокарты нет. `in_shared_memory` — цель, глубина,
+/// вершины и текстура лежат в общей памяти (их копирует видеокарта, а не процессор).
+fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> Option<Vec<Point>> {
     let device = device()?
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -406,6 +433,44 @@ fn on_the_card(program: &GpuProgram, scene: &Scene) -> Option<Vec<Point>> {
     let mut target: Vec<u8> = (0..pixels).flat_map(|_| background).collect();
     let mut depth = vec![1.0f32; pixels];
     let vertex = shader(program, "Pass", ShaderStage::Vertex);
+    let shared = in_shared_memory.then(|| {
+        let align = |size: usize| (size as u64).next_multiple_of(256);
+        let texture_bytes = scene
+            .picture
+            .as_ref()
+            .map_or(0, |(width, height, _)| (width * height * 4) as usize);
+        let most_vertices = scene
+            .draws
+            .iter()
+            .map(|draw| draw.corners.len() * vertex.input_stride as usize)
+            .max()
+            .unwrap_or(0);
+        let target_at = 256;
+        let depth_at = target_at + align(pixels * 4);
+        let texture_at = depth_at + align(pixels * 4);
+        let vertices_at = texture_at + align(texture_bytes);
+        let memory = device
+            .allocate_shared(vertices_at + align(most_vertices))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let layout = SharedLayout {
+            memory,
+            target: target_at,
+            depth: depth_at,
+            texture: texture_at,
+            vertices: vertices_at,
+        };
+        layout.bytes(target_at, pixels * 4).copy_from_slice(&target);
+        let depth_bytes: Vec<u8> = depth.iter().flat_map(|value| value.to_le_bytes()).collect();
+        layout
+            .bytes(depth_at, pixels * 4)
+            .copy_from_slice(&depth_bytes);
+        if let Some((_, _, points)) = &scene.picture {
+            layout
+                .bytes(texture_at, texture_bytes)
+                .copy_from_slice(&points.concat());
+        }
+        layout
+    });
     for draw in &scene.draws {
         let fragment = shader(program, draw.fragment, ShaderStage::Fragment);
         let mut push = vec![0u8; 128];
@@ -423,6 +488,28 @@ fn on_the_card(program: &GpuProgram, scene: &Scene) -> Option<Vec<Point>> {
             _ => (Blending::Replace, Faces::Both),
         };
         let vertices = vertex_bytes(vertex, &draw.corners);
+        let mut shared_drawing = SharedDrawing::default();
+        if let Some(layout) = &shared {
+            layout
+                .bytes(layout.vertices, vertices.len())
+                .copy_from_slice(&vertices);
+            shared_drawing.vertices = Some(layout.span(layout.vertices, vertices.len()));
+            shared_drawing.target = Some(layout.span(layout.target, pixels * 4));
+            if scene.with_depth {
+                shared_drawing.depth = Some(layout.span(layout.depth, pixels * 4));
+            }
+            if let (Some((width, height, _)), Some(texture)) =
+                (&scene.picture, fragment.textures.first())
+            {
+                let span = layout.span(layout.texture, (width * height * 4) as usize);
+                shared_drawing.textures.push(SharedBinding {
+                    binding: texture.binding,
+                    memory: span.memory,
+                    offset: span.offset,
+                    length: span.length,
+                });
+            }
+        }
         let (textures, images) = match (&scene.picture, fragment.textures.first()) {
             (Some((width, height, points)), Some(texture)) => {
                 let mut textures = vec![Vec::new(); texture.binding as usize + 1];
@@ -432,35 +519,58 @@ fn on_the_card(program: &GpuProgram, scene: &Scene) -> Option<Vec<Point>> {
                     width: *width,
                     height: *height,
                 };
+                if shared.is_some() {
+                    // Точки — только в общей памяти.
+                    textures[texture.binding as usize].clear();
+                }
                 (textures, vec![size])
             }
             _ => (Vec::new(), Vec::new()),
         };
+        // В общей памяти байты процессора не передаются вовсе.
+        let mut no_target = Vec::new();
+        let mut no_depth = Vec::new();
+        let is_shared = shared.is_some();
         let trap = device
             .draw(
                 program,
                 DrawCall {
                     vertex_shader: &vertex.name,
                     fragment_shader: &fragment.name,
-                    vertices: &vertices,
+                    vertices: if is_shared { &[] } else { &vertices },
                     vertex_count: draw.corners.len() as u32,
                     push_constants: &push,
                     blending,
                     faces,
                     width: scene.width,
                     height: scene.height,
-                    target: &mut target,
+                    target: if is_shared {
+                        &mut no_target
+                    } else {
+                        &mut target
+                    },
                     textures: &textures,
                     images: &images,
-                    depth: if scene.with_depth {
-                        Some(&mut depth)
-                    } else {
-                        None
+                    depth: match (scene.with_depth, is_shared) {
+                        (false, _) => None,
+                        (true, false) => Some(&mut depth),
+                        (true, true) => Some(&mut no_depth),
                     },
+                    shared: shared_drawing,
                 },
             )
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(trap, None);
+    }
+    if let Some(layout) = shared {
+        target.copy_from_slice(layout.bytes(layout.target, pixels * 4));
+        for (value, chunk) in depth
+            .iter_mut()
+            .zip(layout.bytes(layout.depth, pixels * 4).chunks_exact(4))
+        {
+            *value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        device.release_shared(layout.memory.id);
     }
     Some(
         (0..pixels)
@@ -581,8 +691,15 @@ fn check(scene: Scene, color_steps: u8, edge_limit: usize) {
             eprintln!("{line}");
         }
     }
-    if let Some(actual) = on_the_card(&program, &scene) {
+    if let Some(actual) = on_the_card(&program, &scene, false) {
         compare(&scene, &expected, &actual, color_steps, edge_limit);
+        // Из общей памяти — те же команды видеокарты, поэтому ответ тот же до бита.
+        let shared = on_the_card(&program, &scene, true).unwrap_or_default();
+        assert!(
+            shared == actual,
+            "drawing from shared memory differs from drawing from copies"
+        );
+        eprintln!("shared memory: the same points");
     }
 }
 

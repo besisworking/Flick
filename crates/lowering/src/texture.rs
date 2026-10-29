@@ -138,11 +138,13 @@ impl Lowerer<'_> {
         );
         let four = self.constant(state, Constant::Integer(4), INDEX);
         let capacity = self.append(state, checked(BinaryOperator::Multiply, count, four), INDEX);
+        // В общей памяти, если программа подключена к видеокарте: точки копирует сама
+        // видеокарта, а не процессор.
         let region = self.append(
             state,
             Operation::RegionCreate {
                 capacity,
-                for_gpu: false,
+                for_gpu: true,
             },
             IrType::Region,
         );
@@ -451,11 +453,13 @@ impl Lowerer<'_> {
         );
         let four = self.constant(state, Constant::Integer(4), INDEX);
         let capacity = self.append(state, checked(BinaryOperator::Multiply, count, four), INDEX);
+        // В общей памяти, если программа подключена к видеокарте: точки копирует сама
+        // видеокарта, а не процессор.
         let region = self.append(
             state,
             Operation::RegionCreate {
                 capacity,
-                for_gpu: false,
+                for_gpu: true,
             },
             IrType::Region,
         );

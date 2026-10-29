@@ -1,22 +1,31 @@
 //! Текстуры `GpuTexture` на видеокарте: картинки `R8G8B8A8_UNORM` в наборе 0.
 //!
 //! `shared`-текстура — картинка со сэмплером (билинейный, `repeat`), `exclusive` — картинка
-//! хранения (`gpu-v1.md`, «Текстуры»). Точки приходят байтами процессора (по 4 на точку,
-//! строками сверху вниз): они копируются в картинку перед работой, а записанные картинки —
-//! обратно после неё.
+//! хранения (`gpu-v1.md`, «Текстуры»). Точки (по 4 байта на точку, строками сверху вниз)
+//! копируются в картинку перед работой, а записанные картинки — обратно после неё. Точки
+//! в общей памяти копирует сама видеокарта; остальные сначала копируются в промежуточный
+//! буфер процессором.
 
 use gpu_code::TextureBinding;
 use gpu_code::simulator::ImageSize;
 
 use crate::vulkan::{self, Handle, NonDispatchable, structure};
-use crate::{Run, check};
+use crate::{Run, SharedBinding, SharedSpan, check};
 
-/// Текстура запуска: где её картинка и промежуточный буфер.
+/// Откуда точки текстуры приходят в картинку и куда возвращаются.
+pub(crate) enum Staging {
+    /// Промежуточный буфер запуска (номер в `Run::buffers`): байты копирует процессор.
+    Copied(usize),
+    /// Общая память: буфер и смещение.
+    Shared(NonDispatchable, u64),
+}
+
+/// Текстура запуска: где её картинка и откуда её точки.
 pub(crate) struct DeviceTexture {
     pub(crate) binding: u32,
     pub(crate) is_written: bool,
     image: usize,
-    staging: usize,
+    staging: Staging,
     width: u32,
     height: u32,
 }
@@ -41,12 +50,14 @@ impl DeviceTexture {
 }
 
 impl Run<'_> {
-    /// Картинки текстур запуска (байты — в буферах их привязок, размеры — в `sizes`).
+    /// Картинки текстур запуска (байты — в общей памяти `shared` или в буферах их
+    /// привязок, размеры — в `sizes`).
     pub(crate) fn textures(
         &mut self,
         textures: &[TextureBinding],
         sizes: &[ImageSize],
         bytes: &[Vec<u8>],
+        shared: &[SharedBinding],
     ) -> Result<Vec<DeviceTexture>, String> {
         let mut result = Vec::new();
         for texture in textures {
@@ -56,23 +67,45 @@ impl Run<'_> {
                     texture.binding
                 ));
             };
-            let Some(points) = bytes.get(texture.binding as usize) else {
+            let expected = size.width as usize * size.height as usize * 4;
+            if size.width == 0 || size.height == 0 {
                 return Err(format!(
-                    "no points for the texture at binding {}",
+                    "the texture at binding {} is empty",
                     texture.binding
                 ));
-            };
-            let expected = size.width as usize * size.height as usize * 4;
-            if points.len() != expected || size.width == 0 || size.height == 0 {
-                return Err(format!(
-                    "the texture at binding {} has {} bytes, not {expected} for {}×{}",
-                    texture.binding,
-                    points.len(),
-                    size.width,
-                    size.height
-                ));
             }
-            let staging = self.buffer(points)?;
+            let staging = match shared
+                .iter()
+                .find(|binding| binding.binding == texture.binding)
+            {
+                Some(binding) => {
+                    let span = SharedSpan {
+                        memory: binding.memory,
+                        offset: binding.offset,
+                        length: binding.length,
+                    };
+                    let (buffer, offset) = self.shared_place(span, expected as u64)?;
+                    Staging::Shared(buffer, offset)
+                }
+                None => {
+                    let Some(points) = bytes.get(texture.binding as usize) else {
+                        return Err(format!(
+                            "no points for the texture at binding {}",
+                            texture.binding
+                        ));
+                    };
+                    if points.len() != expected {
+                        return Err(format!(
+                            "the texture at binding {} has {} bytes, not {expected} for {}×{}",
+                            texture.binding,
+                            points.len(),
+                            size.width,
+                            size.height
+                        ));
+                    }
+                    Staging::Copied(self.buffer(points)?)
+                }
+            };
             let image = self.image(
                 vulkan::FORMAT_R8G8B8A8_UNORM,
                 vulkan::IMAGE_USAGE_SAMPLED
@@ -167,7 +200,8 @@ impl Run<'_> {
         let functions = self.functions();
         for texture in textures {
             let image = self.images[texture.image].image;
-            let region = copy_region(texture.width, texture.height);
+            let (staging, offset) = self.staging_place(&texture.staging);
+            let region = copy_region(texture.width, texture.height, offset);
             let to_transfer = barrier(
                 image,
                 0,
@@ -198,7 +232,7 @@ impl Run<'_> {
                 );
                 (functions.CmdCopyBufferToImage)(
                     command_buffer,
-                    self.buffers[texture.staging].buffer,
+                    staging,
                     image,
                     vulkan::LAYOUT_TRANSFER_DESTINATION,
                     1,
@@ -230,7 +264,8 @@ impl Run<'_> {
         let functions = self.functions();
         for texture in textures.iter().filter(|texture| texture.is_written) {
             let image = self.images[texture.image].image;
-            let region = copy_region(texture.width, texture.height);
+            let (staging, offset) = self.staging_place(&texture.staging);
+            let region = copy_region(texture.width, texture.height, offset);
             let to_transfer = barrier(
                 image,
                 vulkan::ACCESS_SHADER_WRITE,
@@ -256,7 +291,7 @@ impl Run<'_> {
                     command_buffer,
                     image,
                     vulkan::LAYOUT_TRANSFER_SOURCE,
-                    self.buffers[texture.staging].buffer,
+                    staging,
                     1,
                     &region,
                 );
@@ -264,16 +299,26 @@ impl Run<'_> {
         }
     }
 
-    /// После ожидания: точки записанных картинок — обратно в байты их привязок.
+    /// После ожидания: точки записанных картинок — обратно в байты их привязок (у текстур
+    /// в общей памяти они уже на месте).
     pub(crate) fn read_textures(
         &self,
         textures: &[DeviceTexture],
         bytes: &mut [Vec<u8>],
     ) -> Result<(), String> {
         for texture in textures.iter().filter(|texture| texture.is_written) {
-            self.read_buffer(texture.staging, &mut bytes[texture.binding as usize])?;
+            if let Staging::Copied(staging) = texture.staging {
+                self.read_buffer(staging, &mut bytes[texture.binding as usize])?;
+            }
         }
         Ok(())
+    }
+
+    fn staging_place(&self, staging: &Staging) -> (NonDispatchable, u64) {
+        match *staging {
+            Staging::Copied(index) => (self.buffers[index].buffer, 0),
+            Staging::Shared(buffer, offset) => (buffer, offset),
+        }
     }
 }
 
@@ -304,9 +349,9 @@ fn barrier(
     }
 }
 
-fn copy_region(width: u32, height: u32) -> vulkan::BufferImageCopy {
+fn copy_region(width: u32, height: u32, offset: u64) -> vulkan::BufferImageCopy {
     vulkan::BufferImageCopy {
-        bufferOffset: 0,
+        bufferOffset: offset,
         bufferRowLength: 0,
         bufferImageHeight: 0,
         imageSubresource: vulkan::ImageSubresourceLayers {

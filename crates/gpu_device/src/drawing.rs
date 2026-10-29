@@ -1,8 +1,9 @@
 //! Рисование `Gpu.Draw` на видеокарте: конвейер Vulkan из пары шейдеров программы.
 //!
-//! Цель (RGBA8) и буфер глубины (`D32_SFLOAT`) приходят байтами процессора: они копируются
-//! в картинки видеокарты, рисование идёт в проходе с `LOAD` (прежние точки сохраняются), и
-//! результат копируется обратно. Правила — те же, что у эталона на процессоре
+//! Цель (RGBA8) и буфер глубины (`D32_SFLOAT`) копируются в картинки видеокарты, рисование
+//! идёт в проходе с `LOAD` (прежние точки сохраняются), и результат копируется обратно. Если
+//! они в общей памяти (`SharedDrawing`), копирует сама видеокарта, а вершины привязываются
+//! без копирования; иначе байты процессора идут через промежуточные буферы. Правила — те же, что у эталона на процессоре
 //! (`gpu-v1.md`, «Рисование»).
 
 use std::ffi::CString;
@@ -12,7 +13,7 @@ use gpu_code::{GpuProgram, SHADER_PUSH_HALF, ShaderInterface};
 use intermediate_representation::{IntegerType, IrType, ShaderStage};
 
 use crate::vulkan::{self, NonDispatchable, structure};
-use crate::{CachedPipeline, GpuDevice, PipelineKey, Run, check, program_hash};
+use crate::{CachedPipeline, GpuDevice, PipelineKey, Run, SharedDrawing, check, program_hash};
 
 /// Как цвет пиксельного шейдера ложится на прежний (`blend:` у объявления шейдера).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,14 +42,18 @@ pub struct DrawCall<'a> {
     pub faces: Faces,
     pub width: u32,
     pub height: u32,
-    /// Точки цели: по 4 байта RGBA, строками сверху вниз; меняются на месте.
+    /// Точки цели: по 4 байта RGBA, строками сверху вниз; меняются на месте. Пусто, если
+    /// цель в общей памяти (`shared.target`).
     pub target: &'a mut [u8],
-    /// Буфер глубины (`Gpu.DrawWithDepth`): по числу на точку; меняется на месте.
+    /// Буфер глубины (`Gpu.DrawWithDepth`): по числу на точку; меняется на месте. Пусто, если
+    /// он в общей памяти (`shared.depth`).
     pub depth: Option<&'a mut [f32]>,
     /// Текстуры пиксельного шейдера: точки по привязкам набора 0 и размеры (как у
     /// `Dispatch`).
     pub textures: &'a [Vec<u8>],
     pub images: &'a [ImageSize],
+    /// Что уже лежит в общей памяти: оно не копируется процессором.
+    pub shared: SharedDrawing,
 }
 
 impl GpuDevice {
@@ -74,8 +79,21 @@ impl GpuDevice {
                 "textures in vertex shaders on the video card are not supported yet".to_string(),
             );
         }
+        let needed = u64::from(call.vertex_count) * u64::from(vertex.input_stride);
+        let given = match call.shared.vertices {
+            Some(span) => span.length,
+            None => call.vertices.len() as u64,
+        };
+        if given < needed {
+            return Err(format!(
+                "{needed} bytes of vertices are needed, {given} given"
+            ));
+        }
         let pixels = call.width as usize * call.height as usize;
-        if call.width == 0 || call.height == 0 || call.target.len() != pixels * 4 {
+        if call.width == 0
+            || call.height == 0
+            || (call.shared.target.is_none() && call.target.len() != pixels * 4)
+        {
             return Err(format!(
                 "the target has {} bytes, not {} for {}×{}",
                 call.target.len(),
@@ -85,6 +103,7 @@ impl GpuDevice {
             ));
         }
         if let Some(depth) = &call.depth
+            && call.shared.depth.is_none()
             && depth.len() != pixels
         {
             return Err("the depth buffer is not the size of the target".to_string());
@@ -226,20 +245,33 @@ impl Run<'_> {
         let functions = self.functions();
         let device = self.device.device;
         let (width, height) = (call.width, call.height);
-        let has_depth = call.depth.is_some();
+        let has_depth = call.depth.is_some() || call.shared.depth.is_some();
+        let pixel_bytes = u64::from(width) * u64::from(height) * 4;
 
-        // Буферы: вершины, точки цели, глубина, ловушки.
-        let vertex_buffer = self.buffer(call.vertices)?;
-        let color_buffer = self.buffer(call.target)?;
-        let depth_bytes: Vec<u8> = call
-            .depth
-            .as_deref()
-            .map(|depth| depth.iter().flat_map(|value| value.to_le_bytes()).collect())
-            .unwrap_or_default();
-        let depth_buffer = if has_depth {
-            Some(self.buffer(&depth_bytes)?)
-        } else {
-            None
+        // Буферы: вершины, точки цели, глубина, ловушки — общая память как есть, остальное —
+        // копией байтов процессора. `Copied` — номер буфера запуска, чтобы прочитать ответ.
+        let vertex_place = match call.shared.vertices {
+            Some(span) => self.shared_place(span, span.length)?,
+            None => {
+                let buffer = self.buffer(call.vertices)?;
+                (self.buffers[buffer].buffer, 0)
+            }
+        };
+        let (color_place, color_copy) = match call.shared.target {
+            Some(span) => (self.shared_place(span, pixel_bytes)?, None),
+            None => {
+                let buffer = self.buffer(call.target)?;
+                ((self.buffers[buffer].buffer, 0), Some(buffer))
+            }
+        };
+        let (depth_place, depth_copy) = match (call.shared.depth, &call.depth) {
+            (Some(span), _) => (Some(self.shared_place(span, pixel_bytes)?), None),
+            (None, Some(depth)) => {
+                let bytes: Vec<u8> = depth.iter().flat_map(|value| value.to_le_bytes()).collect();
+                let buffer = self.buffer(&bytes)?;
+                (Some((self.buffers[buffer].buffer, 0)), Some(buffer))
+            }
+            (None, None) => (None, None),
         };
         let trap_buffer = self.buffer(&gpu_code::NO_TRAP)?;
 
@@ -376,7 +408,12 @@ impl Run<'_> {
 
         // Раскладка: набор 0 — текстуры пиксельного шейдера, набор 1 — ловушки.
         let shader_stages = vulkan::STAGE_VERTEX | vulkan::STAGE_FRAGMENT;
-        let textures = self.textures(&fragment.textures, call.images, call.textures)?;
+        let textures = self.textures(
+            &fragment.textures,
+            call.images,
+            call.textures,
+            &call.shared.textures,
+        )?;
         let bindings: Vec<(u32, u32)> = textures
             .iter()
             .map(|texture| (texture.binding, texture.descriptor_type()))
@@ -665,9 +702,9 @@ impl Run<'_> {
             &textures,
             vulkan::PIPELINE_STAGE_FRAGMENT_SHADER,
         );
-        let mut targets = vec![(color_image, color_buffer, vulkan::ASPECT_COLOR)];
-        if let (Some(image), Some(buffer)) = (depth_image, depth_buffer) {
-            targets.push((image, buffer, vulkan::ASPECT_DEPTH));
+        let mut targets = vec![(color_image, color_place, vulkan::ASPECT_COLOR)];
+        if let (Some(image), Some(place)) = (depth_image, depth_place) {
+            targets.push((image, place, vulkan::ASPECT_DEPTH));
         }
         unsafe {
             // Байты процессора → картинки.
@@ -693,11 +730,11 @@ impl Run<'_> {
                     &barrier,
                 );
             }
-            for &(image, buffer, aspect) in &targets {
-                let region = copy_region(aspect, width, height);
+            for &(image, (buffer, offset), aspect) in &targets {
+                let region = copy_region(aspect, width, height, offset);
                 (functions.CmdCopyBufferToImage)(
                     command_buffer,
-                    self.buffers[buffer].buffer,
+                    buffer,
                     self.images[image].image,
                     vulkan::LAYOUT_TRANSFER_DESTINATION,
                     1,
@@ -746,27 +783,21 @@ impl Run<'_> {
                 half,
                 push_bytes[half as usize..].as_ptr().cast(),
             );
-            let offset = 0u64;
-            (functions.CmdBindVertexBuffers)(
-                command_buffer,
-                0,
-                1,
-                &self.buffers[vertex_buffer].buffer,
-                &offset,
-            );
+            let (vertex_buffer, vertex_offset) = vertex_place;
+            (functions.CmdBindVertexBuffers)(command_buffer, 0, 1, &vertex_buffer, &vertex_offset);
             let vertex_count = call.vertex_count / 3 * 3;
             if vertex_count > 0 {
                 (functions.CmdDraw)(command_buffer, vertex_count, 1, 0, 0);
             }
             (functions.CmdEndRenderPass)(command_buffer);
             // Картинки → байты процессора.
-            for &(image, buffer, aspect) in &targets {
-                let region = copy_region(aspect, width, height);
+            for &(image, (buffer, offset), aspect) in &targets {
+                let region = copy_region(aspect, width, height, offset);
                 (functions.CmdCopyImageToBuffer)(
                     command_buffer,
                     self.images[image].image,
                     vulkan::LAYOUT_TRANSFER_SOURCE,
-                    self.buffers[buffer].buffer,
+                    buffer,
                     1,
                     &region,
                 );
@@ -775,8 +806,10 @@ impl Run<'_> {
         self.barrier_before_reading(command_buffer);
         self.submit_and_wait(command_buffer)?;
 
-        self.read_buffer(color_buffer, call.target)?;
-        if let (Some(depth), Some(buffer)) = (call.depth, depth_buffer) {
+        if let Some(buffer) = color_copy {
+            self.read_buffer(buffer, call.target)?;
+        }
+        if let (Some(depth), Some(buffer)) = (call.depth, depth_copy) {
             let mut bytes = vec![0u8; depth.len() * 4];
             self.read_buffer(buffer, &mut bytes)?;
             for (value, chunk) in depth.iter_mut().zip(bytes.chunks_exact(4)) {
@@ -853,9 +886,9 @@ fn image_barrier(
 }
 
 /// Вся картинка ↔ плотный буфер (строки подряд).
-fn copy_region(aspect: u32, width: u32, height: u32) -> vulkan::BufferImageCopy {
+fn copy_region(aspect: u32, width: u32, height: u32, offset: u64) -> vulkan::BufferImageCopy {
     vulkan::BufferImageCopy {
-        bufferOffset: 0,
+        bufferOffset: offset,
         bufferRowLength: 0,
         bufferImageHeight: 0,
         imageSubresource: vulkan::ImageSubresourceLayers {

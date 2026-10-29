@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use gpu_code::GpuProgram;
 use gpu_code::simulator::{Dispatch, GpuTrap, ImageSize};
-use gpu_device::{Blending, DrawCall, Faces, GpuDevice, SharedBinding};
+use gpu_device::{Blending, DrawCall, Faces, GpuDevice, SharedBinding, SharedDrawing, SharedSpan};
 use intermediate_representation::{DataLayout, IrType, Module};
 use machine_code::RuntimeTrap;
 
@@ -368,13 +368,23 @@ impl GpuRunner {
                         (width, height, data, count)
                     };
                     let length = count as usize * 4;
-                    // SAFETY: точки текстуры — `count` чисел `uint32` по адресу `data`.
-                    buffers[binding] = unsafe { std::slice::from_raw_parts(data, length) }.to_vec();
                     images.push(ImageSize {
                         binding: binding as u32,
                         width,
                         height,
                     });
+                    // Текстура в общей памяти: её точки копирует видеокарта.
+                    if let Some(span) = shared_span_of(data, length) {
+                        shared.push(SharedBinding {
+                            binding: binding as u32,
+                            memory: span.memory,
+                            offset: span.offset,
+                            length: span.length,
+                        });
+                        continue;
+                    }
+                    // SAFETY: точки текстуры — `count` чисел `uint32` по адресу `data`.
+                    buffers[binding] = unsafe { std::slice::from_raw_parts(data, length) }.to_vec();
                     if is_written {
                         write_back.push((binding, data.cast_mut()));
                     }
@@ -446,8 +456,16 @@ impl GpuRunner {
         let (vertex_data, vertex_count) =
             unsafe { array_parts(address(0).add(vertex_plan.items_offset as usize)) };
         let vertex_bytes = vertex_count as usize * vertex_interface.input_stride as usize;
-        // SAFETY: элементы массива вершин — `vertex_bytes` байтов.
-        let vertices = unsafe { std::slice::from_raw_parts(vertex_data, vertex_bytes) };
+        let mut shared = SharedDrawing {
+            vertices: shared_span_of(vertex_data, vertex_bytes),
+            ..SharedDrawing::default()
+        };
+        let vertices: &[u8] = if shared.vertices.is_some() || vertex_bytes == 0 {
+            &[]
+        } else {
+            // SAFETY: элементы массива вершин — `vertex_bytes` байтов.
+            unsafe { std::slice::from_raw_parts(vertex_data, vertex_bytes) }
+        };
         // Цель.
         // SAFETY: поля `GpuTexture` по смещениям раскладки.
         let (width, height, target_data, target_count) =
@@ -456,9 +474,13 @@ impl GpuRunner {
         if target_count as usize != pixel_count {
             return Err("the target texture has the wrong number of points".to_string());
         }
-        // SAFETY: точки цели — `pixel_count` чисел `uint32`; их меняет только этот вызов.
-        let target =
-            unsafe { std::slice::from_raw_parts_mut(target_data.cast_mut(), pixel_count * 4) };
+        shared.target = shared_span_of(target_data, pixel_count * 4);
+        let target: &mut [u8] = if shared.target.is_some() {
+            &mut []
+        } else {
+            // SAFETY: точки цели — `pixel_count` чисел `uint32`; их меняет только этот вызов.
+            unsafe { std::slice::from_raw_parts_mut(target_data.cast_mut(), pixel_count * 4) }
+        };
         let mut next = 2;
         let depth = if has_depth {
             let Some(depth_fields) = self.depth_fields else {
@@ -472,10 +494,15 @@ impl GpuRunner {
             {
                 return Err("the depth buffer is not the size of the target".to_string());
             }
-            // SAFETY: глубины — `pixel_count` чисел `float32`, выровненных как `f32`.
-            Some(unsafe {
-                std::slice::from_raw_parts_mut(depth_data.cast::<f32>().cast_mut(), pixel_count)
-            })
+            shared.depth = shared_span_of(depth_data, pixel_count * 4);
+            if shared.depth.is_some() {
+                Some(&mut [][..])
+            } else {
+                // SAFETY: глубины — `pixel_count` чисел `float32`, выровненных как `f32`.
+                Some(unsafe {
+                    std::slice::from_raw_parts_mut(depth_data.cast::<f32>().cast_mut(), pixel_count)
+                })
+            }
         } else {
             None
         };
@@ -503,10 +530,19 @@ impl GpuRunner {
                         // SAFETY: `GpuTexture` в памяти программы.
                         let (texture_width, texture_height, data, count) =
                             unsafe { image_parts(value_address, texture_fields) };
-                        // SAFETY: точки текстуры — `count` чисел `uint32`.
-                        textures[binding] =
-                            unsafe { std::slice::from_raw_parts(data, count as usize * 4) }
-                                .to_vec();
+                        let length = count as usize * 4;
+                        if let Some(span) = shared_span_of(data, length) {
+                            shared.textures.push(SharedBinding {
+                                binding: binding as u32,
+                                memory: span.memory,
+                                offset: span.offset,
+                                length: span.length,
+                            });
+                        } else {
+                            // SAFETY: точки текстуры — `count` чисел `uint32`.
+                            textures[binding] =
+                                unsafe { std::slice::from_raw_parts(data, length) }.to_vec();
+                        }
                         images.push(ImageSize {
                             binding: binding as u32,
                             width: texture_width,
@@ -538,6 +574,7 @@ impl GpuRunner {
                 depth,
                 textures: &textures,
                 images: &images,
+                shared,
             },
         )
     }
@@ -740,7 +777,18 @@ fn shared_memory_of(data: *const u8, length: usize) -> Option<(u64, u64)> {
         .map(|region| (region.memory, (address - region.start) as u64))
 }
 
-/// Регион `GpuArray` (`machine_code::GPU_REGION_CREATE_NAME`): в общей памяти, если
+/// Байты в общей памяти (смещение кратно 4 — так их может копировать видеокарта).
+fn shared_span_of(data: *const u8, length: usize) -> Option<SharedSpan> {
+    let (memory, offset) = shared_memory_of(data, length)?;
+    (length > 0 && offset.is_multiple_of(4)).then_some(SharedSpan {
+        memory,
+        offset,
+        length: length as u64,
+    })
+}
+
+/// Регион `GpuArray`, `GpuTexture` или `GpuDepthBuffer`
+/// (`machine_code::GPU_REGION_CREATE_NAME`): в общей памяти, если
 /// программа подключена к видеокарте, иначе — обычный.
 pub(crate) extern "C" fn flick_runtime_gpu_region_create(capacity: u64) -> *mut u64 {
     let guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
