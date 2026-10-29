@@ -63,6 +63,18 @@ vertex function Painted Pass(Corner corner, vector2_float32 shift)
     return Painted{position: moved, tint: corner.tint, layer: corner.layer}
 }
 
+/// Текстура в вершинном шейдере: вершина поднимается по точной точке (`Read`), цвет — из
+/// сглаженного чтения (`Sample`) по месту из цвета вершины и из точной точки.
+vertex function Painted Lifted(Corner corner, vector2_float32 shift, shared GpuTexture heights)
+{
+    let place = corner.place
+    let exact = heights.Read(corner.layer % 4, corner.layer / 4 % 2)
+    let smooth = heights.Sample(vector2_float32{x: corner.tint.x, y: corner.tint.y})
+    let lift = (exact.x - 0.5) * 0.25
+    let moved = vector4_float32{x: place.x + shift.x * place.w, y: place.y + (shift.y + lift) * place.w, z: place.z, w: place.w}
+    return Painted{position: moved, tint: vector4_float32{x: smooth.x, y: smooth.y, z: exact.y, w: 1.0}, layer: corner.layer}
+}
+
 fragment function vector4_float32 Fill(Painted pixel)
 {
     return pixel.tint
@@ -134,6 +146,7 @@ fn corner(x: f32, y: f32, z: f32, w: f32, tint: [f32; 4], layer: u32) -> Corner 
 
 /// Одно рисование сцены.
 struct Draw {
+    vertex: &'static str,
     fragment: &'static str,
     corners: Vec<Corner>,
     shift: [f32; 2],
@@ -143,6 +156,7 @@ struct Draw {
 impl Draw {
     fn new(fragment: &'static str, corners: Vec<Corner>) -> Draw {
         Draw {
+            vertex: "Pass",
             fragment,
             corners,
             shift: [0.0, 0.0],
@@ -159,6 +173,8 @@ struct Scene {
     draws: Vec<Draw>,
     /// Текстура для `Textured`: ширина, высота и точки RGBA.
     picture: Option<(u32, u32, Vec<[u8; 4]>)>,
+    /// Текстура для вершинного шейдера `Lifted`.
+    heights: Option<(u32, u32, Vec<[u8; 4]>)>,
 }
 
 /// Число дробью Flick (всегда с точкой).
@@ -195,15 +211,18 @@ fn program_text(scene: &Scene) -> String {
             scene.width, scene.height
         ),
     ];
-    if let Some((width, height, points)) = &scene.picture {
+    for (name, texture) in [("picture", &scene.picture), ("heights", &scene.heights)] {
+        let Some((width, height, points)) = texture else {
+            continue;
+        };
         lines.push(format!(
-            "    var picture = try Gpu.NewTexture({width}, {height}, {})",
+            "    var {name} = try Gpu.NewTexture({width}, {height}, {})",
             vector4([0.0; 4])
         ));
         for (index, point) in points.iter().enumerate() {
             let color = point.map(|byte| f32::from(byte) / 255.0);
             lines.push(format!(
-                "    picture.Write({}, {}, {})",
+                "    {name}.Write({}, {}, {})",
                 index as u32 % width,
                 index as u32 / width,
                 vector4(color)
@@ -233,6 +252,10 @@ fn program_text(scene: &Scene) -> String {
             literal(draw.shift[0]),
             literal(draw.shift[1])
         );
+        let vertex_values = match draw.vertex {
+            "Lifted" => ", heights",
+            _ => "",
+        };
         let fragment_values = match draw.fragment {
             "Describe" => format!(", {}", literal(draw.scale)),
             "Textured" => ", picture".to_string(),
@@ -240,13 +263,13 @@ fn program_text(scene: &Scene) -> String {
         };
         if scene.with_depth {
             lines.push(format!(
-                "    try Gpu.DrawWithDepth(Pass, {}, {corners}, frame, depth, {shift}{fragment_values})",
-                draw.fragment
+                "    try Gpu.DrawWithDepth({}, {}, {corners}, frame, depth, {shift}{vertex_values}{fragment_values})",
+                draw.vertex, draw.fragment
             ));
         } else {
             lines.push(format!(
-                "    try Gpu.Draw(Pass, {}, {corners}, frame, {shift}{fragment_values})",
-                draw.fragment
+                "    try Gpu.Draw({}, {}, {corners}, frame, {shift}{vertex_values}{fragment_values})",
+                draw.vertex, draw.fragment
             ));
         }
     }
@@ -396,13 +419,13 @@ fn byte_of(value: f32) -> u8 {
     (value.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8
 }
 
-/// Части одной общей памяти: цель, глубина, текстура и вершины — каждая с начала, кратного
-/// 256 (цель — не с нуля, чтобы смещения проверялись).
+/// Части одной общей памяти: цель, глубина, текстуры (`picture`, `heights`) и вершины —
+/// каждая с начала, кратного 256 (цель — не с нуля, чтобы смещения проверялись).
 struct SharedLayout {
     memory: gpu_device::SharedMemory,
     target: u64,
     depth: u64,
-    texture: u64,
+    textures: [u64; 2],
     vertices: u64,
 }
 
@@ -422,8 +445,15 @@ impl SharedLayout {
     }
 }
 
+/// Байты текстуры сцены.
+fn texture_bytes(texture: &Option<(u32, u32, Vec<[u8; 4]>)>) -> usize {
+    texture
+        .as_ref()
+        .map_or(0, |(width, height, _)| (width * height * 4) as usize)
+}
+
 /// Сцена на видеокарте; `None` — видеокарты нет. `in_shared_memory` — цель, глубина,
-/// вершины и текстура лежат в общей памяти (их копирует видеокарта, а не процессор).
+/// вершины и текстуры лежат в общей памяти (их копирует видеокарта, а не процессор).
 fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> Option<Vec<Point>> {
     let device = device()?
         .lock()
@@ -432,23 +462,22 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
     let background = scene.background.map(byte_of);
     let mut target: Vec<u8> = (0..pixels).flat_map(|_| background).collect();
     let mut depth = vec![1.0f32; pixels];
-    let vertex = shader(program, "Pass", ShaderStage::Vertex);
+    // У всех вершинных шейдеров сцены вход — `Corner`: шаг один.
+    let stride = shader(program, "Pass", ShaderStage::Vertex).input_stride as usize;
+    let scene_textures = [&scene.picture, &scene.heights];
     let shared = in_shared_memory.then(|| {
         let align = |size: usize| (size as u64).next_multiple_of(256);
-        let texture_bytes = scene
-            .picture
-            .as_ref()
-            .map_or(0, |(width, height, _)| (width * height * 4) as usize);
         let most_vertices = scene
             .draws
             .iter()
-            .map(|draw| draw.corners.len() * vertex.input_stride as usize)
+            .map(|draw| draw.corners.len() * stride)
             .max()
             .unwrap_or(0);
         let target_at = 256;
         let depth_at = target_at + align(pixels * 4);
-        let texture_at = depth_at + align(pixels * 4);
-        let vertices_at = texture_at + align(texture_bytes);
+        let picture_at = depth_at + align(pixels * 4);
+        let heights_at = picture_at + align(texture_bytes(&scene.picture));
+        let vertices_at = heights_at + align(texture_bytes(&scene.heights));
         let memory = device
             .allocate_shared(vertices_at + align(most_vertices))
             .unwrap_or_else(|error| panic!("{error}"));
@@ -456,7 +485,7 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
             memory,
             target: target_at,
             depth: depth_at,
-            texture: texture_at,
+            textures: [picture_at, heights_at],
             vertices: vertices_at,
         };
         layout.bytes(target_at, pixels * 4).copy_from_slice(&target);
@@ -464,14 +493,17 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
         layout
             .bytes(depth_at, pixels * 4)
             .copy_from_slice(&depth_bytes);
-        if let Some((_, _, points)) = &scene.picture {
-            layout
-                .bytes(texture_at, texture_bytes)
-                .copy_from_slice(&points.concat());
+        for (texture, offset) in scene_textures.iter().zip(layout.textures) {
+            if let Some((_, _, points)) = texture {
+                layout
+                    .bytes(offset, texture_bytes(texture))
+                    .copy_from_slice(&points.concat());
+            }
         }
         layout
     });
     for draw in &scene.draws {
+        let vertex = shader(program, draw.vertex, ShaderStage::Vertex);
         let fragment = shader(program, draw.fragment, ShaderStage::Fragment);
         let mut push = vec![0u8; 128];
         let shift_offset = vertex.value_offsets[0] as usize;
@@ -488,7 +520,37 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
             _ => (Blending::Replace, Faces::Both),
         };
         let vertices = vertex_bytes(vertex, &draw.corners);
+        // Текстуры: `picture` — у пиксельного шейдера, `heights` — у вершинного; привязки —
+        // из генератора (у вершинного — свои, с `VERTEX_TEXTURE_FIRST_BINDING`).
+        let used = [(0, fragment.textures.first()), (1, vertex.textures.first())];
+        let mut textures = vec![Vec::new(); 32];
+        let mut images = Vec::new();
         let mut shared_drawing = SharedDrawing::default();
+        for (which, binding) in used {
+            let (Some(binding), Some((width, height, points))) = (binding, scene_textures[which])
+            else {
+                continue;
+            };
+            images.push(ImageSize {
+                binding: binding.binding,
+                width: *width,
+                height: *height,
+            });
+            match &shared {
+                // Точки — только в общей памяти.
+                Some(layout) => {
+                    let span =
+                        layout.span(layout.textures[which], texture_bytes(scene_textures[which]));
+                    shared_drawing.textures.push(SharedBinding {
+                        binding: binding.binding,
+                        memory: span.memory,
+                        offset: span.offset,
+                        length: span.length,
+                    });
+                }
+                None => textures[binding.binding as usize] = points.concat(),
+            }
+        }
         if let Some(layout) = &shared {
             layout
                 .bytes(layout.vertices, vertices.len())
@@ -498,35 +560,7 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
             if scene.with_depth {
                 shared_drawing.depth = Some(layout.span(layout.depth, pixels * 4));
             }
-            if let (Some((width, height, _)), Some(texture)) =
-                (&scene.picture, fragment.textures.first())
-            {
-                let span = layout.span(layout.texture, (width * height * 4) as usize);
-                shared_drawing.textures.push(SharedBinding {
-                    binding: texture.binding,
-                    memory: span.memory,
-                    offset: span.offset,
-                    length: span.length,
-                });
-            }
         }
-        let (textures, images) = match (&scene.picture, fragment.textures.first()) {
-            (Some((width, height, points)), Some(texture)) => {
-                let mut textures = vec![Vec::new(); texture.binding as usize + 1];
-                textures[texture.binding as usize] = points.concat();
-                let size = ImageSize {
-                    binding: texture.binding,
-                    width: *width,
-                    height: *height,
-                };
-                if shared.is_some() {
-                    // Точки — только в общей памяти.
-                    textures[texture.binding as usize].clear();
-                }
-                (textures, vec![size])
-            }
-            _ => (Vec::new(), Vec::new()),
-        };
         // В общей памяти байты процессора не передаются вовсе.
         let mut no_target = Vec::new();
         let mut no_depth = Vec::new();
@@ -737,6 +771,7 @@ fn colored_triangles_match_the_processor() {
             background: BACKGROUND,
             with_depth: false,
             picture: None,
+            heights: None,
             draws: vec![Draw::new("Fill", corners), shifted],
         },
         2,
@@ -765,6 +800,7 @@ fn shader_values_and_flat_fields_match_the_processor() {
             background: [0.0; 4],
             with_depth: false,
             picture: None,
+            heights: None,
             draws: vec![draw],
         },
         2,
@@ -798,6 +834,7 @@ fn depth_testing_matches_the_processor() {
             background: BACKGROUND,
             with_depth: true,
             picture: None,
+            heights: None,
             draws: vec![near, far],
         },
         2,
@@ -849,6 +886,7 @@ fn blending_and_faces_match_the_processor() {
             background: BACKGROUND,
             with_depth: false,
             picture: None,
+            heights: None,
             draws: vec![glass, glow, clockwise, counter_clockwise],
         },
         2,
@@ -886,6 +924,7 @@ fn clipping_at_the_camera_matches_the_processor() {
             background: BACKGROUND,
             with_depth: true,
             picture: None,
+            heights: None,
             draws: vec![floor],
         },
         2,
@@ -919,9 +958,58 @@ fn textures_in_shaders_match_the_processor() {
             background: BACKGROUND,
             with_depth: false,
             picture: Some((4, 4, points)),
+            heights: None,
             draws: vec![draw],
         },
         3,
         0,
+    );
+}
+
+/// Текстура в вершинном шейдере: вершины поднимаются по точным точкам текстуры `heights`,
+/// цвет берут сглаженным чтением; второе рисование читает ещё и текстуру пиксельного
+/// шейдера — у шейдеров свои привязки, текстуры не путаются.
+#[test]
+fn textures_in_vertex_shaders_match_the_processor() {
+    let heights: Vec<[u8; 4]> = (0..8u8)
+        .map(|index| [index * 32 + 16, 255 - index * 30, index * 20, 255])
+        .collect();
+    let picture: Vec<[u8; 4]> = (0..16u8)
+        .map(|index| {
+            let (x, y) = (index % 4, index / 4);
+            [x * 60, y * 60, (x + y) * 30, 255]
+        })
+        .collect();
+    let surface = |u: f32, v: f32| [u, v, 0.0, 1.0];
+    let mut lifted = Draw::new(
+        "Fill",
+        vec![
+            corner(-0.9, -0.6, 0.5, 1.0, surface(0.1, 0.2), 0),
+            corner(0.1, -0.6, 0.5, 1.0, surface(0.9, 0.2), 3),
+            corner(-0.9, 0.4, 0.5, 1.0, surface(0.4, 0.8), 5),
+        ],
+    );
+    lifted.vertex = "Lifted";
+    let mut both = Draw::new(
+        "Textured",
+        vec![
+            corner(0.0, 0.0, 0.5, 1.0, surface(0.2, 0.3), 6),
+            corner(0.9, 0.0, 0.5, 1.0, surface(0.7, 0.6), 1),
+            corner(0.0, 0.9, 0.5, 1.0, surface(0.3, 0.9), 2),
+        ],
+    );
+    both.vertex = "Lifted";
+    check(
+        Scene {
+            width: 32,
+            height: 24,
+            background: BACKGROUND,
+            with_depth: false,
+            picture: Some((4, 4, picture)),
+            heights: Some((4, 2, heights)),
+            draws: vec![lifted, both],
+        },
+        3,
+        4,
     );
 }

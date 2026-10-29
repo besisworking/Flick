@@ -1252,7 +1252,17 @@ impl<'m> Generator<'m> {
                 ));
             }
             if self.is_texture(parameter_type) {
-                let binding = textures.len() as u32;
+                if textures.len() == crate::SHADER_TEXTURE_LIMIT {
+                    return Err(format!(
+                        "shader `{name}`: more than {} textures",
+                        crate::SHADER_TEXTURE_LIMIT
+                    ));
+                }
+                let first = match stage {
+                    ShaderStage::Vertex => crate::VERTEX_TEXTURE_FIRST_BINDING,
+                    ShaderStage::Fragment => 0,
+                };
+                let binding = first + textures.len() as u32;
                 let texture = self.texture_variable(false, binding, &name);
                 textures.push(TextureBinding {
                     binding,

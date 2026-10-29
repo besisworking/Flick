@@ -85,6 +85,11 @@ pub struct ShaderInterface {
 /// Граница констант рисунка: вершинный шейдер — до неё, пиксельный — после.
 pub const SHADER_PUSH_HALF: u64 = 64;
 
+/// Текстуры шейдеров в одном наборе 0 конвейера: пиксельного — привязки 0…15, вершинного —
+/// 16…31, чтобы их текстуры не делили привязки.
+pub const VERTEX_TEXTURE_FIRST_BINDING: u32 = 16;
+pub const SHADER_TEXTURE_LIMIT: usize = 16;
+
 /// Вход или выход шейдера: место (`None` — встроенное положение на экране: `Position` у
 /// вершинного, `FragCoord` у пиксельного), поле и тип.
 #[derive(Debug, Clone)]

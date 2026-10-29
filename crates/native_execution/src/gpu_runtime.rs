@@ -52,7 +52,8 @@ struct ShaderPlan {
     faces: Faces,
     /// Параметры после первого: значения в константы и текстуры (только `shared`).
     parameters: Vec<ParameterPlan>,
-    texture_count: usize,
+    /// Наибольшая привязка текстуры + 1.
+    binding_end: usize,
 }
 
 /// Как превратить аргументы ядра в запуск.
@@ -141,6 +142,7 @@ impl GpuRunner {
                 .map_or(8, |(id, _)| layout.structs[id].field_offsets[1]);
             let mut parameters = Vec::new();
             let mut textures = 0usize;
+            let mut binding_end = 0usize;
             let mut values = interface.value_offsets.iter();
             for parameter in function.parameters.iter().skip(1) {
                 let parameter_type = function.value_type(*parameter);
@@ -149,8 +151,16 @@ impl GpuRunner {
                     let Some(fields) = texture_fields else {
                         return Err("`GpuTexture` is not in the program".to_string());
                     };
+                    // Привязка — из генератора (у вершинного шейдера — со своего начала).
+                    let Some(texture) = interface.textures.get(textures) else {
+                        return Err(format!(
+                            "shader `{}`: more textures than the video card expects",
+                            interface.name
+                        ));
+                    };
+                    binding_end = binding_end.max(texture.binding as usize + 1);
                     parameters.push(ParameterPlan::Texture {
-                        binding: textures,
+                        binding: texture.binding as usize,
                         width_offset: fields.width,
                         height_offset: fields.height,
                         texels_offset: fields.points,
@@ -185,7 +195,7 @@ impl GpuRunner {
                     blending,
                     faces,
                     parameters,
-                    texture_count: textures,
+                    binding_end,
                 },
             );
         }
@@ -509,9 +519,9 @@ impl GpuRunner {
         // Значения шейдеров: константы (вершинный — 0…63, пиксельный — 64…127) и текстуры
         // пиксельного шейдера.
         let mut push = vec![0u8; 128];
-        let mut textures = vec![Vec::new(); fragment_plan.texture_count];
+        let mut textures = vec![Vec::new(); fragment_plan.binding_end.max(vertex_plan.binding_end)];
         let mut images = Vec::new();
-        for (plan, is_fragment) in [(vertex_plan, false), (fragment_plan, true)] {
+        for plan in [vertex_plan, fragment_plan] {
             for parameter in &plan.parameters {
                 let value_address = address(next);
                 next += 1;
@@ -526,7 +536,7 @@ impl GpuRunner {
                             write_value(&mut push, push_offset, size, is_boolean, value_address)
                         };
                     }
-                    ParameterPlan::Texture { binding, .. } if is_fragment => {
+                    ParameterPlan::Texture { binding, .. } => {
                         // SAFETY: `GpuTexture` в памяти программы.
                         let (texture_width, texture_height, data, count) =
                             unsafe { image_parts(value_address, texture_fields) };
@@ -551,7 +561,7 @@ impl GpuRunner {
                     }
                     _ => {
                         return Err(
-                            "textures in vertex shaders on the video card are not supported yet"
+                            "a shader takes an array, which the video card does not pass"
                                 .to_string(),
                         );
                     }

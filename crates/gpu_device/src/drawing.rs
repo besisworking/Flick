@@ -48,8 +48,8 @@ pub struct DrawCall<'a> {
     /// Буфер глубины (`Gpu.DrawWithDepth`): по числу на точку; меняется на месте. Пусто, если
     /// он в общей памяти (`shared.depth`).
     pub depth: Option<&'a mut [f32]>,
-    /// Текстуры пиксельного шейдера: точки по привязкам набора 0 и размеры (как у
-    /// `Dispatch`).
+    /// Текстуры шейдеров: точки по привязкам набора 0 и размеры (как у `Dispatch`;
+    /// вершинного — с привязки `gpu_code::VERTEX_TEXTURE_FIRST_BINDING`).
     pub textures: &'a [Vec<u8>],
     pub images: &'a [ImageSize],
     /// Что уже лежит в общей памяти: оно не копируется процессором.
@@ -74,11 +74,6 @@ impl GpuDevice {
         };
         let vertex = find(call.vertex_shader, ShaderStage::Vertex)?;
         let fragment = find(call.fragment_shader, ShaderStage::Fragment)?;
-        if !vertex.textures.is_empty() {
-            return Err(
-                "textures in vertex shaders on the video card are not supported yet".to_string(),
-            );
-        }
         let needed = u64::from(call.vertex_count) * u64::from(vertex.input_stride);
         let given = match call.shared.vertices {
             Some(span) => span.length,
@@ -406,10 +401,17 @@ impl Run<'_> {
         )?;
         self.framebuffers.push(framebuffer);
 
-        // Раскладка: набор 0 — текстуры пиксельного шейдера, набор 1 — ловушки.
+        // Раскладка: набор 0 — текстуры обоих шейдеров (пиксельного — привязки с 0,
+        // вершинного — с `VERTEX_TEXTURE_FIRST_BINDING`), набор 1 — ловушки.
         let shader_stages = vulkan::STAGE_VERTEX | vulkan::STAGE_FRAGMENT;
+        let shader_textures: Vec<gpu_code::TextureBinding> = fragment
+            .textures
+            .iter()
+            .chain(&vertex.textures)
+            .copied()
+            .collect();
         let textures = self.textures(
-            &fragment.textures,
+            &shader_textures,
             call.images,
             call.textures,
             &call.shared.textures,
@@ -432,7 +434,7 @@ impl Run<'_> {
         let cached = match self.device.cached_pipeline(&key) {
             Some(cached) => cached,
             None => {
-                let textures_layout = self.set_layout(&bindings, vulkan::STAGE_FRAGMENT)?;
+                let textures_layout = self.set_layout(&bindings, shader_stages)?;
                 let traps_layout = self.storage_set_layout(&[0], shader_stages)?;
                 let set_layouts = [textures_layout, traps_layout];
                 let half = SHADER_PUSH_HALF as u32;
@@ -700,7 +702,7 @@ impl Run<'_> {
         self.upload_textures(
             command_buffer,
             &textures,
-            vulkan::PIPELINE_STAGE_FRAGMENT_SHADER,
+            vulkan::PIPELINE_STAGE_VERTEX_SHADER | vulkan::PIPELINE_STAGE_FRAGMENT_SHADER,
         );
         let mut targets = vec![(color_image, color_place, vulkan::ASPECT_COLOR)];
         if let (Some(image), Some(place)) = (depth_image, depth_place) {
