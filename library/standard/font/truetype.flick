@@ -1,0 +1,464 @@
+module standard.font
+
+/// Шрифт TrueType (`.ttf`): таблицы, нужные для текста, — без копирования, прямо в байтах
+/// файла. Глифы с контурами из прямых и кривых второго порядка (TrueType), составные глифы,
+/// `cmap` форматов 4 и 12 (символы за пределами BMP), обе `loca`. Подсказки (hinting) не
+/// выполняются: глифы рисуются по контуру, как задумал художник, — так одинаково на любом
+/// процессоре. Шрифты с контурами CFF (`.otf` с `CFF `) — `Unsupported`.
+public struct Font
+{
+    Array<uint8> bytes
+    uint32 unitsPerEm
+    int32 ascent
+    int32 descent
+    int32 lineGap
+    uint32 glyphCount
+    uint32 metricCount
+    boolean longOffsets
+    index characterMap
+    uint32 characterMapFormat
+    index offsets
+    index offsetsEnd
+    index glyphs
+    index glyphsEnd
+    index metrics
+    index metricsEnd
+}
+
+/// Почему шрифт не удалось прочитать или глиф — нарисовать.
+public enum FontError
+{
+    /// Не TrueType: нет подписи или нужных таблиц.
+    WrongFormat
+    /// TrueType, но такое не поддержано (контуры CFF, `cmap` без Unicode, точки привязки
+    /// составных глифов).
+    Unsupported
+    /// Таблицы выходят за файл или противоречат друг другу.
+    Damaged
+    /// Картинка глифа не поместилась в регион.
+    RegionFull
+}
+
+/// Место и длина таблицы в файле; `length` 0 — таблицы нет.
+struct TableSpan
+{
+    index start
+    index length
+}
+
+/// Таблицы по их четырём буквам (старшим байтом — первая).
+constant uint32 HeadTable = 0x68656164
+constant uint32 HorizontalHeaderTable = 0x68686561
+constant uint32 MaximumProfileTable = 0x6D617870
+constant uint32 CharacterMapTable = 0x636D6170
+constant uint32 OffsetsTable = 0x6C6F6361
+constant uint32 GlyphsTable = 0x676C7966
+constant uint32 HorizontalMetricsTable = 0x686D7478
+constant uint32 CompactFontTable = 0x43464620
+
+extend Font
+{
+    /// Разбирает шрифт TrueType из байтов файла. Шрифт ссылается на эти байты (не копирует
+    /// их): они должны жить, пока жив шрифт.
+    public function Result<Font, FontError> Parse(shared Array<uint8> bytes)
+    {
+        if (!Fits(bytes, 0, 12))
+        {
+            return error(FontError.WrongFormat)
+        }
+        let signature = Unsigned32(bytes, 0)
+        // 0x00010000 — TrueType; «true» — старые шрифты Apple; «OTTO» — контуры CFF.
+        if (signature == 0x4F54544F)
+        {
+            return error(FontError.Unsupported)
+        }
+        if (signature != 0x00010000 && signature != 0x74727565)
+        {
+            return error(FontError.WrongFormat)
+        }
+        let tableCount = index.From(Unsigned16(bytes, 4))
+        if (!Fits(bytes, 12, tableCount * 16))
+        {
+            return error(FontError.Damaged)
+        }
+        let head = FindTable(bytes, tableCount, HeadTable)
+        let horizontalHeader = FindTable(bytes, tableCount, HorizontalHeaderTable)
+        let maximumProfile = FindTable(bytes, tableCount, MaximumProfileTable)
+        let characterMap = FindTable(bytes, tableCount, CharacterMapTable)
+        let offsets = FindTable(bytes, tableCount, OffsetsTable)
+        let glyphs = FindTable(bytes, tableCount, GlyphsTable)
+        let metrics = FindTable(bytes, tableCount, HorizontalMetricsTable)
+        if (glyphs.length == 0 && FindTable(bytes, tableCount, CompactFontTable).length != 0)
+        {
+            return error(FontError.Unsupported)
+        }
+        if (head.length < 54 ||
+            horizontalHeader.length < 36 ||
+            maximumProfile.length < 6 ||
+            characterMap.length < 4 ||
+            offsets.length == 0 ||
+            metrics.length == 0)
+        {
+            return error(FontError.WrongFormat)
+        }
+        if (!Inside(bytes, head) ||
+            !Inside(bytes, horizontalHeader) ||
+            !Inside(bytes, maximumProfile) ||
+            !Inside(bytes, characterMap) ||
+            !Inside(bytes, offsets) ||
+            !Inside(bytes, glyphs) ||
+            !Inside(bytes, metrics))
+        {
+            return error(FontError.Damaged)
+        }
+        let unitsPerEm = Unsigned16(bytes, head.start + 18)
+        let offsetFormat = Signed16(bytes, head.start + 50)
+        let glyphCount = Unsigned16(bytes, maximumProfile.start + 4)
+        let metricCount = Unsigned16(bytes, horizontalHeader.start + 34)
+        let longOffsets = offsetFormat == 1
+        mutable index offsetSize = 2
+        if (longOffsets)
+        {
+            offsetSize = 4
+        }
+        if (unitsPerEm == 0 ||
+            offsetFormat > 1 ||
+            metricCount == 0 ||
+            metricCount > glyphCount ||
+            offsets.length < (index.From(glyphCount) + 1) * offsetSize ||
+            metrics.length < index.From(metricCount) * 4 + index.From(glyphCount - metricCount) * 2)
+        {
+            return error(FontError.Damaged)
+        }
+        let subtable = match (ChooseCharacterMap(bytes, characterMap))
+        {
+            Ok(found) => found
+            Error(problem) => return error(problem)
+        }
+        return ok(Font{
+            bytes: bytes,
+            unitsPerEm: unitsPerEm,
+            ascent: Signed16(bytes, horizontalHeader.start + 4),
+            descent: Signed16(bytes, horizontalHeader.start + 6),
+            lineGap: Signed16(bytes, horizontalHeader.start + 8),
+            glyphCount: glyphCount,
+            metricCount: metricCount,
+            longOffsets: longOffsets,
+            characterMap: subtable.start,
+            characterMapFormat: uint32.WrappingFrom(subtable.length),
+            offsets: offsets.start,
+            offsetsEnd: offsets.start + offsets.length,
+            glyphs: glyphs.start,
+            glyphsEnd: glyphs.start + glyphs.length,
+            metrics: metrics.start,
+            metricsEnd: metrics.start + metrics.length
+        })
+    }
+
+    /// Единиц шрифта в эме (обычно 1000 или 2048): в этих единицах все размеры глифов.
+    public realtime function uint32 UnitsPerEm(this)
+    {
+        return this.unitsPerEm
+    }
+
+    /// Высота над строкой (положительная), глубина под ней (обычно отрицательная) и
+    /// промежуток между строками — в единицах шрифта. Шаг строк: `Ascent − Descent + LineGap`.
+    public realtime function int32 Ascent(this)
+    {
+        return this.ascent
+    }
+
+    public realtime function int32 Descent(this)
+    {
+        return this.descent
+    }
+
+    public realtime function int32 LineGap(this)
+    {
+        return this.lineGap
+    }
+
+    public realtime function uint32 GlyphCount(this)
+    {
+        return this.glyphCount
+    }
+
+    /// Масштаб «точек на единицу шрифта»: эм — `pixels` точек (`font-size` в CSS).
+    public realtime function float32 ScaleForPixelsPerEm(this, float32 pixels)
+    {
+        return pixels / float32.NearestFrom(this.unitsPerEm)
+    }
+
+    /// Масштаб, при котором от верха до низа строки (`Ascent − Descent`) — `pixels` точек.
+    public realtime function float32 ScaleForPixelHeight(this, float32 pixels)
+    {
+        let height = this.ascent - this.descent
+        if (height <= 0)
+        {
+            return this.ScaleForPixelsPerEm(pixels)
+        }
+        return pixels / float32.NearestFrom(height)
+    }
+
+    /// Номер глифа символа Unicode; 0 — в шрифте его нет (глиф `.notdef`).
+    public realtime function uint32 GlyphOf(this, uint32 character)
+    {
+        if (this.characterMapFormat == 4)
+        {
+            return GlyphInFormat4(this.bytes, this.characterMap, character)
+        }
+        return GlyphInFormat12(this.bytes, this.characterMap, character)
+    }
+
+    /// Ширина шага глифа (на сколько сдвинуть перо после него) — в единицах шрифта.
+    public realtime function uint32 Advance(this, uint32 glyph)
+    {
+        if (glyph >= this.glyphCount)
+        {
+            return 0
+        }
+        let last = (this.metricCount).Minimum(glyph + 1) - 1
+        return Unsigned16(this.bytes, this.metrics + index.From(last) * 4)
+    }
+
+    /// Отступ от пера до левого края глифа — в единицах шрифта.
+    public realtime function int32 LeftBearing(this, uint32 glyph)
+    {
+        if (glyph >= this.glyphCount)
+        {
+            return 0
+        }
+        if (glyph < this.metricCount)
+        {
+            return Signed16(this.bytes, this.metrics + index.From(glyph) * 4 + 2)
+        }
+        let rest = this.metrics + index.From(this.metricCount) * 4
+        return Signed16(this.bytes, rest + index.From(glyph - this.metricCount) * 2)
+    }
+
+    /// Где данные глифа в `glyf`; длина 0 — пустой глиф (пробел).
+    function Result<TableSpan, FontError> GlyphData(this, uint32 glyph)
+    {
+        if (glyph >= this.glyphCount)
+        {
+            return error(FontError.Damaged)
+        }
+        let at = index.From(glyph)
+        mutable index start = 0
+        mutable index end = 0
+        if (this.longOffsets)
+        {
+            start = index.From(Unsigned32(this.bytes, this.offsets + at * 4))
+            end = index.From(Unsigned32(this.bytes, this.offsets + at * 4 + 4))
+        }
+        else
+        {
+            start = index.From(Unsigned16(this.bytes, this.offsets + at * 2)) * 2
+            end = index.From(Unsigned16(this.bytes, this.offsets + at * 2 + 2)) * 2
+        }
+        if (end < start || this.glyphs + end > this.glyphsEnd)
+        {
+            return error(FontError.Damaged)
+        }
+        if (end > start && end - start < 10)
+        {
+            return error(FontError.Damaged)
+        }
+        return ok(TableSpan{start: this.glyphs + start, length: end - start})
+    }
+}
+
+/// Таблица по имени (`length` 0 — нет).
+function TableSpan FindTable(Array<uint8> bytes, index tableCount, uint32 tag)
+{
+    for (let number in 0..tableCount)
+    {
+        let record = 12 + number * 16
+        if (Unsigned32(bytes, record) == tag)
+        {
+            return TableSpan{
+                start: index.From(Unsigned32(bytes, record + 8)),
+                length: index.From(Unsigned32(bytes, record + 12))
+            }
+        }
+    }
+    return TableSpan{start: 0, length: 0}
+}
+
+/// Подтаблица `cmap` с Unicode: формат 12 (все символы), иначе формат 4 (BMP). В ответе
+/// `start` — её место, `length` — её формат.
+function Result<TableSpan, FontError> ChooseCharacterMap(Array<uint8> bytes, TableSpan table)
+{
+    let count = index.From(Unsigned16(bytes, table.start + 2))
+    if (4 + count * 8 > table.length)
+    {
+        return error(FontError.Damaged)
+    }
+    mutable index basic = 0
+    mutable index full = 0
+    for (let number in 0..count)
+    {
+        let record = table.start + 4 + number * 8
+        let platform = Unsigned16(bytes, record)
+        let encoding = Unsigned16(bytes, record + 2)
+        let place = index.From(Unsigned32(bytes, record + 4))
+        if (place + 8 > table.length)
+        {
+            return error(FontError.Damaged)
+        }
+        let start = table.start + place
+        let format = Unsigned16(bytes, start)
+        // Unicode: платформа 0 (любая кодировка) или Windows (3) с кодировками 1 и 10.
+        let isUnicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10))
+        if (isUnicode && format == 12 && full == 0)
+        {
+            full = start
+        }
+        if (isUnicode && format == 4 && basic == 0)
+        {
+            basic = start
+        }
+    }
+    if (full != 0)
+    {
+        let groups = index.From(Unsigned32(bytes, full + 12))
+        if (!Fits(bytes, full, 16 + groups * 12))
+        {
+            return error(FontError.Damaged)
+        }
+        return ok(TableSpan{start: full, length: 12})
+    }
+    if (basic != 0)
+    {
+        let length = index.From(Unsigned16(bytes, basic + 2))
+        let segments = index.From(Unsigned16(bytes, basic + 6)) / 2
+        if (!Fits(bytes, basic, length) || 16 + segments * 8 > length)
+        {
+            return error(FontError.Damaged)
+        }
+        return ok(TableSpan{start: basic, length: 4})
+    }
+    return error(FontError.Unsupported)
+}
+
+/// Формат 4: отрезки кодов `start…end` с прибавкой `delta` или своим массивом номеров.
+realtime function uint32 GlyphInFormat4(Array<uint8> bytes, index table, uint32 character)
+{
+    if (character > 0xFFFF)
+    {
+        return 0
+    }
+    let length = index.From(Unsigned16(bytes, table + 2))
+    let segments = index.From(Unsigned16(bytes, table + 6)) / 2
+    let ends = table + 14
+    let starts = ends + segments * 2 + 2
+    let deltas = starts + segments * 2
+    let ranges = deltas + segments * 2
+    // Двоичный поиск первого отрезка, у которого конец не меньше кода.
+    mutable index low = 0
+    mutable index high = segments
+    while (low < high) maximum_iterations 32
+    {
+        let middle = (low + high) / 2
+        if (Unsigned16(bytes, ends + middle * 2) < character)
+        {
+            low = middle + 1
+        }
+        else
+        {
+            high = middle
+        }
+    }
+    if (low == segments)
+    {
+        return 0
+    }
+    let start = Unsigned16(bytes, starts + low * 2)
+    if (character < start)
+    {
+        return 0
+    }
+    let delta = Unsigned16(bytes, deltas + low * 2)
+    let rangeOffset = index.From(Unsigned16(bytes, ranges + low * 2))
+    if (rangeOffset == 0)
+    {
+        return (character + delta) & 0xFFFF
+    }
+    let place = ranges + low * 2 + rangeOffset + index.From(character - start) * 2
+    if (place + 2 > table + length)
+    {
+        return 0
+    }
+    let glyph = Unsigned16(bytes, place)
+    if (glyph == 0)
+    {
+        return 0
+    }
+    return (glyph + delta) & 0xFFFF
+}
+
+/// Формат 12: группы `start…end` с номером первого глифа.
+realtime function uint32 GlyphInFormat12(Array<uint8> bytes, index table, uint32 character)
+{
+    let groups = index.From(Unsigned32(bytes, table + 12))
+    mutable index low = 0
+    mutable index high = groups
+    while (low < high) maximum_iterations 40
+    {
+        let middle = (low + high) / 2
+        let group = table + 16 + middle * 12
+        if (Unsigned32(bytes, group + 4) < character)
+        {
+            low = middle + 1
+        }
+        else
+        {
+            high = middle
+        }
+    }
+    if (low == groups)
+    {
+        return 0
+    }
+    let group = table + 16 + low * 12
+    let start = Unsigned32(bytes, group)
+    if (character < start)
+    {
+        return 0
+    }
+    // Испорченная группа может дать номер за пределами шрифта: его отвергнет `GlyphData`.
+    return Unsigned32(bytes, group + 8).WrappingAdd(character - start)
+}
+
+/// Таблица целиком в файле.
+realtime function boolean Inside(Array<uint8> bytes, TableSpan span)
+{
+    return Fits(bytes, span.start, span.length)
+}
+
+/// Есть ли в байтах `count` штук от `start` (без переполнения).
+realtime function boolean Fits(Array<uint8> bytes, index start, index count)
+{
+    return start <= bytes.count && count <= bytes.count - start
+}
+
+/// Числа файла: старший байт первым.
+realtime function uint32 Unsigned16(Array<uint8> bytes, index start)
+{
+    return uint32.From(bytes[start]) << 8 | uint32.From(bytes[start + 1])
+}
+
+realtime function int32 Signed16(Array<uint8> bytes, index start)
+{
+    let value = int32.WrappingFrom(Unsigned16(bytes, start))
+    if (value >= 32768)
+    {
+        return value - 65536
+    }
+    return value
+}
+
+realtime function uint32 Unsigned32(Array<uint8> bytes, index start)
+{
+    return Unsigned16(bytes, start) << 16 | Unsigned16(bytes, start + 2)
+}

@@ -1,0 +1,679 @@
+module standard.font
+
+/// Картинка глифа: покрытие каждой точки от 0 (пусто) до 255 (закрашена целиком), строками
+/// сверху вниз. `left` — сколько точек от пера до левого столбца, `top` — сколько строк от
+/// линии строки вверх до верхней строки (как у FreeType): верхний левый угол картинки —
+/// `(перо.x + left, линия.y − top)` при оси y экрана вниз.
+public struct GlyphBitmap
+{
+    public uint32 width
+    public uint32 height
+    public int32 left
+    public int32 top
+    public Array<uint8> coverage
+}
+
+/// Края картинки глифа в точках (y вниз).
+struct Edges
+{
+    int32 left
+    int32 right
+    int32 top
+    int32 bottom
+}
+
+/// Перевод единиц шрифта в точки картинки: `x' = a·x + c·y + dx`, `y' = b·x + d·y + dy`.
+struct Placement
+{
+    float32 a
+    float32 b
+    float32 c
+    float32 d
+    float32 dx
+    float32 dy
+}
+
+/// Сторона картинки — не больше этого (защита от испорченных рамок и огромных размеров).
+constant uint32 LargestGlyphSide = 4096
+
+/// Вложенность составных глифов — не глубже.
+constant uint32 DeepestComposite = 8
+
+constant Array<uint8> NoCoverage = []
+
+extend Font
+{
+    /// Рисует глиф: `scale` — точек на единицу шрифта (`ScaleForPixelsPerEm`,
+    /// `ScaleForPixelHeight`). Покрытие считается точно — по площади контура в каждой точке
+    /// (кривые раскладываются на короткие отрезки), без подсказок шрифта. Картинка — в
+    /// регионе `frame`; пустой глиф (пробел) — картинка 0×0.
+    public function Result<GlyphBitmap, FontError> RenderGlyph(
+        this,
+        shared Region frame,
+        uint32 glyph,
+        float32 scale
+    )
+    {
+        let data = match (this.GlyphData(glyph))
+        {
+            Ok(span) => span
+            Error(problem) => return error(problem)
+        }
+        let empty = GlyphBitmap{width: 0, height: 0, left: 0, top: 0, coverage: NoCoverage}
+        if (data.length == 0 || !(scale > 0.0))
+        {
+            return ok(empty)
+        }
+        // Рамка глифа из его заголовка → края картинки в точках (y вниз).
+        let bytes = this.bytes
+        let xMin = float32.NearestFrom(Signed16(bytes, data.start + 2)) * scale
+        let yMin = float32.NearestFrom(Signed16(bytes, data.start + 4)) * scale
+        let xMax = float32.NearestFrom(Signed16(bytes, data.start + 6)) * scale
+        let yMax = float32.NearestFrom(Signed16(bytes, data.start + 8)) * scale
+        let edges = match (
+            int32.TryFrom(xMin.Floor()),
+            int32.TryFrom(xMax.Ceiling()),
+            int32.TryFrom((-yMax).Floor()),
+            int32.TryFrom((-yMin).Ceiling())
+        )
+        {
+            (Some(left), Some(right), Some(top), Some(bottom)) =>
+                Edges{left: left, right: right, top: top, bottom: bottom}
+            _ => return error(FontError.Damaged)
+        }
+        let left = edges.left
+        let top = edges.top
+        if (edges.right <= left || edges.bottom <= top)
+        {
+            return ok(empty)
+        }
+        let width = uint32.WrappingFrom(edges.right - left)
+        let height = uint32.WrappingFrom(edges.bottom - top)
+        if (width > LargestGlyphSide || height > LargestGlyphSide)
+        {
+            return error(FontError.Damaged)
+        }
+        let count = index.From(width) * index.From(height)
+        uint8 blank = 0
+        var coverage = match (frame.NewArray(count, blank))
+        {
+            Ok(array) => array
+            Error(_) => return error(FontError.RegionFull)
+        }
+        region scratch capacity(count + 8) * 4 + 64
+        {
+            var area = match (scratch.NewArray(count + 4, 0.0))
+            {
+                Ok(array) => array
+                Error(_) => return error(FontError.RegionFull)
+            }
+            let placement = Placement{
+                a: scale,
+                b: 0.0,
+                c: 0.0,
+                d: -scale,
+                dx: -float32.NearestFrom(left),
+                dy: -float32.NearestFrom(top)
+            }
+            match (DrawGlyph(this, glyph, placement, area, width, height, 0))
+            {
+                Ok(_) => {}
+                Error(problem) => return error(problem)
+            }
+            // Покрытие — накопленная сумма площадей по строке.
+            mutable float32 sum = 0.0
+            for (let place in 0..count)
+            {
+                sum = sum + area[place]
+                let amount = sum.Absolute().Minimum(1.0)
+                coverage[place] = uint8.TryFrom(amount * 255.0 + 0.5).Or(255)
+            }
+        }
+        return ok(GlyphBitmap{
+            width: width,
+            height: height,
+            left: left,
+            top: -top,
+            coverage: coverage
+        })
+    }
+}
+
+/// Контур глифа — в накопитель площади `area` (простой глиф — его точки, составной — его
+/// части со своими переводами).
+function Result<boolean, FontError> DrawGlyph(
+    Font font,
+    uint32 glyph,
+    Placement placement,
+    exclusive Array<float32> area,
+    uint32 width,
+    uint32 height,
+    uint32 depth
+)
+{
+    if (depth > DeepestComposite)
+    {
+        return error(FontError.Damaged)
+    }
+    let data = match (font.GlyphData(glyph))
+    {
+        Ok(span) => span
+        Error(problem) => return error(problem)
+    }
+    if (data.length == 0)
+    {
+        return ok(true)
+    }
+    let contours = Signed16(font.bytes, data.start)
+    if (contours >= 0)
+    {
+        return DrawSimpleGlyph(
+            font.bytes,
+            data,
+            index.From(uint32.WrappingFrom(contours)),
+            placement,
+            area,
+            width,
+            height
+        )
+    }
+    return DrawCompositeGlyph(font, data, placement, area, width, height, depth)
+}
+
+/// Составной глиф: части — другие глифы со сдвигом и (не всегда) масштабом или поворотом.
+function Result<boolean, FontError> DrawCompositeGlyph(
+    Font font,
+    TableSpan data,
+    Placement placement,
+    exclusive Array<float32> area,
+    uint32 width,
+    uint32 height,
+    uint32 depth
+)
+{
+    let bytes = font.bytes
+    let end = data.start + data.length
+    mutable index position = data.start + 10
+    mutable boolean more = true
+    while (more) maximum_iterations 256
+    {
+        if (position + 4 > end)
+        {
+            return error(FontError.Damaged)
+        }
+        let flags = Unsigned16(bytes, position)
+        let part = Unsigned16(bytes, position + 2)
+        position = position + 4
+        mutable float32 offsetX = 0.0
+        mutable float32 offsetY = 0.0
+        if (flags & 1 != 0)
+        {
+            if (position + 4 > end)
+            {
+                return error(FontError.Damaged)
+            }
+            offsetX = float32.NearestFrom(Signed16(bytes, position))
+            offsetY = float32.NearestFrom(Signed16(bytes, position + 2))
+            position = position + 4
+        }
+        else
+        {
+            if (position + 2 > end)
+            {
+                return error(FontError.Damaged)
+            }
+            offsetX = float32.NearestFrom(Signed8(bytes, position))
+            offsetY = float32.NearestFrom(Signed8(bytes, position + 1))
+            position = position + 2
+        }
+        // Привязка части по номерам точек (а не сдвигом) — редкость; не поддержана.
+        if (flags & 2 == 0)
+        {
+            return error(FontError.Unsupported)
+        }
+        mutable float32 a = 1.0
+        mutable float32 b = 0.0
+        mutable float32 c = 0.0
+        mutable float32 d = 1.0
+        if (flags & 0x08 != 0)
+        {
+            if (position + 2 > end)
+            {
+                return error(FontError.Damaged)
+            }
+            a = Fixed2Dot14(bytes, position)
+            d = a
+            position = position + 2
+        }
+        else if (flags & 0x40 != 0)
+        {
+            if (position + 4 > end)
+            {
+                return error(FontError.Damaged)
+            }
+            a = Fixed2Dot14(bytes, position)
+            d = Fixed2Dot14(bytes, position + 2)
+            position = position + 4
+        }
+        else if (flags & 0x80 != 0)
+        {
+            if (position + 8 > end)
+            {
+                return error(FontError.Damaged)
+            }
+            a = Fixed2Dot14(bytes, position)
+            b = Fixed2Dot14(bytes, position + 2)
+            c = Fixed2Dot14(bytes, position + 4)
+            d = Fixed2Dot14(bytes, position + 6)
+            position = position + 8
+        }
+        // Перевод части, затем перевод всего глифа.
+        let combined = Placement{
+            a: placement.a * a + placement.c * b,
+            b: placement.b * a + placement.d * b,
+            c: placement.a * c + placement.c * d,
+            d: placement.b * c + placement.d * d,
+            dx: placement.a * offsetX + placement.c * offsetY + placement.dx,
+            dy: placement.b * offsetX + placement.d * offsetY + placement.dy
+        }
+        match (DrawGlyph(font, part, combined, area, width, height, depth + 1))
+        {
+            Ok(_) => {}
+            Error(problem) => return error(problem)
+        }
+        more = flags & 0x20 != 0
+    }
+    return ok(true)
+}
+
+/// Простой глиф: контуры из точек на кривой и управляющих точек кривых второго порядка.
+function Result<boolean, FontError> DrawSimpleGlyph(
+    Array<uint8> bytes,
+    TableSpan data,
+    index contourCount,
+    Placement placement,
+    exclusive Array<float32> area,
+    uint32 width,
+    uint32 height
+)
+{
+    let end = data.start + data.length
+    let endsAt = data.start + 10
+    if (endsAt + contourCount * 2 + 2 > end)
+    {
+        return error(FontError.Damaged)
+    }
+    if (contourCount == 0)
+    {
+        return ok(true)
+    }
+    let pointCount = index.From(Unsigned16(bytes, endsAt + (contourCount - 1) * 2)) + 1
+    let instructions = index.From(Unsigned16(bytes, endsAt + contourCount * 2))
+    mutable index position = endsAt + contourCount * 2 + 2 + instructions
+    region points capacity pointCount * 16 + 256
+    {
+        uint8 noFlags = 0
+        var flags = match (points.NewArray(pointCount, noFlags))
+        {
+            Ok(array) => array
+            Error(_) => return error(FontError.RegionFull)
+        }
+        var xs = match (points.NewArray(pointCount, 0.0))
+        {
+            Ok(array) => array
+            Error(_) => return error(FontError.RegionFull)
+        }
+        var ys = match (points.NewArray(pointCount, 0.0))
+        {
+            Ok(array) => array
+            Error(_) => return error(FontError.RegionFull)
+        }
+        // Флаги точек; флаг с битом 8 повторяется ещё столько раз, сколько в следующем байте.
+        mutable index filled = 0
+        while (filled < pointCount) maximum_iterations 65536
+        {
+            if (position >= end)
+            {
+                return error(FontError.Damaged)
+            }
+            let flag = bytes[position]
+            position = position + 1
+            mutable index repeat = 1
+            if (flag & 8 != 0)
+            {
+                if (position >= end)
+                {
+                    return error(FontError.Damaged)
+                }
+                repeat = repeat + index.From(bytes[position])
+                position = position + 1
+            }
+            for (let _ in 0..repeat)
+            {
+                if (filled < pointCount)
+                {
+                    flags[filled] = flag
+                    filled = filled + 1
+                }
+            }
+        }
+        // Координаты — приращения от предыдущей точки: сначала все x, потом все y.
+        for (let axis in 0..2)
+        {
+            mutable uint8 shortBit = 2
+            mutable uint8 sameBit = 16
+            if (axis == 1)
+            {
+                shortBit = 4
+                sameBit = 32
+            }
+            mutable int32 value = 0
+            for (let point in 0..pointCount)
+            {
+                let flag = flags[point]
+                if (flag & shortBit != 0)
+                {
+                    if (position >= end)
+                    {
+                        return error(FontError.Damaged)
+                    }
+                    let step = int32.From(bytes[position])
+                    position = position + 1
+                    if (flag & sameBit != 0)
+                    {
+                        value = value.WrappingAdd(step)
+                    }
+                    else
+                    {
+                        value = value.WrappingSubtract(step)
+                    }
+                }
+                else if (flag & sameBit == 0)
+                {
+                    if (position + 2 > end)
+                    {
+                        return error(FontError.Damaged)
+                    }
+                    value = value.WrappingAdd(Signed16(bytes, position))
+                    position = position + 2
+                }
+                let coordinate = float32.NearestFrom(value)
+                if (axis == 0)
+                {
+                    xs[point] = coordinate
+                }
+                else
+                {
+                    ys[point] = coordinate
+                }
+            }
+        }
+        // Точки → точки картинки.
+        for (let point in 0..pointCount)
+        {
+            let x = xs[point]
+            let y = ys[point]
+            xs[point] = placement.a * x + placement.c * y + placement.dx
+            ys[point] = placement.b * x + placement.d * y + placement.dy
+        }
+        // Контуры.
+        mutable index first = 0
+        for (let contour in 0..contourCount)
+        {
+            let last = index.From(Unsigned16(bytes, endsAt + contour * 2))
+            if (last < first || last >= pointCount)
+            {
+                return error(FontError.Damaged)
+            }
+            DrawContour(flags, xs, ys, first, last, area, width, height)
+            first = last + 1
+        }
+    }
+    return ok(true)
+}
+
+/// Контур от точки `first` до `last` (замкнутый). Между двумя управляющими точками подряд
+/// лежит подразумеваемая точка кривой — посередине.
+function void DrawContour(
+    Array<uint8> flags,
+    Array<float32> xs,
+    Array<float32> ys,
+    index first,
+    index last,
+    exclusive Array<float32> area,
+    uint32 width,
+    uint32 height
+)
+{
+    // Начало — точка на кривой: первая, иначе последняя, иначе середина между ними.
+    mutable float32 startX = xs[first]
+    mutable float32 startY = ys[first]
+    mutable index from = first + 1
+    mutable index to = last + 1
+    if (flags[first] & 1 == 0)
+    {
+        if (flags[last] & 1 != 0)
+        {
+            startX = xs[last]
+            startY = ys[last]
+            from = first
+            to = last
+        }
+        else
+        {
+            startX = (xs[first] + xs[last]) * 0.5
+            startY = (ys[first] + ys[last]) * 0.5
+            from = first
+        }
+    }
+    mutable float32 previousX = startX
+    mutable float32 previousY = startY
+    mutable boolean hasControl = false
+    mutable float32 controlX = 0.0
+    mutable float32 controlY = 0.0
+    for (let point in from..to)
+    {
+        let x = xs[point]
+        let y = ys[point]
+        if (flags[point] & 1 != 0)
+        {
+            if (hasControl)
+            {
+                DrawCurve(previousX, previousY, controlX, controlY, x, y, area, width, height)
+            }
+            else
+            {
+                DrawLine(previousX, previousY, x, y, area, width, height)
+            }
+            previousX = x
+            previousY = y
+            hasControl = false
+        }
+        else
+        {
+            if (hasControl)
+            {
+                let middleX = (controlX + x) * 0.5
+                let middleY = (controlY + y) * 0.5
+                DrawCurve(
+                    previousX,
+                    previousY,
+                    controlX,
+                    controlY,
+                    middleX,
+                    middleY,
+                    area,
+                    width,
+                    height
+                )
+                previousX = middleX
+                previousY = middleY
+            }
+            controlX = x
+            controlY = y
+            hasControl = true
+        }
+    }
+    if (hasControl)
+    {
+        DrawCurve(previousX, previousY, controlX, controlY, startX, startY, area, width, height)
+    }
+    else
+    {
+        DrawLine(previousX, previousY, startX, startY, area, width, height)
+    }
+}
+
+/// Кривая второго порядка — отрезками. Хорда `n` равных по `t` кусков отходит от кривой
+/// не больше чем на `|p0 − 2·p1 + p2| / (8·n²)`; кусков столько, чтобы это было меньше 1/64
+/// точки (так же точно, как FreeType).
+realtime function void DrawCurve(
+    float32 x0,
+    float32 y0,
+    float32 x1,
+    float32 y1,
+    float32 x2,
+    float32 y2,
+    exclusive Array<float32> area,
+    uint32 width,
+    uint32 height
+)
+{
+    let deviationX = x0 - 2.0 * x1 + x2
+    let deviationY = y0 - 2.0 * y1 + y2
+    let deviation = (deviationX * deviationX + deviationY * deviationY).SquareRoot()
+    if (deviation < 0.125)
+    {
+        DrawLine(x0, y0, x2, y2, area, width, height)
+        return
+    }
+    let steps = uint32.TryFrom((deviation * 8.0).SquareRoot().Ceiling()).Or(255).Minimum(255).Maximum(1)
+    let stepSize = 1.0 / float32.NearestFrom(steps)
+    mutable float32 previousX = x0
+    mutable float32 previousY = y0
+    for (let step in 1..steps)
+    {
+        let t = float32.NearestFrom(step) * stepSize
+        let ax = x0 + (x1 - x0) * t
+        let ay = y0 + (y1 - y0) * t
+        let bx = x1 + (x2 - x1) * t
+        let by = y1 + (y2 - y1) * t
+        let x = ax + (bx - ax) * t
+        let y = ay + (by - ay) * t
+        DrawLine(previousX, previousY, x, y, area, width, height)
+        previousX = x
+        previousY = y
+    }
+    DrawLine(previousX, previousY, x2, y2, area, width, height)
+}
+
+/// Отрезок → площади в накопителе (как в font-rs): каждая строка, которую пересекает
+/// отрезок, получает его вклад со знаком (вниз — плюс, вверх — минус) в точки, где он идёт;
+/// накопленная по строке сумма — покрытие.
+realtime function void DrawLine(
+    float32 fromX,
+    float32 fromY,
+    float32 toX,
+    float32 toY,
+    exclusive Array<float32> area,
+    uint32 width,
+    uint32 height
+)
+{
+    if (fromY == toY)
+    {
+        return
+    }
+    let right = float32.NearestFrom(width)
+    let bottom = float32.NearestFrom(height)
+    // Сверху вниз; направление — знак вклада.
+    mutable float32 direction = 1.0
+    mutable float32 topX = fromX.Maximum(0.0).Minimum(right)
+    mutable float32 topY = fromY
+    mutable float32 bottomX = toX.Maximum(0.0).Minimum(right)
+    mutable float32 bottomY = toY
+    if (fromY > toY)
+    {
+        direction = -1.0
+        topX = toX.Maximum(0.0).Minimum(right)
+        topY = toY
+        bottomX = fromX.Maximum(0.0).Minimum(right)
+        bottomY = fromY
+    }
+    let slope = (bottomX - topX) / (bottomY - topY)
+    mutable float32 x = topX
+    if (topY < 0.0)
+    {
+        x = x - topY * slope
+    }
+    let firstRow = uint32.TryFrom(topY.Maximum(0.0).Floor()).Or(0)
+    let endRow = uint32.TryFrom(bottomY.Minimum(bottom).Ceiling()).Or(0).Minimum(height)
+    let columns = index.From(width)
+    for (let row in firstRow..endRow)
+    {
+        let rowTop = float32.NearestFrom(row)
+        let lineStart = index.From(row) * columns
+        let dy = (rowTop + 1.0).Minimum(bottomY) - rowTop.Maximum(topY)
+        let nextX = (x + slope * dy).Maximum(0.0).Minimum(right)
+        let amount = dy * direction
+        let lowX = x.Minimum(nextX)
+        let highX = x.Maximum(nextX)
+        let lowFloor = lowX.Floor()
+        let lowColumn = index.From(uint32.TryFrom(lowFloor).Or(0))
+        let highCeiling = highX.Ceiling()
+        let highColumn = index.From(uint32.TryFrom(highCeiling).Or(0))
+        if (highColumn <= lowColumn + 1)
+        {
+            // Отрезок в строке не выходит из одной точки.
+            let middle = 0.5 * (x + nextX) - lowFloor
+            area[lineStart + lowColumn] = area[lineStart + lowColumn] + amount - amount * middle
+            area[lineStart + lowColumn + 1] = area[lineStart + lowColumn + 1] + amount * middle
+        }
+        else
+        {
+            let inverse = 1.0 / (highX - lowX)
+            let lowPart = lowX - lowFloor
+            let lowArea = 0.5 * inverse * (1.0 - lowPart) * (1.0 - lowPart)
+            let highPart = highX - highCeiling + 1.0
+            let highArea = 0.5 * inverse * highPart * highPart
+            area[lineStart + lowColumn] = area[lineStart + lowColumn] + amount * lowArea
+            if (highColumn == lowColumn + 2)
+            {
+                area[lineStart + lowColumn + 1] = area[lineStart + lowColumn + 1] +
+                    amount * (1.0 - lowArea - highArea)
+            }
+            else
+            {
+                let secondArea = inverse * (1.5 - lowPart)
+                area[lineStart + lowColumn + 1] = area[lineStart + lowColumn + 1] +
+                    amount * (secondArea - lowArea)
+                for (let column in lowColumn + 2..highColumn - 1)
+                {
+                    area[lineStart + column] = area[lineStart + column] + amount * inverse
+                }
+                let beforeLast = secondArea +
+                    float32.NearestFrom(highColumn - lowColumn - 3) * inverse
+                area[lineStart + highColumn - 1] = area[lineStart + highColumn - 1] +
+                    amount * (1.0 - beforeLast - highArea)
+            }
+            area[lineStart + highColumn] = area[lineStart + highColumn] + amount * highArea
+        }
+        x = nextX
+    }
+}
+
+/// Число 2.14 (знак и 1 бит целой части, 14 бит дробной) — множители составных глифов.
+realtime function float32 Fixed2Dot14(Array<uint8> bytes, index start)
+{
+    return float32.NearestFrom(Signed16(bytes, start)) / 16384.0
+}
+
+realtime function int32 Signed8(Array<uint8> bytes, index start)
+{
+    let value = int32.From(bytes[start])
+    if (value >= 128)
+    {
+        return value - 256
+    }
+    return value
+}
