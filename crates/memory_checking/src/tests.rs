@@ -593,3 +593,57 @@ fn a_copy_of_plain_elements_outlives_its_source() {
         ]
     );
 }
+
+#[test]
+fn call_results_point_only_where_the_function_takes_them() {
+    assert_eq!(
+        messages(&[
+            "struct Cursor",
+            "{",
+            "    Array<uint32> data",
+            "    index position",
+            "}",
+            "",
+            "constant Array<uint32> Table = [1, 2]",
+            "",
+            "function Result<Array<uint32>, MemoryError> Read(shared Region frame, exclusive Cursor cursor)",
+            "{",
+            "    uint32 zero = 0",
+            "    cursor.position = cursor.position + 1",
+            "    return frame.NewArray(2, zero)",
+            "}",
+            "",
+            "function Array<uint32> Pick(Array<uint32> first, Array<uint32> second)",
+            "{",
+            "    return first",
+            "}",
+            "",
+            "function Array<uint32> Fixed(Array<uint32> unused)",
+            "{",
+            "    return Table",
+            "}",
+            "",
+            "function Result<void, MemoryError> Build(shared Region work, Array<uint32> data)",
+            "{",
+            "    var cursor = Cursor{data: data, position: 0}",
+            "    let first = try Read(work, cursor)",
+            "    var all = try work.NewArray(3, first)",
+            "    all[1] = try Read(work, cursor)",
+            "    region frame capacity 64",
+            "    {",
+            "        uint32 zero = 0",
+            "        let local = try frame.NewArray(1, zero)",
+            "        all[2] = Pick(data, local)",
+            "        all[2] = Pick(local, data)",
+            "        var fixed = Fixed(local)",
+            "        fixed[0] = 3",
+            "    }",
+            "    return ok()",
+            "}",
+        ]),
+        vec![
+            "39: data of region `frame` cannot be stored in data of region `work`: it would outlive its region",
+            "41: this would change read-only data (a constant table or the bytes of a text)",
+        ]
+    );
+}

@@ -1,0 +1,903 @@
+module standard.audio
+
+// Vorbis I: заголовки (опознание, комментарии, настройка) и чтение битов. Спецификация —
+// «Vorbis I specification», Xiph.Org. Биты пакета читаются с младшего бита байта.
+
+/// Самое большее число элементов книги и значений в её таблице: испорченный файл не
+/// заставит выделить гигабайты.
+constant uint32 MostCodebookEntries = 65536
+constant uint64 MostCodebookValues = 1048576
+
+/// Чтение битов пакета: данные, текущий байт и бит в нём, конец пакета. Чтение за концом
+/// даёт нули и отметку `exhausted`.
+struct VorbisBits
+{
+    Array<uint8> data
+    index position
+    index end
+    uint32 bit
+    boolean exhausted
+}
+
+extend VorbisBits
+{
+    /// Следующие `count` битов (до 32) числом: первый прочитанный — младший.
+    realtime function uint32 Read(exclusive this, uint32 count)
+    {
+        mutable uint32 value = 0
+        mutable uint32 filled = 0
+        uint32 one = 1
+        while (filled < count) maximum_iterations 40
+        {
+            if (this.position >= this.end)
+            {
+                this.exhausted = true
+                return value
+            }
+            let take = (count - filled).Minimum(8 - this.bit)
+            let byte = uint32.From(this.data[this.position]) >> this.bit
+            let mask = (one << take) - 1
+            value = value | ((byte & mask) << filled)
+            filled = filled + take
+            this.bit = this.bit + take
+            if (this.bit == 8)
+            {
+                this.bit = 0
+                this.position = this.position + 1
+            }
+        }
+        return value
+    }
+
+    realtime function boolean Flag(exclusive this)
+    {
+        return this.Read(1) == 1
+    }
+}
+
+/// Книга кодов: дерево разбора и векторы значений.
+struct Codebook
+{
+    uint32 dimensions
+    uint32 entries
+    /// По два места на узел дерева: 0 — пусто, больше нуля — узел, меньше — −(номер + 1).
+    Array<int32> tree
+    /// `entries × dimensions` чисел; пусто — у книги нет значений.
+    Array<float32> values
+}
+
+/// Пол первого вида: ломаная по точкам, высоты — в децибелах.
+struct Floor1
+{
+    uint32 partitions
+    Array<uint32> partitionClass
+    Array<uint32> classDimensions
+    Array<uint32> classSubclasses
+    Array<uint32> classMasterbook
+    Array<int32> subclassBooks
+    uint32 multiplier
+    uint32 valueCount
+    Array<uint32> xList
+    /// Точки по возрастанию `x` и соседи каждой точки слева и справа (среди предыдущих).
+    Array<uint32> order
+    Array<uint32> lowNeighbor
+    Array<uint32> highNeighbor
+}
+
+/// Остаток (спектр после пола): вид 0, 1 или 2, отрезок, разбиение и книги.
+struct Residue
+{
+    uint32 kind
+    uint32 begin
+    uint32 end
+    uint32 partitionSize
+    uint32 classifications
+    uint32 classbook
+    /// `classifications × 8` книг по проходам (−1 — нет).
+    Array<int32> books
+}
+
+/// Как каналы делятся на подкарты и связаны парами.
+struct Mapping
+{
+    uint32 submaps
+    uint32 couplingSteps
+    Array<uint32> magnitudes
+    Array<uint32> angles
+    Array<uint32> mux
+    Array<uint32> submapFloor
+    Array<uint32> submapResidue
+}
+
+struct VorbisMode
+{
+    boolean longBlock
+    uint32 mapping
+}
+
+/// Всё из трёх заголовков потока.
+struct VorbisSetup
+{
+    uint32 channels
+    uint32 sampleRate
+    index shortBlock
+    index longBlock
+    Array<Codebook> books
+    Array<Floor1> floors
+    Array<Residue> residues
+    Array<Mapping> mappings
+    Array<VorbisMode> modes
+}
+
+/// Сколько битов нужно для числа (`ilog` спецификации): 0 → 0, 1 → 1, 7 → 3.
+realtime function uint32 BitLength(uint32 value)
+{
+    return 32 - value.LeadingZeros()
+}
+
+/// Читатель битов пакета номер `packet`.
+realtime function VorbisBits PacketBits(OggPackets packets, index packet)
+{
+    mutable index start = 0
+    if (packet > 0)
+    {
+        start = index.From(packets.ends[packet - 1])
+    }
+    return VorbisBits{
+        data: packets.data,
+        position: start,
+        end: index.From(packets.ends[packet]),
+        bit: 0,
+        exhausted: false
+    }
+}
+
+/// Заголовок пакета: вид и слово `vorbis`.
+realtime function boolean HeaderOfKind(exclusive VorbisBits bits, uint32 kind)
+{
+    if (bits.Read(8) != kind)
+    {
+        return false
+    }
+    // «vorbis» — байты 0x76 0x6F 0x72 0x62 0x69 0x73.
+    let word = [0x76, 0x6F, 0x72, 0x62, 0x69, 0x73]
+    for (let letter in word)
+    {
+        if (bits.Read(8) != uint32.WrappingFrom(letter))
+        {
+            return false
+        }
+    }
+    return true
+}
+
+/// Три заголовка: опознание, комментарии (пропускаются) и настройка.
+function Result<VorbisSetup, AudioError> ReadVorbisHeaders(shared Region work, OggPackets packets)
+{
+    if (packets.count < 3)
+    {
+        return error(AudioError.Damaged)
+    }
+    var identification = PacketBits(packets, 0)
+    if (!HeaderOfKind(identification, 1))
+    {
+        return error(AudioError.WrongFormat)
+    }
+    if (identification.Read(32) != 0)
+    {
+        return error(AudioError.Unsupported)
+    }
+    let channels = identification.Read(8)
+    let sampleRate = identification.Read(32)
+    let _ = identification.Read(32)
+    let _ = identification.Read(32)
+    let _ = identification.Read(32)
+    uint32 one = 1
+    let shortExponent = identification.Read(4)
+    let longExponent = identification.Read(4)
+    let framing = identification.Read(1)
+    if (identification.exhausted || framing != 1 || channels == 0 || sampleRate == 0)
+    {
+        return error(AudioError.Damaged)
+    }
+    if (shortExponent < 6 || longExponent > 13 || shortExponent > longExponent)
+    {
+        return error(AudioError.Damaged)
+    }
+    if (channels > 2)
+    {
+        return error(AudioError.Unsupported)
+    }
+    var comments = PacketBits(packets, 1)
+    if (!HeaderOfKind(comments, 3))
+    {
+        return error(AudioError.Damaged)
+    }
+    var bits = PacketBits(packets, 2)
+    if (!HeaderOfKind(bits, 5))
+    {
+        return error(AudioError.Damaged)
+    }
+    // Книги кодов.
+    let bookCount = bits.Read(8) + 1
+    let noTree = try NewArrayIn(work, 0, int32.From(0))
+    let noValues = try NewArrayIn(work, 0, float32.From(0.0))
+    let emptyBook = Codebook{dimensions: 0, entries: 0, tree: noTree, values: noValues}
+    var books = try NewArrayIn(work, index.From(bookCount), emptyBook)
+    for (let book in 0..index.From(bookCount))
+    {
+        books[book] = try ReadCodebook(work, bits)
+    }
+    // Преобразования времени: только заглушки с нулём.
+    let timeCount = bits.Read(6) + 1
+    for (let _ in 0..timeCount)
+    {
+        if (bits.Read(16) != 0)
+        {
+            return error(AudioError.Damaged)
+        }
+    }
+    // Полы.
+    let floorCount = bits.Read(6) + 1
+    let noNumbers = try NewArrayIn(work, 0, uint32.From(0))
+    let emptyFloor = Floor1{
+        partitions: 0,
+        partitionClass: noNumbers,
+        classDimensions: noNumbers,
+        classSubclasses: noNumbers,
+        classMasterbook: noNumbers,
+        subclassBooks: noTree,
+        multiplier: 1,
+        valueCount: 0,
+        xList: noNumbers,
+        order: noNumbers,
+        lowNeighbor: noNumbers,
+        highNeighbor: noNumbers
+    }
+    var floors = try NewArrayIn(work, index.From(floorCount), emptyFloor)
+    for (let floor in 0..index.From(floorCount))
+    {
+        let kind = bits.Read(16)
+        if (kind == 0)
+        {
+            return error(AudioError.Unsupported)
+        }
+        if (kind != 1)
+        {
+            return error(AudioError.Damaged)
+        }
+        floors[floor] = try ReadFloor1(work, bits, bookCount)
+    }
+    // Остатки.
+    let residueCount = bits.Read(6) + 1
+    let emptyResidue = Residue{
+        kind: 0,
+        begin: 0,
+        end: 0,
+        partitionSize: 1,
+        classifications: 1,
+        classbook: 0,
+        books: noTree
+    }
+    var residues = try NewArrayIn(work, index.From(residueCount), emptyResidue)
+    for (let residue in 0..index.From(residueCount))
+    {
+        residues[residue] = try ReadResidue(work, bits, bookCount)
+    }
+    // Карты каналов.
+    let mappingCount = bits.Read(6) + 1
+    let emptyMapping = Mapping{
+        submaps: 1,
+        couplingSteps: 0,
+        magnitudes: noNumbers,
+        angles: noNumbers,
+        mux: noNumbers,
+        submapFloor: noNumbers,
+        submapResidue: noNumbers
+    }
+    // Книги остатков: класс — с размерностью, проходы — с таблицей значений.
+    for (let residue in 0..residues.count)
+    {
+        let classbook = books[index.From(residues[residue].classbook)]
+        if (classbook.dimensions == 0)
+        {
+            return error(AudioError.Damaged)
+        }
+        for (let book in residues[residue].books)
+        {
+            if (book >= 0 && books[index.WrappingFrom(book)].values.count == 0)
+            {
+                return error(AudioError.Damaged)
+            }
+        }
+    }
+    var mappings = try NewArrayIn(work, index.From(mappingCount), emptyMapping)
+    for (let mapping in 0..index.From(mappingCount))
+    {
+        mappings[mapping] = try ReadMapping(work, bits, channels, floorCount, residueCount)
+    }
+    // Режимы.
+    let modeCount = bits.Read(6) + 1
+    var modes = try NewArrayIn(
+        work,
+        index.From(modeCount),
+        VorbisMode{longBlock: false, mapping: 0}
+    )
+    for (let mode in 0..index.From(modeCount))
+    {
+        let longBlock = bits.Flag()
+        let windowKind = bits.Read(16)
+        let transformKind = bits.Read(16)
+        let mapping = bits.Read(8)
+        if (windowKind != 0 || transformKind != 0 || mapping >= mappingCount)
+        {
+            return error(AudioError.Damaged)
+        }
+        modes[mode] = VorbisMode{longBlock: longBlock, mapping: mapping}
+    }
+    if (!bits.Flag() || bits.exhausted)
+    {
+        return error(AudioError.Damaged)
+    }
+    return ok(VorbisSetup{
+        channels: channels,
+        sampleRate: sampleRate,
+        shortBlock: index.From(one << shortExponent),
+        longBlock: index.From(one << longExponent),
+        books: books,
+        floors: floors,
+        residues: residues,
+        mappings: mappings,
+        modes: modes
+    })
+}
+
+/// Массив в регионе; нет места — `RegionFull`.
+function Result<Array<T>, AudioError> NewArrayIn<T>(shared Region frame, index count, T initial)
+{
+    return match (frame.NewArray(count, initial))
+    {
+        Ok(array) => ok(array)
+        Error(_) => error(AudioError.RegionFull)
+    }
+}
+
+/// Книга кодов: длины кодов, дерево разбора по правилу «наименьший свободный код» и таблица
+/// значений (вид 1 — решётка, вид 2 — список).
+function Result<Codebook, AudioError> ReadCodebook(shared Region work, exclusive VorbisBits bits)
+{
+    if (bits.Read(24) != 0x564342)
+    {
+        return error(AudioError.Damaged)
+    }
+    let dimensions = bits.Read(16)
+    let entries = bits.Read(24)
+    if (dimensions == 0 || entries == 0 || bits.exhausted)
+    {
+        return error(AudioError.Damaged)
+    }
+    if (entries > MostCodebookEntries)
+    {
+        return error(AudioError.Unsupported)
+    }
+    let entryCount = index.From(entries)
+    var lengths = try NewArrayIn(work, entryCount, uint8.From(0))
+    if (!bits.Flag())
+    {
+        let sparse = bits.Flag()
+        for (let entry in 0..entryCount)
+        {
+            if (!sparse || bits.Flag())
+            {
+                lengths[entry] = uint8.WrappingFrom(bits.Read(5) + 1)
+            }
+        }
+    }
+    else
+    {
+        mutable uint32 current = 0
+        mutable uint32 length = bits.Read(5) + 1
+        while (current < entries) maximum_iterations 40
+        {
+            let number = bits.Read(BitLength(entries - current))
+            if (number > entries - current || length > 32)
+            {
+                return error(AudioError.Damaged)
+            }
+            for (let entry in current..current + number)
+            {
+                lengths[index.From(entry)] = uint8.WrappingFrom(length)
+            }
+            current = current + number
+            length = length + 1
+            if (bits.exhausted)
+            {
+                return error(AudioError.Damaged)
+            }
+        }
+    }
+    if (bits.exhausted)
+    {
+        return error(AudioError.Damaged)
+    }
+    let tree = try BuildCodeTree(work, lengths)
+    // Таблица значений.
+    let lookup = bits.Read(4)
+    mutable Array<float32> values = try NewArrayIn(work, 0, float32.From(0.0))
+    if (lookup == 1 || lookup == 2)
+    {
+        let minimum = UnpackVorbisFloat(bits.Read(32))
+        let delta = UnpackVorbisFloat(bits.Read(32))
+        let valueBits = bits.Read(4) + 1
+        let sequence = bits.Flag()
+        mutable uint64 lookupValues = uint64.From(entries) * uint64.From(dimensions)
+        if (lookup == 1)
+        {
+            lookupValues = uint64.From(LatticeValues(entries, dimensions))
+        }
+        let total = uint64.From(entries) * uint64.From(dimensions)
+        if (lookupValues > MostCodebookValues || total > MostCodebookValues)
+        {
+            return error(AudioError.Unsupported)
+        }
+        var multiplicands = try NewArrayIn(work, index.From(lookupValues), uint32.From(0))
+        for (let place in 0..multiplicands.count)
+        {
+            multiplicands[place] = bits.Read(valueBits)
+        }
+        if (bits.exhausted)
+        {
+            return error(AudioError.Damaged)
+        }
+        var table = try NewArrayIn(work, index.From(total), float32.From(0.0))
+        let width = index.From(dimensions)
+        for (let entry in 0..entryCount)
+        {
+            mutable float32 last = 0.0
+            mutable uint64 divisor = 1
+            for (let lane in 0..width)
+            {
+                mutable index offset = entry * width + lane
+                if (lookup == 1)
+                {
+                    offset = index.From(uint64.From(entry) / divisor % lookupValues)
+                    divisor = divisor.CheckedMultiply(lookupValues).Or(0xFFFFFFFFFFFFFFFF)
+                }
+                let value = float32.NearestFrom(multiplicands[offset]) * delta + minimum + last
+                if (sequence)
+                {
+                    last = value
+                }
+                table[entry * width + lane] = value
+            }
+        }
+        values = table
+    }
+    else if (lookup != 0)
+    {
+        return error(AudioError.Damaged)
+    }
+    return ok(Codebook{dimensions: dimensions, entries: entries, tree: tree, values: values})
+}
+
+/// Дерево разбора по длинам кодов (0 — номер не используется). Коды — по правилу
+/// спецификации: каждому номеру по порядку — наименьший свободный код его длины.
+function Result<Array<int32>, AudioError> BuildCodeTree(shared Region work, Array<uint8> lengths)
+{
+    mutable index used = 0
+    for (let length in lengths)
+    {
+        if (length > 0)
+        {
+            used = used + 1
+        }
+    }
+    var tree = try NewArrayIn(work, (used + 1) * 2, int32.From(0))
+    var available = try NewArrayIn(work, 33, uint32.From(0))
+    mutable index nodes = 1
+    mutable boolean first = true
+    uint32 one = 1
+    for (let entry in 0..lengths.count)
+    {
+        let length = uint32.From(lengths[entry])
+        if (length == 0)
+        {
+            continue
+        }
+        mutable uint32 code = 0
+        if (first)
+        {
+            first = false
+            for (let level in 1..length + 1)
+            {
+                available[index.From(level)] = one << (32 - level)
+            }
+        }
+        else
+        {
+            mutable uint32 level = length
+            while (level > 0 && available[index.From(level)] == 0) maximum_iterations 40
+            {
+                level = level - 1
+            }
+            if (level == 0)
+            {
+                return error(AudioError.Damaged)
+            }
+            code = available[index.From(level)]
+            available[index.From(level)] = 0
+            mutable uint32 deeper = length
+            while (deeper > level) maximum_iterations 40
+            {
+                available[index.From(deeper)] = code + (one << (32 - deeper))
+                deeper = deeper - 1
+            }
+        }
+        // Путь по битам кода от старшего.
+        mutable index node = 0
+        for (let depth in 0..length)
+        {
+            let bit = index.From((code >> (31 - depth)) & 1)
+            let slot = node * 2 + bit
+            if (depth + 1 == length)
+            {
+                if (tree[slot] != 0)
+                {
+                    return error(AudioError.Damaged)
+                }
+                tree[slot] = -int32.WrappingFrom(entry) - 1
+            }
+            else
+            {
+                if (tree[slot] < 0)
+                {
+                    return error(AudioError.Damaged)
+                }
+                if (tree[slot] == 0)
+                {
+                    if (nodes * 2 + 2 > tree.count)
+                    {
+                        return error(AudioError.Damaged)
+                    }
+                    tree[slot] = int32.WrappingFrom(nodes)
+                    nodes = nodes + 1
+                }
+                node = index.WrappingFrom(tree[slot])
+            }
+        }
+    }
+    return ok(tree)
+}
+
+/// Номер по коду из потока; −1 — код не из книги или пакет кончился.
+realtime function int32 DecodeEntry(exclusive VorbisBits bits, Codebook book)
+{
+    if (book.tree.count < 2)
+    {
+        return -1
+    }
+    mutable index node = 0
+    for (let _ in 0..33)
+    {
+        let bit = bits.Read(1)
+        if (bits.exhausted)
+        {
+            return -1
+        }
+        let next = book.tree[node * 2 + index.From(bit)]
+        if (next < 0)
+        {
+            return -next - 1
+        }
+        if (next == 0)
+        {
+            return -1
+        }
+        node = index.WrappingFrom(next)
+    }
+    return -1
+}
+
+/// Число Vorbis: 21 бит мантиссы, 10 битов порядка (смещение 788), знак.
+realtime function float32 UnpackVorbisFloat(uint32 bits)
+{
+    let mantissa = float64.From(bits & 0x1FFFFF)
+    let exponent = int64.From((bits & 0x7FE00000) >> 21) - 788
+    // 2^порядок — прямо битами `float64` (порядок от −788 до 235 — обычное число).
+    let power = float64.FromBits(uint64.WrappingFrom(exponent + 1023) << 52)
+    mutable float64 value = mantissa * power
+    if ((bits & 0x80000000) != 0)
+    {
+        value = -value
+    }
+    return float32.NearestFrom(value)
+}
+
+/// Значений по одной оси решётки (`lookup1_values`): наибольшее `r`, у которого
+/// `r^dimensions ≤ entries`.
+realtime function uint32 LatticeValues(uint32 entries, uint32 dimensions)
+{
+    if (dimensions == 1)
+    {
+        return entries
+    }
+    mutable uint32 root = 1
+    while (true) maximum_iterations 70000
+    {
+        let next = uint64.From(root + 1)
+        mutable uint64 power = 1
+        for (let _ in 0..dimensions)
+        {
+            power = power * next
+            if (power > uint64.From(entries))
+            {
+                return root
+            }
+        }
+        root = root + 1
+    }
+    return root
+}
+
+/// Пол вида 1: разбиения по классам, книги классов, точки по `x`.
+function Result<Floor1, AudioError> ReadFloor1(
+    shared Region work,
+    exclusive VorbisBits bits,
+    uint32 bookCount
+)
+{
+    let partitions = bits.Read(5)
+    var partitionClass = try NewArrayIn(work, index.From(partitions), uint32.From(0))
+    mutable uint32 maximumClass = 0
+    for (let partition in 0..index.From(partitions))
+    {
+        partitionClass[partition] = bits.Read(4)
+        maximumClass = maximumClass.Maximum(partitionClass[partition])
+    }
+    var classDimensions = try NewArrayIn(work, 16, uint32.From(0))
+    var classSubclasses = try NewArrayIn(work, 16, uint32.From(0))
+    var classMasterbook = try NewArrayIn(work, 16, uint32.From(0))
+    var subclassBooks = try NewArrayIn(work, 128, int32.From(-1))
+    uint32 one = 1
+    for (let group in 0..index.From(maximumClass) + 1)
+    {
+        classDimensions[group] = bits.Read(3) + 1
+        classSubclasses[group] = bits.Read(2)
+        if (classSubclasses[group] != 0)
+        {
+            classMasterbook[group] = bits.Read(8)
+            if (classMasterbook[group] >= bookCount)
+            {
+                return error(AudioError.Damaged)
+            }
+        }
+        for (let subclass in 0..index.From(one << classSubclasses[group]))
+        {
+            let book = int32.WrappingFrom(bits.Read(8)) - 1
+            if (book >= int32.WrappingFrom(bookCount))
+            {
+                return error(AudioError.Damaged)
+            }
+            subclassBooks[group * 8 + subclass] = book
+        }
+    }
+    let multiplier = bits.Read(2) + 1
+    let rangeBits = bits.Read(4)
+    var xList = try NewArrayIn(work, 65, uint32.From(0))
+    xList[1] = one << rangeBits
+    mutable index valueCount = 2
+    for (let partition in 0..index.From(partitions))
+    {
+        let group = index.From(partitionClass[partition])
+        for (let _ in 0..classDimensions[group])
+        {
+            if (valueCount == 65)
+            {
+                return error(AudioError.Damaged)
+            }
+            xList[valueCount] = bits.Read(rangeBits)
+            valueCount = valueCount + 1
+        }
+    }
+    if (bits.exhausted)
+    {
+        return error(AudioError.Damaged)
+    }
+    // Порядок по `x` (точек не больше 65 — простыми вставками) и соседи.
+    var order = try NewArrayIn(work, valueCount, uint32.From(0))
+    for (let place in 0..valueCount)
+    {
+        mutable index position = place
+        while (position > 0 && xList[index.From(order[position - 1])] > xList[place]) maximum_iterations 70
+        {
+            order[position] = order[position - 1]
+            position = position - 1
+        }
+        order[position] = uint32.WrappingFrom(place)
+    }
+    for (let place in 1..valueCount)
+    {
+        if (xList[index.From(order[place])] == xList[index.From(order[place - 1])])
+        {
+            return error(AudioError.Damaged)
+        }
+    }
+    var lowNeighbor = try NewArrayIn(work, valueCount, uint32.From(0))
+    var highNeighbor = try NewArrayIn(work, valueCount, uint32.From(1))
+    for (let point in 2..valueCount)
+    {
+        mutable uint32 low = 0
+        mutable uint32 high = 1
+        for (let other in 0..point)
+        {
+            let x = xList[other]
+            if (x < xList[point] && x > xList[index.From(low)])
+            {
+                low = uint32.WrappingFrom(other)
+            }
+            if (x > xList[point] && x < xList[index.From(high)])
+            {
+                high = uint32.WrappingFrom(other)
+            }
+        }
+        lowNeighbor[point] = low
+        highNeighbor[point] = high
+    }
+    return ok(Floor1{
+        partitions: partitions,
+        partitionClass: partitionClass,
+        classDimensions: classDimensions,
+        classSubclasses: classSubclasses,
+        classMasterbook: classMasterbook,
+        subclassBooks: subclassBooks,
+        multiplier: multiplier,
+        valueCount: uint32.WrappingFrom(valueCount),
+        xList: xList,
+        order: order,
+        lowNeighbor: lowNeighbor,
+        highNeighbor: highNeighbor
+    })
+}
+
+/// Остаток: отрезок спектра, разбиение, книга классов и книги по классам и проходам.
+function Result<Residue, AudioError> ReadResidue(
+    shared Region work,
+    exclusive VorbisBits bits,
+    uint32 bookCount
+)
+{
+    let kind = bits.Read(16)
+    if (kind > 2)
+    {
+        return error(AudioError.Damaged)
+    }
+    let begin = bits.Read(24)
+    let end = bits.Read(24)
+    let partitionSize = bits.Read(24) + 1
+    let classifications = bits.Read(6) + 1
+    let classbook = bits.Read(8)
+    if (classbook >= bookCount)
+    {
+        return error(AudioError.Damaged)
+    }
+    var cascade = try NewArrayIn(work, index.From(classifications), uint32.From(0))
+    for (let group in 0..cascade.count)
+    {
+        let low = bits.Read(3)
+        mutable uint32 high = 0
+        if (bits.Flag())
+        {
+            high = bits.Read(5)
+        }
+        cascade[group] = high * 8 + low
+    }
+    var residueBooks = try NewArrayIn(work, cascade.count * 8, int32.From(-1))
+    for (let group in 0..cascade.count)
+    {
+        for (let pass in 0..8)
+        {
+            if (((cascade[group] >> uint32.WrappingFrom(pass)) & 1) != 0)
+            {
+                let book = bits.Read(8)
+                if (book >= bookCount)
+                {
+                    return error(AudioError.Damaged)
+                }
+                residueBooks[group * 8 + index.WrappingFrom(pass)] = int32.WrappingFrom(book)
+            }
+        }
+    }
+    if (bits.exhausted)
+    {
+        return error(AudioError.Damaged)
+    }
+    return ok(Residue{
+        kind: kind,
+        begin: begin,
+        end: end,
+        partitionSize: partitionSize,
+        classifications: classifications,
+        classbook: classbook,
+        books: residueBooks
+    })
+}
+
+/// Карта каналов: подкарты, пары каналов (величина и угол), полы и остатки подкарт.
+function Result<Mapping, AudioError> ReadMapping(
+    shared Region work,
+    exclusive VorbisBits bits,
+    uint32 channels,
+    uint32 floorCount,
+    uint32 residueCount
+)
+{
+    if (bits.Read(16) != 0)
+    {
+        return error(AudioError.Damaged)
+    }
+    mutable uint32 submaps = 1
+    if (bits.Flag())
+    {
+        submaps = bits.Read(4) + 1
+    }
+    mutable uint32 steps = 0
+    if (bits.Flag())
+    {
+        steps = bits.Read(8) + 1
+    }
+    var magnitudes = try NewArrayIn(work, index.From(steps), uint32.From(0))
+    var angles = try NewArrayIn(work, index.From(steps), uint32.From(0))
+    let channelBits = BitLength(channels - 1)
+    for (let step in 0..index.From(steps))
+    {
+        magnitudes[step] = bits.Read(channelBits)
+        angles[step] = bits.Read(channelBits)
+        if (magnitudes[step] == angles[step] ||
+            magnitudes[step] >= channels ||
+            angles[step] >= channels)
+        {
+            return error(AudioError.Damaged)
+        }
+    }
+    if (bits.Read(2) != 0)
+    {
+        return error(AudioError.Damaged)
+    }
+    var mux = try NewArrayIn(work, index.From(channels), uint32.From(0))
+    if (submaps > 1)
+    {
+        for (let channel in 0..mux.count)
+        {
+            mux[channel] = bits.Read(4)
+            if (mux[channel] >= submaps)
+            {
+                return error(AudioError.Damaged)
+            }
+        }
+    }
+    var submapFloor = try NewArrayIn(work, index.From(submaps), uint32.From(0))
+    var submapResidue = try NewArrayIn(work, index.From(submaps), uint32.From(0))
+    for (let submap in 0..submapFloor.count)
+    {
+        let _ = bits.Read(8)
+        submapFloor[submap] = bits.Read(8)
+        submapResidue[submap] = bits.Read(8)
+        if (submapFloor[submap] >= floorCount || submapResidue[submap] >= residueCount)
+        {
+            return error(AudioError.Damaged)
+        }
+    }
+    if (bits.exhausted)
+    {
+        return error(AudioError.Damaged)
+    }
+    return ok(Mapping{
+        submaps: submaps,
+        couplingSteps: steps,
+        magnitudes: magnitudes,
+        angles: angles,
+        mux: mux,
+        submapFloor: submapFloor,
+        submapResidue: submapResidue
+    })
+}

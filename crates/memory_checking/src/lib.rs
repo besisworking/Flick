@@ -57,51 +57,65 @@ pub fn check_memory(
 
     // Обязательства функций зависят от обязательств вызываемых: считаем, пока они растут
     // (каждый круг только добавляет пары, а пар конечное число).
-    let mut requirements = checker::Requirements::new();
+    let mut summaries = checker::Summaries {
+        declared: declarations
+            .iter()
+            .filter_map(|&(index, declaration)| symbol_of(index, declaration))
+            .collect(),
+        ..checker::Summaries::default()
+    };
     loop {
-        let mut grown = requirements.clone();
+        let mut grown = summaries.clone();
         for &(index, declaration) in &declarations {
             let mut function = checker::FunctionChecker::new(
                 source_files::FileId(index),
                 program,
                 typed,
-                &requirements,
+                &summaries,
             );
             function.check(declaration);
-            if let Some(symbol) = symbol_of(index, declaration)
-                && !function.requirements().is_empty()
-            {
-                grown
-                    .entry(symbol)
-                    .or_default()
-                    .extend(function.requirements().iter().copied());
+            if let Some(symbol) = symbol_of(index, declaration) {
+                if !function.requirements().is_empty() {
+                    grown
+                        .requirements
+                        .entry(symbol)
+                        .or_default()
+                        .extend(function.requirements().iter().copied());
+                }
+                if !function.results().is_empty() {
+                    grown
+                        .results
+                        .entry(symbol)
+                        .or_default()
+                        .extend(function.results().iter().copied());
+                }
             }
         }
         // Вызов через контракт может прийти в любой метод, который его выполняет.
         for (contract_method, implementations) in &typed.contract_implementations {
             let union: Vec<(usize, usize)> = implementations
                 .iter()
-                .filter_map(|implementation| grown.get(implementation))
+                .filter_map(|implementation| grown.requirements.get(implementation))
                 .flat_map(|pairs| pairs.iter().copied())
                 .collect();
             if !union.is_empty() {
-                grown.entry(*contract_method).or_default().extend(union);
+                grown
+                    .requirements
+                    .entry(*contract_method)
+                    .or_default()
+                    .extend(union);
             }
         }
-        if grown == requirements {
+        if grown == summaries {
             break;
         }
-        requirements = grown;
+        summaries = grown;
     }
 
     let mut diagnostics: Vec<Vec<Diagnostic>> = files.iter().map(|_| Vec::new()).collect();
     for &(index, declaration) in &declarations {
-        let mut function = checker::FunctionChecker::new(
-            source_files::FileId(index),
-            program,
-            typed,
-            &requirements,
-        );
+        let mut function =
+            checker::FunctionChecker::new(source_files::FileId(index), program, typed, &summaries);
         function.check(declaration);
         diagnostics[index].extend(function.into_diagnostics());
     }

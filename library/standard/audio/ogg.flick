@@ -1,0 +1,193 @@
+module standard.audio
+
+// Контейнер Ogg (RFC 3533): страницы с подписью `OggS`, внутри — пакеты кодека, разрезанные
+// на куски до 255 байтов. Читается первый логический поток файла; страницы других потоков
+// пропускаются. Контрольная сумма каждой страницы проверяется.
+
+/// Подпись страницы `OggS` (четыре байта как число, младший байт — первый).
+constant uint32 OggCapture = 0x5367674F
+
+/// Пакеты одного потока: данные всех пакетов подряд, где кончается каждый (номер байта
+/// после последнего) и отметка времени последней страницы — сколько моментов в потоке
+/// (−1 — неизвестно).
+struct OggPackets
+{
+    Array<uint8> data
+    Array<uint32> ends
+    index count
+    int64 lastGranule
+}
+
+/// Пакеты первого потока файла: данные — в регионе `frame`.
+function Result<OggPackets, AudioError> ReadOggPackets(shared Region frame, Array<uint8> bytes)
+{
+    if (bytes.count < 27 || LittleEndian(bytes, 0, 4) != OggCapture)
+    {
+        return error(AudioError.WrongFormat)
+    }
+    let table = try OggCrcTable(frame)
+    // Первый проход: страницы проверяются, считаются байты и пакеты.
+    mutable index position = 0
+    mutable uint32 serial = 0
+    mutable boolean first = true
+    mutable index totalBytes = 0
+    mutable index packetCount = 0
+    mutable int64 lastGranule = -1
+    while (position < bytes.count)
+    {
+        let page = try CheckOggPage(bytes, position, table)
+        let pageSerial = LittleEndian(bytes, position + 14, 4)
+        if (first)
+        {
+            serial = pageSerial
+            first = false
+        }
+        if (pageSerial == serial)
+        {
+            let segments = index.From(bytes[position + 26])
+            for (let segment in 0..segments)
+            {
+                let lacing = bytes[position + 27 + segment]
+                totalBytes = totalBytes + index.From(lacing)
+                if (lacing < 255)
+                {
+                    packetCount = packetCount + 1
+                }
+            }
+            let granule = GranuleOf(bytes, position)
+            if (granule >= 0)
+            {
+                lastGranule = granule
+            }
+        }
+        position = position + page
+    }
+    uint8 blank = 0
+    var data = match (frame.NewArray(totalBytes, blank))
+    {
+        Ok(array) => array
+        Error(_) => return error(AudioError.RegionFull)
+    }
+    uint32 none = 0
+    var ends = match (frame.NewArray(packetCount, none))
+    {
+        Ok(array) => array
+        Error(_) => return error(AudioError.RegionFull)
+    }
+    // Второй проход: куски пакетов — подряд.
+    position = 0
+    mutable index filled = 0
+    mutable index packet = 0
+    while (position < bytes.count)
+    {
+        let page = try CheckOggPage(bytes, position, table)
+        if (LittleEndian(bytes, position + 14, 4) == serial)
+        {
+            let segments = index.From(bytes[position + 26])
+            mutable index body = position + 27 + segments
+            for (let segment in 0..segments)
+            {
+                let lacing = index.From(bytes[position + 27 + segment])
+                for (let offset in 0..lacing)
+                {
+                    data[filled + offset] = bytes[body + offset]
+                }
+                filled = filled + lacing
+                body = body + lacing
+                if (lacing < 255)
+                {
+                    ends[packet] = uint32.WrappingFrom(filled)
+                    packet = packet + 1
+                }
+            }
+        }
+        position = position + page
+    }
+    return ok(OggPackets{data: data, ends: ends, count: packetCount, lastGranule: lastGranule})
+}
+
+/// Проверяет страницу с места `position`: подпись, версию, границы и контрольную сумму.
+/// Ответ — длина страницы.
+function Result<index, AudioError> CheckOggPage(
+    Array<uint8> bytes,
+    index position,
+    Array<uint32> table
+)
+{
+    if (bytes.count - position < 27 || LittleEndian(bytes, position, 4) != OggCapture)
+    {
+        return error(AudioError.Damaged)
+    }
+    if (bytes[position + 4] != 0)
+    {
+        return error(AudioError.Unsupported)
+    }
+    let segments = index.From(bytes[position + 26])
+    let header = 27 + segments
+    if (bytes.count - position < header)
+    {
+        return error(AudioError.Damaged)
+    }
+    mutable index body = 0
+    for (let segment in 0..segments)
+    {
+        body = body + index.From(bytes[position + 27 + segment])
+    }
+    if (bytes.count - position - header < body)
+    {
+        return error(AudioError.Damaged)
+    }
+    // Сумма — по всей странице, поле самой суммы (байты 22…25) считается нулями.
+    mutable uint32 crc = 0
+    for (let offset in 0..header + body)
+    {
+        mutable uint8 byte = bytes[position + offset]
+        if (offset >= 22 && offset < 26)
+        {
+            byte = 0
+        }
+        crc = (crc << 8) ^ table[index.From(((crc >> 24) ^ uint32.From(byte)) & 0xFF)]
+    }
+    if (crc != LittleEndian(bytes, position + 22, 4))
+    {
+        return error(AudioError.Damaged)
+    }
+    return ok(header + body)
+}
+
+/// Отметка времени страницы (−1 — нет конца пакета на странице).
+realtime function int64 GranuleOf(Array<uint8> bytes, index position)
+{
+    let low = uint64.From(LittleEndian(bytes, position + 6, 4))
+    let high = uint64.From(LittleEndian(bytes, position + 10, 4))
+    return int64.WrappingFrom((high << 32) | low)
+}
+
+/// Таблица CRC Ogg: многочлен 0x04C11DB7, старший бит первым, без отражения.
+function Result<Array<uint32>, AudioError> OggCrcTable(shared Region frame)
+{
+    uint32 zero = 0
+    var table = match (frame.NewArray(256, zero))
+    {
+        Ok(array) => array
+        Error(_) => return error(AudioError.RegionFull)
+    }
+    index entries = 256
+    for (let entry in 0..entries)
+    {
+        mutable uint32 remainder = uint32.WrappingFrom(entry) << 24
+        for (let _ in 0..8)
+        {
+            if ((remainder & 0x80000000) != 0)
+            {
+                remainder = (remainder << 1) ^ 0x04C11DB7
+            }
+            else
+            {
+                remainder = remainder << 1
+            }
+        }
+        table[entry] = remainder
+    }
+    return ok(table)
+}

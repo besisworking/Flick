@@ -175,12 +175,14 @@ pub(crate) struct FunctionChecker<'a> {
     locked_roots: Vec<SymbolId>,
     /// Аргументы последнего проверенного вызова: для сравнения задач в `parallel`.
     last_call_arguments: Option<Vec<PassedArgument>>,
-    /// Обязательства уже проверенных функций (см. `Requirements`).
-    known_requirements: &'a Requirements,
+    /// Обязательства и результаты уже проверенных функций (см. `Summaries`).
+    summaries: &'a Summaries,
     /// Номер каждого параметра этой функции (`this` — первый).
     parameter_positions: HashMap<SymbolId, usize>,
     /// Обязательства этой функции: что она кладёт из одного параметра в другой.
     found_requirements: BTreeSet<(usize, usize)>,
+    /// Откуда данные значений, которые эта функция возвращает.
+    found_results: BTreeSet<ResultSource>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -191,12 +193,32 @@ pub(crate) struct FunctionChecker<'a> {
 /// класть элементы в свой массив без аннотаций времени жизни.
 pub(crate) type Requirements = HashMap<SymbolId, BTreeSet<(usize, usize)>>;
 
+/// Откуда может быть то, что функция возвращает: из данных параметра с этим номером или из
+/// постоянных данных программы. Без этого результат вызова считался бы указывающим на
+/// данные всех аргументов сразу, и `books[0] = try ReadCodebook(work, bits)` выглядело бы
+/// как запись данных `work` в данные `bits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ResultSource {
+    Parameter(usize),
+    Frozen,
+}
+
+/// Сводки функций с телами, собранные до неподвижной точки.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Summaries {
+    pub(crate) requirements: Requirements,
+    pub(crate) results: HashMap<SymbolId, BTreeSet<ResultSource>>,
+    /// Функции, для которых сводка результата известна (у остальных результат может
+    /// указывать на данные любого аргумента).
+    pub(crate) declared: HashSet<SymbolId>,
+}
+
 impl<'a> FunctionChecker<'a> {
     pub(crate) fn new(
         file: FileId,
         program: &'a ResolvedProgram,
         typed: &'a TypedProgram,
-        known_requirements: &'a Requirements,
+        summaries: &'a Summaries,
     ) -> Self {
         FunctionChecker {
             file,
@@ -212,9 +234,10 @@ impl<'a> FunctionChecker<'a> {
             last_call_arguments: None,
             exclusive_elements: HashMap::new(),
             locked_roots: Vec::new(),
-            known_requirements,
+            summaries,
             parameter_positions: HashMap::new(),
             found_requirements: BTreeSet::new(),
+            found_results: BTreeSet::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -222,6 +245,36 @@ impl<'a> FunctionChecker<'a> {
     /// Обязательства, найденные в проверенной функции.
     pub(crate) fn requirements(&self) -> &BTreeSet<(usize, usize)> {
         &self.found_requirements
+    }
+
+    /// Откуда данные возвращаемых значений проверенной функции.
+    pub(crate) fn results(&self) -> &BTreeSet<ResultSource> {
+        &self.found_results
+    }
+
+    /// Запоминает, что эти данные могут уйти из функции результатом.
+    ///
+    /// Постоянные данные отмечаются, только если значение целиком из них (`return Primes`).
+    /// Смешанное значение — например, массив региона, элементы которого ссылаются на пустую
+    /// таблицу-константу, — иначе стало бы «только для чтения» целиком: происхождение не
+    /// различает уровни вложенности. Это то же упрощение, что было до сводок результатов.
+    fn record_result(&mut self, origins: &BTreeSet<Origin>) {
+        let only_frozen = origins.iter().all(|origin| *origin == Origin::Frozen);
+        for origin in origins {
+            if *origin == Origin::Frozen && !only_frozen {
+                continue;
+            }
+            let source = match self.lifetime(*origin) {
+                Origin::Parameter(parameter) => match self.parameter_positions.get(&parameter) {
+                    Some(&position) => ResultSource::Parameter(position),
+                    None => continue,
+                },
+                Origin::Frozen => ResultSource::Frozen,
+                // Данные своего региона вернуть нельзя — об этом сообщает `return`.
+                Origin::Allocation { .. } => continue,
+            };
+            self.found_results.insert(source);
+        }
     }
 
     pub(crate) fn into_diagnostics(self) -> Vec<Diagnostic> {
@@ -389,6 +442,26 @@ impl<'a> FunctionChecker<'a> {
                     .chain(payloads)
                     .any(|field| self.carries_data_of_kind(&field.field_type, visited, counts_text))
             }
+        }
+    }
+
+    /// Несёт ли данные ошибка, которую `try` вернёт из функции (у `Option` ошибки нет).
+    fn try_error_carries_data(&self, inner: &Expression) -> bool {
+        match self.expression_type(inner) {
+            Some(Type::Named { symbol, .. })
+                if self.program.symbol(*symbol).location.is_none()
+                    && self.name_of(*symbol) == "Option" =>
+            {
+                false
+            }
+            Some(Type::Named { symbol, arguments })
+                if self.program.symbol(*symbol).location.is_none()
+                    && self.name_of(*symbol) == "Result"
+                    && arguments.len() == 2 =>
+            {
+                self.carries_data_of_kind(&arguments[1], &mut HashSet::new(), true)
+            }
+            _ => true,
         }
     }
 
@@ -680,6 +753,7 @@ impl<'a> FunctionChecker<'a> {
             }
             StatementKind::Return(Some(value)) => {
                 let origins = self.origins_of(value, regions);
+                self.record_result(&origins);
                 self.reject_region_copy(value);
                 for origin in origins {
                     if let Origin::Allocation { region, .. } = self.lifetime(origin) {
@@ -861,9 +935,17 @@ impl<'a> FunctionChecker<'a> {
                 self.origins_of(right, regions);
                 BTreeSet::new()
             }
-            ExpressionKind::Try(inner)
-            | ExpressionKind::Parenthesized(inner)
-            | ExpressionKind::Failure(inner) => self.origins_of(inner, regions),
+            ExpressionKind::Try(inner) => {
+                let origins = self.origins_of(inner, regions);
+                // Ошибка уходит из функции результатом.
+                if self.try_error_carries_data(inner) {
+                    self.record_result(&origins);
+                }
+                origins
+            }
+            ExpressionKind::Parenthesized(inner) | ExpressionKind::Failure(inner) => {
+                self.origins_of(inner, regions)
+            }
             ExpressionKind::Success(value) => match value {
                 Some(value) => self.origins_of(value, regions),
                 None => BTreeSet::new(),
@@ -916,7 +998,8 @@ impl<'a> FunctionChecker<'a> {
             // которая кладёт данные одного параметра в другой, значением стать не может.
             SymbolKind::Function | SymbolKind::Method { .. } => {
                 if self
-                    .known_requirements
+                    .summaries
+                    .requirements
                     .get(&symbol)
                     .is_some_and(|requirements| !requirements.is_empty())
                 {
@@ -1231,7 +1314,7 @@ impl<'a> FunctionChecker<'a> {
         // Обязательства вызываемой функции: данные одного аргумента она кладёт в данные
         // другого.
         if let Some(target) = target
-            && let Some(requirements) = self.known_requirements.get(&target)
+            && let Some(requirements) = self.summaries.requirements.get(&target)
         {
             for &(from, into) in requirements {
                 let argument_at = |wanted: usize| {
@@ -1254,8 +1337,31 @@ impl<'a> FunctionChecker<'a> {
                 }
             }
         }
+        // Результат функции с известной сводкой указывает только туда, куда она его берёт.
+        let result = match target {
+            Some(target) if self.summaries.declared.contains(&target) => {
+                let mut result = BTreeSet::new();
+                for source in self.summaries.results.get(&target).into_iter().flatten() {
+                    match *source {
+                        ResultSource::Frozen => {
+                            result.insert(Origin::Frozen);
+                        }
+                        ResultSource::Parameter(wanted) => {
+                            if let Some(index) = positions
+                                .iter()
+                                .position(|position| *position == Some(wanted))
+                            {
+                                result.extend(checked[index].origins.iter().copied());
+                            }
+                        }
+                    }
+                }
+                result
+            }
+            _ => all_origins,
+        };
         self.last_call_arguments = Some(checked);
-        all_origins
+        result
     }
 
     /// Регион, из которого `try frame.NewPartition(n)` вырезает раздел.

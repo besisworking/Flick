@@ -1,0 +1,1056 @@
+module standard.audio
+
+import standard.math.Cosine
+import standard.math.HalfPi
+import standard.math.Pi
+import standard.math.Sine
+
+// Vorbis I: звуковые пакеты — пол, остаток, связь каналов, обратное MDCT, окно и сложение
+// с прошлым блоком. Обратное MDCT считается через DCT-IV и комплексное БПФ на n/4 точек.
+
+/// Высота пола (ступень 0…255) → множитель: 140 дБ на 256 ступеней.
+constant Array<float32> FloorDecibels = [
+    1.0649863e-07, 1.1341951e-07, 1.2079015e-07, 1.2863978e-07,
+    1.3699951e-07, 1.4590251e-07, 1.5538408e-07, 1.6548181e-07,
+    1.7623575e-07, 1.8768855e-07, 1.9988561e-07, 2.128753e-07,
+    2.2670913e-07, 2.4144197e-07, 2.5713223e-07, 2.7384213e-07,
+    2.9163793e-07, 3.1059021e-07, 3.3077411e-07, 3.5226968e-07,
+    3.7516214e-07, 3.9954229e-07, 4.2550680e-07, 4.5315863e-07,
+    4.8260743e-07, 5.1396998e-07, 5.4737065e-07, 5.8294187e-07,
+    6.2082472e-07, 6.6116941e-07, 7.0413592e-07, 7.4989464e-07,
+    7.9862701e-07, 8.5052630e-07, 9.0579828e-07, 9.6466216e-07,
+    1.0273513e-06, 1.0941144e-06, 1.1652161e-06, 1.2409384e-06,
+    1.3215816e-06, 1.4074654e-06, 1.4989305e-06, 1.5963394e-06,
+    1.7000785e-06, 1.8105592e-06, 1.9282195e-06, 2.0535261e-06,
+    2.1869758e-06, 2.3290978e-06, 2.4804557e-06, 2.6416497e-06,
+    2.8133190e-06, 2.9961443e-06, 3.1908506e-06, 3.3982101e-06,
+    3.6190449e-06, 3.8542308e-06, 4.1047004e-06, 4.3714470e-06,
+    4.6555282e-06, 4.9580707e-06, 5.2802740e-06, 5.6234160e-06,
+    5.9888572e-06, 6.3780469e-06, 6.7925283e-06, 7.2339451e-06,
+    7.7040476e-06, 8.2047000e-06, 8.7378876e-06, 9.3057248e-06,
+    9.9104632e-06, 1.0554501e-05, 1.1240392e-05, 1.1970856e-05,
+    1.2748789e-05, 1.3577278e-05, 1.4459606e-05, 1.5399272e-05,
+    1.6400004e-05, 1.7465768e-05, 1.8600792e-05, 1.9809576e-05,
+    2.1096914e-05, 2.2467911e-05, 2.3928002e-05, 2.5482978e-05,
+    2.7139006e-05, 2.8902651e-05, 3.0780908e-05, 3.2781225e-05,
+    3.4911534e-05, 3.7180282e-05, 3.9596466e-05, 4.2169667e-05,
+    4.4910090e-05, 4.7828601e-05, 5.0936773e-05, 5.4246931e-05,
+    5.7772202e-05, 6.1526565e-05, 6.5524908e-05, 6.9783085e-05,
+    7.4317983e-05, 7.9147585e-05, 8.4291040e-05, 8.9768747e-05,
+    9.5602426e-05, 0.00010181521, 0.00010843174, 0.00011547824,
+    0.00012298267, 0.00013097477, 0.00013948625, 0.00014855085,
+    0.00015820453, 0.00016848555, 0.00017943469, 0.00019109536,
+    0.00020351382, 0.00021673929, 0.00023082423, 0.00024582449,
+    0.00026179955, 0.00027881276, 0.00029693158, 0.00031622787,
+    0.00033677814, 0.00035866388, 0.00038197188, 0.00040679456,
+    0.00043323036, 0.00046138411, 0.00049136745, 0.00052329927,
+    0.00055730621, 0.00059352311, 0.00063209358, 0.00067317058,
+    0.00071691700, 0.00076350630, 0.00081312324, 0.00086596457,
+    0.00092223983, 0.00098217216, 0.0010459992, 0.0011139742,
+    0.0011863665, 0.0012634633, 0.0013455702, 0.0014330129,
+    0.0015261382, 0.0016253153, 0.0017309374, 0.0018434235,
+    0.0019632195, 0.0020908006, 0.0022266726, 0.0023713743,
+    0.0025254795, 0.0026895994, 0.0028643847, 0.0030505286,
+    0.0032487691, 0.0034598925, 0.0036847358, 0.0039241906,
+    0.0041792066, 0.0044507950, 0.0047400328, 0.0050480668,
+    0.0053761186, 0.0057254891, 0.0060975636, 0.0064938176,
+    0.0069158225, 0.0073652516, 0.0078438871, 0.0083536271,
+    0.0088964928, 0.009474637, 0.010090352, 0.010746080,
+    0.011444421, 0.012188144, 0.012980198, 0.013823725,
+    0.014722068, 0.015678791, 0.016697687, 0.017782797,
+    0.018938423, 0.020169149, 0.021479854, 0.022875735,
+    0.024362330, 0.025945531, 0.027631618, 0.029427276,
+    0.031339626, 0.033376252, 0.035545228, 0.037855157,
+    0.040315199, 0.042935108, 0.045725273, 0.048696758,
+    0.051861348, 0.055231591, 0.058820850, 0.062643361,
+    0.066714279, 0.071049749, 0.075666962, 0.080584227,
+    0.085821044, 0.091398179, 0.097337747, 0.10366330,
+    0.11039993, 0.11757434, 0.12521498, 0.13335215,
+    0.14201813, 0.15124727, 0.16107617, 0.17154380,
+    0.18269168, 0.19456402, 0.20720788, 0.22067342,
+    0.23501402, 0.25028656, 0.26655159, 0.28387361,
+    0.30232132, 0.32196786, 0.34289114, 0.36517414,
+    0.38890521, 0.41417847, 0.44109412, 0.46975890,
+    0.50028648, 0.53279791, 0.56742212, 0.60429640,
+    0.64356699, 0.68538959, 0.72993007, 0.77736504,
+    0.82788260, 0.88168307, 0.9389798, 1.0
+]
+
+/// Таблицы обратного MDCT блока размера `size`: поворот до и после БПФ на n/4 точек, корни
+/// БПФ и перестановка номеров.
+struct ImdctTables
+{
+    index size
+    Array<float32> beforeCos
+    Array<float32> beforeSin
+    Array<float32> afterCos
+    Array<float32> afterSin
+    Array<float32> rootCos
+    Array<float32> rootSin
+    Array<uint32> reversed
+}
+
+/// Всё, что меняется от пакета к пакету: спектры каналов, прошлые полублоки, пол, буферы.
+struct VorbisState
+{
+    index channels
+    index longHalf
+    /// Спектры каналов (по `longHalf` на канал), затем — выходы блока (по `2·longHalf`).
+    Array<float32> spectra
+    Array<float32> blocks
+    /// Вторая половина прошлого блока каждого канала (после окна) и размер прошлого блока.
+    Array<float32> previous
+    index previousSize
+    Array<int32> floorY
+    Array<boolean> floorUsed
+    Array<boolean> active
+    Array<int32> finalY
+    Array<boolean> stepFlags
+    Array<float32> curve
+    Array<float32> interleaved
+    Array<uint32> classes
+    Array<float32> real
+    Array<float32> imaginary
+    Array<float32> dct
+    ImdctTables shortTables
+    ImdctTables longTables
+    Array<float32> shortSlope
+    Array<float32> longSlope
+}
+
+/// Читает звук Ogg Vorbis: моно или стерео, любые размеры блоков, полы вида 1, остатки всех
+/// трёх видов, связанные пары каналов. Отсчёты — `float32` в регионе `frame`, длина — по
+/// отметке времени последней страницы (как у libvorbis). Полы вида 0 (устаревшие) и
+/// больше двух каналов — `Unsupported`; испорченный файл — ошибка, а не остановка.
+public function Result<Sound, AudioError> DecodeOggVorbis(
+    shared Region frame,
+    shared Array<uint8> bytes
+)
+{
+    // Пакеты, настройка и состояние — в своих регионах: правило C видит, что это разные
+    // данные.
+    region stream capacity bytes.count + 16 * 1024
+    {
+        let packets = try ReadOggPackets(stream, bytes)
+        region codec capacity bytes.count * 24 + 4 * 1024 * 1024
+        {
+            let setup = try ReadVorbisHeaders(codec, packets)
+            if (packets.lastGranule < 0)
+            {
+                return error(AudioError.Damaged)
+            }
+            let frames = index.WrappingFrom(packets.lastGranule)
+            let channels = index.From(setup.channels)
+            if (frames > 0x40000000)
+            {
+                return error(AudioError.Unsupported)
+            }
+            var samples = match (frame.NewArray(frames * channels, float32.From(0.0)))
+            {
+                Ok(array) => array
+                Error(_) => return error(AudioError.RegionFull)
+            }
+            region decoding capacity setup.longBlock * 64 + 64 * 1024
+            {
+                var state = try NewVorbisState(decoding, setup)
+                mutable index written = 0
+                for (let packet in 3..packets.count)
+                {
+                    if (written >= frames)
+                    {
+                        break
+                    }
+                    var bits = PacketBits(packets, packet)
+                    let size = state.DecodeAudioPacket(bits, setup)
+                    if (size == 0)
+                    {
+                        continue
+                    }
+                    written = state.Emit(size, samples, written, frames)
+                }
+            }
+            return ok(Sound{
+                sampleRate: setup.sampleRate,
+                channels: setup.channels,
+                samples: samples
+            })
+        }
+    }
+}
+
+function Result<VorbisState, AudioError> NewVorbisState(shared Region work, VorbisSetup setup)
+{
+    let channels = index.From(setup.channels)
+    let longHalf = setup.longBlock / 2
+    let zero = float32.From(0.0)
+    return ok(VorbisState{
+        channels: channels,
+        longHalf: longHalf,
+        spectra: try NewArrayIn(work, channels * longHalf, zero),
+        blocks: try NewArrayIn(work, channels * setup.longBlock, zero),
+        previous: try NewArrayIn(work, channels * longHalf, zero),
+        previousSize: 0,
+        floorY: try NewArrayIn(work, channels * 65, int32.From(0)),
+        floorUsed: try NewArrayIn(work, channels, false),
+        active: try NewArrayIn(work, channels, false),
+        finalY: try NewArrayIn(work, 65, int32.From(0)),
+        stepFlags: try NewArrayIn(work, 65, false),
+        curve: try NewArrayIn(work, longHalf, zero),
+        interleaved: try NewArrayIn(work, channels * longHalf, zero),
+        classes: try NewArrayIn(work, channels * longHalf + 16, uint32.From(0)),
+        real: try NewArrayIn(work, longHalf / 2, zero),
+        imaginary: try NewArrayIn(work, longHalf / 2, zero),
+        dct: try NewArrayIn(work, longHalf, zero),
+        shortTables: try BuildImdct(work, setup.shortBlock),
+        longTables: try BuildImdct(work, setup.longBlock),
+        shortSlope: try BuildSlope(work, setup.shortBlock / 2),
+        longSlope: try BuildSlope(work, setup.longBlock / 2)
+    })
+}
+
+/// Подъём окна Vorbis на `length` точек: sin(π/2 · sin²((i + ½)/length · π/2)).
+function Result<Array<float32>, AudioError> BuildSlope(shared Region work, index length)
+{
+    var slope = try NewArrayIn(work, length, float32.From(0.0))
+    let size = float32.NearestFrom(length)
+    for (let point in 0..length)
+    {
+        let inner = Sine((float32.NearestFrom(point) + 0.5) / size * HalfPi)
+        slope[point] = Sine(HalfPi * inner * inner)
+    }
+    return ok(slope)
+}
+
+/// Таблицы обратного MDCT блока из `size` отсчётов.
+function Result<ImdctTables, AudioError> BuildImdct(shared Region work, index size)
+{
+    let quarter = size / 4
+    let zero = float32.From(0.0)
+    var beforeCos = try NewArrayIn(work, quarter, zero)
+    var beforeSin = try NewArrayIn(work, quarter, zero)
+    var afterCos = try NewArrayIn(work, quarter, zero)
+    var afterSin = try NewArrayIn(work, quarter, zero)
+    var rootCos = try NewArrayIn(work, quarter / 2, zero)
+    var rootSin = try NewArrayIn(work, quarter / 2, zero)
+    var reversed = try NewArrayIn(work, quarter, uint32.From(0))
+    let length = float32.NearestFrom(size)
+    let points = float32.NearestFrom(quarter)
+    for (let point in 0..quarter)
+    {
+        let number = float32.NearestFrom(point)
+        let before = Pi * (4.0 * number + 1.0) / (2.0 * length)
+        beforeCos[point] = Cosine(before)
+        beforeSin[point] = Sine(before)
+        let after = 2.0 * Pi * number / length
+        afterCos[point] = Cosine(after)
+        afterSin[point] = Sine(after)
+    }
+    for (let point in 0..quarter / 2)
+    {
+        let root = 2.0 * Pi * float32.NearestFrom(point) / points
+        rootCos[point] = Cosine(root)
+        rootSin[point] = Sine(root)
+    }
+    // Перестановка «обратный порядок битов» для БПФ.
+    let bitCount = 63 - uint64.From(quarter).LeadingZeros()
+    for (let point in 0..quarter)
+    {
+        mutable uint64 value = uint64.From(point)
+        mutable uint64 mirrored = 0
+        for (let _ in 0..bitCount)
+        {
+            mirrored = (mirrored << 1) | (value & 1)
+            value = value >> 1
+        }
+        reversed[point] = uint32.WrappingFrom(mirrored)
+    }
+    return ok(ImdctTables{
+        size: size,
+        beforeCos: beforeCos,
+        beforeSin: beforeSin,
+        afterCos: afterCos,
+        afterSin: afterSin,
+        rootCos: rootCos,
+        rootSin: rootSin,
+        reversed: reversed
+    })
+}
+
+extend VorbisState
+{
+    /// Звуковой пакет: размер блока (0 — пакет не звуковой или испорчен до начала). Выход
+    /// блока каждого канала после окна — в `blocks`.
+    function index DecodeAudioPacket(exclusive this, exclusive VorbisBits bits, VorbisSetup setup)
+    {
+        if (bits.Read(1) != 0)
+        {
+            return 0
+        }
+        let modeNumber = index.From(bits.Read(BitLength(uint32.WrappingFrom(setup.modes.count) - 1)))
+        if (bits.exhausted || modeNumber >= setup.modes.count)
+        {
+            return 0
+        }
+        let mode = setup.modes[modeNumber]
+        mutable index size = setup.shortBlock
+        mutable boolean previousLong = false
+        mutable boolean nextLong = false
+        if (mode.longBlock)
+        {
+            size = setup.longBlock
+            previousLong = bits.Flag()
+            nextLong = bits.Flag()
+        }
+        let half = size / 2
+        let mapping = setup.mappings[index.From(mode.mapping)]
+        // Полы каналов.
+        for (let channel in 0..this.channels)
+        {
+            let submap = index.From(mapping.mux[channel])
+            let floor = setup.floors[index.From(mapping.submapFloor[submap])]
+            this.floorUsed[channel] = this.DecodeFloor(bits, setup, floor, channel)
+            this.active[channel] = this.floorUsed[channel]
+            for (let place in 0..half)
+            {
+                this.spectra[channel * this.longHalf + place] = 0.0
+            }
+        }
+        // Связанная пара декодирует остаток, если пол есть хотя бы у одного.
+        for (let step in 0..index.From(mapping.couplingSteps))
+        {
+            let magnitude = index.From(mapping.magnitudes[step])
+            let angle = index.From(mapping.angles[step])
+            if (this.active[magnitude] || this.active[angle])
+            {
+                this.active[magnitude] = true
+                this.active[angle] = true
+            }
+        }
+        // Остатки подкарт.
+        for (let submap in 0..index.From(mapping.submaps))
+        {
+            let residue = setup.residues[index.From(mapping.submapResidue[submap])]
+            this.DecodeResidue(bits, setup, residue, mapping, uint32.WrappingFrom(submap), half)
+        }
+        // Обратная связь пар — в обратном порядке шагов.
+        for (let back in 0..index.From(mapping.couplingSteps))
+        {
+            let step = index.From(mapping.couplingSteps) - 1 - back
+            let magnitudeBase = index.From(mapping.magnitudes[step]) * this.longHalf
+            let angleBase = index.From(mapping.angles[step]) * this.longHalf
+            for (let place in 0..half)
+            {
+                let magnitude = this.spectra[magnitudeBase + place]
+                let angle = this.spectra[angleBase + place]
+                mutable float32 newMagnitude = magnitude
+                mutable float32 newAngle = angle
+                if (magnitude > 0.0)
+                {
+                    if (angle > 0.0)
+                    {
+                        newAngle = magnitude - angle
+                    }
+                    else
+                    {
+                        newAngle = magnitude
+                        newMagnitude = magnitude + angle
+                    }
+                }
+                else
+                {
+                    if (angle > 0.0)
+                    {
+                        newAngle = magnitude + angle
+                    }
+                    else
+                    {
+                        newAngle = magnitude
+                        newMagnitude = magnitude - angle
+                    }
+                }
+                this.spectra[magnitudeBase + place] = newMagnitude
+                this.spectra[angleBase + place] = newAngle
+            }
+        }
+        // Пол × остаток, обратное MDCT, окно.
+        for (let channel in 0..this.channels)
+        {
+            let base = channel * this.longHalf
+            if (this.floorUsed[channel])
+            {
+                let submap = index.From(mapping.mux[channel])
+                let floor = setup.floors[index.From(mapping.submapFloor[submap])]
+                this.RenderFloor(floor, channel, half)
+                for (let place in 0..half)
+                {
+                    this.spectra[base + place] = this.spectra[base + place] * this.curve[place]
+                }
+            }
+            else
+            {
+                for (let place in 0..half)
+                {
+                    this.spectra[base + place] = 0.0
+                }
+            }
+            this.InverseMdct(channel, size == setup.longBlock)
+            this.ApplyWindow(channel, size, setup, mode.longBlock, previousLong, nextLong)
+        }
+        return size
+    }
+
+    /// Пол вида 1 канала: высоты точек в `floorY`. `false` — пола нет (канал молчит) или
+    /// пакет кончился посреди пола.
+    realtime function boolean DecodeFloor(
+        exclusive this,
+        exclusive VorbisBits bits,
+        VorbisSetup setup,
+        Floor1 floor,
+        index channel
+    )
+    {
+        if (!bits.Flag())
+        {
+            return false
+        }
+        let ranges = [256, 128, 86, 64]
+        let range = uint32.WrappingFrom(ranges[index.From(floor.multiplier) - 1])
+        let rangeBits = BitLength(range - 1)
+        let base = channel * 65
+        this.floorY[base] = int32.WrappingFrom(bits.Read(rangeBits))
+        this.floorY[base + 1] = int32.WrappingFrom(bits.Read(rangeBits))
+        mutable index offset = 2
+        uint32 one = 1
+        for (let partition in 0..index.From(floor.partitions))
+        {
+            let group = index.From(floor.partitionClass[partition])
+            let dimensions = index.From(floor.classDimensions[group])
+            let subclassBits = floor.classSubclasses[group]
+            let subclassMask = (one << subclassBits) - 1
+            mutable uint32 value = 0
+            if (subclassBits > 0)
+            {
+                let master = DecodeEntry(
+                    bits,
+                    setup.books[index.From(floor.classMasterbook[group])]
+                )
+                if (master < 0)
+                {
+                    return false
+                }
+                value = uint32.WrappingFrom(master)
+            }
+            for (let lane in 0..dimensions)
+            {
+                let book = floor.subclassBooks[group * 8 + index.From(value & subclassMask)]
+                value = value >> subclassBits
+                mutable int32 height = 0
+                if (book >= 0)
+                {
+                    height = DecodeEntry(bits, setup.books[index.WrappingFrom(book)])
+                    if (height < 0)
+                    {
+                        return false
+                    }
+                }
+                this.floorY[base + offset + lane] = height
+            }
+            offset = offset + dimensions
+        }
+        return !bits.exhausted
+    }
+
+    /// Кривая пола канала на `half` точек: высоты точек раскрываются от соседей, затем —
+    /// ломаная по точкам с флагом, значения — множители из таблицы децибел.
+    realtime function void RenderFloor(exclusive this, Floor1 floor, index channel, index half)
+    {
+        let ranges = [256, 128, 86, 64]
+        let range = ranges[index.From(floor.multiplier) - 1]
+        let base = channel * 65
+        let count = index.From(floor.valueCount)
+        this.finalY[0] = this.floorY[base]
+        this.finalY[1] = this.floorY[base + 1]
+        this.stepFlags[0] = true
+        this.stepFlags[1] = true
+        for (let point in 2..count)
+        {
+            let low = index.From(floor.lowNeighbor[point])
+            let high = index.From(floor.highNeighbor[point])
+            let predicted = RenderPoint(
+                int32.WrappingFrom(floor.xList[low]),
+                this.finalY[low],
+                int32.WrappingFrom(floor.xList[high]),
+                this.finalY[high],
+                int32.WrappingFrom(floor.xList[point])
+            )
+            let value = this.floorY[base + point]
+            let highRoom = range - predicted
+            let lowRoom = predicted
+            let room = highRoom.Minimum(lowRoom) * 2
+            if (value != 0)
+            {
+                this.stepFlags[low] = true
+                this.stepFlags[high] = true
+                this.stepFlags[point] = true
+                if (value >= room)
+                {
+                    if (highRoom > lowRoom)
+                    {
+                        this.finalY[point] = value - lowRoom + predicted
+                    }
+                    else
+                    {
+                        this.finalY[point] = predicted - value + highRoom - 1
+                    }
+                }
+                else if (value % 2 == 1)
+                {
+                    this.finalY[point] = predicted - (value + 1) / 2
+                }
+                else
+                {
+                    this.finalY[point] = predicted + value / 2
+                }
+            }
+            else
+            {
+                this.stepFlags[point] = false
+                this.finalY[point] = predicted
+            }
+        }
+        // Ломаная: точки по возрастанию `x`.
+        let multiplier = int32.WrappingFrom(floor.multiplier)
+        let end = int32.WrappingFrom(half)
+        mutable int32 lowX = 0
+        mutable int32 lowY = this.finalY[0] * multiplier
+        mutable int32 highX = 0
+        mutable int32 highY = lowY
+        for (let place in 1..count)
+        {
+            let point = index.From(floor.order[place])
+            if (this.stepFlags[point])
+            {
+                highY = this.finalY[point] * multiplier
+                highX = int32.WrappingFrom(floor.xList[point])
+                this.RenderLine(lowX, lowY, highX, highY, end)
+                lowX = highX
+                lowY = highY
+            }
+        }
+        if (highX < end)
+        {
+            this.RenderLine(highX, highY, end, highY, end)
+        }
+    }
+
+    /// Отрезок ломаной пола целыми шагами (алгоритм спецификации); точки за `end` — нет.
+    realtime function void RenderLine(
+        exclusive this,
+        int32 x0,
+        int32 y0,
+        int32 x1,
+        int32 y1,
+        int32 end
+    )
+    {
+        let dy = y1 - y0
+        let dx = x1 - x0
+        if (dx <= 0)
+        {
+            return
+        }
+        let base = dy / dx
+        mutable int32 step = base + 1
+        if (dy < 0)
+        {
+            step = base - 1
+        }
+        let slopeError = dy.Absolute() - base.Absolute() * dx
+        mutable int32 y = y0
+        mutable int32 accumulated = 0
+        mutable int32 x = x0
+        while (x < x1) maximum_iterations 70000
+        {
+            if (x > x0)
+            {
+                accumulated = accumulated + slopeError
+                if (accumulated >= dx)
+                {
+                    accumulated = accumulated - dx
+                    y = y + step
+                }
+                else
+                {
+                    y = y + base
+                }
+            }
+            if (x >= 0 && x < end)
+            {
+                let level = index.WrappingFrom(y.Maximum(0).Minimum(255))
+                this.curve[index.WrappingFrom(x)] = FloorDecibels[level]
+            }
+            x = x + 1
+        }
+    }
+
+    /// Остаток подкарты `submap` для блока из `2·half` отсчётов.
+    realtime function void DecodeResidue(
+        exclusive this,
+        exclusive VorbisBits bits,
+        VorbisSetup setup,
+        Residue residue,
+        Mapping mapping,
+        uint32 submap,
+        index half
+    )
+    {
+        if (residue.kind == 2)
+        {
+            // Каналы подкарты — один вектор вперемешку; декодируется, если активен хоть один.
+            mutable index count = 0
+            mutable boolean any = false
+            for (let channel in 0..this.channels)
+            {
+                if (mapping.mux[channel] == submap)
+                {
+                    count = count + 1
+                    any = any || this.active[channel]
+                }
+            }
+            if (!any || count == 0)
+            {
+                return
+            }
+            for (let place in 0..half * count)
+            {
+                this.interleaved[place] = 0.0
+            }
+            this.DecodePartitions(bits, setup, residue, submap, mapping, half * count, true)
+            // Раскладка по каналам подкарты.
+            mutable index slot = 0
+            for (let channel in 0..this.channels)
+            {
+                if (mapping.mux[channel] == submap)
+                {
+                    for (let place in 0..half)
+                    {
+                        this.spectra[channel * this.longHalf + place] = this.interleaved[place * count + slot]
+                    }
+                    slot = slot + 1
+                }
+            }
+            return
+        }
+        this.DecodePartitions(bits, setup, residue, submap, mapping, half, false)
+    }
+
+    /// Разбиения остатка: классы и восемь проходов книг. Вектор `interleaved` — один общий
+    /// (вид 2), иначе — спектры каналов подкарты. Конец пакета прекращает разбор (дальше
+    /// нули).
+    realtime function void DecodePartitions(
+        exclusive this,
+        exclusive VorbisBits bits,
+        VorbisSetup setup,
+        Residue residue,
+        uint32 submap,
+        Mapping mapping,
+        index length,
+        boolean interleaved
+    )
+    {
+        let classbook = setup.books[index.From(residue.classbook)]
+        let classwords = index.From(classbook.dimensions)
+        let begin = index.From(residue.begin).Minimum(length)
+        let end = index.From(residue.end).Minimum(length)
+        if (end <= begin)
+        {
+            return
+        }
+        let partitionSize = index.From(residue.partitionSize)
+        let partitions = (end - begin) / partitionSize
+        let classifications = residue.classifications
+        mutable index vectors = this.channels
+        if (interleaved)
+        {
+            vectors = 1
+        }
+        index passes = 8
+        for (let pass in 0..passes)
+        {
+            mutable index partition = 0
+            while (partition < partitions) maximum_iterations 70000
+            {
+                if (pass == 0)
+                {
+                    for (let vector in 0..vectors)
+                    {
+                        if (!this.VectorActive(vector, interleaved, submap, mapping))
+                        {
+                            continue
+                        }
+                        let classword = DecodeEntry(bits, classbook)
+                        if (classword < 0)
+                        {
+                            return
+                        }
+                        mutable uint32 rest = uint32.WrappingFrom(classword)
+                        for (let back in 0..classwords)
+                        {
+                            let place = classwords - 1 - back
+                            if (partition + place < partitions)
+                            {
+                                this.classes[vector * this.longHalf + partition + place] = rest %
+                                    classifications
+                            }
+                            rest = rest / classifications
+                        }
+                    }
+                }
+                mutable index word = 0
+                while (word < classwords && partition < partitions) maximum_iterations 70000
+                {
+                    for (let vector in 0..vectors)
+                    {
+                        if (!this.VectorActive(vector, interleaved, submap, mapping))
+                        {
+                            continue
+                        }
+                        let group = index.From(this.classes[vector * this.longHalf + partition])
+                        let bookNumber = residue.books[group * 8 + pass]
+                        if (bookNumber < 0)
+                        {
+                            continue
+                        }
+                        let book = setup.books[index.WrappingFrom(bookNumber)]
+                        let offset = begin + partition * partitionSize
+                        mutable index base = 0
+                        if (!interleaved)
+                        {
+                            base = vector * this.longHalf
+                        }
+                        let decoded = this.DecodePartition(
+                            bits,
+                            book,
+                            base + offset,
+                            partitionSize,
+                            residue.kind == 0,
+                            interleaved
+                        )
+                        if (!decoded)
+                        {
+                            return
+                        }
+                    }
+                    partition = partition + 1
+                    word = word + 1
+                }
+            }
+        }
+    }
+
+    /// Вектор остатка разбирается: у вида 2 — общий; иначе — канал подкарты с полем.
+    realtime function boolean VectorActive(
+        this,
+        index vector,
+        boolean interleaved,
+        uint32 submap,
+        Mapping mapping
+    )
+    {
+        if (interleaved)
+        {
+            return true
+        }
+        return mapping.mux[vector] == submap && this.active[vector]
+    }
+
+    /// Одно разбиение: значения книги прибавляются к вектору — вразбивку (вид 0) или подряд.
+    /// `false` — пакет кончился.
+    realtime function boolean DecodePartition(
+        exclusive this,
+        exclusive VorbisBits bits,
+        Codebook book,
+        index start,
+        index size,
+        boolean spread,
+        boolean interleaved
+    )
+    {
+        let dimensions = index.From(book.dimensions)
+        if (spread)
+        {
+            let step = size / dimensions
+            for (let place in 0..step)
+            {
+                let entry = DecodeEntry(bits, book)
+                if (entry < 0)
+                {
+                    return false
+                }
+                let values = index.WrappingFrom(entry) * dimensions
+                for (let lane in 0..dimensions)
+                {
+                    this.AddResidue(
+                        start + place + lane * step,
+                        book.values[values + lane],
+                        interleaved
+                    )
+                }
+            }
+            return true
+        }
+        mutable index place = 0
+        while (place < size) maximum_iterations 70000
+        {
+            let entry = DecodeEntry(bits, book)
+            if (entry < 0)
+            {
+                return false
+            }
+            let values = index.WrappingFrom(entry) * dimensions
+            for (let lane in 0..dimensions)
+            {
+                if (place < size)
+                {
+                    this.AddResidue(start + place, book.values[values + lane], interleaved)
+                    place = place + 1
+                }
+            }
+        }
+        return true
+    }
+
+    realtime function void AddResidue(
+        exclusive this,
+        index place,
+        float32 value,
+        boolean interleaved
+    )
+    {
+        if (interleaved)
+        {
+            this.interleaved[place] = this.interleaved[place] + value
+        }
+        else
+        {
+            this.spectra[place] = this.spectra[place] + value
+        }
+    }
+
+    /// Обратное MDCT спектра канала в его выход блока: DCT-IV через БПФ на n/4 точек, затем
+    /// раскладка по симметриям.
+    realtime function void InverseMdct(exclusive this, index channel, boolean long)
+    {
+        let tables = match (long)
+        {
+            true => this.longTables
+            false => this.shortTables
+        }
+        let size = tables.size
+        let half = size / 2
+        let quarter = size / 4
+        let spectrum = channel * this.longHalf
+        // Поворот до БПФ: (X[2m] + i·X[M−1−2m])·e^(−iπ(4m+1)/(2n)), сразу в обратном порядке.
+        for (let point in 0..quarter)
+        {
+            let even = this.spectra[spectrum + 2 * point]
+            let odd = this.spectra[spectrum + half - 1 - 2 * point]
+            let cosine = tables.beforeCos[point]
+            let sine = tables.beforeSin[point]
+            let target = index.From(tables.reversed[point])
+            this.real[target] = even * cosine + odd * sine
+            this.imaginary[target] = odd * cosine - even * sine
+        }
+        // БПФ «по прореживанию во времени».
+        mutable index span = 2
+        while (span <= quarter) maximum_iterations 20
+        {
+            let halfSpan = span / 2
+            let stride = quarter / span
+            mutable index start = 0
+            while (start < quarter) maximum_iterations 70000
+            {
+                for (let offset in 0..halfSpan)
+                {
+                    let rootCosine = tables.rootCos[offset * stride]
+                    let rootSine = -tables.rootSin[offset * stride]
+                    let first = start + offset
+                    let second = first + halfSpan
+                    let real = this.real[second] * rootCosine - this.imaginary[second] * rootSine
+                    let imaginary = this.real[second] * rootSine +
+                        this.imaginary[second] * rootCosine
+                    this.real[second] = this.real[first] - real
+                    this.imaginary[second] = this.imaginary[first] - imaginary
+                    this.real[first] = this.real[first] + real
+                    this.imaginary[first] = this.imaginary[first] + imaginary
+                }
+                start = start + span
+            }
+            span = span * 2
+        }
+        // Поворот после БПФ: DCT-IV.
+        for (let point in 0..quarter)
+        {
+            let cosine = tables.afterCos[point]
+            let sine = tables.afterSin[point]
+            let real = this.real[point] * cosine + this.imaginary[point] * sine
+            let imaginary = this.imaginary[point] * cosine - this.real[point] * sine
+            this.dct[2 * point] = real
+            this.dct[half - 1 - 2 * point] = -imaginary
+        }
+        // Выход блока: y[i] = W(i + M/2), W продолжает DCT-IV по симметриям.
+        let output = channel * 2 * this.longHalf
+        for (let place in 0..size)
+        {
+            let shifted = place + half / 2
+            mutable float32 value = 0.0
+            if (shifted < half)
+            {
+                value = this.dct[shifted]
+            }
+            else if (shifted < 2 * half)
+            {
+                value = -this.dct[2 * half - 1 - shifted]
+            }
+            else
+            {
+                value = -this.dct[shifted - 2 * half]
+            }
+            this.blocks[output + place] = value
+        }
+    }
+
+    /// Окно блока: подъём слева, единица, спад справа. У длинного блока рядом с коротким
+    /// склоны — короткие.
+    realtime function void ApplyWindow(
+        exclusive this,
+        index channel,
+        index size,
+        VorbisSetup setup,
+        boolean long,
+        boolean previousLong,
+        boolean nextLong
+    )
+    {
+        let leftLength = match (long && !previousLong)
+        {
+            true => setup.shortBlock / 2
+            false => size / 2
+        }
+        let rightLength = match (long && !nextLong)
+        {
+            true => setup.shortBlock / 2
+            false => size / 2
+        }
+        let leftStart = size / 4 - leftLength / 2
+        let rightStart = size * 3 / 4 - rightLength / 2
+        let output = channel * 2 * this.longHalf
+        for (let place in 0..size)
+        {
+            mutable float32 weight = 1.0
+            if (place < leftStart || place >= rightStart + rightLength)
+            {
+                weight = 0.0
+            }
+            else if (place < leftStart + leftLength)
+            {
+                weight = this.SlopeAt(place - leftStart, leftLength, setup)
+            }
+            else if (place >= rightStart)
+            {
+                weight = this.SlopeAt(rightLength - 1 - (place - rightStart), rightLength, setup)
+            }
+            this.blocks[output + place] = this.blocks[output + place] * weight
+        }
+    }
+
+    realtime function float32 SlopeAt(this, index place, index length, VorbisSetup setup)
+    {
+        if (length == setup.shortBlock / 2)
+        {
+            return this.shortSlope[place]
+        }
+        return this.longSlope[place]
+    }
+
+    /// Готовые отсчёты: правая половина прошлого блока, сложенная с левой нынешнего, — от
+    /// середины прошлого блока до середины нынешнего. Ответ — сколько моментов записано.
+    realtime function index Emit(
+        exclusive this,
+        index size,
+        exclusive Array<float32> samples,
+        index written,
+        index frames
+    )
+    {
+        mutable index total = written
+        let previous = this.previousSize
+        if (previous > 0)
+        {
+            // Склон перекрытия — длина короткого из двух блоков.
+            let overlap = previous.Minimum(size)
+            let overlapStart = previous * 3 / 4 - overlap / 4
+            let overlapEnd = previous * 3 / 4 + overlap / 4
+            let count = previous / 4 + size / 4
+            for (let moment in 0..count)
+            {
+                if (total + moment >= frames)
+                {
+                    break
+                }
+                let time = previous / 2 + moment
+                for (let channel in 0..this.channels)
+                {
+                    let block = channel * 2 * this.longHalf
+                    let past = channel * this.longHalf
+                    mutable float32 value = 0.0
+                    if (time < overlapStart)
+                    {
+                        value = this.previous[past + moment]
+                    }
+                    else if (time < overlapEnd)
+                    {
+                        let current = size / 4 - overlap / 4 + (time - overlapStart)
+                        value = this.previous[past + moment] + this.blocks[block + current]
+                    }
+                    else
+                    {
+                        let current = size / 4 + overlap / 4 + (time - overlapEnd)
+                        value = this.blocks[block + current]
+                    }
+                    samples[(total + moment) * this.channels + channel] = value
+                }
+            }
+            total = (total + count).Minimum(frames)
+        }
+        // Правая половина нынешнего блока — прошлое для следующего.
+        for (let channel in 0..this.channels)
+        {
+            let block = channel * 2 * this.longHalf
+            let past = channel * this.longHalf
+            for (let place in 0..size / 2)
+            {
+                this.previous[past + place] = this.blocks[block + size / 2 + place]
+            }
+        }
+        this.previousSize = size
+        return total
+    }
+}
+
+/// Предсказанная высота точки `x` на прямой между двумя точками (целые шаги спецификации).
+realtime function int32 RenderPoint(int32 x0, int32 y0, int32 x1, int32 y1, int32 x)
+{
+    let dy = y1 - y0
+    let dx = x1 - x0
+    if (dx == 0)
+    {
+        return y0
+    }
+    let offset = dy.Absolute() * (x - x0) / dx
+    if (dy < 0)
+    {
+        return y0 - offset
+    }
+    return y0 + offset
+}

@@ -1,0 +1,407 @@
+module standard.audio
+
+// Короткая запись Ogg Vorbis (libvorbis, качество −1): стерео, 8000 Гц, 0,3 секунды —
+// затухающий тон слева, тон со щелчком справа. Байты — шестнадцатеричным текстом.
+constant Array<Text> TinyVorbisHex = [
+    "4f67675300020000000000000000b84c3c39000000009523ee45011e01766f726269730000000002401f000000000000",
+    "387c00000000000099014f67675300000000000000000000b84c3c390100000005ce20d70c40ffffffffffffffffffff",
+    "5d03766f726269730d0000004c61766636302e31362e313030010000001f000000656e636f6465723d4c61766336302e",
+    "33312e313032206c6962766f726269730105766f726269731142435601000001000c5214212519534a63089552522905",
+    "1d63505b471d63d4394621641053884919a57b4f2a95584ac811525829451d534c534995529629451d631453482153d6",
+    "3165a173144b864909256c4dae74164be899639631461d63ce5a4a9d63d631451d63525249a173183a662564143a46c5",
+    "e8627c303a95a24228bec7de52e92d858a5b8abdd71a53eb2d84184b69c1086173edb5d5dc4a6ac518638c31c6c5e253",
+    "2882d09055000001000040040142435601000a0000c2500c455180d0905500400600800014457114c7711c479224cb02",
+    "4243560100400000020000288ee12892234992645996655996a67996a8b9aa2ffbae2eebaeedeaba0e8486ac0400c800",
+    "0018251e750e42698c481029e6a41863841042080d81451573d05a08ae73504acc1058ce20e5a44260396410838c8107",
+    "1542ca390722754a290625b85642c61c101ab2420008cd0030481220691a20691a00000000000000489e06689e08689e",
+    "080000000000000092e6019ae8019ae80100000000000000000000000000000000000000000000000000000000000000",
+    "00000000000000000000000000000000000000000000000000000000000000000000000020791ee08922e08922000000",
+    "0000000068a208789e0988a609000000000000009a28029e2902a2690200000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "20791ee08922e089220000000000000068a20888a60978a209000000000000009a2802a269029ee90100000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000800000870000008b0100a0d591100c409",
+    "00381c47920000c0711ccb020000c7712c0b00002ccbd2340000b02c4bd3000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004",
+    "00000c380000049850060a0d590900440100180c45d3009605b02c80a601340de07900d10398260010000050e0000010",
+    "6083a6c4e2008586ac0400a200000c8ae24896e579f03c4d1345789ea6892244d3f34411a6e979a208d5f43cd384aa7a",
+    "9e69c27545d13481289aa600008002070080001b34251607283464250010120060501449f23ccf1345d354555585e779",
+    "9e288aa269aaaaebc2f33c4f1445d13455d575218a9e679aa6a9aaaeebba1045cf334dd35455d7755d98a6289aa669aa",
+    "aaebca324c53144dd33455d5756519aa2a8aa6699aaaeabab20c44d1344d53555d579681289aa6aabaaeebca321045d3",
+    "545557755d5906a6a9aaaaeabab22bcb00d55455d795655906a8aaebbaae2ccb3640555dd77565d99601aeebbab22ccb",
+    "b60dc0756559966d5b0000c08103004080117492516511369a70e10128346445001005000018a394624a19c624841242",
+    "c498845042a8a4945252291584124a2aa582504248a16452524aa9940a42292585504128a594100a00003b7000003bb0",
+    "100a0d590900e40100108420c418638c49091963cc39e720848c31e69c73524ac61873ce392925638c39e79c94d239e7",
+    "9c734e4ae99c73ce3927a574ce39e79c93524ae99c73ce4929a574ce39e7a494523ae79c730200800a1c0000026c14d9",
+    "9c6024a8d0909500402a0080c1712ccbf33c4f144d5393244df33ccf134d55d52449d33c4f144d5355799ee789a2288a",
+    "a6aaf23ccf134551344d55e5baa2288aa668aaaa4a76454f144d53555d15a2288aa6a9aaae0bd31445d35455d7852c9b",
+    "a6aabaaaecc2b64d533555d57581ebaaaaebca32705dd57455d91500009ee000005460c3ea08274563818586ac040032",
+    "0000084210524a21a4944248298590520a21010000030e0000012694814243560200a900000021524a29a5945222a5a4",
+    "94524a29a554cc4929a594524a29a594524a29a594524a29a594524a29a594524a29a594524a29a594524a29a594524a",
+    "29a594524a29a594524a29a594524a29a594524a29a594524a29a594524a29a594524a29a594524a29a594524208a100",
+    "40ec0a07809d081b564738291a0b2c34642500100e00001883106310526a2dc60a21a52094d25a8bb956083106a194d6",
+    "5aac3168cc392929b518638c4163ce494929c6186b0d2a8590526b2dc69a63702d84945a8b31c6da8310aab51663acb9",
+    "e61c84702da5186bcd35e72084ce31d69a6bce3d0721748e31d69a73ce3d08217ccdb5e65a73ce4108216ced35e79c73",
+    "0e4208217ccf41e71a74f04108e173cd39e79c0b0030797000804ab0718695a4b3c2d1e04243560200b9010084314a31",
+    "e69c73d04108218410526a1963cc39082194524a29a5a49432c69873d041082184524a49a975ce39e72084504a29a594",
+    "9252ca9873ce4108a194524a2925a5d439e72084104229a594524a4aa973ce41082184524a29a594d452081d84104229",
+    "a594524a2929a5943a072184524a29a59452524b2d85104228a594524a29a5a494520a2184524a29a594524a69a9a514",
+    "4228a594524a29a594d2524a29a5524a29a594524a2929a596524ba594524a29a594924a4a29a5944a29a594524a29a5",
+    "94945a6a2995524a29a594524a2929b5d4524aa994524a29a59452526a29b5945a29a994524a29a5a494524a29a5524a",
+    "29a594524a692db5945a6b2995524a29a594d45a6a2db594522aa594524a29a50000a00307008000232a2dc44e33ae3c",
+    "024714324c40010000200020c0041018202818852040180101000000000001800f0080a40008888866cee00021416181",
+    "a1c1e101220200001040000000000000000000014f67675300046009000000000000b84c3c3902000000b4060ec00b30",
+    "2c2a2b8b942c2b283531a29a997915055fc9a1a52185b47cffbfdfbde402e0f1affdd53f030000805bcf5fef2fe2830c",
+    "00879fd29c8d01327906aa9b9973a76af8421e510400b80a000000000080f30100e35b00001499202bee51680700a06e",
+    "cf17673c0600a69b99dd4d357c218f2802005c050000000000800f0098df0202084a01910fb51d0080bad481d76f0100",
+    "a29a99f5540d5fc8238a000057010000000000b03f00e0690e000045da39a77dc50200401d5bccb8622a00a2d050f55c",
+    "b334c5290a0400b07c000043ab359400f8d800f034060094bddf6bc0dc5aea06d6a9e4ed776d61b29a5448491174a07e",
+    "c8030384d4f77bbd5ed97b54d0ebc5fc97cca4eb73c94c7cea02bdbbdfd940afc77c1a01bbc72dbdf3e274fb8517325f",
+    "fcf41db7fff8483f3f974c025dab998fb1fefc73e5e38f8fac3fff5cf9f818eb733537597501a2d150ec2ca99a1e8937",
+    "0080059484566b2801f001dd8ee9ac74eceef9f2f2ca721768f4c49d13b9f3a981523be3801a9d3db02befd67613f1e0",
+    "cf8ff6e3f381871e541aa4b2a69dcfb1fef8ccfcf9c7eac7e787f5b1a25460fc71fb04f0ec57524768bfefed3bc39d17",
+    "ee647cfa53b32f7cfab6cf3f3e933595a2a959637d7c269f7f7cfaf8f3a3ebe373b23e96acd957521b009ed050f4ac1a",
+    "be9047140100ae020000000000e0e300c0f826000054f7d07326eca90000523be1fa2d8e06009ed050f4ac1abe904714",
+    "0100ae020000000000607f02c0eded0400001dade7d4761401006aa5f6dc3d6a019acf50f9ac1abe9047140100ae0200",
+    "00000000c02700dcce0900002aba021401006a393a04a3530196ce50595d147c95431408007015000000000000e71300",
+    "6ebf050060bb8ea68a48381c1659e1e8012b280090b279edb95bbc788c027eca9340886f927b2799f855000000000000",
+    "e36900276f8f3f67635d7af5ddcff5f6ffff790580d4cdbfc8fd213c464401"
+]
+
+/// Номера отсчётов (через 101) и их значения у libvorbis.
+constant Array<uint32> TinyVorbisPositions = [
+    0,
+    101,
+    202,
+    303,
+    404,
+    505,
+    606,
+    707,
+    808,
+    909,
+    1010,
+    1111,
+    1212,
+    1313,
+    1414,
+    1515,
+    1616,
+    1717,
+    1818,
+    1919,
+    2020,
+    2121,
+    2222,
+    2323,
+    2424,
+    2525,
+    2626,
+    2727,
+    2828,
+    2929,
+    3030,
+    3131,
+    3232,
+    3333,
+    3434,
+    3535,
+    3636,
+    3737,
+    3838,
+    3939,
+    4040,
+    4141,
+    4242,
+    4343,
+    4444,
+    4545,
+    4646,
+    4747
+]
+constant Array<float32> TinyVorbisSamples = [
+    -0.0012645088136196136,
+    0.2879426181316376,
+    -0.14981624484062195,
+    0.10535268485546112,
+    0.3016170859336853,
+    -0.38959723711013794,
+    -0.37757009267807007,
+    0.2828681468963623,
+    0.42551299929618835,
+    0.11206990480422974,
+    -0.4023827612400055,
+    -0.4035625159740448,
+    0.35845887660980225,
+    0.27830320596694946,
+    -0.255977600812912,
+    0.12034496665000916,
+    0.12729457020759583,
+    -0.39950141310691833,
+    -0.030789194628596306,
+    0.28047263622283936,
+    -0.08991719037294388,
+    0.13365700840950012,
+    0.1840321272611618,
+    -0.3719349205493927,
+    -0.25182071328163147,
+    0.2571583092212677,
+    0.31860822439193726,
+    0.20521271228790283,
+    -0.27559009194374084,
+    -0.3870486617088318,
+    0.24565252661705017,
+    0.26437366008758545,
+    -0.18858468532562256,
+    0.13027045130729675,
+    0.11717130988836288,
+    -0.38807520270347595,
+    -0.00342736067250371,
+    0.25234514474868774,
+    -0.06306179612874985,
+    0.14270122349262238,
+    0.13358837366104126,
+    -0.39524045586586,
+    -0.18809683620929718,
+    0.2445714771747589,
+    0.20830038189888,
+    0.15414540469646454,
+    -0.2086658626794815,
+    -0.4027882516384125
+]
+/// Сумма квадратов всех отсчётов у libvorbis.
+constant float64 TinyVorbisEnergy = 342.290393569406
+
+/// Байты из шестнадцатеричных строк (по две цифры на байт, строчные буквы).
+function Result<Array<uint8>, MemoryError> HexBytes(shared Region frame, Array<Text> lines)
+{
+    mutable index total = 0
+    for (let line in lines)
+    {
+        total = total + line.byteCount / 2
+    }
+    uint8 zero = 0
+    var bytes = try frame.NewArray(total, zero)
+    mutable index filled = 0
+    for (let line in lines)
+    {
+        let digits = line.Bytes()
+        index pairs = digits.count / 2
+        for (let pair in 0..pairs)
+        {
+            bytes[filled] = HexDigit(digits[pair * 2]) * 16 + HexDigit(digits[pair * 2 + 1])
+            filled = filled + 1
+        }
+    }
+    return ok(bytes)
+}
+
+realtime function uint8 HexDigit(uint8 digit)
+{
+    if (digit >= 97)
+    {
+        return digit - 87
+    }
+    return digit - 48
+}
+
+/// Ошибка чтения (или ничего, если файл прочитан).
+function Option<AudioError> VorbisProblem(shared Region frame, Array<uint8> file)
+{
+    return match (DecodeOggVorbis(frame, file))
+    {
+        Ok(_) => Option.None
+        Error(problem) => Option.Some(problem)
+    }
+}
+
+/// Пересчитывает контрольные суммы всех страниц (строение страниц не менялось).
+function void FixOggChecksums(exclusive Array<uint8> bytes, Array<uint32> table)
+{
+    mutable index position = 0
+    while (position + 27 <= bytes.count)
+    {
+        let segments = index.From(bytes[position + 26])
+        mutable index length = 27 + segments
+        for (let segment in 0..segments)
+        {
+            length = length + index.From(bytes[position + 27 + segment])
+        }
+        index checksumStart = 22
+        index checksumEnd = 26
+        for (let offset in checksumStart..checksumEnd)
+        {
+            bytes[position + offset] = 0
+        }
+        mutable uint32 crc = 0
+        for (let offset in 0..length)
+        {
+            let byte = uint32.From(bytes[position + offset])
+            crc = (crc << 8) ^ table[index.From(((crc >> 24) ^ byte) & 0xFF)]
+        }
+        index four = 4
+        for (let part in 0..four)
+        {
+            bytes[position + 22 + part] = uint8.WrappingFrom(crc >> (uint32.WrappingFrom(part) * 8))
+        }
+        position = position + length
+    }
+}
+
+test VorbisDecodesLikeLibvorbis
+{
+    region frame capacity 1024 * 1024
+    {
+        match (HexBytes(frame, TinyVorbisHex))
+        {
+            Ok(bytes) =>
+            {
+                match (DecodeOggVorbis(frame, bytes))
+                {
+                    Ok(sound) =>
+                    {
+                        Test.ExpectEqual(sound.channels, 2)
+                        Test.ExpectEqual(sound.sampleRate, 8000)
+                        Test.ExpectEqual(sound.samples.count, 4800)
+                        for (let point in 0..TinyVorbisPositions.count)
+                        {
+                            let found = sound.samples[index.From(TinyVorbisPositions[point])]
+                            Test.Expect((found - TinyVorbisSamples[point]).Absolute() < 0.00001)
+                        }
+                        mutable float64 energy = 0.0
+                        for (let sample in sound.samples)
+                        {
+                            let wide = float64.From(sample)
+                            energy = energy + wide * wide
+                        }
+                        Test.Expect((energy - TinyVorbisEnergy).Absolute() < TinyVorbisEnergy * 0.000001)
+                    }
+                    Error(_) => Test.Expect(false)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test BrokenVorbisFilesAreRefused
+{
+    region frame capacity 1024 * 1024
+    {
+        match (HexBytes(frame, TinyVorbisHex))
+        {
+            Ok(bytes) =>
+            {
+                Test.Expect(VorbisProblem(
+                    frame,
+                    bytes[0..20]
+                ) == Option.Some(AudioError.WrongFormat))
+                Test.Expect(VorbisProblem(
+                    frame,
+                    bytes[0..bytes.count - 100]
+                ) == Option.Some(AudioError.Damaged))
+                Test.Expect(VorbisProblem(frame, bytes[0..60]) == Option.Some(AudioError.Damaged))
+                // Испорченный байт без новой контрольной суммы виден сразу.
+                var changed = match (frame.CopyOf(bytes))
+                {
+                    Ok(copy) => copy
+                    Error(_) => return
+                }
+                changed[bytes.count / 2] = changed[bytes.count / 2] ^ 0x10
+                Test.Expect(VorbisProblem(frame, changed) == Option.Some(AudioError.Damaged))
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+/// Испорченные данные с верными контрольными суммами: чтение заканчивается ответом — звуком
+/// или ошибкой, — а не остановкой программы.
+test DamagedVorbisDataNeverStopsTheProgram
+{
+    region frame capacity 4 * 1024 * 1024
+    {
+        match (HexBytes(frame, TinyVorbisHex))
+        {
+            Ok(bytes) =>
+            {
+                let table = match (OggCrcTable(frame))
+                {
+                    Ok(found) => found
+                    Error(_) => return
+                }
+                mutable uint32 seed = 12345
+                mutable index answered = 0
+                index variants = 10
+                for (let variant in 0..variants)
+                {
+                    region work capacity 64 * 1024
+                    {
+                        var changed = match (work.CopyOf(bytes))
+                        {
+                            Ok(copy) => copy
+                            Error(_) => return
+                        }
+                        // Первые варианты портят заголовки (почти весь файл — книги кодов),
+                        // остальные — пакеты звука в последних 300 байтах.
+                        mutable index start = 0
+                        mutable index span = bytes.count - 300
+                        if (variant >= 5)
+                        {
+                            start = bytes.count - 300
+                            span = 300
+                        }
+                        index flips = 1 + variant % 4
+                        for (let _ in 0..flips)
+                        {
+                            seed = seed.WrappingMultiply(1103515245).WrappingAdd(12345)
+                            let place = start + index.From(seed >> 8) % span
+                            // Подписи и длины страниц не трогаем: проверяется кодек, а не Ogg.
+                            if (!IsOggPageHeader(changed, place))
+                            {
+                                changed[place] = changed[place] ^ uint8.WrappingFrom(seed >> 24)
+                            }
+                        }
+                        FixOggChecksums(changed, table)
+                        let _ = VorbisProblem(frame, changed)
+                        answered = answered + 1
+                    }
+                }
+                Test.ExpectEqual(answered, variants)
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+/// Лежит ли байт `place` в заголовке какой-нибудь страницы.
+function boolean IsOggPageHeader(Array<uint8> bytes, index place)
+{
+    mutable index position = 0
+    while (position + 27 <= bytes.count)
+    {
+        let segments = index.From(bytes[position + 26])
+        mutable index length = 27 + segments
+        if (place >= position && place < position + length)
+        {
+            return true
+        }
+        for (let segment in 0..segments)
+        {
+            length = length + index.From(bytes[position + 27 + segment])
+        }
+        position = position + length
+    }
+    return false
+}

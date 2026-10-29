@@ -66,6 +66,18 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/audio/mixer.flick"),
     },
     LibraryFile {
+        name: "<standard>/audio/ogg.flick",
+        text: include_str!("../../../library/standard/audio/ogg.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/audio/vorbis_setup.flick",
+        text: include_str!("../../../library/standard/audio/vorbis_setup.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/audio/vorbis.flick",
+        text: include_str!("../../../library/standard/audio/vorbis.flick"),
+    },
+    LibraryFile {
         name: "<standard>/font/truetype.flick",
         text: include_str!("../../../library/standard/font/truetype.flick"),
     },
