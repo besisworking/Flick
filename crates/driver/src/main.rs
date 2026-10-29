@@ -840,6 +840,53 @@ fn run_with_texts(
     }
 }
 
+/// Итог проверки в интерпретаторе: успех или остановка — и что проверка вывела.
+type InterpretedTest = (Result<(), interpreter::Trap>, String);
+
+/// Проверки интерпретатором, по ядрам процессора: ответ — по порядку `tests`.
+fn interpret_tests(
+    module: &Module,
+    tests: &[intermediate_representation::FunctionId],
+) -> Vec<InterpretedTest> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<InterpretedTest>>> =
+        tests.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(tests.len().max(1));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            // Интерпретатор рекурсивен: потоку — стек как у главного с запасом.
+            let _ = std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    loop {
+                        let position = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(test) = tests.get(position) else {
+                            break;
+                        };
+                        let mut machine = Machine::new(module);
+                        let outcome = machine.call(*test, Vec::new()).map(|_| ());
+                        let output = machine.output().to_string();
+                        *results[position]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some((outcome, output));
+                    }
+                });
+        }
+    });
+    results
+        .into_iter()
+        .map(|result| {
+            result
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(|| (Ok(()), String::new()))
+        })
+        .collect()
+}
+
 /// Запускает проверки по очереди. Каждая выполняется интерпретатором (эталон) и, если не
 /// сказано иное, машинным кодом в отдельном процессе `flick run`: остановка машинного кода
 /// завершает процесс, а проверки должны идти дальше. Проверка прошла, если обе её
@@ -853,25 +900,25 @@ fn run_tests(
 ) -> ExitCode {
     let mut report = String::new();
     let mut failed = 0;
-    // Сначала все проверки интерпретатором; затем те, что прошли, — машинным кодом одним
-    // процессом (разбор и перевод программы — один раз на все).
-    let mut interpreted = Vec::new();
-    for test in tests {
-        let mut machine = Machine::new(module);
-        let outcome = machine.call(*test, Vec::new());
-        interpreted.push((outcome, machine.output().to_string()));
-    }
-    let native_outputs = if use_interpreter_only {
-        HashMap::new()
-    } else {
-        let passed: Vec<String> = tests
-            .iter()
-            .zip(&interpreted)
-            .filter(|(test, (outcome, _))| outcome.is_ok() && !tests_that_stop.contains(test))
-            .map(|(test, _)| module.functions[test.0].name.clone())
-            .collect();
-        native_test_outputs(path, &passed)
-    };
+    // Машинный код — одним процессом (разбор и перевод программы — один раз на все), и
+    // одновременно с интерпретатором: проверки независимы. Интерпретатор раздаёт проверки
+    // по ядрам процессора — у каждой своя машина, программа общая (только для чтения).
+    let (interpreted, native_outputs) = std::thread::scope(|scope| {
+        let native = (!use_interpreter_only).then(|| {
+            let names: Vec<String> = tests
+                .iter()
+                .filter(|test| !tests_that_stop.contains(test))
+                .map(|test| module.functions[test.0].name.clone())
+                .collect();
+            scope.spawn(move || native_test_outputs(path, &names))
+        });
+        let interpreted = interpret_tests(module, tests);
+        let native_outputs = match native {
+            Some(handle) => handle.join().unwrap_or_default(),
+            None => HashMap::new(),
+        };
+        (interpreted, native_outputs)
+    });
     for (test, (outcome, expected_output)) in tests.iter().zip(interpreted) {
         let name = &module.functions[test.0].name;
         let mut problems: Vec<String> = Vec::new();
