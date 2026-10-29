@@ -154,14 +154,26 @@ thread_local! {
 const REGION_ALIGNMENT: usize = 64;
 /// Сколько освобождённых блоков памяти держать про запас.
 const FREE_MEMORY_LIMIT: usize = 16;
+/// Блок запаса не больше этого отдаётся и маленькому региону: касаться его заново дёшево.
+const SMALL_BLOCK: usize = 64 * 1024;
 
 /// Память для региона: из запаса, если там есть подходящий блок, иначе новая.
 #[allow(unsafe_code)]
 fn region_memory(capacity: usize) -> RegionMemory {
     let size = capacity.max(1);
+    // Из запаса — наименьший подходящий блок, и не больше чем вчетверо: иначе маленький
+    // регион забирал бы большой блок, и следующий большой регион брал бы память у системы
+    // заново (и заново её касался).
     let reused = FREE_MEMORY.with(|free| {
         let mut free = free.borrow_mut();
-        let position = free.iter().position(|memory| memory.len() >= size)?;
+        let position = free
+            .iter()
+            .enumerate()
+            .filter(|(_, memory)| {
+                memory.len() >= size && (memory.len() / 4 <= size || memory.len() <= SMALL_BLOCK)
+            })
+            .min_by_key(|(_, memory)| memory.len())
+            .map(|(position, _)| position)?;
         Some(free.swap_remove(position))
     });
     if let Some(memory) = reused {
@@ -319,6 +331,19 @@ extern "C" fn flick_runtime_region_release(header: *mut u64) {
             let mut free = free.borrow_mut();
             if free.len() < FREE_MEMORY_LIMIT {
                 free.push(region.memory);
+                return;
+            }
+            // Запас полон: большой блок дороже взять у системы заново (его надо коснуться
+            // целиком), поэтому он вытесняет самый маленький.
+            let smallest = free
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, memory)| memory.len())
+                .map(|(position, memory)| (position, memory.len()));
+            if let Some((position, length)) = smallest
+                && length < region.memory.len()
+            {
+                free[position] = region.memory;
             }
         });
     }
