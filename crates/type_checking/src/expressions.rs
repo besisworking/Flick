@@ -101,6 +101,23 @@ impl Checker<'_> {
                     );
                     return Type::Error;
                 }
+                // `particles[i]`: элемент, собранный из столбцов (`particles[i].position` —
+                // только свой столбец).
+                if let Some(element) = self.columns_element(&object_type) {
+                    if is_range(index) {
+                        let (start, end) = range_bounds(index);
+                        self.check_expression_against(start, &Type::index());
+                        self.check_expression_against(end, &Type::index());
+                        self.error(
+                            index.span,
+                            "`Columns` has no slices".to_string(),
+                            Some("slice one column: `particles.position[start..end]`".to_string()),
+                        );
+                        return Type::Error;
+                    }
+                    self.check_expression_against(index, &Type::index());
+                    return element;
+                }
                 match self.array_element(&object_type) {
                     // `values[start..end]`: срез — ручка на часть тех же элементов.
                     Some(_) if is_range(index) => {
@@ -660,6 +677,30 @@ impl Checker<'_> {
                 }
                 if Some(*symbol) == self.library.array && member.text == "count" {
                     return Type::index();
+                }
+                // `particles.count` — элементов; `particles.position` — столбец поля:
+                // `Array` тех же данных, без копии.
+                if Some(*symbol) == self.library.columns && arguments.len() == 1 {
+                    if member.text == "count" {
+                        return Type::index();
+                    }
+                    if let Type::Named {
+                        symbol: element,
+                        arguments: element_arguments,
+                    } = &arguments[0]
+                        && let Some(field) = self.struct_fields.get(element).and_then(|fields| {
+                            fields
+                                .iter()
+                                .find(|field| field.name.as_deref() == Some(member.text.as_str()))
+                        })
+                    {
+                        let field_type = field.field_type.substitute(*element, element_arguments);
+                        self.check_field_visibility(*element, member);
+                        return Type::Named {
+                            symbol: self.library.array.unwrap_or(*symbol),
+                            arguments: vec![field_type],
+                        };
+                    }
                 }
                 // Длина текста — в байтах UTF-8 (русская буква — 2 байта), поэтому имя прямое.
                 if Some(*symbol) == self.library.text && member.text == "byteCount" {

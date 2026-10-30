@@ -1409,6 +1409,15 @@ impl<'a> Checker<'a> {
             );
             return Type::Error;
         }
+        // `Columns<T>`: столбцами хранятся поля структуры.
+        if Some(symbol) == self.library.columns
+            && let Some(element) = arguments.first()
+            && !matches!(element, Type::Error | Type::Parameter(_))
+            && let Some(problem) = self.columns_problem(element)
+        {
+            self.error(span, problem, None);
+            return Type::Error;
+        }
         if kind == SymbolKind::TypeAlias {
             return self.alias_target(symbol).substitute(symbol, &arguments);
         }

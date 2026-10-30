@@ -1,0 +1,118 @@
+module columns
+
+// Массив структур «по строкам» (`Array<Body>`) и «по столбцам» (`Columns<Body>`): один и
+// тот же шаг движения 262 144 тел, 16 раз. Шаг читает и пишет только положение и
+// скорость (32 байта из 96 у тела): по строкам кэш тянет и остальные 64 байта каждого
+// тела, по столбцам — только нужное.
+//   flick benchmark examples/columns
+
+struct Body
+{
+    vector3_float32 position
+    vector3_float32 velocity
+    vector4_float32 orientation
+    vector4_float32 color
+    vector4_float32 extents
+    float32 mass
+    float32 drag
+    uint32 material
+    uint32 flags
+}
+
+constant index BodyCount = 262144
+constant index Steps = 16
+
+function Body Resting()
+{
+    let zero3 = vector3_float32{x: 0.0, y: 0.0, z: 0.0}
+    let zero4 = vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0}
+    return Body{
+        position: zero3,
+        velocity: vector3_float32{x: 1.0, y: 0.5, z: 0.25},
+        orientation: zero4,
+        color: zero4,
+        extents: zero4,
+        mass: 1.0,
+        drag: 0.0,
+        material: 0,
+        flags: 0
+    }
+}
+
+benchmark MoveRows
+{
+    region frame capacity 64 * 1024 * 1024
+    {
+        match (frame.NewArray(BodyCount, Resting()))
+        {
+            Ok(created) =>
+            {
+                var bodies = created
+                for (let _ in 0..Steps)
+                {
+                    for (let i in 0..bodies.count)
+                    {
+                        bodies[i].position = bodies[i].position + bodies[i].velocity.Scaled(0.016)
+                    }
+                }
+                Benchmark.Keep(bodies[BodyCount - 1].position.x)
+            }
+            Error(_) => Benchmark.Keep(0)
+        }
+    }
+}
+
+benchmark MoveColumns
+{
+    region frame capacity 64 * 1024 * 1024
+    {
+        match (frame.NewColumns(BodyCount, Resting()))
+        {
+            Ok(created) =>
+            {
+                var bodies = created
+                for (let _ in 0..Steps)
+                {
+                    for (let i in 0..bodies.count)
+                    {
+                        bodies[i].position = bodies[i].position + bodies[i].velocity.Scaled(0.016)
+                    }
+                }
+                Benchmark.Keep(bodies[BodyCount - 1].position.x)
+            }
+            Error(_) => Benchmark.Keep(0)
+        }
+    }
+}
+
+/// То же по столбцам — функцией над двумя массивами-столбцами.
+function void Move(
+    exclusive Array<vector3_float32> positions,
+    shared Array<vector3_float32> velocities
+)
+{
+    for (let i in 0..positions.count)
+    {
+        positions[i] = positions[i] + velocities[i].Scaled(0.016)
+    }
+}
+
+benchmark MoveColumnArrays
+{
+    region frame capacity 64 * 1024 * 1024
+    {
+        match (frame.NewColumns(BodyCount, Resting()))
+        {
+            Ok(created) =>
+            {
+                var bodies = created
+                for (let _ in 0..Steps)
+                {
+                    Move(bodies.position, bodies.velocity)
+                }
+                Benchmark.Keep(bodies.position[BodyCount - 1].x)
+            }
+            Error(_) => Benchmark.Keep(0)
+        }
+    }
+}

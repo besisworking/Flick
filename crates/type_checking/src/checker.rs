@@ -112,6 +112,8 @@ pub(crate) enum AliasState {
 #[derive(Debug, Default)]
 pub(crate) struct LibraryTypes {
     pub(crate) array: Option<SymbolId>,
+    /// `Columns<T>`: массив структур, хранимый по столбцам (`types-v1.md`, раздел 17).
+    pub(crate) columns: Option<SymbolId>,
     pub(crate) result: Option<SymbolId>,
     pub(crate) text: Option<SymbolId>,
     pub(crate) option: Option<SymbolId>,
@@ -297,6 +299,10 @@ impl<'a> Checker<'a> {
             let parameter_count = match symbol.name.as_str() {
                 "Array" => {
                     self.library.array = Some(symbol_id);
+                    1
+                }
+                "Columns" => {
+                    self.library.columns = Some(symbol_id);
                     1
                 }
                 "Result" => {
@@ -738,6 +744,53 @@ impl<'a> Checker<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Тип элемента `Columns<T>` (структура, поля которой лежат столбцами).
+    pub(crate) fn columns_element(&self, value_type: &Type) -> Option<Type> {
+        match value_type {
+            Type::Named { symbol, arguments }
+                if Some(*symbol) == self.library.columns && arguments.len() == 1 =>
+            {
+                Some(arguments[0].clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Можно ли хранить структуру столбцами: это структура без ресурсов и без поля `count`
+    /// (`particles.count` — число элементов). Иначе — что не так.
+    pub(crate) fn columns_problem(&self, element: &Type) -> Option<String> {
+        let Type::Named { symbol, .. } = element else {
+            return Some(format!(
+                "`Columns` stores the fields of a struct, and `{}` is not a struct",
+                self.describe(element)
+            ));
+        };
+        if self.symbol_kind(*symbol) != SymbolKind::Struct {
+            return Some(format!(
+                "`Columns` stores the fields of a struct, and `{}` is not a struct",
+                self.describe(element)
+            ));
+        }
+        // Поля ещё не разобраны (структура объявлена позже) — проверка у `NewColumns`.
+        let fields = self.struct_fields.get(symbol)?;
+        if self.resource_types.contains(symbol) {
+            return Some(format!(
+                "`{}` holds a resource; `Columns` stores only plain values",
+                self.describe(element)
+            ));
+        }
+        if fields
+            .iter()
+            .any(|field| field.name.as_deref() == Some("count"))
+        {
+            return Some(format!(
+                "`{}` has a field `count`, but `particles.count` of `Columns` is the number of elements",
+                self.describe(element)
+            ));
+        }
+        None
     }
 
     // ----- Классификация типов -----

@@ -27,7 +27,7 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 25] = [
+pub(crate) const LIBRARY_TYPES: [&str; 26] = [
     "Console",
     "Gpu",
     "GpuArray",
@@ -47,6 +47,7 @@ pub(crate) const LIBRARY_TYPES: [&str; 25] = [
     "Test",
     "Processor",
     "Array",
+    "Columns",
     "Result",
     "Text",
     "TextCharacters",
@@ -71,8 +72,9 @@ pub(crate) const MEMORY_ERROR_TYPE: &str = "MemoryError";
 pub(crate) const MEMORY_ERROR_VARIANTS: [&str; 1] = ["RegionFull"];
 
 /// Методы региона: `frame.NewArray(count, initial)` — массив в регионе.
-pub(crate) const REGION_METHODS: [&str; 10] = [
+pub(crate) const REGION_METHODS: [&str; 11] = [
     "NewArray",
+    "NewColumns",
     "ReadFile",
     "ReadTextFile",
     "NewPartition",

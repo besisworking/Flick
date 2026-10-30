@@ -124,6 +124,9 @@ pub(crate) struct Lowerer<'a> {
     region_symbol: Option<SymbolId>,
     pub(crate) device_registers_symbol: Option<SymbolId>,
     pub(crate) array_symbol: Option<SymbolId>,
+    pub(crate) columns_symbol: Option<SymbolId>,
+    /// Раскладки `Columns<T>` по раскладке элемента (`columns.rs`).
+    pub(crate) columns_layouts: crate::columns::ColumnsLayouts,
     atomic_symbol: Option<SymbolId>,
     pub(crate) text_symbol: Option<SymbolId>,
     /// `text.Characters()`: тот же текст, по которому `for` идёт символами.
@@ -202,6 +205,8 @@ impl<'a> Lowerer<'a> {
             region_symbol: builtin("Region"),
             device_registers_symbol: builtin("DeviceRegisters"),
             array_symbol: builtin("Array"),
+            columns_symbol: builtin("Columns"),
+            columns_layouts: HashMap::new(),
             atomic_symbol: builtin("Atomic"),
             text_symbol: builtin("Text"),
             text_characters_symbol: builtin("TextCharacters"),
@@ -787,6 +792,12 @@ impl<'a> Lowerer<'a> {
         }
         if Some(symbol) == self.region_symbol {
             return Ok(IrType::Region);
+        }
+        if Some(symbol) == self.columns_symbol {
+            let IrType::Struct(element) = self.lower_type(&arguments[0], span)? else {
+                return unsupported(span, "`Columns` of a value that is not a struct");
+            };
+            return Ok(IrType::Struct(self.columns_layout(element)));
         }
         if Some(symbol) == self.dma_region_symbol {
             return Ok(IrType::Struct(self.dma_layout()));

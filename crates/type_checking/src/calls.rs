@@ -22,6 +22,32 @@ impl Checker<'_> {
         expected: Option<&Type>,
         span: Span,
     ) -> Type {
+        let result = self.call_unchecked(callee, type_arguments, arguments, expected, span);
+        // `frame.NewColumns(count, initial)`: столбцами хранятся только поля структуры.
+        if let Type::Named {
+            arguments: result_arguments,
+            ..
+        } = &result
+            && let Some(element) = result_arguments
+                .first()
+                .and_then(|columns| self.columns_element(columns))
+            && matches!(&callee.kind, ExpressionKind::Member { member, .. } if member.text == "NewColumns")
+            && let Some(problem) = self.columns_problem(&element)
+        {
+            self.error(span, problem, None);
+            return Type::Error;
+        }
+        result
+    }
+
+    fn call_unchecked(
+        &mut self,
+        callee: &Expression,
+        type_arguments: &[TypeReference],
+        arguments: &[Argument],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
         let target = self.referenced_symbol(callee);
         if let Some(symbol) = target
             && matches!(
@@ -1339,7 +1365,7 @@ impl Checker<'_> {
                     },
                 });
             }
-            "NewArray" | "CopyOf" | "NewAtomic" => {}
+            "NewArray" | "CopyOf" | "NewAtomic" | "NewColumns" => {}
             _ => return None,
         }
         let element_parameter = TypeParameter {
@@ -1374,13 +1400,16 @@ impl Checker<'_> {
             return_type: Type::Named {
                 symbol: self.library.result?,
                 arguments: vec![
-                    if self.symbol_name(method) == "NewAtomic" {
-                        Type::Named {
+                    match self.symbol_name(method) {
+                        "NewAtomic" => Type::Named {
                             symbol: self.library.atomic?,
                             arguments: vec![element.clone()],
-                        }
-                    } else {
-                        array
+                        },
+                        "NewColumns" => Type::Named {
+                            symbol: self.library.columns?,
+                            arguments: vec![element.clone()],
+                        },
+                        _ => array,
                     },
                     memory_error,
                 ],

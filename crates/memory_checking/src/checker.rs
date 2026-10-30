@@ -412,6 +412,7 @@ impl<'a> FunctionChecker<'a> {
                 let name = self.name_of(*symbol);
                 if self.program.symbol(*symbol).location.is_none()
                     && (name == "Array"
+                        || name == "Columns"
                         || name == "Region"
                         || name == "Atomic"
                         || (counts_text && name == "Text"))
@@ -1133,7 +1134,7 @@ impl<'a> FunctionChecker<'a> {
             && self.program.symbol(target).location.is_none()
             && matches!(
                 self.name_of(target),
-                "NewArray" | "NewAtomic" | "NewDynamic"
+                "NewArray" | "NewColumns" | "NewAtomic" | "NewDynamic"
             )
             && matches!(self.program.symbol(target).kind,
                 SymbolKind::Method { owner } if self.name_of(owner) == "Region")

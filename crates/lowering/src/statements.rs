@@ -76,6 +76,12 @@ impl Lowerer<'_> {
                 state.locals.insert(symbol, local);
             }
             StatementKind::Assignment { target, value } => {
+                // `particles[i] = value` у `Columns<T>`: каждое поле — в свой столбец.
+                if let Some((columns, index)) = self.columns_element_access(state, target)? {
+                    let value = self.lower_expression(state, value)?;
+                    self.scatter_columns_element(state, columns, index, value);
+                    return Ok(());
+                }
                 // `position.x = 1.0`: компонент вектора живёт внутри регистра, поэтому
                 // вектор читается, в нём заменяется одно число, и он записывается обратно.
                 if let ExpressionKind::Member { object, member } = &target.kind {

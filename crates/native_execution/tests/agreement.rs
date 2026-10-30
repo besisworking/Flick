@@ -4604,3 +4604,66 @@ fn void_results_match_with_and_without_a_wildcard() {
         2
     );
 }
+
+/// `Columns<T>`: поля — каждое в своём столбце; элемент собирается и раскладывается, поле
+/// элемента и столбец — одни данные. Нет места под столбец — `Error`.
+#[test]
+fn columns_keep_each_field_in_its_own_array() {
+    let module = compile_one(&[
+        "struct Body",
+        "{",
+        "    vector3_float32 position",
+        "    vector3_float32 velocity",
+        "    float32 mass",
+        "    uint32 tag",
+        "}",
+        "",
+        "function void Move(exclusive Array<vector3_float32> positions, shared Array<vector3_float32> velocities, float32 seconds)",
+        "{",
+        "    for (let i in 0..positions.count)",
+        "    {",
+        "        positions[i] = positions[i] + velocities[i].Scaled(seconds)",
+        "    }",
+        "}",
+        "",
+        "function float32 Run(int32 count)",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        let start = Body{position: vector3_float32{x: 0.0, y: 0.0, z: 0.0}, velocity: vector3_float32{x: 1.0, y: 2.0, z: 3.0}, mass: 2.0, tag: 7}",
+        "        let wanted = index.TryFrom(count).Or(0)",
+        "        match (frame.NewColumns(wanted, start))",
+        "        {",
+        "            Ok(created) =>",
+        "            {",
+        "                var bodies = created",
+        "                for (let i in 0..bodies.count)",
+        "                {",
+        "                    bodies[i].mass = float32.NearestFrom(i)",
+        "                    bodies[i].velocity.x = float32.NearestFrom(i) * 0.5",
+        "                }",
+        "                Move(bodies.position, bodies.velocity, 2.0)",
+        "                let last = bodies[bodies.count - 1]",
+        "                bodies[0] = Body{position: last.position, velocity: last.velocity, mass: last.mass + 1.0, tag: last.tag + 1}",
+        "                let first = bodies[0]",
+        "                return first.position.x * 1000.0 + first.mass * 10.0 + float32.NearestFrom(first.tag) + bodies.mass[0] + bodies.velocity[0].y",
+        "            }",
+        "            Error(_) => return -1.0",
+        "        }",
+        "    }",
+        "}",
+    ]);
+    // 1…20 тел помещаются, 1000 — нет (4 КБ региона): `Error`.
+    let compared = assert_agreement(&module, "game.Run", &integers(&[1, 2, 7, 20, 1000]));
+    assert_eq!(compared, 5);
+    let value = Machine::new(&module)
+        .call_by_name("game.Run", vec![Value::Integer(7)])
+        .expect("runs");
+    // Последнее тело (6): скорость x = 3, положение x = 6; масса 6 + 1 = 7; метка 8; столбец
+    // массы — та же 7; скорость y = 2.
+    assert_eq!(value, Value::Float(6000.0 + 70.0 + 8.0 + 7.0 + 2.0));
+    let refused = Machine::new(&module)
+        .call_by_name("game.Run", vec![Value::Integer(1000)])
+        .expect("runs");
+    assert_eq!(refused, Value::Float(-1.0));
+}

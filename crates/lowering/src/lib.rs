@@ -15,6 +15,7 @@
 //!   блоки убираются, цепочки склеиваются.
 
 mod cleanup;
+mod columns;
 mod constants;
 mod drawing;
 mod dynamic;

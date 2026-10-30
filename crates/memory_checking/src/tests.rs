@@ -647,3 +647,51 @@ fn call_results_point_only_where_the_function_takes_them() {
         ]
     );
 }
+
+#[test]
+fn columns_of_one_value_are_separate_data() {
+    assert_eq!(
+        messages(&[
+            "struct Body",
+            "{",
+            "    vector3_float32 position",
+            "    vector3_float32 velocity",
+            "}",
+            "",
+            "function void Move(exclusive Array<vector3_float32> positions, shared Array<vector3_float32> velocities)",
+            "{",
+            "}",
+            "",
+            "task void Push(exclusive Array<vector3_float32> positions)",
+            "{",
+            "}",
+            "",
+            "task void Look(shared Array<vector3_float32> velocities)",
+            "{",
+            "}",
+            "",
+            "function Result<void, MemoryError> Use(shared Region frame)",
+            "{",
+            "    let zero = vector3_float32{x: 0.0, y: 0.0, z: 0.0}",
+            "    var bodies = try frame.NewColumns(4, Body{position: zero, velocity: zero})",
+            "    Move(bodies.position, bodies.velocity)",
+            "    Move(bodies.position, bodies.position)",
+            "    parallel",
+            "    {",
+            "        Push(bodies.position)",
+            "        Look(bodies.velocity)",
+            "    }",
+            "    parallel",
+            "    {",
+            "        Push(bodies.velocity)",
+            "        Look(bodies.velocity)",
+            "    }",
+            "    return ok()",
+            "}",
+        ]),
+        vec![
+            "26: `bodies` is passed as `exclusive` and also as another argument of the same call",
+            "34: `bodies` is changed by `Push` and also used by `Look` in the same `parallel` block",
+        ]
+    );
+}

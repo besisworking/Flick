@@ -3337,3 +3337,46 @@ fn copies_are_drawn_by_their_own_call() {
         ]
     );
 }
+
+#[test]
+fn columns_store_the_fields_of_a_struct() {
+    assert_eq!(
+        analyze_one(&[
+            "struct Body",
+            "{",
+            "    vector3_float32 position",
+            "    float32 mass",
+            "}",
+            "",
+            "struct Counted",
+            "{",
+            "    uint32 count",
+            "}",
+            "",
+            "function Result<float32, MemoryError> Use(shared Region frame, exclusive Columns<Body> bodies, Columns<int32> numbers)",
+            "{",
+            "    let more = try frame.NewColumns(4, Body{position: vector3_float32{x: 0.0, y: 0.0, z: 0.0}, mass: 1.0})",
+            "    let counted = try frame.NewColumns(4, Counted{count: 1})",
+            "    let positions = bodies.position",
+            "    let total = bodies.count + more.count + positions.count",
+            "    bodies[0].mass = 2.0",
+            "    bodies[1] = more[0]",
+            "    let body = bodies[2]",
+            "    for (let one in bodies)",
+            "    {",
+            "    }",
+            "    let part = bodies[0..2]",
+            "    let unknown = bodies.speed",
+            "    return ok(body.mass + bodies.mass[3] + float32.NearestFrom(total))",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `Columns` stores the fields of a struct, and `int32` is not a struct",
+            "error: `Counted` has a field `count`, but `particles.count` of `Columns` is the number of elements",
+            "error: a loop over `Columns` goes by number: each element is spread over its columns",
+            "error: `Columns` has no slices",
+            "error: `Columns<Body>` has no field `speed`",
+        ]
+    );
+}

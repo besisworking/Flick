@@ -234,6 +234,14 @@ impl Checker<'_> {
                 let variable = &for_statement.variable;
                 let element_type = if iterable_type.is_error() {
                     Type::Error
+                } else if self.columns_element(&iterable_type).is_some() {
+                    self.error(
+                        for_statement.iterable.span,
+                        "a loop over `Columns` goes by number: each element is spread over its columns"
+                            .to_string(),
+                        Some("write `for (let i in 0..particles.count)` and use `particles[i].position`".to_string()),
+                    );
+                    Type::Error
                 } else if let Some(element) = self.array_element(&iterable_type) {
                     element
                 } else if let Type::Range(bound) = &iterable_type {

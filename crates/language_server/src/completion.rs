@@ -392,13 +392,13 @@ fn method_result(analysis: &Analysis, target: &Target, name: &str) -> Option<Typ
     })
 }
 
-/// Тип элемента массива (`values[i]`): у `Array<T>` и `GpuArray<T>` — `T`.
+/// Тип элемента массива (`values[i]`): у `Array<T>`, `GpuArray<T>` и `Columns<T>` — `T`.
 fn element_type(analysis: &Analysis, value_type: &Type) -> Option<Type> {
     let Type::Named { symbol, arguments } = value_type else {
         return None;
     };
     let name = &analysis.checked.program.symbol(*symbol).name;
-    (matches!(name.as_str(), "Array" | "GpuArray") && arguments.len() == 1)
+    (matches!(name.as_str(), "Array" | "GpuArray" | "Columns") && arguments.len() == 1)
         .then(|| arguments[0].clone())
 }
 

@@ -102,6 +102,13 @@ impl Lowerer<'_> {
                 ))
             }
             ExpressionKind::Index { .. } => {
+                if let Some((columns, index)) = self.columns_element_access(state, expression)? {
+                    let IrType::Struct(element) = self.expression_ir_type(state, expression)?
+                    else {
+                        return unsupported(span, "an element of `Columns` that is not a struct");
+                    };
+                    return Ok(self.gather_columns_element(state, columns, index, element));
+                }
                 let pointer = self.lower_place(state, expression)?;
                 let value_type = self.expression_ir_type(state, expression)?;
                 Ok(self.append(state, Operation::Load { pointer }, value_type))
@@ -395,6 +402,46 @@ impl Lowerer<'_> {
     ) -> LoweringResult<ValueId> {
         let object_type = self.expression_type(state, object);
         let value_type = self.expression_ir_type(state, expression)?;
+        // `particles.count`, `particles.position` (столбец) у `Columns<T>`.
+        if let Some(element_type) = self.columns_element_type(&object_type) {
+            let columns = self.lower_expression(state, object)?;
+            let field = if member.text == "count" {
+                0
+            } else {
+                match self.field_index(&element_type, &member.text) {
+                    Some((_, field)) => field + 1,
+                    None => {
+                        return unsupported(member.span, format!("the column `{}`", member.text));
+                    }
+                }
+            };
+            return Ok(self.append(
+                state,
+                Operation::ExtractField {
+                    value: columns,
+                    field,
+                },
+                value_type,
+            ));
+        }
+        // `particles[i].position`: только свой столбец.
+        if let ExpressionKind::Index {
+            object: columns_object,
+            ..
+        } = &object.kind
+            && self
+                .columns_element_type(&self.expression_type(state, columns_object))
+                .is_some()
+        {
+            let Some((_, field)) = self.field_index(&object_type, &member.text) else {
+                return unsupported(member.span, format!("the field `{}`", member.text));
+            };
+            let Some((columns, index)) = self.columns_element_access(state, object)? else {
+                return unsupported(member.span, "an element of `Columns`");
+            };
+            let pointer = self.column_address(state, columns, field, index);
+            return Ok(self.append(state, Operation::Load { pointer }, value_type));
+        }
         if let Type::Named { symbol, .. } = &object_type
             && Some(*symbol) == self.array_symbol_id()
             && member.text == "count"
@@ -461,6 +508,10 @@ impl Lowerer<'_> {
                 let Some((_, field)) = self.field_index(&object_type, &member.text) else {
                     return Ok(None);
                 };
+                // `particles[i].position`: место — в столбце поля.
+                if let Some((columns, index)) = self.columns_element_access(state, object)? {
+                    return Ok(Some(self.column_address(state, columns, field, index)));
+                }
                 let Some(pointer) = self.place_if_in_memory(state, object)? else {
                     return Ok(None);
                 };
@@ -475,6 +526,12 @@ impl Lowerer<'_> {
             ExpressionKind::Index { index, .. } if is_range(index) => Ok(None),
             ExpressionKind::Index { object, index } => {
                 let object_type = self.expression_type(state, object);
+                if self.columns_element_type(&object_type).is_some() {
+                    return unsupported(
+                        expression.span,
+                        "an element of `Columns` as one place (it is spread over the columns): change its fields `particles[i].position = ...` or assign it whole",
+                    );
+                }
                 if self.is_gpu_array_type(&object_type) {
                     // `numbers[thread.index]` в ядре: элемент массива видеокарты.
                     let gpu_array = self.lower_expression(state, object)?;
@@ -1662,6 +1719,9 @@ impl Lowerer<'_> {
         }
         if name == "NewArray" {
             return self.lower_new_array(state, callee, arguments, expression, result_type);
+        }
+        if name == "NewColumns" {
+            return self.lower_new_columns(state, callee, arguments, expression, result_type);
         }
         if let SymbolKind::Method { owner } = self.program.symbol(method).kind
             && self.program.symbol(owner).location.is_none()
