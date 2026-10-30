@@ -52,6 +52,7 @@ pub(crate) mod op {
     pub const IMAGE: u16 = 100;
     pub const IMAGE_QUERY_SIZE_LOD: u16 = 103;
     pub const IMAGE_QUERY_SIZE: u16 = 104;
+    pub const IMAGE_QUERY_LEVELS: u16 = 106;
     pub const CONVERT_F_TO_U: u16 = 109;
     pub const CONVERT_F_TO_S: u16 = 110;
     pub const CONVERT_S_TO_F: u16 = 111;

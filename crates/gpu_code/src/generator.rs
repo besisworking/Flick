@@ -1795,18 +1795,19 @@ impl<'m> Generator<'m> {
                 _ => self.textures[texture_index].sampling = Some(sampling),
             }
             let point = self.id(state, arguments[1])?;
-            // Уровень детализации: свой у `Sample…Level`, иначе — 0.
-            let level = if texture_functions::has_level(function_name) {
-                self.id(state, arguments[2])?
-            } else {
-                let float = self.type_id(TypeKey::Float);
-                self.constant_bits(float, 0)
-            };
+            if texture_functions::has_level(function_name) {
+                let level = self.id(state, arguments[2])?;
+                return Ok(Value::Id(
+                    self.emit_level_sample(state, handle, point, level, nearest)?,
+                ));
+            }
+            let float = self.type_id(TypeKey::Float);
+            let zero = self.constant_bits(float, 0);
             return Ok(Value::Id(self.emit(
                 state,
                 op::IMAGE_SAMPLE_EXPLICIT_LOD,
                 color_type,
-                &[handle, point, image::LOD_OPERAND, level],
+                &[handle, point, image::LOD_OPERAND, zero],
             )));
         }
         // Картинка без сэмплера: размеры и точное чтение.
@@ -1885,6 +1886,70 @@ impl<'m> Generator<'m> {
                 &[image_id, point, image::LOD_OPERAND, int_zero],
             )
         }))
+    }
+
+    /// `Sample…Level`: уровень выбирает сам шейдер по шагам эталона (`GpuTexture.Sample…Level`:
+    /// ограничение 0…(уровней − 1), ближайший уровень `⌈λ + 0,5⌉ − 1` или смесь двух
+    /// соседних), а видеокарта читает только целые уровни. Своё смешивание уровней драйвер
+    /// так не подменит (видеокарты NVIDIA смешивают уровни не по правилам Vulkan).
+    fn emit_level_sample(
+        &mut self,
+        state: &mut FunctionState,
+        handle: u32,
+        point: u32,
+        level: u32,
+        nearest: bool,
+    ) -> Result<u32> {
+        let float = self.type_id(TypeKey::Float);
+        let int = self.type_id(TypeKey::Int { signed: true });
+        let bool_type = self.bool_type();
+        let color_type = self.ir_type(&IrType::Vector(4))?;
+        let image_type = self.type_id(TypeKey::Image {
+            storage: false,
+            float: false,
+        });
+        let image_id = self.emit(state, op::IMAGE, image_type, &[handle]);
+        let levels = self.emit(state, op::IMAGE_QUERY_LEVELS, int, &[image_id]);
+        let levels = self.emit(state, op::CONVERT_S_TO_F, float, &[levels]);
+        let one = self.float_value(1.0);
+        let zero = self.float_value(0.0);
+        let last = self.emit_exact(state, op::F_SUB, float, &[levels, one]);
+        let positive = self.emit(state, op::F_ORD_GREATER_THAN, bool_type, &[level, zero]);
+        let raised = self.emit(state, op::SELECT, float, &[positive, level, zero]);
+        let above = self.emit(state, op::F_ORD_GREATER_THAN, bool_type, &[raised, last]);
+        let lod = self.emit(state, op::SELECT, float, &[above, last, raised]);
+        let sample = |generator: &mut Self, state: &mut FunctionState, at: u32| {
+            generator.emit(
+                state,
+                op::IMAGE_SAMPLE_EXPLICIT_LOD,
+                color_type,
+                &[handle, point, image::LOD_OPERAND, at],
+            )
+        };
+        if nearest {
+            let half = self.float_value(0.5);
+            let shifted = self.emit_exact(state, op::F_ADD, float, &[lod, half]);
+            let ceiling = self.glsl_call(state, float, glsl::CEIL, &[shifted]);
+            let chosen = self.emit_exact(state, op::F_SUB, float, &[ceiling, one]);
+            return Ok(sample(self, state, chosen));
+        }
+        let floor = self.glsl_call(state, float, glsl::FLOOR, &[lod]);
+        let fraction = self.emit_exact(state, op::F_SUB, float, &[lod, floor]);
+        let lower = sample(self, state, floor);
+        let next = self.emit_exact(state, op::F_ADD, float, &[floor, one]);
+        let upper = sample(self, state, next);
+        let rest = self.emit_exact(state, op::F_SUB, float, &[one, fraction]);
+        let exact = self.emit(state, op::F_ORD_EQUAL, bool_type, &[fraction, zero]);
+        let mut lanes = Vec::new();
+        for lane in 0..4 {
+            let low = self.emit(state, op::COMPOSITE_EXTRACT, float, &[lower, lane]);
+            let high = self.emit(state, op::COMPOSITE_EXTRACT, float, &[upper, lane]);
+            let low_part = self.emit_exact(state, op::F_MUL, float, &[low, rest]);
+            let high_part = self.emit_exact(state, op::F_MUL, float, &[high, fraction]);
+            let mixed = self.emit_exact(state, op::F_ADD, float, &[low_part, high_part]);
+            lanes.push(self.emit(state, op::SELECT, float, &[exact, low, mixed]));
+        }
+        Ok(self.emit(state, op::COMPOSITE_CONSTRUCT, color_type, &lanes))
     }
 
     /// Цвет картинки хранения текстуры `GpuTexture`: если её бит в слове sRGB ядра стоит —

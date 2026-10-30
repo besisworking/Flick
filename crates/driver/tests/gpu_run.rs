@@ -452,12 +452,10 @@ vertex function Grounded Lay(Ground ground)
     return Grounded{position: ground.place, surface: ground.surface}
 }
 
-/// Уровень детализации — по тому, как `surface` меняется от пикселя к пикселю. Ближайшая
-/// точка ближайшего уровня: сглаживание между уровнями видеокарты NVIDIA делают по-своему
-/// («оптимизация трилинейной фильтрации» драйвера), а выбор уровня у всех один.
+/// Уровень детализации — по тому, как `surface` меняется от пикселя к пикселю.
 fragment function vector4_float32 Tiles(Grounded pixel, shared GpuTexture tiles)
 {
-    return tiles.SampleNearest(pixel.surface)
+    return tiles.Sample(pixel.surface)
 }
 
 /// Линейная яркость → ступень sRGB (0…1); кубический корень — шагами Ньютона.

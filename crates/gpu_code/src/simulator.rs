@@ -1185,6 +1185,20 @@ impl Machine<'_, '_> {
                     },
                 );
             }
+            op::IMAGE_QUERY_LEVELS => {
+                let Value::Image {
+                    binding,
+                    storage: false,
+                    with_sampler: false,
+                } = self.get(operands[2])?
+                else {
+                    return Err(
+                        "a level query of something that is not a sampled image".to_string()
+                    );
+                };
+                let levels = self.image_levels(binding);
+                self.set(operands[1], Value::Word(levels));
+            }
             op::IMAGE_QUERY_SIZE | op::IMAGE_QUERY_SIZE_LOD => {
                 let Value::Image {
                     binding,
