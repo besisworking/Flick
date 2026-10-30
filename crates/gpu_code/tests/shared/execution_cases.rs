@@ -2092,7 +2092,9 @@ const MIPMAPS: &[&str] = &[
     "    image.Write(thread.x, thread.y, vector4_float32{x: red, y: green, z: blue, w: 1.0})",
     "}",
     "",
-    "/// Явные уровни: дробные (смесь соседних) и ближайший; точки — внутри точек уровня 0.",
+    "/// Явные уровни: целые у сглаженного (смесь соседних уровней видеокарты NVIDIA делают",
+    "/// по-своему — «оптимизация трилинейной фильтрации» драйвера), дробные у ближайшего;",
+    "/// точки — внутри точек уровня 0.",
     "kernel(16) function void Levels(GpuThread thread, shared GpuTexture smooth, shared GpuTexture nearest, exclusive GpuTexture first, exclusive GpuTexture second, float32 bias)",
     "{",
     "    let width = smooth.Width()",
@@ -2101,7 +2103,8 @@ const MIPMAPS: &[&str] = &[
     "    let down = float32.NearestFrom(thread.x * 7 % (3 * height)) - float32.NearestFrom(height) + 0.2 + 0.25 * float32.NearestFrom(thread.x / 3 % 3)",
     "    let point = vector2_float32{x: across / float32.NearestFrom(width), y: down / float32.NearestFrom(height)}",
     "    let level = float32.NearestFrom(thread.x % 7) * 0.37 + bias - 0.5",
-    "    first.Write(thread.x, thread.y, smooth.SampleLevel(point, level))",
+    "    let whole = float32.NearestFrom(thread.x % 4) - 1.0",
+    "    first.Write(thread.x, thread.y, smooth.SampleLevel(point, whole))",
     "    second.Write(thread.x, thread.y, nearest.SampleNearestLevel(point, level))",
     "}",
     "",
@@ -2149,6 +2152,24 @@ const MIPMAPS: &[&str] = &[
     "    image.Write(1, 0, vector4_float32{x: 1.0, y: 1.0, z: 1.0, w: 1.0})",
     "    try image.BuildMipmaps()",
     "    return ok(image.SampleLevel(vector2_float32{x: 0.5, y: 0.5}, 1.0).x)",
+    "}",
+    "",
+    "/// Смесь уровней: уровень 0,25 картинки 2×1 — три четверти уровня 0 и четверть уровня 1.",
+    "may_block function Result<vector4_float32, GpuError> MixedLevelOf()",
+    "{",
+    "    var image = try Gpu.NewTexture(2, 1, vector4_float32{x: 0.2, y: 0.0, z: 0.0, w: 1.0})",
+    "    image.Write(1, 0, vector4_float32{x: 0.6, y: 1.0, z: 0.0, w: 1.0})",
+    "    try image.BuildMipmaps()",
+    "    return ok(image.SampleLevel(vector2_float32{x: 0.25, y: 0.5}, 0.25))",
+    "}",
+    "",
+    "may_block function float32 MixedLevel()",
+    "{",
+    "    return match (MixedLevelOf())",
+    "    {",
+    "        Ok(color) => color.x",
+    "        Error(_) => -1.0",
+    "    }",
     "}",
     "",
     "may_block function float32 SrgbAverage()",
@@ -2292,4 +2313,15 @@ fn mipmap_levels_match_the_processor() {
     };
     let expected = intermediate_representation::srgb::decode(188.0 / 255.0);
     assert_eq!(average as f32, expected);
+    // Уровень 0,25: точка (0,25; 0,5) уровня 0 — ровно первая точка (51), уровень 1 —
+    // среднее (0,2 + 0,6) / 2 → ступень 102.
+    let mixed = Machine::new(&module)
+        .call_by_name("game.MixedLevel", Vec::new())
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let Value::Float(mixed) = mixed else {
+        panic!("{mixed:?}");
+    };
+    let lower = 51.0f32 / 255.0;
+    let upper = 102.0f32 / 255.0;
+    assert_eq!(mixed as f32, lower * 0.75 + upper * 0.25);
 }
