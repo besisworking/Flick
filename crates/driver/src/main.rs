@@ -1529,13 +1529,21 @@ fn resource_lines(
 /// Строка `flick gpu` о текстуре: что привязать в Vulkan.
 fn texture_line(texture: &gpu_code::TextureBinding) -> String {
     format!(
-        "  set 0, binding {}: texture RGBA8 ({})\n",
+        "  set 0, binding {}: texture {} ({})\n",
         texture.binding,
+        if texture.is_float { "RGBA32F" } else { "RGBA8" },
         if texture.is_written {
-            "storage image R8G8B8A8_UNORM, written".to_string()
+            format!(
+                "storage image {}, written",
+                if texture.is_float {
+                    "R32G32B32A32_SFLOAT"
+                } else {
+                    "R8G8B8A8_UNORM"
+                }
+            )
         } else {
             format!(
-                "combined image sampler: {}, {}",
+                "combined image sampler: {}, {}; mip levels chosen and blended in the shader",
                 if texture.sampling.nearest {
                     "nearest"
                 } else {

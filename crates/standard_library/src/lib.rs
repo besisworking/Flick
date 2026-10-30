@@ -154,6 +154,10 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/image/qoi.flick"),
     },
     LibraryFile {
+        name: "<standard>/image/texture.flick",
+        text: include_str!("../../../library/standard/image/texture.flick"),
+    },
+    LibraryFile {
         name: "<standard>/geometry/frustum.flick",
         text: include_str!("../../../library/standard/geometry/frustum.flick"),
     },

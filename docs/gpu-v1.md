@@ -319,7 +319,8 @@ fragment function vector4_float32 Shade(Painted pixel, shared GpuTexture albedo)
 - Картинка из файла — тремя вызовами: `frame.ReadFile(path)`, `DecodePng` /
   `DecodeQoi` (`standard.image`) и `texture.WritePixels(image.pixels)` у текстуры
   `Gpu.NewSrgbTexture(image.width, image.height, …)` (байты PNG — уже sRGB); затем, для
-  3D, `try texture.BuildMipmaps()`.
+  3D, `try texture.BuildMipmaps()`. Короче — `standard.image.TextureFromImage(image, mipmaps)`: то же
+  одним вызовом.
 
 **SPIR-V.** `shared`-текстура — `OpTypeSampledImage` (картинка со своим сэмплером:
 билинейный или ближайшая точка, `repeat` или край — по тому, каким `Sample…` её читают;

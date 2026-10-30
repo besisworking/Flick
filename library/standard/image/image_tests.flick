@@ -99,3 +99,31 @@ test PicturesGoIntoTextures
         }
     }
 }
+
+test PicturesBecomeSrgbTexturesWithLevels
+{
+    region frame capacity 4096
+    {
+        match (DecodeQoi(frame, Sample))
+        {
+            Ok(image) =>
+            {
+                match (TextureFromImage(image, true))
+                {
+                    Ok(texture) =>
+                    {
+                        // 6×3 → уровни 6×3, 3×1, 1×1.
+                        Test.ExpectEqual(texture.Levels(), 3)
+                        // Точка (2, 1): (199, 255, 8, 128) — цвет раскодирован из sRGB.
+                        let color = texture.Read(2, 1)
+                        Test.Expect(color.x < 199.0 / 255.0)
+                        Test.ExpectEqual(color.y, 1.0)
+                        Test.ExpectEqual(color.w, 128.0 / 255.0)
+                    }
+                    Error(_) => Test.Expect(false)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

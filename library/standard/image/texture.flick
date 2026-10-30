@@ -1,0 +1,16 @@
+module standard.image
+
+/// Картинка → текстура видеокарты в цветах sRGB (байты PNG и QOI — уже sRGB: чтение даёт
+/// линейную яркость). `mipmaps` — сразу построить уровни детализации (для 3D).
+public function Result<GpuTexture, GpuError> TextureFromImage(Image image, boolean mipmaps)
+{
+    let clear = vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0}
+    var texture = try Gpu.NewSrgbTexture(image.width, image.height, clear)
+    // Точек у картинки ровно ширина × высота: запись всегда удаётся.
+    let _ = texture.WritePixels(image.pixels)
+    if (mipmaps)
+    {
+        try texture.BuildMipmaps()
+    }
+    return ok(texture)
+}

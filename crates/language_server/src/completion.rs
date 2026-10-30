@@ -202,6 +202,21 @@ fn members(
         Target::Value(value_type) => {
             let describe = |field_type: &Type| typed.describe_type(program, field_type);
             match &value_type {
+                Type::Named { .. } if columns_element(analysis, &value_type).is_some() => {
+                    found.insert("count".to_string(), (Kind::Field, "index".to_string()));
+                    let element =
+                        columns_element(analysis, &value_type).unwrap_or(value_type.clone());
+                    if let Type::Named { symbol, .. } = &element {
+                        for field in typed.struct_fields.get(symbol).into_iter().flatten() {
+                            let column = field.name.as_ref().and_then(|name| {
+                                Some((name, field_type(analysis, &value_type, name)?))
+                            });
+                            if let Some((name, column)) = column {
+                                found.insert(name.clone(), (Kind::Field, describe(&column)));
+                            }
+                        }
+                    }
+                }
                 Type::Named { symbol, arguments } => {
                     for field in typed.struct_fields.get(symbol).into_iter().flatten() {
                         if let Some(name) = &field.name {
@@ -402,8 +417,28 @@ fn element_type(analysis: &Analysis, value_type: &Type) -> Option<Type> {
         .then(|| arguments[0].clone())
 }
 
-/// Тип поля (или числа вектора) значения.
+/// Тип элемента `Columns<T>` — `T`; у других типов — ничего.
+fn columns_element(analysis: &Analysis, value_type: &Type) -> Option<Type> {
+    let Type::Named { symbol, arguments } = value_type else {
+        return None;
+    };
+    (analysis.checked.program.symbol(*symbol).name == "Columns" && arguments.len() == 1)
+        .then(|| arguments[0].clone())
+}
+
+/// Тип поля (или числа вектора) значения. У `Columns<T>`: `count` — `index`, поле `T` —
+/// весь его столбец, `Array` из значений поля.
 fn field_type(analysis: &Analysis, value_type: &Type, name: &str) -> Option<Type> {
+    if let Some(element) = columns_element(analysis, value_type) {
+        if name == "count" {
+            return Some(Type::Primitive(Primitive::Index));
+        }
+        let column = field_type(analysis, &element, name)?;
+        return Some(Type::Named {
+            symbol: builtin_symbol(analysis, "Array")?,
+            arguments: vec![column],
+        });
+    }
     match value_type {
         Type::Named { symbol, arguments } => analysis
             .checked

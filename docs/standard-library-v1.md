@@ -250,6 +250,11 @@ for (let other in found.Items())
 у текстуры видеокарты. `ImageError`: `WrongFormat`, `Unsupported`, `Damaged`, `RegionFull`. Точки и таблица
 недавних цветов (256 байт) — в регионе `frame`.
 
+`TextureFromImage(image, mipmaps)` → `Result<GpuTexture, GpuError>` — картинка сразу в
+текстуру sRGB (`Gpu.NewSrgbTexture` + `WritePixels`; байты PNG и QOI — уже sRGB, чтение даёт
+линейную яркость); `mipmaps = true` — ещё и уровни детализации (`BuildMipmaps`, для 3D).
+Пример ниже делает то же вручную — с текстурой UNORM, где байты читаются как есть.
+
 ```flick
 may_block function Result<GpuTexture, LoadError> LoadTexture(shared Region level, Text path)
 {
