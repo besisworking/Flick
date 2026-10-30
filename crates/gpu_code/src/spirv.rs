@@ -11,6 +11,9 @@ pub(crate) mod op {
     pub const ENTRY_POINT: u16 = 15;
     pub const EXECUTION_MODE: u16 = 16;
     pub const CAPABILITY: u16 = 17;
+    /// Разность значения с соседним пикселем пары квадрата 2×2 (по `x`, по `y`).
+    pub const DPDX_FINE: u16 = 210;
+    pub const DPDY_FINE: u16 = 211;
     pub const EXTENSION: u16 = 10;
     pub const TYPE_VOID: u16 = 19;
     pub const TYPE_BOOL: u16 = 20;
@@ -168,6 +171,7 @@ pub(crate) mod image {
     pub const LOD_OPERAND: u32 = 2;
     /// Возможность `ImageQuery`: размеры картинки.
     pub const IMAGE_QUERY_CAPABILITY: u32 = 50;
+    pub const DERIVATIVE_CONTROL_CAPABILITY: u32 = 51;
 }
 
 /// Команды набора GLSL.std.450.

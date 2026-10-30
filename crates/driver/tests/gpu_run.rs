@@ -381,6 +381,36 @@ may_block function Result<uint32, GpuError> Scene()
     shape.Write(1, At(0.5, 0.0, 0.03, 1.0, red))
     shape.Write(2, At(0.0, 0.5, 0.03, 1.0, red))
     try Gpu.DrawInstances(Stamp, Fill, shape, stamps, frame, 0.4)
+    // Пол в перспективе с клетчатой текстурой sRGB и уровнями детализации: уровень —
+    // по сжатию (`tiles.Sample(pixel.surface)`), к горизонту — всё мельче.
+    var tiles = try Gpu.NewSrgbTexture(32, 32, red)
+    uint32 tileSide = 32
+    for (let y in 0..tileSide)
+    {
+        for (let x in 0..tileSide)
+        {
+            if ((x / 4 + y / 4) % 2 == 0)
+            {
+                tiles.Write(x, y, vector4_float32{x: 0.9, y: 0.85, z: 0.7, w: 1.0})
+            }
+            else
+            {
+                tiles.Write(x, y, vector4_float32{x: 0.05, y: 0.1, z: 0.3, w: 1.0})
+            }
+        }
+    }
+    try tiles.BuildMipmaps()
+    let farLeft = Spot(-1.0, 0.3, 4.0, 0.0, 0.0)
+    let farRight = Spot(1.0, 0.3, 4.0, 1.5, 0.0)
+    let nearLeft = Spot(-1.0, 1.0, 1.0, 0.0, 2.0)
+    let nearRight = Spot(1.0, 1.0, 1.0, 1.5, 2.0)
+    var floor = try Gpu.NewArray(6, farLeft)
+    floor.Write(1, farRight)
+    floor.Write(2, nearLeft)
+    floor.Write(3, farRight)
+    floor.Write(4, nearRight)
+    floor.Write(5, nearLeft)
+    try Gpu.Draw(Lay, Tiles, floor, frame, tiles)
     for (let y in 0..height)
     {
         for (let x in 0..width)
@@ -397,6 +427,35 @@ may_block function Result<uint32, GpuError> Scene()
         }
     }
     return ok(0)
+}
+
+public struct Ground
+{
+    vector4_float32 place
+    vector2_float32 surface
+}
+
+public struct Grounded
+{
+    vector4_float32 position
+    vector2_float32 surface
+}
+
+/// Вершина пола: точка экрана `(x, y)`, глубина `w` и место на текстуре.
+function Ground Spot(float32 x, float32 y, float32 w, float32 u, float32 v)
+{
+    return Ground{place: vector4_float32{x: x * w, y: y * w, z: 0.001 * w, w: w}, surface: vector2_float32{x: u, y: v}}
+}
+
+vertex function Grounded Lay(Ground ground)
+{
+    return Grounded{position: ground.place, surface: ground.surface}
+}
+
+/// Уровень детализации — по тому, как `surface` меняется от пикселя к пикселю.
+fragment function vector4_float32 Tiles(Grounded pixel, shared GpuTexture tiles)
+{
+    return tiles.Sample(pixel.surface)
 }
 
 /// Линейная яркость → ступень sRGB (0…1); кубический корень — шагами Ньютона.

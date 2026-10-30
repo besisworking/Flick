@@ -719,10 +719,12 @@ impl FunctionVerifier<'_> {
                     self.error("`gpu_draw` of a shader that does not exist".to_string());
                     return;
                 };
+                // У пиксельного шейдера в конце — два скрытых параметра (скорости изменения
+                // входа): их даёт само рисование.
                 let expected = 2
                     + usize::from(*has_depth)
                     + vertex.parameters.len().saturating_sub(1)
-                    + fragment.parameters.len().saturating_sub(1);
+                    + fragment.parameters.len().saturating_sub(3);
                 if arguments.len() != expected {
                     self.error(format!(
                         "`gpu_draw` takes {expected} argument(s), got {}",

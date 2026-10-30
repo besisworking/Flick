@@ -1466,6 +1466,18 @@ impl Machine<'_, '_> {
                     Value::Word((value as i32).wrapping_neg() as u32),
                 );
             }
+            // Исполнитель считает пиксели по одному, соседей у них нет: разность — ноль
+            // (уровень детализации по сжатию — 0). Рисование целиком сверяется на
+            // видеокарте с эталоном, который соседей считает.
+            op::DPDX_FINE | op::DPDY_FINE => {
+                let zero = match self.get(operands[2])? {
+                    Value::Composite(parts) => {
+                        Value::Composite(parts.iter().map(|_| Value::Float(0.0)).collect())
+                    }
+                    _ => Value::Float(0.0),
+                };
+                self.set(operands[1], zero);
+            }
             op::F_NEGATE => {
                 let value = self.get(operands[2])?;
                 let negated = match value {

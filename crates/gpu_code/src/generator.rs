@@ -205,6 +205,8 @@ pub(crate) struct Generator<'m> {
     active: u32,
     /// Слово «какие записываемые текстуры ядра — sRGB» (переменная потока; 0 — ещё нет).
     srgb_mask: u32,
+    /// Есть пиксельный шейдер со скоростями изменения входа (`DerivativeControl`).
+    uses_derivatives: bool,
     /// Отрезок: что из его параметров — массивы и общая память ядра (их не передают), и
     /// буферы ядра.
     segment_bindings: HashMap<FunctionId, (Vec<Option<Value>>, Vec<Buffer>)>,
@@ -249,6 +251,7 @@ impl<'m> Generator<'m> {
             tiles: Vec::new(),
             active: 0,
             srgb_mask: 0,
+            uses_derivatives: false,
             segment_bindings: HashMap::new(),
             null_constants: HashMap::new(),
             textures: Vec::new(),
@@ -348,6 +351,13 @@ impl<'m> Generator<'m> {
                 &mut self.capabilities,
                 op::CAPABILITY,
                 &[image::IMAGE_QUERY_CAPABILITY],
+            );
+        }
+        if self.uses_derivatives {
+            instruction(
+                &mut self.capabilities,
+                op::CAPABILITY,
+                &[image::DERIVATIVE_CONTROL_CAPABILITY],
             );
         }
         let mut words = vec![0x0723_0203, 0x0001_0300, 0, self.next_id, 0];
@@ -1318,6 +1328,11 @@ impl<'m> Generator<'m> {
             ShaderStage::Vertex => crate::VERTEX_TEXTURE_FIRST_BINDING,
             ShaderStage::Fragment => 0,
         };
+        // У пиксельного шейдера флаг значит другое: в конце — два скрытых параметра,
+        // скорости изменения входа (`lowering`: `FragmentGradients`).
+        let gradients = stage == ShaderStage::Fragment && instanced;
+        let instanced = instanced && stage == ShaderStage::Vertex;
+        let declared = parameter_types.len() - if gradients { 2 } else { 0 };
         // Данные копии — второй параметр вершинного шейдера `vertex(instance: …)`: входы.
         let instance_struct = match (instanced, parameter_types.get(1)) {
             (false, _) => None,
@@ -1328,7 +1343,8 @@ impl<'m> Generator<'m> {
                 ));
             }
         };
-        for (position, parameter_type) in parameter_types.iter().enumerate().skip(1) {
+        for (position, parameter_type) in parameter_types.iter().enumerate().take(declared).skip(1)
+        {
             if position == 1 && instance_struct.is_some() {
                 bindings.push(None);
                 continue;
@@ -1377,6 +1393,9 @@ impl<'m> Generator<'m> {
                 values.push(parameter_type.clone());
                 bindings.push(None);
             }
+        }
+        if gradients {
+            bindings.extend([None, None]);
         }
         if !textures.is_empty() || !arrays.is_empty() {
             self.segment_bindings.insert(shader, (bindings, buffers));
@@ -1557,6 +1576,29 @@ impl<'m> Generator<'m> {
                     member as u32,
                     value_type,
                 )?);
+            }
+        }
+        // Скорости изменения входа: дробные поля — разность с соседом пары квадрата 2×2
+        // (`OpDPdxFine` / `OpDPdyFine`), целые — как есть (их не читают).
+        if gradients {
+            self.uses_derivatives = true;
+            for derivative in [op::DPDX_FINE, op::DPDY_FINE] {
+                let mut changes = Vec::new();
+                for (part, (_, field_type)) in parts.iter().zip(&input_variables) {
+                    let type_id = self.ir_type(field_type)?;
+                    changes.push(match field_type {
+                        IrType::Float32 | IrType::Vector(_) => {
+                            self.emit(&mut state, derivative, type_id, &[*part])
+                        }
+                        _ => *part,
+                    });
+                }
+                arguments.push(self.emit(
+                    &mut state,
+                    op::COMPOSITE_CONSTRUCT,
+                    input_type,
+                    &changes,
+                ));
             }
         }
         let result_type = self.ir_type(&function.return_type)?;

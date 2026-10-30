@@ -1055,8 +1055,44 @@ impl Lowerer<'_> {
                     },
                     IrType::Struct(context.varying),
                 );
+                // Скорости изменения входа (скрытые параметры шейдера): разности с соседней
+                // точкой в паре квадрата 2×2, как у видеокарты: у чётной — со следующей, у
+                // нечётной — с предыдущей.
+                let mut changes = Vec::new();
+                for (coordinate, along_x) in [(x, true), (y, false)] {
+                    let one_index = lowerer.constant(state, Constant::Integer(1), UINT32);
+                    let low_bit = lowerer.arithmetic(
+                        state,
+                        BinaryOperator::BitwiseAnd,
+                        coordinate,
+                        one_index,
+                        UINT32,
+                    );
+                    let odd = lowerer.compare(state, Comparison::Equal, low_bit, one_index);
+                    let forward = lowerer.float(state, 1.0);
+                    let backward = lowerer.float(state, -1.0);
+                    let step = lowerer.select(state, odd, backward, forward, FLOAT);
+                    let (neighbor_x, neighbor_y) = if along_x {
+                        let moved =
+                            lowerer.arithmetic(state, BinaryOperator::Add, center_x, step, FLOAT);
+                        (moved, center_y)
+                    } else {
+                        let moved =
+                            lowerer.arithmetic(state, BinaryOperator::Add, center_y, step, FLOAT);
+                        (center_x, moved)
+                    };
+                    let neighbor = lowerer.varying_at(
+                        state,
+                        context,
+                        [a, b, c],
+                        (sign, size),
+                        (neighbor_x, neighbor_y),
+                    );
+                    changes.push(lowerer.varying_change(state, context, input, neighbor, odd));
+                }
                 let mut arguments = vec![input];
                 arguments.extend(&context.fragment_values);
+                arguments.extend(&changes);
                 let color = lowerer.append(
                     state,
                     Operation::Call {
@@ -1232,6 +1268,159 @@ impl Lowerer<'_> {
         let first = self.arithmetic(state, BinaryOperator::Multiply, dx, py, FLOAT);
         let second = self.arithmetic(state, BinaryOperator::Multiply, dy, px, FLOAT);
         self.arithmetic(state, BinaryOperator::Subtract, first, second, FLOAT)
+    }
+
+    /// Вход пиксельного шейдера в точке `(center_x, center_y)` (и за краем треугольника —
+    /// продолжением тех же весов): те же шаги, что у самой точки.
+    fn varying_at(
+        &mut self,
+        state: &mut FunctionState,
+        context: &DrawContext,
+        corners: [ScreenVertex; 3],
+        (sign, size): (ValueId, ValueId),
+        (center_x, center_y): (ValueId, ValueId),
+    ) -> ValueId {
+        let [a, b, c] = corners;
+        let mut bary = Vec::new();
+        for (from, to) in [(b, c), (c, a), (a, b)] {
+            let edge = self.edge(state, from, to, center_x, center_y);
+            let weight = self.arithmetic(state, BinaryOperator::Multiply, edge, sign, FLOAT);
+            bary.push(self.arithmetic(state, BinaryOperator::Divide, weight, size, FLOAT));
+        }
+        let depth = self.weighted(state, &bary, [a.depth, b.depth, c.depth], FLOAT);
+        let mut perspective = Vec::new();
+        for (weight, corner) in bary.iter().zip([a, b, c]) {
+            perspective.push(self.arithmetic(
+                state,
+                BinaryOperator::Multiply,
+                *weight,
+                corner.inverse_w,
+                FLOAT,
+            ));
+        }
+        let partial = self.arithmetic(
+            state,
+            BinaryOperator::Add,
+            perspective[0],
+            perspective[1],
+            FLOAT,
+        );
+        let total = self.arithmetic(state, BinaryOperator::Add, partial, perspective[2], FLOAT);
+        let fields = self.module.structs[context.varying.0].fields.clone();
+        let mut values = Vec::new();
+        for (index, (name, field_type)) in fields.iter().enumerate() {
+            if name == "position" {
+                values.push(self.append(
+                    state,
+                    Operation::MakeVector {
+                        lanes: vec![center_x, center_y, depth, total],
+                    },
+                    IrType::Vector(4),
+                ));
+                continue;
+            }
+            let value = match field_type {
+                IrType::Float32 | IrType::Vector(_) => {
+                    let mut parts = Vec::new();
+                    for corner in [a, b, c] {
+                        parts.push(self.append(
+                            state,
+                            Operation::ExtractField {
+                                value: corner.output,
+                                field: index,
+                            },
+                            field_type.clone(),
+                        ));
+                    }
+                    let mixed = self.weighted(
+                        state,
+                        &perspective,
+                        [parts[0], parts[1], parts[2]],
+                        field_type.clone(),
+                    );
+                    let divisor = self.splat(state, total, field_type);
+                    self.arithmetic(
+                        state,
+                        BinaryOperator::Divide,
+                        mixed,
+                        divisor,
+                        field_type.clone(),
+                    )
+                }
+                _ => self.append(
+                    state,
+                    Operation::ExtractField {
+                        value: context.provoking,
+                        field: index,
+                    },
+                    field_type.clone(),
+                ),
+            };
+            values.push(value);
+        }
+        self.append(
+            state,
+            Operation::MakeStruct {
+                layout: context.varying,
+                fields: values,
+            },
+            IrType::Struct(context.varying),
+        )
+    }
+
+    /// Разность входа с соседней точкой по полям: `сосед − своя` (у нечётной точки —
+    /// `своя − сосед`). У целых полей разности нет — там своё значение.
+    fn varying_change(
+        &mut self,
+        state: &mut FunctionState,
+        context: &DrawContext,
+        own: ValueId,
+        neighbor: ValueId,
+        odd: ValueId,
+    ) -> ValueId {
+        let fields = self.module.structs[context.varying.0].fields.clone();
+        let mut values = Vec::new();
+        for (index, (_, field_type)) in fields.iter().enumerate() {
+            let mut parts = Vec::new();
+            for whole in [own, neighbor] {
+                parts.push(self.append(
+                    state,
+                    Operation::ExtractField {
+                        value: whole,
+                        field: index,
+                    },
+                    field_type.clone(),
+                ));
+            }
+            values.push(match field_type {
+                IrType::Float32 | IrType::Vector(_) => {
+                    let forward = self.arithmetic(
+                        state,
+                        BinaryOperator::Subtract,
+                        parts[1],
+                        parts[0],
+                        field_type.clone(),
+                    );
+                    let backward = self.arithmetic(
+                        state,
+                        BinaryOperator::Subtract,
+                        parts[0],
+                        parts[1],
+                        field_type.clone(),
+                    );
+                    self.select(state, odd, backward, forward, field_type.clone())
+                }
+                _ => parts[0],
+            });
+        }
+        self.append(
+            state,
+            Operation::MakeStruct {
+                layout: context.varying,
+                fields: values,
+            },
+            IrType::Struct(context.varying),
+        )
     }
 
     // ----- Короткие команды -----

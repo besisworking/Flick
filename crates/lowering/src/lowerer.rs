@@ -69,6 +69,18 @@ pub(crate) struct FunctionState {
     pub(crate) in_segment: bool,
     /// В отрезке: имена потока, которые лежат в его контексте (их `let` пишет туда).
     pub(crate) context_locals: HashSet<SymbolId>,
+    /// Пиксельный шейдер: скрытые параметры «как меняется вход к соседней точке» (вправо и
+    /// вниз) и имя входа — для уровня детализации у `Sample…(pixel.поле)`.
+    pub(crate) gradients: Option<FragmentGradients>,
+}
+
+/// Скорости изменения входа пиксельного шейдера: значения той же структуры, что вход,
+/// — разности со следующей точкой по `x` и по `y`.
+#[derive(Clone, Copy)]
+pub(crate) struct FragmentGradients {
+    pub(crate) across: ValueId,
+    pub(crate) down: ValueId,
+    pub(crate) input: SymbolId,
 }
 
 impl FunctionState {
@@ -86,6 +98,7 @@ impl FunctionState {
             group: None,
             in_segment: false,
             context_locals: HashSet::new(),
+            gradients: None,
         }
     }
 }
@@ -355,8 +368,13 @@ impl<'a> Lowerer<'a> {
                         intermediate_representation::ShaderStage::Fragment
                     }
                 };
-                let instanced = self.is_instanced(symbol);
-                self.shaders.push((id, stage, instanced));
+                // Третье: у вершинного — рисование копиями, у пиксельного — скрытые
+                // параметры скоростей изменения входа (они есть всегда).
+                let flag = match stage {
+                    intermediate_representation::ShaderStage::Vertex => self.is_instanced(symbol),
+                    intermediate_representation::ShaderStage::Fragment => true,
+                };
+                self.shaders.push((id, stage, flag));
                 if let Some(shader) = self
                     .functions
                     .get(&symbol)
@@ -431,6 +449,7 @@ impl<'a> Lowerer<'a> {
                 group: None,
                 in_segment: false,
                 context_locals: HashSet::new(),
+                gradients: None,
             };
             let value = self.lower_expression(&mut state, &declaration.value)?;
             let returned = (return_type != IrType::Unit).then_some(value);
@@ -543,8 +562,16 @@ impl<'a> Lowerer<'a> {
             return;
         };
         let name = self.module.functions[pending.id.0].name.clone();
-        let result =
-            self.lower_function_body(&name, file, declaration, &signature, pending.substitution);
+        let is_fragment =
+            self.typed.shaders.get(&pending.symbol) == Some(&syntax_tree::ShaderStage::Fragment);
+        let result = self.lower_function_body(
+            &name,
+            file,
+            declaration,
+            &signature,
+            pending.substitution,
+            is_fragment,
+        );
         match result {
             Ok(function) => self.module.functions[pending.id.0] = function,
             Err(unsupported) => {
@@ -564,6 +591,7 @@ impl<'a> Lowerer<'a> {
         declaration: &FunctionDeclaration,
         signature: &type_checking::Signature,
         substitution: Substitution,
+        is_fragment: bool,
     ) -> LoweringResult<Function> {
         let span = declaration.name.span;
         let mut parameter_types = Vec::new();
@@ -578,9 +606,18 @@ impl<'a> Lowerer<'a> {
         }
         let return_type = substitute(&signature.return_type, &substitution);
         let ir_return_type = self.lower_type(&return_type, span)?;
+        // Пиксельный шейдер: в конце — два скрытых параметра того же типа, что вход
+        // (разности входа со следующей точкой вправо и вниз).
+        let declared = parameter_types.len();
+        if is_fragment && let Some(input_type) = parameter_types.first().cloned() {
+            parameter_types.push(input_type.clone());
+            parameter_types.push(input_type);
+        }
 
         let builder = FunctionBuilder::new(name.to_string(), parameter_types, ir_return_type);
         let parameters: Vec<ValueId> = builder.parameters().to_vec();
+        let hidden = parameters[declared..].to_vec();
+        let parameters = parameters[..declared].to_vec();
         let mut state = FunctionState {
             builder,
             file,
@@ -594,6 +631,7 @@ impl<'a> Lowerer<'a> {
             group: None,
             in_segment: false,
             context_locals: HashSet::new(),
+            gradients: None,
         };
 
         let mut next_parameter = parameters.into_iter();
@@ -619,6 +657,15 @@ impl<'a> Lowerer<'a> {
                 state.locals.insert(symbol, local);
                 bound.push((symbol, info.passing, value));
             }
+        }
+        if let ([across, down], Some(first)) = (hidden.as_slice(), declaration.parameters.first())
+            && let Some(input) = self.symbol_at(file, first.name.span)
+        {
+            state.gradients = Some(FragmentGradients {
+                across: *across,
+                down: *down,
+                input,
+            });
         }
         // Ядро с обменом: на видеокарте — функция потока с остовом (`group.rs`).
         if let Some(kernel) = self.symbol_at(file, declaration.name.span)

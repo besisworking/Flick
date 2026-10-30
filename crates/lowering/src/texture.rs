@@ -99,6 +99,11 @@ impl Lowerer<'_> {
         if name == "BuildMipmaps" {
             return self.lower_build_mipmaps(state, object, float, expression, result_type);
         }
+        if let Some(color) =
+            self.lower_automatic_level(state, object, name, float, arguments, result_type.clone())?
+        {
+            return Ok(color);
+        }
         let texture = if matches!(name, "Write" | "WritePixels") {
             // Запись — в ту же текстуру: её ручка (точки лежат в памяти, сама структура не
             // меняется).
@@ -300,6 +305,101 @@ impl Lowerer<'_> {
         ))
     }
 
+    /// `texture.Sample…(pixel.поле)` в пиксельном шейдере, где `pixel` — его вход: уровень
+    /// детализации — по тому, как поле меняется к соседним точкам (скрытые параметры
+    /// шейдера), как у видеокарты. `None` — это другое чтение.
+    fn lower_automatic_level(
+        &mut self,
+        state: &mut FunctionState,
+        object: &Expression,
+        name: &str,
+        float: bool,
+        arguments: &[Argument],
+        result_type: IrType,
+    ) -> LoweringResult<Option<ValueId>> {
+        let Some(gradients) = state.gradients else {
+            return Ok(None);
+        };
+        let Some(sample) = texture_functions::named(name, float) else {
+            return Ok(None);
+        };
+        if texture_functions::sampling(sample).is_none() || texture_functions::has_level(sample) {
+            return Ok(None);
+        }
+        let [argument] = arguments else {
+            return Ok(None);
+        };
+        let ExpressionKind::Member {
+            object: source,
+            member,
+        } = &argument.value.kind
+        else {
+            return Ok(None);
+        };
+        let ExpressionKind::Name(source_name) = &source.kind else {
+            return Ok(None);
+        };
+        if self.symbol_at(state.file, source_name.span) != Some(gradients.input) {
+            return Ok(None);
+        }
+        let IrType::Struct(input_layout) = state.builder.value_type(gradients.across).clone()
+        else {
+            return Ok(None);
+        };
+        let Some(field) = self.module.structs[input_layout.0]
+            .fields
+            .iter()
+            .position(|(field_name, _)| *field_name == member.text)
+        else {
+            return Ok(None);
+        };
+        let texture = self.lower_expression(state, object)?;
+        let point = self.lower_expression(state, &argument.value)?;
+        let mut changes = Vec::new();
+        for whole in [gradients.across, gradients.down] {
+            changes.push(self.append(
+                state,
+                Operation::ExtractField {
+                    value: whole,
+                    field,
+                },
+                IrType::Vector(2),
+            ));
+        }
+        let mut sizes = Vec::new();
+        for operation in ["Width", "Height"] {
+            let helper = texture_functions::named(operation, float).unwrap_or_default();
+            let helper = self.texture_function(helper);
+            sizes.push(self.append(
+                state,
+                Operation::Call {
+                    function: helper,
+                    arguments: vec![texture],
+                },
+                UINT32,
+            ));
+        }
+        let lod_function = self.texture_function(texture_functions::MIP_LOD);
+        let lod = self.append(
+            state,
+            Operation::Call {
+                function: lod_function,
+                arguments: vec![sizes[0], sizes[1], changes[0], changes[1]],
+            },
+            IrType::Float32,
+        );
+        let leveled = texture_functions::named(&format!("{name}Level"), float).unwrap_or_default();
+        let leveled = self.texture_function(leveled);
+        Ok(Some(self.append(
+            state,
+            Operation::Call {
+                function: leveled,
+                arguments: vec![texture, point, lod],
+            },
+            result_type,
+        )))
+    }
+
     /// `texture.BuildMipmaps()`: уровни детализации из уровня 0 (место под них — новый регион
     /// текстуры, если его ещё нет). Ответ — `Result<void, GpuError>` (всегда `Ok`: регион
     /// ровно нужной ёмкости).
@@ -425,6 +525,7 @@ impl Lowerer<'_> {
             }
             texture_functions::FLOAT_WRITE => build_write(texture, None, name),
             texture_functions::MIP_OFFSET => build_mip_offset(),
+            texture_functions::MIP_LOD => build_mip_lod(),
             texture_functions::READ_LEVEL | texture_functions::FLOAT_READ_LEVEL => {
                 let offset = self.texture_function(texture_functions::MIP_OFFSET);
                 let decode =
@@ -2086,5 +2187,83 @@ fn build_mipmaps(
         });
     });
     emit.builder.terminate(Terminator::Return(None));
+    emit.finish()
+}
+
+/// `GpuMip.Lod(width, height, across, down) → λ`: растяжения `ρ = |d(точка)·размер|` по `x`
+/// и `y`, `λ = log₂ max(ρx, ρy)`. Логарифм — из степени двойки числа и ряда
+/// `log₂ m = 2/ln 2 · (t + t³/3 + t⁵/5 + t⁷/7 + t⁹/9)`, `t = (m − 1)/(m + 1)`, `m` в
+/// `[√½, √2)`: ошибка меньше 10⁻⁶. Нулевое или NaN растяжение — λ = −1000 (уровень 0).
+fn build_mip_lod() -> intermediate_representation::Function {
+    let float = IrType::Float32;
+    let mut emit = Emit::new(
+        texture_functions::MIP_LOD,
+        vec![UINT32, UINT32, IrType::Vector(2), IrType::Vector(2)],
+        float.clone(),
+    );
+    let (width, height) = (emit.parameter(0), emit.parameter(1));
+    let width = emit.convert(width, ConversionMode::Nearest, float.clone());
+    let height = emit.convert(height, ConversionMode::Nearest, float.clone());
+    let mut stretches = Vec::new();
+    for change in [emit.parameter(2), emit.parameter(3)] {
+        let mut squares = Vec::new();
+        for (lane, size) in [(0, width), (1, height)] {
+            let part = emit.op(
+                Operation::VectorLane {
+                    vector: change,
+                    lane,
+                },
+                float.clone(),
+            );
+            let scaled = emit.binary(BinaryOperator::Multiply, part, size, float.clone());
+            squares.push(emit.binary(BinaryOperator::Multiply, scaled, scaled, float.clone()));
+        }
+        let sum = emit.binary(BinaryOperator::Add, squares[0], squares[1], float.clone());
+        stretches.push(emit.math(MathFunction::SquareRoot, vec![sum]));
+    }
+    let wider = emit.compare(Comparison::Greater, stretches[0], stretches[1]);
+    let stretch = emit.select(wider, stretches[0], stretches[1], float.clone());
+    // Степень двойки и мантисса `m` в [1, 2); при m ≥ √2 — m/2 и степень + 1.
+    let bits = emit.convert(stretch, ConversionMode::Bits, UINT32);
+    let shift = emit.integer(23);
+    let shifted = emit.binary(BinaryOperator::ShiftRight, bits, shift, UINT32);
+    let mask = emit.integer(255);
+    let biased = emit.binary(BinaryOperator::BitwiseAnd, shifted, mask, UINT32);
+    let exponent = emit.convert(biased, ConversionMode::Nearest, float.clone());
+    let bias = emit.float(127.0);
+    let exponent = emit.binary(BinaryOperator::Subtract, exponent, bias, float.clone());
+    let fraction_mask = emit.integer(0x007F_FFFF);
+    let fraction = emit.binary(BinaryOperator::BitwiseAnd, bits, fraction_mask, UINT32);
+    let one_bits = emit.integer(0x3F80_0000);
+    let mantissa_bits = emit.binary(BinaryOperator::BitwiseOr, fraction, one_bits, UINT32);
+    let mantissa = emit.convert(mantissa_bits, ConversionMode::Bits, float.clone());
+    let root_two = emit.float(std::f32::consts::SQRT_2);
+    let large = emit.compare(Comparison::GreaterOrEqual, mantissa, root_two);
+    let half = emit.float(0.5);
+    let halved = emit.binary(BinaryOperator::Multiply, mantissa, half, float.clone());
+    let mantissa = emit.select(large, halved, mantissa, float.clone());
+    let one = emit.float(1.0);
+    let raised = emit.binary(BinaryOperator::Add, exponent, one, float.clone());
+    let exponent = emit.select(large, raised, exponent, float.clone());
+    let below = emit.binary(BinaryOperator::Subtract, mantissa, one, float.clone());
+    let above = emit.binary(BinaryOperator::Add, mantissa, one, float.clone());
+    let t = emit.binary(BinaryOperator::Divide, below, above, float.clone());
+    let t2 = emit.binary(BinaryOperator::Multiply, t, t, float.clone());
+    // 1/3 + t²(1/5 + t²(1/7 + t²/9)) — по схеме Горнера.
+    let mut series = emit.float(1.0 / 9.0);
+    for coefficient in [1.0f32 / 7.0, 1.0 / 5.0, 1.0 / 3.0, 1.0] {
+        let product = emit.binary(BinaryOperator::Multiply, series, t2, float.clone());
+        let term = emit.float(coefficient);
+        series = emit.binary(BinaryOperator::Add, product, term, float.clone());
+    }
+    let scaled = emit.binary(BinaryOperator::Multiply, t, series, float.clone());
+    let factor = emit.float(2.0 / std::f32::consts::LN_2);
+    let logarithm = emit.binary(BinaryOperator::Multiply, scaled, factor, float.clone());
+    let lod = emit.binary(BinaryOperator::Add, exponent, logarithm, float.clone());
+    let tiny = emit.float(1.0e-30);
+    let measurable = emit.compare(Comparison::Greater, stretch, tiny);
+    let floor = emit.float(-1000.0);
+    let lod = emit.select(measurable, lod, floor, float);
+    emit.builder.terminate(Terminator::Return(Some(lod)));
     emit.finish()
 }

@@ -560,6 +560,17 @@ const SHADERS: &[&str] = &[
     "}",
 ];
 
+/// Скрытые скорости изменения входа пиксельного шейдера при вызове одного пикселя: нули
+/// у дробных полей (как у исполнителя SPIR-V, у которого нет соседей).
+fn unchanging(input: &Value) -> Value {
+    match input {
+        Value::Struct(fields) => Value::Struct(fields.iter().map(unchanging).collect()),
+        Value::Float(_) => Value::Float(0.0),
+        Value::Vector(lanes) => Value::Vector(vec![0.0; lanes.len()]),
+        other => other.clone(),
+    }
+}
+
 fn vector_value(lanes: &[f32]) -> Value {
     Value::Vector(lanes.iter().map(|lane| f64::from(*lane)).collect())
 }
@@ -692,6 +703,8 @@ fn shaders_match_the_processor() {
                         Value::Struct(fields.clone()),
                         Value::Float(f64::from(brightness)),
                         Value::Boolean(inverted),
+                        unchanging(&Value::Struct(fields.clone())),
+                        unchanging(&Value::Struct(fields.clone())),
                     ],
                 )
                 .unwrap_or_else(|error| panic!("{error:?}"));

@@ -88,6 +88,10 @@ pub mod texture_functions {
     ];
     /// Начало уровня в массиве точек: `(ширина, высота, уровень) → index`.
     pub const MIP_OFFSET: &str = "GpuMip.Offset";
+    /// Уровень детализации по сжатию: `(ширина, высота, d(точка)/dx, d(точка)/dy) → λ`
+    /// (`log₂` большего из растяжений по `x` и `y` в точках текстуры). Обычная функция:
+    /// видеокарта считает её тем же кодом.
+    pub const MIP_LOD: &str = "GpuMip.Lod";
 
     /// Имя служебной функции текстуры по операции и виду.
     pub fn named(operation: &str, float: bool) -> Option<&'static str> {

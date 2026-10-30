@@ -172,7 +172,15 @@ impl GpuRunner {
                 .collect();
             resource_bindings.sort_unstable();
             let mut resources = resource_bindings.into_iter();
-            for parameter in function.parameters.iter().skip(skipped) {
+            // У пиксельного шейдера два последних параметра скрыты (скорости изменения
+            // входа): их считает видеокарта.
+            let hidden = if interface.stage == intermediate_representation::ShaderStage::Fragment {
+                2
+            } else {
+                0
+            };
+            let declared = function.parameters.len().saturating_sub(hidden);
+            for parameter in function.parameters[..declared].iter().skip(skipped) {
                 let parameter_type = function.value_type(*parameter);
                 let structure = match parameter_type {
                     IrType::Struct(id) => Some(*id),
