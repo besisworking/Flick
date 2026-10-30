@@ -204,7 +204,43 @@ may_block function Result<uint32, GpuError> Compute()
             Console.PrintLine(glow.Read(x, y))
         }
     }
+
+    // Видеокарта и процессор одновременно: ядро — в своей задаче блока `parallel`.
+    var doubled = try Gpu.NewArray(4096, 1.5)
+    uint64 none = 0
+    region work capacity 64 * 1024
+    {
+        var tripled = match (work.NewArray(4096, none))
+        {
+            Ok(array) => array
+            Error(_) => return ok(98)
+        }
+        parallel
+        {
+            DoubleOnCard(doubled)
+            CountOnProcessor(tripled)
+        }
+        Console.PrintLine(doubled.Read(4095))
+        Console.PrintLine(tripled[4095])
+    }
     return ok(0)
+}
+
+may_block task void DoubleOnCard(exclusive GpuArray<float32> numbers)
+{
+    match (Gpu.Run(Scale, 4096, numbers, 2.0, vector2_float32{x: 0.0, y: 0.0}, false))
+    {
+        Ok(_) => {}
+        Error(_) => numbers.Write(0, -1.0)
+    }
+}
+
+task void CountOnProcessor(exclusive Array<uint64> sums)
+{
+    for (let place in 0..sums.count)
+    {
+        sums[place] = uint64.From(uint32.WrappingFrom(place)) * 3
+    }
 }
 
 kernel(4, 4) function void Bright(GpuThread thread, exclusive GpuFloatTexture light)
