@@ -581,6 +581,15 @@ fn drawing_on_the_video_card_matches_the_processor() {
         .filter(|(left, right)| left.iter().zip(*right).any(|(a, b)| a.abs_diff(*b) > 2))
         .count();
     eprintln!("{different} of {} points differ", expected.len());
+    for (place, (left, right)) in expected.iter().zip(&actual).enumerate() {
+        if left.iter().zip(right).any(|(a, b)| a.abs_diff(*b) > 2) && place % 7 == 0 {
+            eprintln!(
+                "  ({}, {}): processor {left:?}, card {right:?}",
+                place % 48,
+                place / 48
+            );
+        }
+    }
     assert!(
         different * 50 <= expected.len(),
         "{different} points differ"

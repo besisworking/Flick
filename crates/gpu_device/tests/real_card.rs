@@ -173,9 +173,23 @@ mod engine {
                     .max()
                     .unwrap_or(0);
                 let limit = if is_image { 2 } else { 0 };
+                // Первые расхождения — по точкам (по 4 байта), чтобы было видно, где именно.
+                let differences: Vec<String> = card
+                    .chunks(4)
+                    .zip(exact.chunks(4))
+                    .enumerate()
+                    .filter(|(_, (left, right))| {
+                        left.iter().zip(*right).any(|(a, b)| a.abs_diff(*b) > limit)
+                    })
+                    .take(12)
+                    .map(|(point, (left, right))| {
+                        format!("#{point}: card {left:?}, exact {right:?}")
+                    })
+                    .collect();
                 assert!(
                     card.len() == exact.len() && worst <= limit,
-                    "{kernel}: binding {binding} differs by {worst} on the video card (limit {limit})"
+                    "{kernel}: binding {binding} differs by {worst} on the video card (limit {limit}); images {images:?}; {}",
+                    differences.join("; ")
                 );
             }
             Ok(trap)
