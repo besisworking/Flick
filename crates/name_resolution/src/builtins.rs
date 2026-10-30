@@ -127,13 +127,19 @@ pub(crate) const GPU_ARRAY_METHODS: [&str; 4] = ["Read", "Write", "Count", "Rele
 /// Текстура видеокарты (цвета RGBA по 8 бит): точки по номерам, чтение по координатам 0…1
 /// (сглаженное или ближайшая точка, с повтором или с краем), размеры; на процессоре —
 /// запись всей картинки байтами RGBA (`WritePixels`).
-pub(crate) const GPU_TEXTURE_METHODS: [&str; 10] = [
+pub(crate) const GPU_TEXTURE_METHODS: [&str; 16] = [
     "Read",
     "Write",
     "Sample",
     "SampleNearest",
     "SampleClamped",
     "SampleNearestClamped",
+    "SampleLevel",
+    "SampleNearestLevel",
+    "SampleClampedLevel",
+    "SampleNearestClampedLevel",
+    "Levels",
+    "BuildMipmaps",
     "Width",
     "Height",
     "WritePixels",
@@ -141,13 +147,19 @@ pub(crate) const GPU_TEXTURE_METHODS: [&str; 10] = [
 ];
 /// Дробная текстура видеокарты (точка — четыре `float32`, без обрезки до 0…1: HDR): те же
 /// методы, кроме записи байтами.
-pub(crate) const GPU_FLOAT_TEXTURE_METHODS: [&str; 9] = [
+pub(crate) const GPU_FLOAT_TEXTURE_METHODS: [&str; 15] = [
     "Read",
     "Write",
     "Sample",
     "SampleNearest",
     "SampleClamped",
     "SampleNearestClamped",
+    "SampleLevel",
+    "SampleNearestLevel",
+    "SampleClampedLevel",
+    "SampleNearestClampedLevel",
+    "Levels",
+    "BuildMipmaps",
     "Width",
     "Height",
     "Release",

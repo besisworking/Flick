@@ -166,6 +166,8 @@ pub struct ImageSize {
     /// Точки — в гамме sRGB (`Gpu.NewSrgbTexture`): картинка со сэмплером раскодирует их
     /// (`srgb::decode`, как эталон), картинка хранения отдаёт как есть.
     pub srgb: bool,
+    /// Уровней детализации (1 — только сама картинка): точки уровней — подряд в буфере.
+    pub levels: u32,
 }
 
 /// Ловушка, записанная потоком: код (`trap_codes`) и номер потока.
@@ -1250,16 +1252,17 @@ impl Machine<'_, '_> {
                 else {
                     return Err("sampling something that is not a sampled image".to_string());
                 };
-                if operands.get(4) != Some(&image::LOD_OPERAND) || self.float(operands[5])? != 0.0 {
-                    return Err("sampling a level other than 0".to_string());
+                if operands.get(4) != Some(&image::LOD_OPERAND) {
+                    return Err("sampling without an explicit level".to_string());
                 }
+                let lod = self.float(operands[5])?;
                 let point = match self.get(operands[3])? {
                     Value::Composite(parts) if parts.len() == 2 => {
                         [float(&parts[0])?, float(&parts[1])?]
                     }
                     other => return Err(format!("a sample point {other:?}")),
                 };
-                let color = self.sample(binding, point)?;
+                let color = self.sample_level(binding, point, lod)?;
                 self.set(operands[1], color);
             }
             op::LOAD => {
@@ -1652,13 +1655,22 @@ impl Machine<'_, '_> {
             .ok_or_else(|| format!("no image at binding {binding}"))?;
         let bytes = self.buffers.get(binding as usize).map_or(0, Vec::len);
         let point_bytes = if size.float { 16 } else { 4 };
-        if bytes != size.width as usize * size.height as usize * point_bytes {
+        let levels = size.levels.max(1);
+        let points = level_start([size.width, size.height], levels);
+        if bytes != points * point_bytes {
             return Err(format!(
-                "the image at binding {binding} has {bytes} bytes, not {}×{}×{point_bytes}",
+                "the image at binding {binding} has {bytes} bytes, not {}×{}×{point_bytes} in {levels} levels",
                 size.width, size.height
             ));
         }
         Ok([size.width, size.height])
+    }
+
+    fn image_levels(&self, binding: u32) -> u32 {
+        self.images
+            .iter()
+            .find(|image| image.binding == binding)
+            .map_or(1, |image| image.levels.max(1))
     }
 
     /// Дробная ли картинка (по четыре `float32` на точку).
@@ -1681,15 +1693,27 @@ impl Machine<'_, '_> {
 
     /// Смещение точки в буфере картинки; за краем — ошибка модуля (генератор проверяет
     /// точку до чтения).
-    fn texel_offset(&self, binding: u32, [x, y]: [u32; 2]) -> SimulationResult<usize> {
-        let [width, height] = self.image_size(binding)?;
+    fn texel_offset(&self, binding: u32, point: [u32; 2]) -> SimulationResult<usize> {
+        self.texel_offset_at(binding, 0, point)
+    }
+
+    /// Смещение точки уровня `level` (размеры уровня — `max(1, размер >> level)`).
+    fn texel_offset_at(
+        &self,
+        binding: u32,
+        level: u32,
+        [x, y]: [u32; 2],
+    ) -> SimulationResult<usize> {
+        let size = self.image_size(binding)?;
+        let start = level_start(size, level);
+        let [width, height] = level_size(size, level);
         if x >= width || y >= height {
             return Err(format!(
                 "point ({x}, {y}) is outside the {width}×{height} image at binding {binding}"
             ));
         }
         let point_bytes = if self.is_float_image(binding) { 16 } else { 4 };
-        Ok((y as usize * width as usize + x as usize) * point_bytes)
+        Ok((start + y as usize * width as usize + x as usize) * point_bytes)
     }
 
     fn note_texel(&mut self, binding: u32, offset: usize, is_write: bool) -> SimulationResult<()> {
@@ -1710,7 +1734,17 @@ impl Machine<'_, '_> {
         point: [u32; 2],
         sampled: bool,
     ) -> SimulationResult<Value> {
-        let offset = self.texel_offset(binding, point)?;
+        self.read_texel_at(binding, 0, point, sampled)
+    }
+
+    fn read_texel_at(
+        &mut self,
+        binding: u32,
+        level: u32,
+        point: [u32; 2],
+        sampled: bool,
+    ) -> SimulationResult<Value> {
+        let offset = self.texel_offset_at(binding, level, point)?;
         self.note_texel(binding, offset, false)?;
         if self.is_float_image(binding) {
             let bytes = &self.buffers[binding as usize][offset..offset + 16];
@@ -1781,10 +1815,48 @@ impl Machine<'_, '_> {
         Ok(())
     }
 
-    /// Чтение по координатам сэмплером привязки, уровень 0. Шаги и их порядок — как у
-    /// эталона на процессоре (`GpuTexture.Sample…` в IR).
-    fn sample(&mut self, binding: u32, point: [f32; 2]) -> SimulationResult<Value> {
-        let size = self.image_size(binding)?;
+    /// Чтение по координатам с уровнем детализации `lod` по правилам Vulkan — шаги эталона
+    /// `GpuTexture.Sample…Level`: уровень ограничен 0…(уровней − 1) (NaN — 0); у ближайшей
+    /// точки — ближайший уровень, у сглаженного — смесь двух соседних.
+    fn sample_level(&mut self, binding: u32, point: [f32; 2], lod: f32) -> SimulationResult<Value> {
+        let last = (self.image_levels(binding) - 1) as f32;
+        let raised = if lod > 0.0 { lod } else { 0.0 };
+        let lod = if raised > last { last } else { raised };
+        let nearest = self
+            .images
+            .iter()
+            .find(|image| image.binding == binding)
+            .is_some_and(|image| image.sampling.nearest);
+        if nearest {
+            let chosen = ((lod + 0.5).ceil() - 1.0) as u32;
+            return self.sample_at(binding, point, chosen);
+        }
+        let floor = lod.floor();
+        let fraction = lod - floor;
+        let first = floor as u32;
+        let lower = self.sample_at(binding, point, first)?;
+        if fraction == 0.0 {
+            return Ok(lower);
+        }
+        let upper = self.sample_at(binding, point, first + 1)?;
+        let rest = 1.0 - fraction;
+        let (Value::Composite(lower), Value::Composite(upper)) = (lower, upper) else {
+            return Err("a sampled color that is not a vector".to_string());
+        };
+        let mut mixed = Vec::new();
+        for (low, high) in lower.iter().zip(&upper) {
+            let (Value::Float(low), Value::Float(high)) = (low, high) else {
+                return Err("a sampled lane that is not a float".to_string());
+            };
+            mixed.push(Value::Float(low * rest + high * fraction));
+        }
+        Ok(Value::Composite(mixed))
+    }
+
+    /// Чтение одного уровня по координатам сэмплером привязки (размеры — уровня). Шаги и их
+    /// порядок — как у эталона на процессоре (`GpuTexture.Sample…` в IR).
+    fn sample_at(&mut self, binding: u32, point: [f32; 2], level: u32) -> SimulationResult<Value> {
+        let size = level_size(self.image_size(binding)?, level);
         let sampling = self
             .images
             .iter()
@@ -1824,7 +1896,7 @@ impl Machine<'_, '_> {
         }
         let [(x0, x1, alpha), (y0, y1, beta)] = axes;
         if sampling.nearest {
-            return self.read_texel(binding, [x0, y0], true);
+            return self.read_texel_at(binding, level, [x0, y0], true);
         }
         let corners = [
             (x0, y0, (1.0 - alpha) * (1.0 - beta)),
@@ -1834,7 +1906,7 @@ impl Machine<'_, '_> {
         ];
         let mut total = [0.0f32; 4];
         for (number, (x, y, weight)) in corners.into_iter().enumerate() {
-            let Value::Composite(color) = self.read_texel(binding, [x, y], true)? else {
+            let Value::Composite(color) = self.read_texel_at(binding, level, [x, y], true)? else {
                 return Err("a texel that is not a color".to_string());
             };
             for lane in 0..4 {
@@ -2281,4 +2353,20 @@ fn result_id(opcode: u16, operands: &[u32]) -> Option<u32> {
         | op::UNREACHABLE => None,
         _ => operands.get(1).copied(),
     }
+}
+
+/// Размеры уровня: `max(1, размер >> level)`.
+fn level_size([width, height]: [u32; 2], level: u32) -> [u32; 2] {
+    let shrink = |size: u32| size.checked_shr(level).unwrap_or(0).max(1);
+    [shrink(width), shrink(height)]
+}
+
+/// Сколько точек у уровней до `level`.
+fn level_start(size: [u32; 2], level: u32) -> usize {
+    (0..level)
+        .map(|step| {
+            let [width, height] = level_size(size, step);
+            width as usize * height as usize
+        })
+        .sum()
 }

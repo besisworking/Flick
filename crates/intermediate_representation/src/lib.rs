@@ -51,6 +51,91 @@ pub mod texture_functions {
     pub const FLOAT_WIDTH: &str = "GpuFloatTexture.Width";
     pub const FLOAT_HEIGHT: &str = "GpuFloatTexture.Height";
 
+    /// Уровни детализации (mipmap): все уровни лежат в массиве точек подряд — уровень 0,
+    /// затем вдвое меньший и так до 1×1. `Sample…Level(point, level)` — чтение уровня
+    /// (дробный — смесь двух соседних), `Levels()` — сколько уровней, `BuildMipmaps()` —
+    /// уровни из уровня 0 (только на процессоре).
+    pub const SAMPLE_LEVEL: &str = "GpuTexture.SampleLevel";
+    pub const SAMPLE_NEAREST_LEVEL: &str = "GpuTexture.SampleNearestLevel";
+    pub const SAMPLE_CLAMPED_LEVEL: &str = "GpuTexture.SampleClampedLevel";
+    pub const SAMPLE_NEAREST_CLAMPED_LEVEL: &str = "GpuTexture.SampleNearestClampedLevel";
+    pub const LEVELS: &str = "GpuTexture.Levels";
+    pub const BUILD_MIPMAPS: &str = "GpuTexture.BuildMipmaps";
+    pub const FLOAT_SAMPLE_LEVEL: &str = "GpuFloatTexture.SampleLevel";
+    pub const FLOAT_SAMPLE_NEAREST_LEVEL: &str = "GpuFloatTexture.SampleNearestLevel";
+    pub const FLOAT_SAMPLE_CLAMPED_LEVEL: &str = "GpuFloatTexture.SampleClampedLevel";
+    pub const FLOAT_SAMPLE_NEAREST_CLAMPED_LEVEL: &str =
+        "GpuFloatTexture.SampleNearestClampedLevel";
+    pub const FLOAT_LEVELS: &str = "GpuFloatTexture.Levels";
+    pub const FLOAT_BUILD_MIPMAPS: &str = "GpuFloatTexture.BuildMipmaps";
+    /// Точка уровня по номерам (эталон: без проверки — номера считает сам эталон).
+    pub const READ_LEVEL: &str = "GpuTexture.ReadLevel";
+    pub const WRITE_LEVEL: &str = "GpuTexture.WriteLevel";
+    pub const FLOAT_READ_LEVEL: &str = "GpuFloatTexture.ReadLevel";
+    pub const FLOAT_WRITE_LEVEL: &str = "GpuFloatTexture.WriteLevel";
+    /// Сглаженное чтение одного уровня (номер — `uint32`) каждым способом.
+    pub const SAMPLE_AT: [&str; 4] = [
+        "GpuTexture.SampleAt",
+        "GpuTexture.SampleNearestAt",
+        "GpuTexture.SampleClampedAt",
+        "GpuTexture.SampleNearestClampedAt",
+    ];
+    pub const FLOAT_SAMPLE_AT: [&str; 4] = [
+        "GpuFloatTexture.SampleAt",
+        "GpuFloatTexture.SampleNearestAt",
+        "GpuFloatTexture.SampleClampedAt",
+        "GpuFloatTexture.SampleNearestClampedAt",
+    ];
+    /// Начало уровня в массиве точек: `(ширина, высота, уровень) → index`.
+    pub const MIP_OFFSET: &str = "GpuMip.Offset";
+
+    /// Имя служебной функции текстуры по операции и виду.
+    pub fn named(operation: &str, float: bool) -> Option<&'static str> {
+        const PLAIN: [&str; 16] = [
+            READ,
+            WRITE,
+            SAMPLE,
+            SAMPLE_NEAREST,
+            SAMPLE_CLAMPED,
+            SAMPLE_NEAREST_CLAMPED,
+            WIDTH,
+            HEIGHT,
+            SAMPLE_LEVEL,
+            SAMPLE_NEAREST_LEVEL,
+            SAMPLE_CLAMPED_LEVEL,
+            SAMPLE_NEAREST_CLAMPED_LEVEL,
+            LEVELS,
+            BUILD_MIPMAPS,
+            READ_LEVEL,
+            WRITE_LEVEL,
+        ];
+        const FLOAT: [&str; 16] = [
+            FLOAT_READ,
+            FLOAT_WRITE,
+            FLOAT_SAMPLE,
+            FLOAT_SAMPLE_NEAREST,
+            FLOAT_SAMPLE_CLAMPED,
+            FLOAT_SAMPLE_NEAREST_CLAMPED,
+            FLOAT_WIDTH,
+            FLOAT_HEIGHT,
+            FLOAT_SAMPLE_LEVEL,
+            FLOAT_SAMPLE_NEAREST_LEVEL,
+            FLOAT_SAMPLE_CLAMPED_LEVEL,
+            FLOAT_SAMPLE_NEAREST_CLAMPED_LEVEL,
+            FLOAT_LEVELS,
+            FLOAT_BUILD_MIPMAPS,
+            FLOAT_READ_LEVEL,
+            FLOAT_WRITE_LEVEL,
+        ];
+        let list = if float { FLOAT } else { PLAIN };
+        list.into_iter()
+            .find(|name| operation_of(name) == Some(operation))
+    }
+
+    fn operation_of(name: &str) -> Option<&str> {
+        operation(name).map(|(operation, _)| operation)
+    }
+
     /// Цвета sRGB (`Gpu.NewSrgbTexture`): ступени красного, зелёного и синего → линейная
     /// яркость и обратно (прозрачность не меняется). Имена — не текстурные: генератор
     /// SPIR-V переводит их как обычные функции. Алгоритм — `srgb` ниже: тот же в эталоне,
@@ -71,13 +156,19 @@ pub mod texture_functions {
     /// Способ чтения по координатам: (ближайшая точка, край без повтора); `None` — это не
     /// чтение по координатам.
     pub fn sampling(name: &str) -> Option<(bool, bool)> {
-        match operation(name)?.0 {
+        let operation = operation(name)?.0;
+        match operation.strip_suffix("Level").unwrap_or(operation) {
             "Sample" => Some((false, false)),
             "SampleNearest" => Some((true, false)),
             "SampleClamped" => Some((false, true)),
             "SampleNearestClamped" => Some((true, true)),
             _ => None,
         }
+    }
+
+    /// Чтение по координатам с явным уровнем (`Sample…Level`).
+    pub fn has_level(name: &str) -> bool {
+        sampling(name).is_some() && name.ends_with("Level")
     }
 }
 /// Переход sRGB ↔ линейная яркость без степеней и таблиц: корни — по 10 шагов Ньютона от

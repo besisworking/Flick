@@ -41,6 +41,8 @@ struct ImageFields {
     width: u64,
     height: u64,
     points: u64,
+    /// Число уровней детализации (у текстур).
+    levels: Option<u64>,
     /// Отметка sRGB (только у `GpuTexture`).
     srgb: Option<u64>,
 }
@@ -87,6 +89,8 @@ enum ParameterPlan {
         is_written: bool,
         is_float: bool,
         sampling: gpu_code::Sampling,
+        /// Число уровней детализации.
+        levels_offset: Option<u64>,
         /// Отметка sRGB у `GpuTexture` (у дробной — нет).
         srgb_offset: Option<u64>,
     },
@@ -119,8 +123,9 @@ impl GpuRunner {
                         width: offsets[1],
                         height: offsets[2],
                         points: offsets[3],
+                        levels: offsets.get(4).copied(),
                         srgb: (name == "GpuTexture")
-                            .then(|| offsets.get(4).copied())
+                            .then(|| offsets.get(5).copied())
                             .flatten(),
                     }
                 })
@@ -211,6 +216,7 @@ impl GpuRunner {
                         is_written: false,
                         is_float: name == Some("GpuFloatTexture"),
                         sampling,
+                        levels_offset: fields.levels,
                         srgb_offset: if name == Some("GpuFloatTexture") {
                             None
                         } else {
@@ -305,8 +311,9 @@ impl GpuRunner {
                             is_written: found.is_some_and(|texture| texture.is_written),
                             is_float: texture_name == "GpuFloatTexture",
                             sampling: found.map(|texture| texture.sampling).unwrap_or_default(),
+                            levels_offset: offsets.get(4).copied(),
                             srgb_offset: if texture_name == "GpuTexture" {
-                                offsets.get(4).copied()
+                                offsets.get(5).copied()
                             } else {
                                 None
                             },
@@ -425,10 +432,12 @@ impl GpuRunner {
                     is_written,
                     is_float,
                     sampling,
+                    levels_offset,
                     srgb_offset,
                 } => {
-                    // SAFETY: отметка sRGB структуры `GpuTexture` (если есть).
+                    // SAFETY: отметка sRGB и число уровней структуры текстуры.
                     let srgb = unsafe { srgb_flag(address, srgb_offset) };
+                    let levels = unsafe { level_count(address, levels_offset) };
                     if is_written && !is_float {
                         if srgb {
                             srgb_mask |= 1 << srgb_bit;
@@ -456,6 +465,7 @@ impl GpuRunner {
                         float: is_float,
                         sampling,
                         srgb,
+                        levels,
                     });
                     // Текстура в общей памяти: её точки копирует видеокарта.
                     if let Some(span) = shared_span_of(data, length) {
@@ -578,7 +588,8 @@ impl GpuRunner {
         let (width, height, target_data, target_count) =
             unsafe { image_parts(address(target_position), texture_fields) };
         let pixel_count = width as usize * height as usize;
-        if target_count as usize != pixel_count {
+        // Рисование — в уровень 0 (уровни детализации лежат после него).
+        if (target_count as usize) < pixel_count {
             return Err("the target texture has the wrong number of points".to_string());
         }
         let target_bytes = pixel_count * if float_target { 16 } else { 4 };
@@ -641,6 +652,7 @@ impl GpuRunner {
                         binding,
                         is_float,
                         sampling,
+                        levels_offset,
                         srgb_offset,
                         ..
                     } => {
@@ -666,8 +678,9 @@ impl GpuRunner {
                             height: texture_height,
                             float: is_float,
                             sampling,
-                            // SAFETY: отметка sRGB той же структуры (если есть).
+                            // SAFETY: отметка sRGB и уровни той же структуры (если есть).
                             srgb: unsafe { srgb_flag(value_address, srgb_offset) },
+                            levels: unsafe { level_count(value_address, levels_offset) },
                         });
                     }
                     ParameterPlan::Array {
@@ -760,6 +773,19 @@ unsafe fn write_value(
 unsafe fn srgb_flag(address: *const u8, offset: Option<u64>) -> bool {
     // SAFETY: см. `# Safety`.
     offset.is_some_and(|offset| unsafe { address.add(offset as usize).read() } != 0)
+}
+
+/// Число уровней детализации текстуры (`None` — поля нет: один уровень).
+///
+/// # Safety
+///
+/// `address` — структура текстуры, у которой по `offset` лежит `uint32`.
+#[allow(unsafe_code)]
+unsafe fn level_count(address: *const u8, offset: Option<u64>) -> u32 {
+    // SAFETY: см. `# Safety`.
+    offset.map_or(1, |offset| unsafe {
+        address.add(offset as usize).cast::<u32>().read_unaligned()
+    })
 }
 
 /// Ширина, высота, адрес точек и их число у текстуры или буфера глубины в памяти.

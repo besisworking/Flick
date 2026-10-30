@@ -561,7 +561,10 @@ impl EffectChecker<'_> {
                         // Текстура бывает только у ядра или шейдера (иначе уже сказано о
                         // параметре).
                         || ((owner.name == "GpuTexture" || owner.name == "GpuFloatTexture")
-                            && !matches!(symbol.name.as_str(), "Release" | "WritePixels"))
+                            && !matches!(
+                                symbol.name.as_str(),
+                                "Release" | "WritePixels" | "BuildMipmaps" | "Levels"
+                            ))
                         || owner.name == "GpuThread")
             }
             // Варианты перечислений (`Option.Some(x)`) — просто значения.
@@ -613,7 +616,7 @@ impl EffectChecker<'_> {
                     ));
                 }
             }
-            "Sample" | "SampleNearest" | "SampleClamped" | "SampleNearestClamped" => found.push((
+            method if method.starts_with("Sample") => found.push((
                 span,
                 format!(
                     "kernel `{name}` writes into `{texture}`, so it cannot `{method}` it: other threads change the points it would read"

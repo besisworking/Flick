@@ -162,7 +162,10 @@ pub(crate) struct Image {
 }
 
 impl Run<'_> {
-    /// Картинка в памяти видеокарты (без начального содержимого) и её вид.
+    /// Картинка в памяти видеокарты (без начального содержимого) и её вид: `levels` уровней
+    /// детализации, вид — на первые `view_levels` (картинка хранения и цель рисования видят
+    /// только уровень 0).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn image(
         &mut self,
         format: u32,
@@ -170,6 +173,7 @@ impl Run<'_> {
         aspect: u32,
         width: u32,
         height: u32,
+        (levels, view_levels): (u32, u32),
     ) -> Result<usize, String> {
         let functions = self.functions();
         let device = self.device.device;
@@ -184,7 +188,7 @@ impl Run<'_> {
                 height,
                 depth: 1,
             },
-            mipLevels: 1,
+            mipLevels: levels,
             arrayLayers: 1,
             samples: vulkan::SAMPLE_COUNT_1,
             tiling: vulkan::IMAGE_TILING_OPTIMAL,
@@ -241,7 +245,10 @@ impl Run<'_> {
             viewType: vulkan::IMAGE_VIEW_TYPE_2D,
             format,
             components: [0; 4],
-            subresourceRange: whole(aspect),
+            subresourceRange: vulkan::ImageSubresourceRange {
+                levelCount: view_levels,
+                ..whole(aspect)
+            },
         };
         check(
             unsafe {
@@ -319,6 +326,7 @@ impl Run<'_> {
             vulkan::ASPECT_COLOR,
             width,
             height,
+            (1, 1),
         )?;
         let depth_image = if has_depth {
             Some(self.image(
@@ -327,6 +335,7 @@ impl Run<'_> {
                 vulkan::ASPECT_DEPTH,
                 width,
                 height,
+                (1, 1),
             )?)
         } else {
             None

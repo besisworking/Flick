@@ -152,6 +152,9 @@ pub const POLYGON_MODE_FILL: u32 = 0;
 pub const FILTER_NEAREST: u32 = 0;
 pub const FILTER_LINEAR: u32 = 1;
 pub const MIPMAP_NEAREST: u32 = 0;
+pub const MIPMAP_LINEAR: u32 = 1;
+/// Без верхней границы уровня у сэмплера (`VK_LOD_CLAMP_NONE`).
+pub const LOD_CLAMP_NONE: f32 = 1000.0;
 pub const ADDRESS_REPEAT: u32 = 0;
 pub const ADDRESS_CLAMP_TO_EDGE: u32 = 2;
 

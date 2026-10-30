@@ -1236,6 +1236,7 @@ fn texture_size(binding: u32, width: u32, height: u32) -> ImageSize {
         float: false,
         sampling: Sampling::default(),
         srgb: false,
+        levels: 1,
     }
 }
 
@@ -1467,6 +1468,7 @@ fn shaders_read_arrays() {
         float: false,
         sampling: Sampling::default(),
         srgb: false,
+        levels: 1,
     }];
     let push = shader_constants(&program, "game.Weighted", &[]);
     let pixel = simulator
@@ -1623,6 +1625,7 @@ fn float_textures_keep_any_values() {
             float: true,
             sampling: Sampling::default(),
             srgb: false,
+            levels: 1,
         };
         let mut buffers = vec![vec![0u8; count * 16]];
         let push = launch(&program, "game.Fill", [width, height, 1], &[]);
@@ -2065,4 +2068,215 @@ fn srgb_textures_match_the_processor() {
         // Кодирование заметно: обычная и sRGB-текстура хранят один цвет разными ступенями.
         assert_ne!(buffers[1], buffers[2]);
     }
+}
+
+const MIPMAPS: &[&str] = &[
+    "kernel(8, 8) function void Paint(GpuThread thread, exclusive GpuTexture image)",
+    "{",
+    "    let red = float32.NearestFrom(thread.x) / float32.NearestFrom(image.Width())",
+    "    let green = float32.NearestFrom(thread.y) / float32.NearestFrom(image.Height())",
+    "    let blue = float32.NearestFrom((thread.x * 7 + thread.y * 3) % 5) / 4.0",
+    "    image.Write(thread.x, thread.y, vector4_float32{x: red, y: green, z: blue, w: 1.0})",
+    "}",
+    "",
+    "/// Явные уровни: дробные (смесь соседних) и ближайший; точки — внутри точек уровня 0.",
+    "kernel(16) function void Levels(GpuThread thread, shared GpuTexture smooth, shared GpuTexture nearest, exclusive GpuTexture first, exclusive GpuTexture second, float32 bias)",
+    "{",
+    "    let width = smooth.Width()",
+    "    let height = smooth.Height()",
+    "    let across = float32.NearestFrom(thread.x % (3 * width)) - float32.NearestFrom(width) + 0.2 + 0.25 * float32.NearestFrom(thread.x % 3)",
+    "    let down = float32.NearestFrom(thread.x * 7 % (3 * height)) - float32.NearestFrom(height) + 0.2 + 0.25 * float32.NearestFrom(thread.x / 3 % 3)",
+    "    let point = vector2_float32{x: across / float32.NearestFrom(width), y: down / float32.NearestFrom(height)}",
+    "    let level = float32.NearestFrom(thread.x % 7) * 0.37 + bias - 0.5",
+    "    first.Write(thread.x, thread.y, smooth.SampleLevel(point, level))",
+    "    second.Write(thread.x, thread.y, nearest.SampleNearestLevel(point, level))",
+    "}",
+    "",
+    "function uint64 Whole(float32 value)",
+    "{",
+    "    return match (uint32.TryFrom(value.Round()))",
+    "    {",
+    "        Some(number) => uint64.From(number)",
+    "        None => 999",
+    "    }",
+    "}",
+    "",
+    "function uint64 MixColor(uint64 start, vector4_float32 color)",
+    "{",
+    "    mutable uint64 total = start",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.x * 255.0))",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.y * 255.0))",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.z * 255.0))",
+    "    total = total.WrappingMultiply(31).WrappingAdd(Whole(color.w * 255.0))",
+    "    return total",
+    "}",
+    "",
+    "may_block function Result<uint64, GpuError> Run(uint32 width, uint32 height, uint32 count, float32 bias)",
+    "{",
+    "    let zero = vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0}",
+    "    var image = try Gpu.NewTexture(width, height, zero)",
+    "    try Gpu.Run(Paint, width, height, image)",
+    "    try image.BuildMipmaps()",
+    "    var first = try Gpu.NewTexture(count, 1, zero)",
+    "    var second = try Gpu.NewTexture(count, 1, zero)",
+    "    try Gpu.Run(Levels, count, image, image, first, second, bias)",
+    "    mutable uint64 total = uint64.From(image.Levels())",
+    "    for (let place in 0..count)",
+    "    {",
+    "        total = MixColor(total, first.Read(place, 0))",
+    "        total = MixColor(total, second.Read(place, 0))",
+    "    }",
+    "    return ok(total)",
+    "}",
+    "",
+    "/// Уровень 1 картинки 2×1 из чёрной и белой точек sRGB: среднее — в линейной яркости.",
+    "may_block function Result<float32, GpuError> SrgbAverageOf()",
+    "{",
+    "    var image = try Gpu.NewSrgbTexture(2, 1, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 1.0})",
+    "    image.Write(1, 0, vector4_float32{x: 1.0, y: 1.0, z: 1.0, w: 1.0})",
+    "    try image.BuildMipmaps()",
+    "    return ok(image.SampleLevel(vector2_float32{x: 0.5, y: 0.5}, 1.0).x)",
+    "}",
+    "",
+    "may_block function float32 SrgbAverage()",
+    "{",
+    "    return match (SrgbAverageOf())",
+    "    {",
+    "        Ok(value) => value",
+    "        Error(_) => -1.0",
+    "    }",
+    "}",
+    "",
+    "may_block function uint64 OnProcessor(uint32 width, uint32 height, uint32 count, float32 bias)",
+    "{",
+    "    return match (Run(width, height, count, bias))",
+    "    {",
+    "        Ok(total) => total",
+    "        Error(_) => 0",
+    "    }",
+    "}",
+];
+
+/// Уровни детализации, как их строит `BuildMipmaps`: среднее четырёх точек прошлого уровня
+/// (`((a + b) + (c + d)) · 0,25` в `float32`), запись — до ближайшей ступени.
+fn build_levels(base: &[u8], width: u32, height: u32) -> (Vec<u8>, u32) {
+    let levels = 32 - width.max(height).leading_zeros();
+    let size = |level: u32| ((width >> level).max(1), (height >> level).max(1));
+    let mut bytes = base.to_vec();
+    let mut previous_start = 0usize;
+    for level in 1..levels {
+        let (previous_width, previous_height) = size(level - 1);
+        let (level_width, level_height) = size(level);
+        let start = bytes.len();
+        for y in 0..level_height {
+            for x in 0..level_width {
+                let texel = |px: u32, py: u32| {
+                    let at = previous_start + ((py * previous_width + px) * 4) as usize;
+                    bytes[at..at + 4]
+                        .iter()
+                        .map(|byte| f32::from(*byte) / 255.0)
+                        .collect::<Vec<f32>>()
+                };
+                let x0 = (2 * x).min(previous_width - 1);
+                let x1 = (2 * x + 1).min(previous_width - 1);
+                let y0 = (2 * y).min(previous_height - 1);
+                let y1 = (2 * y + 1).min(previous_height - 1);
+                let (a, b, c, d) = (texel(x0, y0), texel(x1, y0), texel(x0, y1), texel(x1, y1));
+                let mut out = [0u8; 4];
+                for lane in 0..4 {
+                    let average = ((a[lane] + b[lane]) + (c[lane] + d[lane])) * 0.25;
+                    let scaled = average * 255.0;
+                    let clamped = if scaled > 0.0 { scaled.min(255.0) } else { 0.0 };
+                    out[lane] = clamped.round_ties_even() as u8;
+                }
+                bytes.extend_from_slice(&out);
+            }
+        }
+        previous_start = start;
+    }
+    (bytes, levels)
+}
+
+/// Уровни детализации: `BuildMipmaps` на процессоре и чтение уровня (`SampleLevel`,
+/// `SampleNearestLevel`) — исполнитель SPIR-V совпадает с процессором до бита.
+#[test]
+fn mipmap_levels_match_the_processor() {
+    let (module, program, simulator) = compile(MIPMAPS);
+    let interface = program
+        .kernels
+        .iter()
+        .find(|kernel| kernel.name == "game.Levels")
+        .expect("Levels")
+        .clone();
+    let count = 42u32;
+    for (width, height, bias) in [(1u32, 1u32, 0.1f32), (6, 3, 0.1), (13, 9, 0.6), (16, 16, 1.1)] {
+        let texels = (width * height) as usize;
+        let mut buffers = vec![vec![0u8; texels * 4]];
+        let push = launch(&program, "game.Paint", [width, height, 1], &[]);
+        let trap = simulator
+            .run(Dispatch {
+                kernel: "game.Paint",
+                threads: [width, height, 1],
+                buffers: &mut buffers,
+                images: &[texture_size(0, width, height)],
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        let (levels_bytes, levels) = build_levels(&buffers[0], width, height);
+        let mut buffers = vec![levels_bytes.clone(), levels_bytes];
+        buffers.extend(vec![vec![0u8; count as usize * 4]; 2]);
+        let images: Vec<ImageSize> = interface
+            .textures
+            .iter()
+            .map(|texture| {
+                if texture.is_written {
+                    texture_size(texture.binding, count, 1)
+                } else {
+                    ImageSize {
+                        sampling: texture.sampling,
+                        levels,
+                        ..texture_size(texture.binding, width, height)
+                    }
+                }
+            })
+            .collect();
+        let push = launch(&program, "game.Levels", [count, 1, 1], &[bias.to_bits()]);
+        let trap = simulator
+            .run(Dispatch {
+                kernel: "game.Levels",
+                threads: [count, 1, 1],
+                buffers: &mut buffers,
+                images: &images,
+                push_constants: &push,
+            })
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(trap, None);
+        let mut total = u64::from(levels);
+        for place in 0..count as usize {
+            total = mix_bytes(total, &buffers[2][place * 4..place * 4 + 4]);
+            total = mix_bytes(total, &buffers[3][place * 4..place * 4 + 4]);
+        }
+        let processor = Machine::new(&module)
+            .call_by_name(
+                "game.OnProcessor",
+                vec![
+                    Value::Integer(width.into()),
+                    Value::Integer(height.into()),
+                    Value::Integer(count.into()),
+                    Value::Float(f64::from(bias)),
+                ],
+            )
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        assert_eq!(processor, Value::Integer(total.into()), "{width}×{height}, bias {bias}");
+    }
+    // sRGB: среднее чёрного и белого — половина яркости (ступень 188), а не ступень 128.
+    let average = Machine::new(&module)
+        .call_by_name("game.SrgbAverage", Vec::new())
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let Value::Float(average) = average else {
+        panic!("{average:?}");
+    };
+    let expected = intermediate_representation::srgb::decode(188.0 / 255.0);
+    assert_eq!(average as f32, expected);
 }

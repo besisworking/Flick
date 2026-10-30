@@ -1753,13 +1753,18 @@ impl<'m> Generator<'m> {
                 _ => self.textures[texture_index].sampling = Some(sampling),
             }
             let point = self.id(state, arguments[1])?;
-            let float = self.type_id(TypeKey::Float);
-            let zero = self.constant_bits(float, 0);
+            // Уровень детализации: свой у `Sample…Level`, иначе — 0.
+            let level = if texture_functions::has_level(function_name) {
+                self.id(state, arguments[2])?
+            } else {
+                let float = self.type_id(TypeKey::Float);
+                self.constant_bits(float, 0)
+            };
             return Ok(Value::Id(self.emit(
                 state,
                 op::IMAGE_SAMPLE_EXPLICIT_LOD,
                 color_type,
-                &[handle, point, image::LOD_OPERAND, zero],
+                &[handle, point, image::LOD_OPERAND, level],
             )));
         }
         // Картинка без сэмплера: размеры и точное чтение.

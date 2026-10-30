@@ -1845,6 +1845,29 @@ impl Checker<'_> {
                 )],
                 color,
             ),
+            "SampleLevel"
+            | "SampleNearestLevel"
+            | "SampleClampedLevel"
+            | "SampleNearestClampedLevel" => (
+                None,
+                vec![
+                    FieldInfo::new(
+                        Some("point".to_string()),
+                        Type::Primitive(Primitive::Vector2Float32),
+                    ),
+                    FieldInfo::new(
+                        Some("level".to_string()),
+                        Type::Primitive(Primitive::Float32),
+                    ),
+                ],
+                color,
+            ),
+            "BuildMipmaps" => (
+                Some(PassingMode::Exclusive),
+                Vec::new(),
+                self.gpu_result(Type::void())?,
+            ),
+            "Levels" => (None, Vec::new(), Type::Primitive(Primitive::UInt32)),
             "WritePixels" => (
                 Some(PassingMode::Exclusive),
                 vec![FieldInfo::new(

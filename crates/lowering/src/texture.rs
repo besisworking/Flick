@@ -9,7 +9,7 @@
 //! команды картинок видеокарты.
 
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, FunctionBuilder,
+    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, EnumId, FunctionBuilder,
     FunctionId, IntegerType, IrType, MathFunction, Operation, StructId, StructLayout, Terminator,
     TrapCode, ValueId, srgb, texture_functions,
 };
@@ -39,6 +39,8 @@ impl Lowerer<'_> {
                 ("width".to_string(), UINT32),
                 ("height".to_string(), UINT32),
                 ("texels".to_string(), IrType::Array(Box::new(UINT32))),
+                // Уровней детализации: точки всех уровней — подряд в `texels`.
+                ("levels".to_string(), UINT32),
                 // Цвета sRGB (`Gpu.NewSrgbTexture`): ступени — в гамме sRGB, чтение и
                 // сглаживание дают линейную яркость, запись кодирует обратно.
                 ("srgb".to_string(), IrType::Boolean),
@@ -61,6 +63,7 @@ impl Lowerer<'_> {
                 ("width".to_string(), UINT32),
                 ("height".to_string(), UINT32),
                 ("texels".to_string(), IrType::Array(Box::new(COLOR))),
+                ("levels".to_string(), UINT32),
             ],
         });
         self.gpu_float_texture_layout = Some(id);
@@ -93,6 +96,9 @@ impl Lowerer<'_> {
             self.expression_type(state, object),
             Type::Named { symbol, .. } if Some(symbol) == self.gpu_float_texture_symbol
         );
+        if name == "BuildMipmaps" {
+            return self.lower_build_mipmaps(state, object, float, expression, result_type);
+        }
         let texture = if matches!(name, "Write" | "WritePixels") {
             // Запись — в ту же текстуру: её ручка (точки лежат в памяти, сама структура не
             // меняется).
@@ -115,24 +121,14 @@ impl Lowerer<'_> {
             call_arguments.push(self.lower_expression(state, &argument.value)?);
         }
         let helper = match (name, float) {
-            ("Read", false) => texture_functions::READ,
-            ("Write", false) => texture_functions::WRITE,
-            ("Sample", false) => texture_functions::SAMPLE,
-            ("SampleNearest", false) => texture_functions::SAMPLE_NEAREST,
-            ("SampleClamped", false) => texture_functions::SAMPLE_CLAMPED,
-            ("SampleNearestClamped", false) => texture_functions::SAMPLE_NEAREST_CLAMPED,
-            ("Width", false) => texture_functions::WIDTH,
-            ("Height", false) => texture_functions::HEIGHT,
             ("WritePixels", false) => WRITE_PIXELS,
-            ("Read", true) => texture_functions::FLOAT_READ,
-            ("Write", true) => texture_functions::FLOAT_WRITE,
-            ("Sample", true) => texture_functions::FLOAT_SAMPLE,
-            ("SampleNearest", true) => texture_functions::FLOAT_SAMPLE_NEAREST,
-            ("SampleClamped", true) => texture_functions::FLOAT_SAMPLE_CLAMPED,
-            ("SampleNearestClamped", true) => texture_functions::FLOAT_SAMPLE_NEAREST_CLAMPED,
-            ("Width", true) => texture_functions::FLOAT_WIDTH,
-            ("Height", true) => texture_functions::FLOAT_HEIGHT,
-            _ => return unsupported(expression.span, format!("`GpuTexture.{name}`")),
+            ("ReadLevel" | "WriteLevel", _) => {
+                return unsupported(expression.span, format!("`GpuTexture.{name}`"));
+            }
+            _ => match texture_functions::named(name, float) {
+                Some(helper) => helper,
+                None => return unsupported(expression.span, format!("`GpuTexture.{name}`")),
+            },
         };
         let function = self.texture_function(helper);
         Ok(self.append(
@@ -282,7 +278,8 @@ impl Lowerer<'_> {
             IrType::Array(Box::new(element)),
         );
         let layout = self.any_texture_layout(float);
-        let mut fields = vec![region, width, height, texels];
+        let one_level = self.constant(state, Constant::Integer(1), UINT32);
+        let mut fields = vec![region, width, height, texels, one_level];
         if !float {
             fields.push(self.constant(state, Constant::Boolean(srgb), IrType::Boolean));
         }
@@ -298,6 +295,107 @@ impl Lowerer<'_> {
                 layout: result_layout,
                 variant: ok_variant,
                 payload: vec![texture],
+            },
+            IrType::Enum(result_layout),
+        ))
+    }
+
+    /// `texture.BuildMipmaps()`: уровни детализации из уровня 0 (место под них — новый регион
+    /// текстуры, если его ещё нет). Ответ — `Result<void, GpuError>` (всегда `Ok`: регион
+    /// ровно нужной ёмкости).
+    fn lower_build_mipmaps(
+        &mut self,
+        state: &mut FunctionState,
+        object: &Expression,
+        float: bool,
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let place = self.lower_place(state, object)?;
+        let (Some(result_symbol), Some(memory_error), Some(array_symbol)) = (
+            self.result_symbol,
+            self.memory_error_symbol,
+            self.array_symbol,
+        ) else {
+            return unsupported(
+                expression.span,
+                "`BuildMipmaps` without `Result` or `Array`",
+            );
+        };
+        let element_type = Type::Primitive(if float {
+            type_checking::Primitive::Vector4Float32
+        } else {
+            type_checking::Primitive::UInt32
+        });
+        let allocation_type = Type::Named {
+            symbol: result_symbol,
+            arguments: vec![
+                Type::Named {
+                    symbol: array_symbol,
+                    arguments: vec![element_type],
+                },
+                Type::Named {
+                    symbol: memory_error,
+                    arguments: Vec::new(),
+                },
+            ],
+        };
+        let allocation_layout = self.enum_layout(&allocation_type, expression.span)?;
+        let name = if float {
+            texture_functions::FLOAT_BUILD_MIPMAPS
+        } else {
+            texture_functions::BUILD_MIPMAPS
+        };
+        let function = match self.texture_functions.get(name) {
+            Some(&id) => id,
+            None => {
+                let ok_index = self.result_variant(allocation_layout, "Ok");
+                let offset = self.texture_function(texture_functions::MIP_OFFSET);
+                let (read, write) = if float {
+                    (
+                        texture_functions::FLOAT_READ_LEVEL,
+                        texture_functions::FLOAT_WRITE_LEVEL,
+                    )
+                } else {
+                    (
+                        texture_functions::READ_LEVEL,
+                        texture_functions::WRITE_LEVEL,
+                    )
+                };
+                let read = self.texture_function(read);
+                let write = self.texture_function(write);
+                let layout = self.any_texture_layout(float);
+                let function = build_mipmaps(
+                    IrType::Struct(layout),
+                    float,
+                    (allocation_layout, ok_index),
+                    (offset, read, write),
+                    name,
+                );
+                let id = FunctionId(self.module.functions.len());
+                self.module.functions.push(function);
+                self.texture_functions.insert(name, id);
+                id
+            }
+        };
+        self.append(
+            state,
+            Operation::Call {
+                function,
+                arguments: vec![place],
+            },
+            IrType::Unit,
+        );
+        let IrType::Enum(result_layout) = result_type else {
+            return unsupported(expression.span, "`BuildMipmaps` without a `Result`");
+        };
+        let ok_variant = self.result_variant(result_layout, "Ok");
+        Ok(self.append(
+            state,
+            Operation::MakeVariant {
+                layout: result_layout,
+                variant: ok_variant,
+                payload: Vec::new(),
             },
             IrType::Enum(result_layout),
         ))
@@ -326,6 +424,38 @@ impl Lowerer<'_> {
                 build_write(texture, Some((pack, encode)), name)
             }
             texture_functions::FLOAT_WRITE => build_write(texture, None, name),
+            texture_functions::MIP_OFFSET => build_mip_offset(),
+            texture_functions::READ_LEVEL | texture_functions::FLOAT_READ_LEVEL => {
+                let offset = self.texture_function(texture_functions::MIP_OFFSET);
+                let decode =
+                    (!float).then(|| self.texture_function(texture_functions::SRGB_DECODE));
+                build_read_level(texture, offset, decode, name)
+            }
+            texture_functions::WRITE_LEVEL | texture_functions::FLOAT_WRITE_LEVEL => {
+                let offset = self.texture_function(texture_functions::MIP_OFFSET);
+                let pack = (!float).then(|| {
+                    (
+                        self.texture_function(texture_functions::PACK),
+                        self.texture_function(texture_functions::SRGB_ENCODE),
+                    )
+                });
+                build_write_level(texture, offset, pack, name)
+            }
+            _ if texture_functions::has_level(name) => {
+                let (nearest, clamped) = texture_functions::sampling(name).unwrap_or_default();
+                let at = sample_at_name(float, nearest, clamped);
+                let at = self.texture_function(at);
+                build_level_sample(texture, at, name, nearest)
+            }
+            _ if sample_at_mode(name).is_some() => {
+                let (nearest, clamped) = sample_at_mode(name).unwrap_or_default();
+                let read = self.texture_function(if float {
+                    texture_functions::FLOAT_READ_LEVEL
+                } else {
+                    texture_functions::READ_LEVEL
+                });
+                build_sample(texture, read, name, nearest, clamped, true)
+            }
             _ if texture_functions::sampling(name).is_some() => {
                 let (nearest, clamped) = texture_functions::sampling(name).unwrap_or_default();
                 let read = self.texture_function(if float {
@@ -333,10 +463,13 @@ impl Lowerer<'_> {
                 } else {
                     texture_functions::READ
                 });
-                build_sample(texture, read, name, nearest, clamped)
+                build_sample(texture, read, name, nearest, clamped, false)
             }
             texture_functions::WIDTH | texture_functions::FLOAT_WIDTH => {
                 build_size(texture, 1, name)
+            }
+            texture_functions::LEVELS | texture_functions::FLOAT_LEVELS => {
+                build_size(texture, LEVELS_FIELD, name)
             }
             WRITE_PIXELS => build_write_pixels(texture),
             _ => build_size(texture, 2, name),
@@ -374,6 +507,31 @@ fn build_float_read(texture_type: IrType) -> intermediate_representation::Functi
 /// `GpuTexture.WritePixels(texture, pixels) → boolean`: вся картинка байтами RGBA (по
 /// строкам сверху вниз) — только на процессоре.
 const WRITE_PIXELS: &str = "GpuTexture.WritePixels";
+/// Поля текстуры: число уровней (у обоих видов) и отметка sRGB (у `GpuTexture`).
+const LEVELS_FIELD: usize = 4;
+const SRGB_FIELD: usize = 5;
+
+/// Имя чтения одного уровня способом `(nearest, clamped)`.
+fn sample_at_name(float: bool, nearest: bool, clamped: bool) -> &'static str {
+    let names = if float {
+        texture_functions::FLOAT_SAMPLE_AT
+    } else {
+        texture_functions::SAMPLE_AT
+    };
+    names[usize::from(nearest) + 2 * usize::from(clamped)]
+}
+
+/// Способ чтения одного уровня по имени (`None` — это не оно).
+fn sample_at_mode(name: &str) -> Option<(bool, bool)> {
+    texture_functions::SAMPLE_AT
+        .iter()
+        .chain(texture_functions::FLOAT_SAMPLE_AT.iter())
+        .position(|candidate| *candidate == name)
+        .map(|position| {
+            let mode = position % 4;
+            (mode % 2 == 1, mode >= 2)
+        })
+}
 
 /// Служебные функции буфера глубины (только на процессоре: в коде видеокарты буфера нет —
 /// с ним работает само рисование).
@@ -809,6 +967,59 @@ impl Emit {
         result
     }
 
+    fn index(&mut self, value: u64) -> ValueId {
+        self.op(
+            Operation::Constant(Constant::Integer(i128::from(value))),
+            INDEX,
+        )
+    }
+
+    /// Размер уровня: `max(1, size >> level)`.
+    fn level_size(&mut self, size: ValueId, level: ValueId) -> ValueId {
+        let shifted = self.binary(BinaryOperator::ShiftRight, size, level, UINT32);
+        let zero = self.integer(0);
+        let one = self.integer(1);
+        let empty = self.compare(Comparison::Equal, shifted, zero);
+        self.select(empty, one, shifted, UINT32)
+    }
+
+    /// Цикл `for counter in start..end` одного целого типа: тело строит `body` (его блок
+    /// кончается переходом к следующему шагу сам).
+    fn count(
+        &mut self,
+        start: ValueId,
+        end: ValueId,
+        counter_type: IrType,
+        body: impl FnOnce(&mut Emit, ValueId),
+    ) {
+        let header = self.builder.create_block();
+        let counter = self
+            .builder
+            .add_block_parameter(header, counter_type.clone());
+        let check = self.builder.create_block();
+        let inside = self.builder.create_block();
+        let step = self.builder.create_block();
+        let next = self.builder.add_block_parameter(step, counter_type.clone());
+        let exit = self.builder.create_block();
+        self.builder.jump(header, vec![start]);
+        self.builder.switch_to(header);
+        self.builder.enter_loop(check, exit, step);
+        self.builder.switch_to(check);
+        let more = self.compare(Comparison::Less, counter, end);
+        self.builder.branch(more, inside, exit, inside);
+        self.builder.switch_to(inside);
+        body(self, counter);
+        let one = self.op(
+            Operation::Constant(Constant::Integer(1)),
+            counter_type.clone(),
+        );
+        let following = self.binary(BinaryOperator::Add, counter, one, counter_type);
+        self.builder.jump(step, vec![following]);
+        self.builder.switch_to(step);
+        self.builder.jump(header, vec![next]);
+        self.builder.switch_to(exit);
+    }
+
     /// Цвет через `GpuSrgb.Decode` / `Encode`, если у текстуры (`GpuTexture`) отмечено sRGB;
     /// иначе — как есть (без лишней работы).
     fn srgb_if_flagged(
@@ -820,7 +1031,7 @@ impl Emit {
         let flagged = self.op(
             Operation::ExtractField {
                 value: texture,
-                field: 4,
+                field: SRGB_FIELD,
             },
             IrType::Boolean,
         );
@@ -1079,7 +1290,24 @@ fn build_write_pixels(texture_type: IrType) -> intermediate_representation::Func
         },
         IrType::Array(Box::new(UINT32)),
     );
-    let count = emit.op(Operation::ArrayCount { array: texels }, INDEX);
+    // Точки уровня 0 (остальные уровни — после них).
+    let width = emit.op(
+        Operation::ExtractField {
+            value: texture,
+            field: 1,
+        },
+        UINT32,
+    );
+    let height = emit.op(
+        Operation::ExtractField {
+            value: texture,
+            field: 2,
+        },
+        UINT32,
+    );
+    let wide_width = emit.convert(width, ConversionMode::Exact, INDEX);
+    let wide_height = emit.convert(height, ConversionMode::Exact, INDEX);
+    let count = emit.binary(BinaryOperator::Multiply, wide_width, wide_height, INDEX);
     let byte_count = emit.op(Operation::ArrayCount { array: pixels }, INDEX);
     let four = emit.op(Operation::Constant(Constant::Integer(4)), INDEX);
     let needed = emit.binary(BinaryOperator::Multiply, count, four, INDEX);
@@ -1224,15 +1452,37 @@ fn build_size(
 /// `GpuTexture.Sample…(texture, point) → цвет` по правилам Vulkan. Сглаженное: центр точки
 /// `x` — `(x + 0.5) / ширина`, смешиваются четыре соседние точки. Ближайшая точка
 /// (`nearest`): номер — `⌊u · ширина⌋`. За краем — повтор или, у `clamped`, крайняя точка.
+///
+/// `leveled`: чтение уровня — третий параметр (`uint32`), размеры — уровня, точки —
+/// через `read(texture, level, x, y)`.
 fn build_sample(
     texture_type: IrType,
     read: FunctionId,
     name: &str,
     nearest: bool,
     clamped: bool,
+    leveled: bool,
 ) -> intermediate_representation::Function {
-    let mut emit = Emit::new(name, vec![texture_type, IrType::Vector(2)], COLOR);
+    let mut parameters = vec![texture_type, IrType::Vector(2)];
+    if leveled {
+        parameters.push(UINT32);
+    }
+    let mut emit = Emit::new(name, parameters, COLOR);
     let (texture, point) = (emit.parameter(0), emit.parameter(1));
+    let level = leveled.then(|| emit.parameter(2));
+    let read_point = |emit: &mut Emit, x: ValueId, y: ValueId| {
+        let arguments = match level {
+            Some(level) => vec![texture, level, x, y],
+            None => vec![texture, x, y],
+        };
+        emit.op(
+            Operation::Call {
+                function: read,
+                arguments,
+            },
+            COLOR,
+        )
+    };
     // По каждой оси: две соседние точки и вес второй (у ближайшей — одна точка).
     let mut axes = Vec::new();
     for (lane, field) in [(0usize, 1usize), (1, 2)] {
@@ -1250,6 +1500,10 @@ fn build_sample(
             },
             UINT32,
         );
+        let size = match level {
+            Some(level) => emit.level_size(size, level),
+            None => size,
+        };
         let size_float = emit.convert(size, ConversionMode::Nearest, IrType::Float32);
         let scaled = emit.binary(
             BinaryOperator::Multiply,
@@ -1289,13 +1543,7 @@ fn build_sample(
         axes.push((first, second, weight));
     }
     if nearest {
-        let color = emit.op(
-            Operation::Call {
-                function: read,
-                arguments: vec![texture, axes[0].0, axes[1].0],
-            },
-            COLOR,
-        );
+        let color = read_point(&mut emit, axes[0].0, axes[1].0);
         emit.builder.terminate(Terminator::Return(Some(color)));
         return emit.finish();
     }
@@ -1311,13 +1559,7 @@ fn build_sample(
     ];
     let mut total: Option<ValueId> = None;
     for (x, y, horizontal, vertical) in corners {
-        let color = emit.op(
-            Operation::Call {
-                function: read,
-                arguments: vec![texture, x, y],
-            },
-            COLOR,
-        );
+        let color = read_point(&mut emit, x, y);
         let weight = emit.binary(
             BinaryOperator::Multiply,
             horizontal,
@@ -1365,4 +1607,484 @@ fn edge_index(emit: &mut Emit, floor: ValueId, size_float: ValueId) -> ValueId {
     let raised = emit.select(below, zero, floor, IrType::Float32);
     let index = emit.select(above, last, raised, IrType::Float32);
     emit.convert(index, ConversionMode::Exact, UINT32)
+}
+
+/// `GpuMip.Offset(width, height, level) → index`: сколько точек у уровней до `level`.
+fn build_mip_offset() -> intermediate_representation::Function {
+    let mut emit = Emit::new(
+        texture_functions::MIP_OFFSET,
+        vec![UINT32, UINT32, UINT32],
+        INDEX,
+    );
+    let (width, height, level) = (emit.parameter(0), emit.parameter(1), emit.parameter(2));
+    let total = emit.op(
+        Operation::StackSlot { slot_type: INDEX },
+        IrType::pointer_to(INDEX),
+    );
+    let zero = emit.index(0);
+    emit.op(
+        Operation::Store {
+            pointer: total,
+            value: zero,
+        },
+        IrType::Unit,
+    );
+    let first = emit.integer(0);
+    emit.count(first, level, UINT32, |emit, step| {
+        let level_width = emit.level_size(width, step);
+        let level_height = emit.level_size(height, step);
+        let wide_width = emit.convert(level_width, ConversionMode::Exact, INDEX);
+        let wide_height = emit.convert(level_height, ConversionMode::Exact, INDEX);
+        let points = emit.binary(BinaryOperator::Multiply, wide_width, wide_height, INDEX);
+        let before = emit.op(Operation::Load { pointer: total }, INDEX);
+        let after = emit.binary(BinaryOperator::Add, before, points, INDEX);
+        emit.op(
+            Operation::Store {
+                pointer: total,
+                value: after,
+            },
+            IrType::Unit,
+        );
+    });
+    let result = emit.op(Operation::Load { pointer: total }, INDEX);
+    emit.builder.terminate(Terminator::Return(Some(result)));
+    emit.finish()
+}
+
+/// Адрес точки `(x, y)` уровня `level` (номера — внутри уровня, их считает эталон).
+fn level_texel_address(
+    emit: &mut Emit,
+    texture: ValueId,
+    offset_function: FunctionId,
+    level: ValueId,
+    (x, y): (ValueId, ValueId),
+    element: IrType,
+) -> ValueId {
+    let width = emit.op(
+        Operation::ExtractField {
+            value: texture,
+            field: 1,
+        },
+        UINT32,
+    );
+    let height = emit.op(
+        Operation::ExtractField {
+            value: texture,
+            field: 2,
+        },
+        UINT32,
+    );
+    let offset = emit.op(
+        Operation::Call {
+            function: offset_function,
+            arguments: vec![width, height, level],
+        },
+        INDEX,
+    );
+    let level_width = emit.level_size(width, level);
+    let wide_width = emit.convert(level_width, ConversionMode::Exact, INDEX);
+    let wide_x = emit.convert(x, ConversionMode::Exact, INDEX);
+    let wide_y = emit.convert(y, ConversionMode::Exact, INDEX);
+    let row = emit.binary(BinaryOperator::Multiply, wide_y, wide_width, INDEX);
+    let inside = emit.binary(BinaryOperator::Add, row, wide_x, INDEX);
+    let index = emit.binary(BinaryOperator::Add, offset, inside, INDEX);
+    let texels = emit.op(
+        Operation::ExtractField {
+            value: texture,
+            field: 3,
+        },
+        IrType::Array(Box::new(element.clone())),
+    );
+    emit.op(
+        Operation::ArrayElementAddress {
+            array: texels,
+            index,
+        },
+        IrType::pointer_to(element),
+    )
+}
+
+/// `GpuTexture.ReadLevel(texture, level, x, y) → цвет` (у `GpuTexture` — с раскодированием
+/// sRGB, `decode`).
+fn build_read_level(
+    texture_type: IrType,
+    offset: FunctionId,
+    decode: Option<FunctionId>,
+    name: &str,
+) -> intermediate_representation::Function {
+    let mut emit = Emit::new(name, vec![texture_type, UINT32, UINT32, UINT32], COLOR);
+    let (texture, level, x, y) = (
+        emit.parameter(0),
+        emit.parameter(1),
+        emit.parameter(2),
+        emit.parameter(3),
+    );
+    let element = if decode.is_some() { UINT32 } else { COLOR };
+    let address = level_texel_address(&mut emit, texture, offset, level, (x, y), element.clone());
+    let texel = emit.op(Operation::Load { pointer: address }, element);
+    let color = match decode {
+        Some(decode) => {
+            let mut lanes = Vec::new();
+            for lane in 0..4u32 {
+                let shift = emit.integer(8 * lane);
+                let shifted = emit.binary(BinaryOperator::ShiftRight, texel, shift, UINT32);
+                let mask = emit.integer(255);
+                let byte = emit.binary(BinaryOperator::BitwiseAnd, shifted, mask, UINT32);
+                let value = emit.convert(byte, ConversionMode::Nearest, IrType::Float32);
+                let scale = emit.float(255.0);
+                lanes.push(emit.binary(BinaryOperator::Divide, value, scale, IrType::Float32));
+            }
+            let color = emit.op(Operation::MakeVector { lanes }, COLOR);
+            emit.srgb_if_flagged(texture, color, decode)
+        }
+        None => texel,
+    };
+    emit.builder.terminate(Terminator::Return(Some(color)));
+    emit.finish()
+}
+
+/// `GpuTexture.WriteLevel(texture, level, x, y, color)` (у `GpuTexture` — кодирование sRGB и
+/// четыре байта: `pack`).
+fn build_write_level(
+    texture_type: IrType,
+    offset: FunctionId,
+    pack: Option<(FunctionId, FunctionId)>,
+    name: &str,
+) -> intermediate_representation::Function {
+    let mut emit = Emit::new(
+        name,
+        vec![texture_type, UINT32, UINT32, UINT32, COLOR],
+        IrType::Unit,
+    );
+    let (texture, level, x, y, color) = (
+        emit.parameter(0),
+        emit.parameter(1),
+        emit.parameter(2),
+        emit.parameter(3),
+        emit.parameter(4),
+    );
+    let element = if pack.is_some() { UINT32 } else { COLOR };
+    let address = level_texel_address(&mut emit, texture, offset, level, (x, y), element);
+    let value = match pack {
+        Some((pack, encode)) => {
+            let color = emit.srgb_if_flagged(texture, color, encode);
+            emit.op(
+                Operation::Call {
+                    function: pack,
+                    arguments: vec![color],
+                },
+                UINT32,
+            )
+        }
+        None => color,
+    };
+    emit.op(
+        Operation::Store {
+            pointer: address,
+            value,
+        },
+        IrType::Unit,
+    );
+    emit.builder.terminate(Terminator::Return(None));
+    emit.finish()
+}
+
+/// `GpuTexture.Sample…Level(texture, point, level) → цвет` по правилам Vulkan: уровень
+/// ограничен 0…(уровней − 1) (NaN — 0). Ближайшая точка (`nearest`) берёт ближайший уровень
+/// (`⌈λ + 0,5⌉ − 1`); сглаженное — смесь двух соседних уровней `(1 − δ)·τ₁ + δ·τ₂`.
+fn build_level_sample(
+    texture_type: IrType,
+    sample_at: FunctionId,
+    name: &str,
+    nearest: bool,
+) -> intermediate_representation::Function {
+    let mut emit = Emit::new(
+        name,
+        vec![texture_type, IrType::Vector(2), IrType::Float32],
+        COLOR,
+    );
+    let (texture, point, level) = (emit.parameter(0), emit.parameter(1), emit.parameter(2));
+    let float = IrType::Float32;
+    let levels = emit.op(
+        Operation::ExtractField {
+            value: texture,
+            field: LEVELS_FIELD,
+        },
+        UINT32,
+    );
+    let one_level = emit.integer(1);
+    let last = emit.binary(BinaryOperator::Subtract, levels, one_level, UINT32);
+    let last_float = emit.convert(last, ConversionMode::Nearest, float.clone());
+    let zero = emit.float(0.0);
+    let positive = emit.compare(Comparison::Greater, level, zero);
+    let raised = emit.select(positive, level, zero, float.clone());
+    let above = emit.compare(Comparison::Greater, raised, last_float);
+    let lod = emit.select(above, last_float, raised, float.clone());
+    let sample = |emit: &mut Emit, at: ValueId| {
+        emit.op(
+            Operation::Call {
+                function: sample_at,
+                arguments: vec![texture, point, at],
+            },
+            COLOR,
+        )
+    };
+    if nearest {
+        let half = emit.float(0.5);
+        let shifted = emit.binary(BinaryOperator::Add, lod, half, float.clone());
+        let ceiling = emit.math(MathFunction::Ceiling, vec![shifted]);
+        let one = emit.float(1.0);
+        let chosen = emit.binary(BinaryOperator::Subtract, ceiling, one, float.clone());
+        let chosen = emit.convert(chosen, ConversionMode::Exact, UINT32);
+        let color = sample(&mut emit, chosen);
+        emit.builder.terminate(Terminator::Return(Some(color)));
+        return emit.finish();
+    }
+    let floor = emit.math(MathFunction::Floor, vec![lod]);
+    let fraction = emit.binary(BinaryOperator::Subtract, lod, floor, float.clone());
+    let first = emit.convert(floor, ConversionMode::Exact, UINT32);
+    let lower = sample(&mut emit, first);
+    // Ровно на уровне (и на последнем) второй уровень не нужен.
+    let exact = emit.compare(Comparison::Equal, fraction, zero);
+    let keep = emit.builder.create_block();
+    let blend = emit.builder.create_block();
+    let done = emit.builder.create_block();
+    let result = emit.builder.add_block_parameter(done, COLOR);
+    emit.builder.branch(exact, keep, blend, done);
+    emit.builder.switch_to(keep);
+    emit.builder.jump(done, vec![lower]);
+    emit.builder.switch_to(blend);
+    let one_index = emit.integer(1);
+    let second = emit.binary(BinaryOperator::Add, first, one_index, UINT32);
+    let upper = sample(&mut emit, second);
+    let one = emit.float(1.0);
+    let rest = emit.binary(BinaryOperator::Subtract, one, fraction, float.clone());
+    let rest_lanes = emit.op(
+        Operation::MakeVector {
+            lanes: vec![rest; 4],
+        },
+        COLOR,
+    );
+    let fraction_lanes = emit.op(
+        Operation::MakeVector {
+            lanes: vec![fraction; 4],
+        },
+        COLOR,
+    );
+    let lower_part = emit.binary(BinaryOperator::Multiply, lower, rest_lanes, COLOR);
+    let upper_part = emit.binary(BinaryOperator::Multiply, upper, fraction_lanes, COLOR);
+    let mixed = emit.binary(BinaryOperator::Add, lower_part, upper_part, COLOR);
+    emit.builder.jump(done, vec![mixed]);
+    emit.builder.switch_to(done);
+    emit.builder.terminate(Terminator::Return(Some(result)));
+    emit.finish()
+}
+
+/// `GpuTexture.BuildMipmaps(&texture)`: если места под уровни нет — новый регион на все
+/// уровни (уровень 0 копируется, старый регион освобождается); затем каждый уровень —
+/// среднее четырёх точек прошлого (`((a + b) + (c + d)) · 0,25`; у нечётного размера крайняя
+/// точка берётся дважды). У текстуры sRGB среднее — в линейной яркости (`ReadLevel` /
+/// `WriteLevel` раскодируют и кодируют).
+fn build_mipmaps(
+    texture_type: IrType,
+    float: bool,
+    (allocation_layout, ok_index): (EnumId, usize),
+    (offset_function, read, write): (FunctionId, FunctionId, FunctionId),
+    name: &str,
+) -> intermediate_representation::Function {
+    let element = if float { COLOR } else { UINT32 };
+    let mut emit = Emit::new(
+        name,
+        vec![IrType::pointer_to(texture_type.clone())],
+        IrType::Unit,
+    );
+    let place = emit.parameter(0);
+    let texture = emit.op(Operation::Load { pointer: place }, texture_type.clone());
+    let field = |emit: &mut Emit, texture: ValueId, field: usize, value_type: IrType| {
+        emit.op(
+            Operation::ExtractField {
+                value: texture,
+                field,
+            },
+            value_type,
+        )
+    };
+    let width = field(&mut emit, texture, 1, UINT32);
+    let height = field(&mut emit, texture, 2, UINT32);
+    let had_levels = field(&mut emit, texture, LEVELS_FIELD, UINT32);
+    // Уровней: 1 + ⌊log₂ max(ширина, высота)⌋ = 32 − (нулей перед старшей единицей).
+    let wider = emit.compare(Comparison::Greater, width, height);
+    let larger = emit.select(wider, width, height, UINT32);
+    let zeros = emit.op(
+        Operation::Math {
+            function: MathFunction::LeadingZeros,
+            arguments: vec![larger],
+        },
+        UINT32,
+    );
+    let bits = emit.integer(32);
+    let levels = emit.binary(BinaryOperator::Subtract, bits, zeros, UINT32);
+    let missing = emit.compare(Comparison::NotEqual, had_levels, levels);
+    let grow = emit.builder.create_block();
+    let ready = emit.builder.create_block();
+    emit.builder.branch(missing, grow, ready, ready);
+    emit.builder.switch_to(grow);
+    {
+        let total = emit.op(
+            Operation::Call {
+                function: offset_function,
+                arguments: vec![width, height, levels],
+            },
+            INDEX,
+        );
+        let point_size = emit.index(if float { 16 } else { 4 });
+        let capacity = emit.binary(BinaryOperator::Multiply, total, point_size, INDEX);
+        let region = emit.op(
+            Operation::RegionCreate {
+                capacity,
+                for_gpu: true,
+            },
+            IrType::Region,
+        );
+        let initial = if float {
+            let zero = emit.float(0.0);
+            emit.op(
+                Operation::MakeVector {
+                    lanes: vec![zero; 4],
+                },
+                COLOR,
+            )
+        } else {
+            emit.integer(0)
+        };
+        let allocated = emit.op(
+            Operation::RegionAllocateArray {
+                region,
+                count: total,
+                initial,
+                result: allocation_layout,
+            },
+            IrType::Enum(allocation_layout),
+        );
+        let texels = emit.op(
+            Operation::ExtractVariantField {
+                value: allocated,
+                variant: ok_index,
+                field: 0,
+            },
+            IrType::Array(Box::new(element.clone())),
+        );
+        let old_texels = field(
+            &mut emit,
+            texture,
+            3,
+            IrType::Array(Box::new(element.clone())),
+        );
+        let wide_width = emit.convert(width, ConversionMode::Exact, INDEX);
+        let wide_height = emit.convert(height, ConversionMode::Exact, INDEX);
+        let first_level = emit.binary(BinaryOperator::Multiply, wide_width, wide_height, INDEX);
+        let start = emit.index(0);
+        emit.count(start, first_level, INDEX, |emit, index| {
+            let from = emit.op(
+                Operation::ArrayElementAddress {
+                    array: old_texels,
+                    index,
+                },
+                IrType::pointer_to(element.clone()),
+            );
+            let value = emit.op(Operation::Load { pointer: from }, element.clone());
+            let to = emit.op(
+                Operation::ArrayElementAddress {
+                    array: texels,
+                    index,
+                },
+                IrType::pointer_to(element.clone()),
+            );
+            emit.op(Operation::Store { pointer: to, value }, IrType::Unit);
+        });
+        let old_region = field(&mut emit, texture, 0, IrType::Region);
+        emit.op(
+            Operation::RegionRelease { region: old_region },
+            IrType::Unit,
+        );
+        for (number, value, value_type) in [
+            (0, region, IrType::Region),
+            (3, texels, IrType::Array(Box::new(element.clone()))),
+            (LEVELS_FIELD, levels, UINT32),
+        ] {
+            let pointer = emit.op(
+                Operation::FieldAddress {
+                    pointer: place,
+                    field: number,
+                },
+                IrType::pointer_to(value_type),
+            );
+            emit.op(Operation::Store { pointer, value }, IrType::Unit);
+        }
+        emit.builder.jump(ready, Vec::new());
+    }
+    emit.builder.switch_to(ready);
+    let texture = emit.op(Operation::Load { pointer: place }, texture_type);
+    let first = emit.integer(1);
+    emit.count(first, levels, UINT32, |emit, level| {
+        let one = emit.integer(1);
+        let previous = emit.binary(BinaryOperator::Subtract, level, one, UINT32);
+        let level_width = emit.level_size(width, level);
+        let level_height = emit.level_size(height, level);
+        let previous_width = emit.level_size(width, previous);
+        let previous_height = emit.level_size(height, previous);
+        let last_x = emit.binary(BinaryOperator::Subtract, previous_width, one, UINT32);
+        let last_y = emit.binary(BinaryOperator::Subtract, previous_height, one, UINT32);
+        let zero = emit.integer(0);
+        emit.count(zero, level_height, UINT32, |emit, y| {
+            let zero = emit.integer(0);
+            emit.count(zero, level_width, UINT32, |emit, x| {
+                let source = |emit: &mut Emit, value: ValueId, last: ValueId, extra: u32| {
+                    let two = emit.integer(2);
+                    let doubled = emit.binary(BinaryOperator::Multiply, value, two, UINT32);
+                    let shift = emit.integer(extra);
+                    let wanted = emit.binary(BinaryOperator::Add, doubled, shift, UINT32);
+                    let beyond = emit.compare(Comparison::Greater, wanted, last);
+                    emit.select(beyond, last, wanted, UINT32)
+                };
+                let x0 = source(emit, x, last_x, 0);
+                let x1 = source(emit, x, last_x, 1);
+                let y0 = source(emit, y, last_y, 0);
+                let y1 = source(emit, y, last_y, 1);
+                let read_at = |emit: &mut Emit, px: ValueId, py: ValueId| {
+                    emit.op(
+                        Operation::Call {
+                            function: read,
+                            arguments: vec![texture, previous, px, py],
+                        },
+                        COLOR,
+                    )
+                };
+                let a = read_at(emit, x0, y0);
+                let b = read_at(emit, x1, y0);
+                let c = read_at(emit, x0, y1);
+                let d = read_at(emit, x1, y1);
+                let top = emit.binary(BinaryOperator::Add, a, b, COLOR);
+                let bottom = emit.binary(BinaryOperator::Add, c, d, COLOR);
+                let sum = emit.binary(BinaryOperator::Add, top, bottom, COLOR);
+                let quarter = emit.float(0.25);
+                let quarters = emit.op(
+                    Operation::MakeVector {
+                        lanes: vec![quarter; 4],
+                    },
+                    COLOR,
+                );
+                let average = emit.binary(BinaryOperator::Multiply, sum, quarters, COLOR);
+                emit.op(
+                    Operation::Call {
+                        function: write,
+                        arguments: vec![texture, level, x, y, average],
+                    },
+                    IrType::Unit,
+                );
+            });
+        });
+    });
+    emit.builder.terminate(Terminator::Return(None));
+    emit.finish()
 }

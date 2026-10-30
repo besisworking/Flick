@@ -29,6 +29,9 @@ pub(crate) struct DeviceTexture {
     staging: Staging,
     width: u32,
     height: u32,
+    /// Уровней детализации (точки уровней — подряд) и байтов на точку.
+    levels: u32,
+    point_bytes: u64,
 }
 
 impl DeviceTexture {
@@ -69,7 +72,13 @@ impl Run<'_> {
                 ));
             };
             let point_bytes = if texture.is_float { 16 } else { 4 };
-            let expected = size.width as usize * size.height as usize * point_bytes;
+            let levels = size.levels.max(1);
+            let expected = level_regions(size.width, size.height, levels)
+                .last()
+                .map_or(0, |(offset, width, height, _)| {
+                    *offset as usize + *width as usize * *height as usize
+                })
+                * point_bytes;
             if size.width == 0 || size.height == 0 {
                 return Err(format!(
                     "the texture at binding {} is empty",
@@ -116,6 +125,8 @@ impl Run<'_> {
             } else {
                 vulkan::IMAGE_USAGE_STORAGE
             };
+            // Читаемая — все уровни (сэмплер выбирает), записываемая — только уровень 0.
+            let view_levels = if texture.is_written { 1 } else { levels };
             let image = self.image(
                 texture_format(texture.is_float, sampled_srgb),
                 vulkan::IMAGE_USAGE_SAMPLED
@@ -125,6 +136,7 @@ impl Run<'_> {
                 vulkan::ASPECT_COLOR,
                 size.width,
                 size.height,
+                (levels, view_levels),
             )?;
             result.push(DeviceTexture {
                 binding: texture.binding,
@@ -134,6 +146,8 @@ impl Run<'_> {
                 staging,
                 width: size.width,
                 height: size.height,
+                levels,
+                point_bytes: point_bytes as u64,
             });
         }
         Ok(result)
@@ -161,7 +175,12 @@ impl Run<'_> {
             flags: 0,
             magFilter: filter,
             minFilter: filter,
-            mipmapMode: vulkan::MIPMAP_NEAREST,
+            // Между уровнями: у ближайшей точки — ближайший уровень, у сглаженного — смесь.
+            mipmapMode: if sampling.nearest {
+                vulkan::MIPMAP_NEAREST
+            } else {
+                vulkan::MIPMAP_LINEAR
+            },
             addressModeU: address,
             addressModeV: address,
             addressModeW: address,
@@ -171,7 +190,8 @@ impl Run<'_> {
             compareEnable: 0,
             compareOp: 0,
             minLod: 0.0,
-            maxLod: 0.0,
+            // Уровней — сколько у вида картинки.
+            maxLod: vulkan::LOD_CLAMP_NONE,
             borderColor: 0,
             unnormalizedCoordinates: 0,
         };
@@ -223,9 +243,10 @@ impl Run<'_> {
         for texture in textures {
             let image = self.images[texture.image].image;
             let (staging, offset) = self.staging_place(&texture.staging);
-            let region = copy_region(texture.width, texture.height, offset);
+            let regions = texture.copy_regions(offset);
             let to_transfer = barrier(
                 image,
+                texture.levels,
                 0,
                 vulkan::ACCESS_TRANSFER_WRITE,
                 vulkan::LAYOUT_UNDEFINED,
@@ -233,6 +254,7 @@ impl Run<'_> {
             );
             let to_shader = barrier(
                 image,
+                texture.levels,
                 vulkan::ACCESS_TRANSFER_WRITE,
                 vulkan::ACCESS_SHADER_READ | vulkan::ACCESS_SHADER_WRITE,
                 vulkan::LAYOUT_TRANSFER_DESTINATION,
@@ -257,8 +279,8 @@ impl Run<'_> {
                     staging,
                     image,
                     vulkan::LAYOUT_TRANSFER_DESTINATION,
-                    1,
-                    &region,
+                    regions.len() as u32,
+                    regions.as_ptr(),
                 );
                 (functions.CmdPipelineBarrier)(
                     command_buffer,
@@ -287,9 +309,10 @@ impl Run<'_> {
         for texture in textures.iter().filter(|texture| texture.is_written) {
             let image = self.images[texture.image].image;
             let (staging, offset) = self.staging_place(&texture.staging);
-            let region = copy_region(texture.width, texture.height, offset);
+            let regions = texture.copy_regions(offset);
             let to_transfer = barrier(
                 image,
+                texture.levels,
                 vulkan::ACCESS_SHADER_WRITE,
                 vulkan::ACCESS_TRANSFER_READ,
                 texture.layout(),
@@ -314,8 +337,8 @@ impl Run<'_> {
                     image,
                     vulkan::LAYOUT_TRANSFER_SOURCE,
                     staging,
-                    1,
-                    &region,
+                    regions.len() as u32,
+                    regions.as_ptr(),
                 );
             }
         }
@@ -356,6 +379,7 @@ pub(crate) fn texture_format(is_float: bool, srgb: bool) -> u32 {
 
 fn barrier(
     image: NonDispatchable,
+    levels: u32,
     source_access: u32,
     destination_access: u32,
     old_layout: u32,
@@ -374,10 +398,38 @@ fn barrier(
         subresourceRange: vulkan::ImageSubresourceRange {
             aspectMask: vulkan::ASPECT_COLOR,
             baseMipLevel: 0,
-            levelCount: 1,
+            levelCount: levels,
             baseArrayLayer: 0,
             layerCount: 1,
         },
+    }
+}
+
+/// Уровни детализации картинки `width×height`: смещение уровня в точках, его размеры и номер.
+fn level_regions(width: u32, height: u32, levels: u32) -> Vec<(u64, u32, u32, u32)> {
+    let mut offset = 0u64;
+    let mut regions = Vec::new();
+    for level in 0..levels {
+        let shrink = |size: u32| size.checked_shr(level).unwrap_or(0).max(1);
+        let (level_width, level_height) = (shrink(width), shrink(height));
+        regions.push((offset, level_width, level_height, level));
+        offset += u64::from(level_width) * u64::from(level_height);
+    }
+    regions
+}
+
+impl DeviceTexture {
+    /// Копирование всех уровней между буфером (с `offset` байтов) и картинкой.
+    fn copy_regions(&self, offset: u64) -> Vec<vulkan::BufferImageCopy> {
+        let point_bytes = self.point_bytes;
+        level_regions(self.width, self.height, self.levels)
+            .into_iter()
+            .map(|(start, width, height, level)| {
+                let mut region = copy_region(width, height, offset + start * point_bytes);
+                region.imageSubresource.mipLevel = level;
+                region
+            })
+            .collect()
     }
 }
 
