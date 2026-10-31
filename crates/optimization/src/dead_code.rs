@@ -57,6 +57,7 @@ pub(crate) fn is_removable(operation: &Operation, value_types: &[IrType]) -> boo
         | Operation::ArrayElementAddressInside { .. }
         | Operation::ConstantArray { .. }
         | Operation::TimestampCounterFrequency
+        | Operation::ProcessorFeatures
         | Operation::TextByteCount { .. }
         | Operation::TextHash { .. }
         | Operation::TextBytes { .. }

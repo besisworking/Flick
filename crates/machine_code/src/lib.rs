@@ -88,6 +88,8 @@ pub const GPU_DRAW_NAME: &str = "flick_runtime_gpu_draw";
 /// `Benchmark.Keep(value)`: пустая функция, через которую значение «уходит» из кода.
 pub const KEEP_VALUE_NAME: &str = "flick_runtime_keep_value";
 pub const TIMESTAMP_COUNTER_FREQUENCY_NAME: &str = "flick_runtime_timestamp_counter_frequency";
+/// `Processor.Features()`: биты возможностей процессора (`u64`).
+pub const PROCESSOR_FEATURES_NAME: &str = "flick_runtime_processor_features";
 
 /// Запуск задач `parallel`: `flick_runtime_run_parallel(записи, число)`. Каждая запись —
 /// два слова: адрес «переходника» задачи (`extern "C" fn(*const u8)`) и адрес буфера её

@@ -1,0 +1,15 @@
+module standard.processor
+
+test ProcessorFeaturesAreDetected
+{
+    let features = DetectProcessorFeatures()
+    // Базовый уровень Flick — x86-64-v3: AVX2 и FMA есть у любого подходящего процессора.
+    Test.Expect(features.avx2)
+    Test.Expect(features.avx)
+    Test.Expect(features.fusedMultiplyAdd)
+    Test.Expect(features.sse42)
+    // AVX-512 целиком — только если есть основа.
+    Test.Expect(!features.HasAvx512() || features.avx512Foundation)
+    // Ответ не меняется.
+    Test.ExpectEqual(Processor.Features(), Processor.Features())
+}

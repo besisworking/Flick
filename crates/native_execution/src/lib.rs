@@ -23,11 +23,11 @@ use machine_code::{
     DMA_RELEASE_NAME, FILE_DELETE_NAME, FILE_EXISTS_NAME, FILE_READ_NAME, FILE_WRITE_NAME,
     FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, KEEP_VALUE_NAME, PAUSE_PROCESSOR_NAME,
     PORT_READ_NAME, PORT_WRITE_NAME, PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME,
-    PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME, READ_TIMESTAMP_COUNTER_NAME,
-    REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap,
-    TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME,
-    TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
-    define_entry_trampoline, reachable_functions,
+    PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME, PROCESSOR_FEATURES_NAME,
+    READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME,
+    RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME,
+    TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME,
+    TRAP_HANDLER_NAME, compile_functions, define_entry_trampoline, reachable_functions,
 };
 
 mod gpu_runtime;
@@ -780,6 +780,12 @@ extern "C" fn flick_runtime_read_timestamp_counter() -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// Возможности процессора (`Processor.Features()`): узнаются один раз.
+extern "C" fn flick_runtime_processor_features() -> u64 {
+    static FEATURES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FEATURES.get_or_init(intermediate_representation::processor_features::of_this_processor)
+}
+
 /// Тактов счётчика в секунду. Измеряется один раз: 5 мс по часам системы. В Clutch OS
 /// частоту измерит ядро при загрузке.
 extern "C" fn flick_runtime_timestamp_counter_frequency() -> u64 {
@@ -976,6 +982,10 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
         flick_runtime_timestamp_counter_frequency as *const u8,
     );
     builder.symbol(KEEP_VALUE_NAME, flick_runtime_keep_value as *const u8);
+    builder.symbol(
+        PROCESSOR_FEATURES_NAME,
+        flick_runtime_processor_features as *const u8,
+    );
     builder.symbol(
         machine_code::GPU_RUN_NAME,
         gpu_runtime::flick_runtime_gpu_run as *const u8,

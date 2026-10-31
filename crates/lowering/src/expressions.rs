@@ -2001,11 +2001,11 @@ impl Lowerer<'_> {
         if name == "WaitUntil" {
             return self.lower_wait_until(state, arguments, expression, result_type);
         }
-        if name == "ReadTimestampCounter" || name == "Pause" {
-            let operation = if name == "Pause" {
-                Operation::PauseProcessor
-            } else {
-                Operation::ReadTimestampCounter
+        if matches!(name.as_str(), "ReadTimestampCounter" | "Pause" | "Features") {
+            let operation = match name.as_str() {
+                "Pause" => Operation::PauseProcessor,
+                "Features" => Operation::ProcessorFeatures,
+                _ => Operation::ReadTimestampCounter,
             };
             return Ok(self.append(state, operation, result_type));
         }

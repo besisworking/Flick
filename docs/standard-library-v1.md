@@ -510,6 +510,15 @@ match (line.ToText(frame)) { ... }
 `EndsWith(text, suffix)`, `Contains(text, part)`, `FindByte(text, part)` → `Option<index>`
 (номер байта), `CharacterByteCount(code)` (сколько байтов UTF-8 у символа).
 
+## `standard.processor`
+
+`DetectProcessorFeatures()` → `ProcessorFeatures` — что умеет процессор, с учётом того, что
+включила система: `sse42`, `populationCount`, `avx`, `avx2`, `fusedMultiplyAdd`,
+`bitManipulation1`/`2`, `halfFloatConversion`, `avx512Foundation`, `avx512VectorLength`,
+`avx512ByteWord`, `avx512DoubleQuad`, `avx512NeuralNetwork`, `vectorAes`. `HasAvx512()` — весь
+набор x86-64-v4. Нужна, чтобы при запуске выбрать вариант функции (`hardware-access-v1.md`,
+раздел SIMD). Под ней — встроенная `Processor.Features()` (биты в том же порядке).
+
 ## `standard.concurrency`
 
 `Channel<T>` — канал между ядрами: один отправитель (`channel.sender`, `ChannelSender<T>`),

@@ -29,6 +29,57 @@ pub use builder::FunctionBuilder;
 /// Служебные функции текстур видеокарты (`GpuTexture`): их тела — эталон на процессоре,
 /// генератор SPIR-V заменяет вызовы командами картинок. Имена без модуля, поэтому с
 /// функциями программы не совпадают.
+/// Биты ответа `Processor.Features()`: номер бита — возможность процессора. Сейчас ответ
+/// даёт система, где запущена программа; в ядре Clutch OS — команды `cpuid` и `xgetbv`.
+pub mod processor_features {
+    pub const SSE42: u32 = 0;
+    pub const POPCNT: u32 = 1;
+    pub const AVX: u32 = 2;
+    pub const AVX2: u32 = 3;
+    pub const FMA: u32 = 4;
+    pub const BMI1: u32 = 5;
+    pub const BMI2: u32 = 6;
+    pub const F16C: u32 = 7;
+    pub const AVX512_FOUNDATION: u32 = 8;
+    pub const AVX512_VECTOR_LENGTH: u32 = 9;
+    pub const AVX512_BYTE_WORD: u32 = 10;
+    pub const AVX512_DOUBLE_QUAD: u32 = 11;
+    pub const AVX512_NEURAL_NETWORK: u32 = 12;
+    pub const VECTOR_AES: u32 = 13;
+
+    /// Возможности процессора, на котором идёт сборка или исполнение.
+    pub fn of_this_processor() -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::is_x86_feature_detected as has;
+            let found = [
+                (SSE42, has!("sse4.2")),
+                (POPCNT, has!("popcnt")),
+                (AVX, has!("avx")),
+                (AVX2, has!("avx2")),
+                (FMA, has!("fma")),
+                (BMI1, has!("bmi1")),
+                (BMI2, has!("bmi2")),
+                (F16C, has!("f16c")),
+                (AVX512_FOUNDATION, has!("avx512f")),
+                (AVX512_VECTOR_LENGTH, has!("avx512vl")),
+                (AVX512_BYTE_WORD, has!("avx512bw")),
+                (AVX512_DOUBLE_QUAD, has!("avx512dq")),
+                (AVX512_NEURAL_NETWORK, has!("avx512vnni")),
+                (VECTOR_AES, has!("vaes")),
+            ];
+            found
+                .iter()
+                .filter(|(_, present)| *present)
+                .fold(0, |bits, (bit, _)| bits | (1 << bit))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0
+        }
+    }
+}
+
 pub mod texture_functions {
     pub const READ: &str = "GpuTexture.Read";
     pub const WRITE: &str = "GpuTexture.Write";
@@ -742,6 +793,9 @@ pub enum Operation {
     ReadTimestampCounter,
     /// Частота счётчика тактов: сколько тактов в секунде (`u64`). Не меняется.
     TimestampCounterFrequency,
+    /// Что умеет процессор (`u64`, биты — `processor_features::*`): только то, что включила
+    /// и система (у AVX — сохранение регистров). Не меняется за время работы программы.
+    ProcessorFeatures,
     /// Подсказка процессору, что код ждёт в цикле (`pause` на x86-64): меньше энергии и
     /// помех соседнему потоку ядра. Ничего не вычисляет.
     PauseProcessor,
@@ -861,6 +915,7 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         | Operation::StackSlot { .. }
         | Operation::ReadTimestampCounter
         | Operation::TimestampCounterFrequency
+        | Operation::ProcessorFeatures
         | Operation::PauseProcessor => {}
         Operation::Unary { operand, .. } => visit(operand),
         Operation::KeepValue { value } => visit(value),

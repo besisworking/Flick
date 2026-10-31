@@ -94,6 +94,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::ExtractVariantField { .. }
         | Operation::FieldAddress { .. }
         | Operation::TimestampCounterFrequency
+        | Operation::ProcessorFeatures
         | Operation::TextByteCount { .. }
         | Operation::TextHash { .. }
         | Operation::TextBytes { .. }

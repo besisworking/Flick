@@ -971,6 +971,8 @@ impl Checker<'_> {
             let (parameters, return_type) = match self.symbol_name(method) {
                 "ReadTimestampCounter" => (Vec::new(), Type::Primitive(Primitive::UInt64)),
                 "Pause" => (Vec::new(), Type::void()),
+                // Биты возможностей процессора; разбирает их `standard.processor`.
+                "Features" => (Vec::new(), Type::Primitive(Primitive::UInt64)),
                 // `Processor.WaitUntil(status.Read().ready, timeoutMicroseconds: 500)`:
                 // условие вычисляется заново на каждом шаге ожидания.
                 "WaitUntil" => (

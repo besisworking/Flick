@@ -373,6 +373,7 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::MakeVector { lanes } => format!("vector {}", values(lanes)),
         Operation::ReadTimestampCounter => "read_timestamp_counter".to_string(),
         Operation::TimestampCounterFrequency => "timestamp_counter_frequency".to_string(),
+        Operation::ProcessorFeatures => "processor_features".to_string(),
         Operation::PauseProcessor => "pause_processor".to_string(),
         Operation::KeepValue { value } => format!("keep v{}", value.0),
         Operation::FunctionAddress { function } => format!(

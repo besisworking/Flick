@@ -61,6 +61,7 @@ struct ExternalFunctions {
     task_thunks: HashMap<FunctionId, FuncRef>,
     run_parallel: Option<FuncRef>,
     timestamp_counter_frequency: Option<FuncRef>,
+    processor_features: Option<FuncRef>,
     pause_processor: Option<FuncRef>,
     /// Адреса байтов текстовых констант этой функции.
     texts: HashMap<String, GlobalValue>,
@@ -535,6 +536,15 @@ fn declare_external_functions<M: CodeModule>(
         } else {
             None
         };
+    let processor_features = if uses(|operation| matches!(operation, Operation::ProcessorFeatures))
+    {
+        Some(declare_runtime(
+            crate::PROCESSOR_FEATURES_NAME,
+            Some(types::I64),
+        )?)
+    } else {
+        None
+    };
     let timestamp_counter_frequency =
         if uses(|operation| matches!(operation, Operation::TimestampCounterFrequency)) {
             Some(declare_runtime(
@@ -620,6 +630,7 @@ fn declare_external_functions<M: CodeModule>(
         port_write,
         system_functions,
         timestamp_counter_frequency,
+        processor_features,
         pause_processor,
         texts,
         constant_arrays: HashMap::new(),
@@ -1448,6 +1459,14 @@ impl Translator<'_, '_> {
                     .external
                     .read_timestamp_counter
                     .ok_or("the timestamp counter is not declared")?;
+                let call = self.builder.ins().call(function, &[]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Operation::ProcessorFeatures => {
+                let function = self
+                    .external
+                    .processor_features
+                    .ok_or("the processor features are not declared")?;
                 let call = self.builder.ins().call(function, &[]);
                 Some(self.builder.inst_results(call)[0])
             }

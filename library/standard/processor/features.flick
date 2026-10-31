@@ -1,0 +1,67 @@
+module standard.processor
+
+/// Что умеет процессор, на котором идёт программа, — только то, что включила и система
+/// (у AVX — сохранение широких регистров при переключении задач). Узнаётся один раз при
+/// запуске; по ответу выбирают вариант функции: на AVX-512 или на базовом AVX2
+/// (`hardware-access-v1.md`, раздел SIMD). Базовый уровень Flick — x86-64-v3: на нём `avx2`,
+/// `fma` и `bmi2` есть всегда.
+public struct ProcessorFeatures
+{
+    public boolean sse42
+    public boolean populationCount
+    public boolean avx
+    public boolean avx2
+    public boolean fusedMultiplyAdd
+    public boolean bitManipulation1
+    public boolean bitManipulation2
+    public boolean halfFloatConversion
+    /// AVX-512: основа (регистры zmm и маски).
+    public boolean avx512Foundation
+    /// AVX-512 и на коротких векторах (xmm, ymm).
+    public boolean avx512VectorLength
+    /// AVX-512 для байтов и 16-битных чисел.
+    public boolean avx512ByteWord
+    /// AVX-512 для 32- и 64-битных чисел (умножения, преобразования).
+    public boolean avx512DoubleQuad
+    /// AVX-512: скалярные произведения целых для нейросетей (VNNI).
+    public boolean avx512NeuralNetwork
+    public boolean vectorAes
+}
+
+/// Возможности этого процессора.
+public function ProcessorFeatures DetectProcessorFeatures()
+{
+    let bits = Processor.Features()
+    return ProcessorFeatures{
+        sse42: HasBit(bits, 0),
+        populationCount: HasBit(bits, 1),
+        avx: HasBit(bits, 2),
+        avx2: HasBit(bits, 3),
+        fusedMultiplyAdd: HasBit(bits, 4),
+        bitManipulation1: HasBit(bits, 5),
+        bitManipulation2: HasBit(bits, 6),
+        halfFloatConversion: HasBit(bits, 7),
+        avx512Foundation: HasBit(bits, 8),
+        avx512VectorLength: HasBit(bits, 9),
+        avx512ByteWord: HasBit(bits, 10),
+        avx512DoubleQuad: HasBit(bits, 11),
+        avx512NeuralNetwork: HasBit(bits, 12),
+        vectorAes: HasBit(bits, 13)
+    }
+}
+
+extend ProcessorFeatures
+{
+    /// Есть ли весь AVX-512, нужный обычному коду: основа, короткие векторы, байты и
+    /// 32/64-битные числа (как у x86-64-v4).
+    public function boolean HasAvx512(this)
+    {
+        let wide = this.avx512Foundation && this.avx512VectorLength
+        return wide && this.avx512ByteWord && this.avx512DoubleQuad
+    }
+}
+
+function boolean HasBit(uint64 bits, uint64 bit)
+{
+    return (bits >> bit) & 1 != 0
+}

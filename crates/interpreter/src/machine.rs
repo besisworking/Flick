@@ -1006,6 +1006,9 @@ impl<'module> Machine<'module> {
             Operation::PauseProcessor | Operation::KeepValue { .. } => Ok(Value::Unit),
             // Один шаг интерпретатора считается микросекундой.
             Operation::TimestampCounterFrequency => Ok(Value::Integer(1_000_000)),
+            Operation::ProcessorFeatures => Ok(Value::Integer(i128::from(
+                intermediate_representation::processor_features::of_this_processor(),
+            ))),
             Operation::DeviceRead { address, offset } => {
                 let address = device_address(&get(values, *address)?, *offset)?;
                 let IrType::Integer(integer) = result_type else {

@@ -1837,6 +1837,31 @@ fn processor_counter_grows_and_pause_waits() {
 }
 
 #[test]
+fn processor_features_agree_and_include_the_baseline() {
+    // Биты возможностей одинаковы в интерпретаторе и машинном коде; AVX2 (бит 3) есть всегда.
+    let module = compile_one(&[
+        "function int64 Feature(int64 bit)",
+        "{",
+        "    let bits = Processor.Features()",
+        "    if (bit < 0 || bit > 63)",
+        "    {",
+        "        return -1",
+        "    }",
+        "    let shift = uint64.WrappingFrom(bit)",
+        "    return int64.WrappingFrom((bits >> shift) & 1)",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(
+            &module,
+            "game.Feature",
+            &integers(&[0, 2, 3, 8, 13, 63, 64])
+        ),
+        7
+    );
+}
+
+#[test]
 fn waiting_ends_by_condition_or_deadline() {
     let module = compile_one(&[
         "hardware_permissions",

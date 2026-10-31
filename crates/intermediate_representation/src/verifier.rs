@@ -911,7 +911,9 @@ impl FunctionVerifier<'_> {
                 }
                 self.expect_result(&result_type, &IrType::Unit);
             }
-            Operation::ReadTimestampCounter | Operation::TimestampCounterFrequency => {
+            Operation::ReadTimestampCounter
+            | Operation::TimestampCounterFrequency
+            | Operation::ProcessorFeatures => {
                 self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
             }
             Operation::PauseProcessor => self.expect_result(&result_type, &IrType::Unit),

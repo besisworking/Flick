@@ -162,6 +162,7 @@ pub(crate) fn write_of(operation: &Operation) -> Write {
         | Operation::ConstantArray { .. }
         | Operation::FunctionAddress { .. }
         | Operation::TimestampCounterFrequency
+        | Operation::ProcessorFeatures
         | Operation::ReadTimestampCounter
         | Operation::KeepValue { .. }
         | Operation::TextByteCount { .. }
