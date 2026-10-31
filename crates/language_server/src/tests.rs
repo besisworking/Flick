@@ -667,3 +667,69 @@ fn outline_and_type_hints() {
         ]
     );
 }
+
+#[test]
+fn hover_shows_signatures_and_documentation() {
+    let folder = std::env::temp_dir().join(format!("flick-hover-docs-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("main.flick");
+    let text = "module game\n\nimport standard.math.Exponential\n\nstruct Particle\n{\n    /// Масса в килограммах.\n    public float32 mass\n}\n\n/// Вес частицы на Земле.\n///\n/// Сила тяжести — 9,8.\nfunction float32 Weight(\n    Particle particle,\n    float32 scale\n)\n{\n    return particle.mass * 9.8 * scale\n}\n\nfunction float32 Use(Particle particle)\n{\n    let heavy = Weight(particle, 1.0)\n    return heavy + Exponential(particle.mass)\n}\n";
+    std::fs::write(&path, text).unwrap();
+    let uri = uri_of_path(&path);
+    let lines: Vec<&str> = text.lines().collect();
+    let line_of = |needle: &str| lines.iter().position(|line| line.contains(needle)).unwrap();
+    let column = |needle: &str, word: &str| lines[line_of(needle)].find(word).unwrap() + 1;
+    let request = |id: usize, line: usize, character: usize| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"textDocument/hover","params":{{"textDocument":{{"uri":{}}},"position":{{"line":{line},"character":{character}}}}}}}"#,
+            quoted(&uri)
+        )
+    };
+    let replies = talk(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"flick","version":1,"text":{}}}}}}}"#,
+            quoted(&uri),
+            quoted(text)
+        ),
+        request(2, line_of("let heavy"), column("let heavy", "Weight")),
+        request(
+            3,
+            line_of("Exponential(particle"),
+            column("Exponential(particle", "Exponential"),
+        ),
+        request(
+            4,
+            line_of("return particle.mass"),
+            column("return particle.mass", "mass"),
+        ),
+        request(5, line_of("return heavy"), column("return heavy", "heavy")),
+        r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
+    ]);
+    std::fs::remove_dir_all(&folder).ok();
+    let shown = |id: usize| -> String {
+        replies
+            .iter()
+            .find(|reply| reply.get("id").and_then(Json::as_index) == Some(id))
+            .and_then(|reply| reply.at(&["result", "contents", "value"]))
+            .and_then(Json::as_text)
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!(
+        shown(2),
+        "```flick\nfunction float32 Weight(Particle particle, float32 scale)\n```\n\nВес частицы на Земле.\n\nСила тяжести — 9,8."
+    );
+    let exponential = shown(3);
+    assert!(
+        exponential.contains("function float32 Exponential(float32 power)")
+            && exponential.contains("eˣ."),
+        "{exponential}"
+    );
+    assert_eq!(
+        shown(4),
+        "```flick\npublic float32 mass\n```\n\nМасса в килограммах."
+    );
+    // Переменная — по-прежнему тип выражения.
+    assert!(shown(5).contains("heavy : float32"), "{}", shown(5));
+}

@@ -120,3 +120,49 @@ pub(crate) fn inlay_hints(
     hints.sort_by_key(|(start, _)| *start);
     Json::Array(hints.into_iter().map(|(_, hint)| hint).collect())
 }
+
+/// Подпись объявления, имя которого начинается в `offset`, и его описание из `///` над ним.
+/// Подпись — строки от начала строки объявления до тела `{` (параметры на нескольких
+/// строках — в одну строку), не длиннее 400 знаков.
+pub(crate) fn declaration_summary(text: &str, offset: usize) -> (String, String) {
+    let line_start = text[..offset.min(text.len())]
+        .rfind('\n')
+        .map_or(0, |at| at + 1);
+    let rest = &text[line_start..];
+    let mut signature = String::new();
+    // Строки — пока скобки параметров не закрылись (по строке на параметр у длинных).
+    let mut depth: i32 = 0;
+    for line in rest.lines().take(40) {
+        let before_body = line.split('{').next().unwrap_or(line);
+        if !signature.is_empty() {
+            signature.push(' ');
+        }
+        signature.push_str(before_body.trim());
+        depth += before_body.matches('(').count() as i32;
+        depth -= before_body.matches(')').count() as i32;
+        if line.contains('{') || depth <= 0 {
+            break;
+        }
+    }
+    let mut signature = signature
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("( ", "(")
+        .replace(" )", ")")
+        .replace(",)", ")");
+    if signature.chars().count() > 400 {
+        signature = signature.chars().take(400).collect::<String>() + "...";
+    }
+    // `///` прямо над строкой объявления.
+    let mut comments: Vec<&str> = Vec::new();
+    for line in text[..line_start].lines().rev() {
+        let trimmed = line.trim_start();
+        match trimmed.strip_prefix("///") {
+            Some(comment) => comments.push(comment.strip_prefix(' ').unwrap_or(comment)),
+            None => break,
+        }
+    }
+    comments.reverse();
+    (signature, comments.join("\n"))
+}

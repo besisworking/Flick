@@ -508,9 +508,35 @@ impl Server {
         Some(outline::inlay_hints(analysis, file, first_line, last_line))
     }
 
-    /// Тип выражения под курсором (самого короткого, которое его накрывает).
+    /// Под курсором имя функции, типа, поля, константы: его подпись и описание `///`
+    /// (из любого файла программы или библиотеки). Иначе — тип выражения.
     fn hover(&self, params: &Json) -> Option<Json> {
         let (analysis, file, offset) = self.locate(params)?;
+        if let Some(target) = references::target_at(analysis, file, offset)
+            && let Some(declaration) = references::declaration(analysis, &target)
+            && is_documented_kind(analysis, &target)
+            && let Some(source_file) = analysis.source_files.get(declaration.file.0)
+        {
+            let (signature, documentation) =
+                outline::declaration_summary(source_file.text(), declaration.span.start);
+            let mut value = format!("```flick\n{signature}\n```");
+            if !documentation.is_empty() {
+                value.push_str("\n\n");
+                value.push_str(&documentation);
+            }
+            return Some(Json::object(vec![(
+                "contents",
+                Json::object(vec![
+                    ("kind", Json::text("markdown")),
+                    ("value", Json::text(value)),
+                ]),
+            )]));
+        }
+        self.expression_hover(analysis, file, offset)
+    }
+
+    /// Тип выражения под курсором (самого короткого, которое его накрывает).
+    fn expression_hover(&self, analysis: &Analysis, file: FileId, offset: usize) -> Option<Json> {
         let typed = &analysis.checked.typed;
         let program = &analysis.checked.program;
         let (location, value_type) = typed
@@ -870,3 +896,26 @@ fn uri_of_path(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// У каких имён в подсказке — подпись и описание: объявления верхнего уровня, методы,
+/// варианты, поля (у переменных и параметров — тип выражения).
+fn is_documented_kind(analysis: &Analysis, target: &references::Target) -> bool {
+    use name_resolution::SymbolKind;
+    match target {
+        references::Target::Field(..) => true,
+        references::Target::Symbol(symbol) => matches!(
+            analysis.checked.program.symbol(*symbol).kind,
+            SymbolKind::Struct
+                | SymbolKind::Enum
+                | SymbolKind::EnumVariant { .. }
+                | SymbolKind::Method { .. }
+                | SymbolKind::TypeAlias
+                | SymbolKind::DistinctType
+                | SymbolKind::Registers
+                | SymbolKind::Constant
+                | SymbolKind::Function
+                | SymbolKind::Task
+                | SymbolKind::Contract
+        ),
+    }
+}
