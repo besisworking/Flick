@@ -41,7 +41,7 @@ mod repeated_loads;
 #[cfg(test)]
 mod tests;
 
-use intermediate_representation::{Function, Module, simplify_control_flow};
+use intermediate_representation::{Function, FunctionId, Module, simplify_control_flow};
 
 pub use aggregate_fields::simplify_aggregate_fields;
 pub use block_parameters::remove_redundant_block_parameters;
@@ -64,11 +64,27 @@ const INLINING_ROUNDS: usize = 3;
 
 /// Оптимизирует все функции модуля.
 pub fn optimize_module(module: &mut Module) {
-    for index in 0..module.functions.len() {
+    let everything = vec![true; module.functions.len()];
+    optimize_needed(module, &everything);
+}
+
+/// Оптимизирует только функции, нужные программе, которая начинается с `roots` (точка
+/// входа, проверки, ядра): остальная библиотека не исполняется, и время на неё не
+/// тратится. Ненужные функции остаются как были.
+pub fn optimize_module_from(module: &mut Module, roots: &[FunctionId]) {
+    let needed = module.reachable_from(roots);
+    optimize_needed(module, &needed);
+}
+
+fn optimize_needed(module: &mut Module, needed: &[bool]) {
+    let chosen: Vec<usize> = (0..module.functions.len())
+        .filter(|&index| needed[index])
+        .collect();
+    for index in chosen {
         optimize_in_module(module, index);
     }
     for _ in 0..INLINING_ROUNDS {
-        let changed = inline_small_functions(module);
+        let changed = inline_small_functions(module, needed);
         if changed.is_empty() {
             break;
         }

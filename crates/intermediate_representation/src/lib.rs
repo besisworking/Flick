@@ -309,6 +309,46 @@ pub struct Module {
 }
 
 impl Module {
+    /// Какие функции нужны, если программа начинается с `roots`: сами корни и всё, до чего
+    /// от них дойти вызовом, адресом функции, задачей `parallel`, ядром или шейдером.
+    pub fn reachable_from(&self, roots: &[FunctionId]) -> Vec<bool> {
+        let mut reachable = vec![false; self.functions.len()];
+        let mut pending: Vec<FunctionId> = Vec::new();
+        let mut visit = |function: FunctionId, pending: &mut Vec<FunctionId>| {
+            if !reachable[function.0] {
+                reachable[function.0] = true;
+                pending.push(function);
+            }
+        };
+        for &root in roots {
+            visit(root, &mut pending);
+        }
+        while let Some(function) = pending.pop() {
+            for block in &self.functions[function.0].blocks {
+                for instruction in &block.instructions {
+                    match &instruction.operation {
+                        Operation::Call { function, .. }
+                        | Operation::FunctionAddress { function } => visit(*function, &mut pending),
+                        Operation::Parallel { calls } => {
+                            for call in calls {
+                                visit(call.function, &mut pending);
+                            }
+                        }
+                        Operation::GpuRun { kernel, .. } => visit(*kernel, &mut pending),
+                        Operation::GpuDraw {
+                            vertex, fragment, ..
+                        } => {
+                            visit(*vertex, &mut pending);
+                            visit(*fragment, &mut pending);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        reachable
+    }
+
     pub fn function_by_name(&self, name: &str) -> Option<FunctionId> {
         self.functions
             .iter()

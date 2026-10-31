@@ -445,7 +445,19 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
             is_optimized: false
         }
     ) {
-        optimization::optimize_module(&mut module);
+        match optimization_roots(
+            output_kind,
+            &module,
+            &tests,
+            &tests_that_stop,
+            &benchmarks,
+            &lowered.kernels,
+            &lowered.shaders,
+            &user_modules,
+        ) {
+            Some(roots) => optimization::optimize_module_from(&mut module, &roots),
+            None => optimization::optimize_module(&mut module),
+        }
         let verification_errors = verify_module(&module);
         if !verification_errors.is_empty() {
             eprintln!("internal compiler error: an optimization produced malformed IR");
@@ -508,6 +520,61 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         }
         _ => print_to_standard_output(&render_module(&module)).unwrap_or(ExitCode::SUCCESS),
     }
+}
+
+/// С каких функций начинается то, что будет исполнено: точка входа, проверки или замеры
+/// программы, ядра и шейдеры. Оптимизируется только то, до чего от них можно дойти;
+/// `None` — весь модуль (печать IR).
+#[allow(clippy::too_many_arguments)]
+fn optimization_roots(
+    output_kind: &ProgramOutput,
+    module: &Module,
+    tests: &[intermediate_representation::FunctionId],
+    tests_that_stop: &[intermediate_representation::FunctionId],
+    benchmarks: &[intermediate_representation::FunctionId],
+    kernels: &[(intermediate_representation::FunctionId, [u32; 3])],
+    shaders: &[(
+        intermediate_representation::FunctionId,
+        intermediate_representation::ShaderStage,
+        bool,
+    )],
+    user_modules: &std::collections::HashSet<String>,
+) -> Option<Vec<intermediate_representation::FunctionId>> {
+    let is_own = |function: &intermediate_representation::FunctionId| {
+        module.functions[function.0]
+            .name
+            .rsplit_once('.')
+            .is_some_and(|(module_path, _)| user_modules.contains(module_path))
+    };
+    let mut roots: Vec<_> = kernels.iter().map(|(kernel, _)| *kernel).collect();
+    roots.extend(shaders.iter().map(|(shader, _, _)| *shader));
+    match output_kind {
+        ProgramOutput::Run(options) => match &options.function {
+            Some(name) => roots.extend(module.function_by_name(name)),
+            None => roots.extend(
+                (0..module.functions.len())
+                    .map(intermediate_representation::FunctionId)
+                    .filter(|function| {
+                        module.functions[function.0].name.rsplit('.').next() == Some("Main")
+                    }),
+            ),
+        },
+        ProgramOutput::NativeTests(names) => {
+            roots.extend(
+                names
+                    .iter()
+                    .filter_map(|name| module.function_by_name(name)),
+            );
+        }
+        ProgramOutput::Test { .. } => {
+            roots.extend(tests.iter().chain(tests_that_stop).copied().filter(is_own));
+        }
+        ProgramOutput::Benchmark { .. } => {
+            roots.extend(benchmarks.iter().copied().filter(is_own));
+        }
+        _ => return None,
+    }
+    Some(roots)
 }
 
 /// Замеряет каждый `benchmark` в машинном коде: один прогон для разогрева (кэши, страницы

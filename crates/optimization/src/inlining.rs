@@ -42,9 +42,21 @@ const SINGLE_CALL_FUNCTION: usize = 600;
 /// собирается.
 const MAXIMUM_CALLER: usize = 4000;
 
-/// Встраивает вызовы во все функции. Возвращает номера изменённых функций.
-pub fn inline_small_functions(module: &mut Module) -> Vec<FunctionId> {
-    let callees: Vec<Vec<usize>> = module.functions.iter().map(called_functions).collect();
+/// Встраивает вызовы в нужные функции (`needed`; места вызова считаются только в них).
+/// Возвращает номера изменённых функций.
+pub fn inline_small_functions(module: &mut Module, needed: &[bool]) -> Vec<FunctionId> {
+    let callees: Vec<Vec<usize>> = module
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(index, function)| {
+            if needed[index] {
+                called_functions(function)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
     let recursive = in_cycles(&callees);
     let mut call_sites = vec![0usize; module.functions.len()];
     for called in &callees {
@@ -78,6 +90,9 @@ pub fn inline_small_functions(module: &mut Module) -> Vec<FunctionId> {
         .collect();
     let mut changed = Vec::new();
     for (index, function) in module.functions.iter_mut().enumerate() {
+        if !needed[index] {
+            continue;
+        }
         let caller = FunctionId(index);
         let mut is_changed = false;
         while let Some((block, position, callee)) =
