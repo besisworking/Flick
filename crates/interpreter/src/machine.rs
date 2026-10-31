@@ -231,8 +231,34 @@ pub struct Machine<'module> {
     /// записанное ему — так проверки видят, что программа писала).
     ports: std::collections::HashMap<u16, i128>,
     steps: u64,
+    /// Сколько команд выполнила каждая функция (по имени) — если задана переменная
+    /// окружения `FLICK_PROFILE`: грубый профиль, где программа тратит время. Печатается
+    /// в поток ошибок, когда машина заканчивает работу.
+    profile: Option<std::collections::HashMap<&'module str, u64>>,
     /// Начало отсчёта `Clock.Nanoseconds`.
     started: std::time::Instant,
+}
+
+impl Drop for Machine<'_> {
+    fn drop(&mut self) {
+        let Some(profile) = &self.profile else {
+            return;
+        };
+        let total: u64 = profile.values().sum::<u64>().max(1);
+        // Служебные машины (значения постоянных) не печатаются.
+        if total < 10_000 {
+            return;
+        }
+        let mut rows: Vec<(&&str, &u64)> = profile.iter().collect();
+        rows.sort_by(|first, second| second.1.cmp(first.1));
+        eprintln!("profile: {total} instructions");
+        for (name, count) in rows.into_iter().take(25) {
+            eprintln!(
+                "{:>6.2}%  {count:>12}  {name}",
+                *count as f64 * 100.0 / total as f64
+            );
+        }
+    }
 }
 
 impl<'module> Machine<'module> {
@@ -246,6 +272,7 @@ impl<'module> Machine<'module> {
             next_device_memory: 0x7000_0000_0000,
             ports: std::collections::HashMap::new(),
             steps: 0,
+            profile: std::env::var_os("FLICK_PROFILE").map(|_| std::collections::HashMap::new()),
             started: std::time::Instant::now(),
         }
     }
@@ -392,6 +419,9 @@ impl<'module> Machine<'module> {
             if let Some(instruction) = block.instructions.get(frame.position) {
                 frame.position += 1;
                 self.steps += 1;
+                if let Some(profile) = &mut self.profile {
+                    *profile.entry(function.name.as_str()).or_default() += 1;
+                }
                 if self.steps > STEP_LIMIT {
                     return Err(Trap::TooManySteps);
                 }

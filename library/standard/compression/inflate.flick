@@ -89,16 +89,29 @@ extend BitReader
         return uint32.WrappingFrom(value)
     }
 
-    /// Подкачивает байты, пока в запасе меньше `count` битов и данные есть. Ответ — хватает ли.
+    /// Если в запасе меньше `count` битов, подкачивает байты до полного запаса (56 битов):
+    /// следующие символы уже не подкачивают. Ответ — хватает ли.
     function boolean Fill(exclusive this, uint32 count)
     {
-        while (this.bitCount < count && this.position < this.input.count)
+        if (this.bitCount >= count)
         {
-            this.pending = this.pending | uint64.From(this.input[this.position]) << this.bitCount
-            this.position = this.position + 1
-            this.bitCount = this.bitCount + 8
+            return true
         }
-        return this.bitCount >= count
+        let available = this.input.count - this.position
+        // Сколько целых байтов войдёт в 64-битный запас.
+        let room = index.From((63 - this.bitCount) / 8).Minimum(available)
+        let input = this.input
+        mutable uint64 pending = this.pending
+        mutable uint32 bitCount = this.bitCount
+        for (let at in this.position..this.position + room)
+        {
+            pending = pending | uint64.From(input[at]) << bitCount
+            bitCount = bitCount + 8
+        }
+        this.pending = pending
+        this.bitCount = bitCount
+        this.position = this.position + room
+        return bitCount >= count
     }
 
     /// Следующие `count` битов, не забирая их (они должны быть в запасе).
@@ -213,15 +226,25 @@ public function Result<Array<uint8>, InflateError> InflateRaw(
     return ok(output.bytes[0..output.written])
 }
 
-/// Контрольная сумма Adler-32 (RFC 1950).
+/// Контрольная сумма Adler-32 (RFC 1950). Остаток от деления берётся не на каждом байте, а
+/// раз в 5552 байта: столько можно сложить, не переполнив 32 бита (как в zlib) — деление
+/// стоит ~25 тактов, сложение — один.
 public realtime function uint32 Adler32(Array<uint8> bytes)
 {
     mutable uint32 low = 1
     mutable uint32 high = 0
-    for (let byte in bytes)
+    mutable index start = 0
+    while (start < bytes.count) maximum_iterations bytes.count
     {
-        low = (low + uint32.From(byte)) % 65521
-        high = (high + low) % 65521
+        let end = (start + 5552).Minimum(bytes.count)
+        for (let byte in bytes[start..end])
+        {
+            low = low + uint32.From(byte)
+            high = high + low
+        }
+        low = low % 65521
+        high = high % 65521
+        start = end
     }
     return high << 16 | low
 }
@@ -755,11 +778,21 @@ function boolean DecodeBlock(
             {
                 return false
             }
-            for (let _ in 0..length)
+            // Место проверяется раз на повтор, а не на каждый байт. Байты — по одному: при
+            // `distance < length` повтор читает только что записанное.
+            let written = output.written
+            if (written + length > output.bytes.count)
             {
-                let byte = output.bytes[output.written - distance]
-                output.Put(byte)
+                // Не порча, а нехватка места: `InflateBlocks` ответит `TooLarge`.
+                output.overflowed = true
+                return true
             }
+            var bytes = output.bytes
+            for (let at in written..written + length)
+            {
+                bytes[at] = bytes[at - distance]
+            }
+            output.written = written + length
         }
     }
     return false

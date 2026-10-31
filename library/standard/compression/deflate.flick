@@ -12,6 +12,12 @@ constant index LongestMatch = 258
 constant index ChainLimit = 128
 /// Повтор не короче этого берётся сразу, без проверки следующего места.
 constant index GoodEnoughMatch = 32
+/// Повтор не короче этого — поиск по цепочке заканчивается: длиннее искать незачем (как
+/// `nice_length` у zlib).
+constant index NiceMatch = 128
+/// Если уже есть повтор не короче этого, проверка следующего места идёт по четверти
+/// цепочки (`good_length` у zlib).
+constant index DecentMatch = 8
 /// Символы алфавита байтов и повторов, которые встречаются в потоке (286 и 287 — нет).
 constant index UsedLiteralSymbols = 286
 constant uint32 EndOfBlock = 256
@@ -194,12 +200,17 @@ function void CompressAll(exclusive Deflater deflater)
     mutable index position = 0
     while (position < count)
     {
-        let found = FindMatch(deflater, position)
+        let found = FindMatch(deflater, position, ChainLimit)
         InsertPosition(deflater, position)
         if (found.length >= ShortestMatch && found.length < GoodEnoughMatch &&
             position + 1 < count)
         {
-            let later = FindMatch(deflater, position + 1)
+            mutable index chain = ChainLimit
+            if (found.length >= DecentMatch)
+            {
+                chain = ChainLimit / 4
+            }
+            let later = FindMatch(deflater, position + 1, chain)
             if (later.length > found.length)
             {
                 let byte = deflater.input[position]
@@ -256,7 +267,7 @@ function void InsertPosition(exclusive Deflater deflater, index position)
 }
 
 /// Самый длинный повтор для места `position` среди прежних мест с тем же началом.
-function Match FindMatch(Deflater deflater, index position)
+function Match FindMatch(Deflater deflater, index position, index chainLimit)
 {
     var best = Match{length: 0, distance: 0}
     let input = deflater.input
@@ -267,7 +278,7 @@ function Match FindMatch(Deflater deflater, index position)
     let limit = (input.count - position).Minimum(LongestMatch)
     mutable index candidate = index.From(deflater.head[HashAt(input, position)])
     mutable index steps = 0
-    while (candidate != 0 && steps < ChainLimit)
+    while (candidate != 0 && steps < chainLimit)
     {
         let start = candidate - 1
         if (start >= position || position - start > WindowSize)
@@ -286,7 +297,7 @@ function Match FindMatch(Deflater deflater, index position)
             if (length > best.length)
             {
                 best = Match{length: length, distance: position - start}
-                if (length == limit)
+                if (length == limit || length >= NiceMatch)
                 {
                     break
                 }

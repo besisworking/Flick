@@ -85,7 +85,14 @@ fn optimize_needed(module: &mut Module, needed: &[bool]) {
     for index in chosen {
         optimize_in_module(module, index);
     }
-    for _ in 0..INLINING_ROUNDS {
+    // `FLICK_PROFILE` (профиль интерпретатора по функциям): без встраивания, иначе всё
+    // время досталось бы функции, в которую встроено.
+    let rounds = if std::env::var_os("FLICK_PROFILE").is_some() {
+        0
+    } else {
+        INLINING_ROUNDS
+    };
+    for _ in 0..rounds {
         let changed = inline_small_functions(module, needed);
         if changed.is_empty() {
             break;
