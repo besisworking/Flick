@@ -2189,8 +2189,27 @@ const MIPMAPS: &[&str] = &[
     "}",
 ];
 
-/// Уровни детализации, как их строит `BuildMipmaps`: среднее четырёх точек прошлого уровня
-/// (`((a + b) + (c + d)) · 0,25` в `float32`), запись — до ближайшей ступени.
+/// Три точки прошлого уровня по оси и их веса, как у `BuildMipmaps`: чётный размер — две
+/// пополам, нечётный `2n + 1` — три с весами `(n − x, n, x + 1) / (2n + 1)`.
+fn axis_taps(place: u32, previous_size: u32) -> [(u32, f32); 3] {
+    let half_size = previous_size / 2;
+    let odd = half_size * 2 != previous_size;
+    let span = (half_size * 2 + 1) as f32;
+    let shares = [half_size.wrapping_sub(place), half_size, place + 1];
+    let even = [0.5, 0.5, 0.0];
+    std::array::from_fn(|shift| {
+        let at = (2 * place + shift as u32).min(previous_size - 1);
+        let weight = if odd {
+            shares[shift] as f32 / span
+        } else {
+            even[shift]
+        };
+        (at, weight)
+    })
+}
+
+/// Уровни детализации, как их строит `BuildMipmaps`: взвешенное среднее точек прошлого
+/// уровня (`axis_taps`, в `float32`), запись — до ближайшей ступени.
 fn build_levels(base: &[u8], width: u32, height: u32) -> (Vec<u8>, u32) {
     let levels = 32 - width.max(height).leading_zeros();
     let size = |level: u32| ((width >> level).max(1), (height >> level).max(1));
@@ -2209,15 +2228,26 @@ fn build_levels(base: &[u8], width: u32, height: u32) -> (Vec<u8>, u32) {
                         .map(|byte| f32::from(*byte) / 255.0)
                         .collect::<Vec<f32>>()
                 };
-                let x0 = (2 * x).min(previous_width - 1);
-                let x1 = (2 * x + 1).min(previous_width - 1);
-                let y0 = (2 * y).min(previous_height - 1);
-                let y1 = (2 * y + 1).min(previous_height - 1);
-                let (a, b, c, d) = (texel(x0, y0), texel(x1, y0), texel(x0, y1), texel(x1, y1));
+                let rows = axis_taps(y, previous_height);
+                let columns = axis_taps(x, previous_width);
+                let mut average = [0f32; 4];
+                for (row_number, &(row, row_weight)) in rows.iter().enumerate() {
+                    let mut line = [0f32; 4];
+                    for (column_number, &(column, column_weight)) in columns.iter().enumerate() {
+                        let color = texel(column, row);
+                        for lane in 0..4 {
+                            let part = color[lane] * column_weight;
+                            line[lane] = if column_number == 0 { part } else { line[lane] + part };
+                        }
+                    }
+                    for lane in 0..4 {
+                        let part = line[lane] * row_weight;
+                        average[lane] = if row_number == 0 { part } else { average[lane] + part };
+                    }
+                }
                 let mut out = [0u8; 4];
                 for lane in 0..4 {
-                    let average = ((a[lane] + b[lane]) + (c[lane] + d[lane])) * 0.25;
-                    let scaled = average * 255.0;
+                    let scaled = average[lane] * 255.0;
                     let clamped = if scaled > 0.0 { scaled.min(255.0) } else { 0.0 };
                     out[lane] = clamped.round_ties_even() as u8;
                 }

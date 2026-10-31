@@ -1983,8 +1983,8 @@ fn build_level_sample(
 
 /// `GpuTexture.BuildMipmaps(&texture)`: если места под уровни нет — новый регион на все
 /// уровни (уровень 0 копируется, старый регион освобождается); затем каждый уровень —
-/// среднее четырёх точек прошлого (`((a + b) + (c + d)) · 0,25`; у нечётного размера крайняя
-/// точка берётся дважды). У текстуры sRGB среднее — в линейной яркости (`ReadLevel` /
+/// взвешенное среднее точек прошлого (`axis_taps`: при чётном размере — среднее четырёх, при
+/// нечётном — до девяти с весами по площади). У текстуры sRGB среднее — в линейной яркости (`ReadLevel` /
 /// `WriteLevel` раскодируют и кодируют).
 fn build_mipmaps(
     texture_type: IrType,
@@ -2140,42 +2140,33 @@ fn build_mipmaps(
         emit.count(zero, level_height, UINT32, |emit, y| {
             let zero = emit.integer(0);
             emit.count(zero, level_width, UINT32, |emit, x| {
-                let source = |emit: &mut Emit, value: ValueId, last: ValueId, extra: u32| {
-                    let two = emit.integer(2);
-                    let doubled = emit.binary(BinaryOperator::Multiply, value, two, UINT32);
-                    let shift = emit.integer(extra);
-                    let wanted = emit.binary(BinaryOperator::Add, doubled, shift, UINT32);
-                    let beyond = emit.compare(Comparison::Greater, wanted, last);
-                    emit.select(beyond, last, wanted, UINT32)
-                };
-                let x0 = source(emit, x, last_x, 0);
-                let x1 = source(emit, x, last_x, 1);
-                let y0 = source(emit, y, last_y, 0);
-                let y1 = source(emit, y, last_y, 1);
-                let read_at = |emit: &mut Emit, px: ValueId, py: ValueId| {
-                    emit.op(
-                        Operation::Call {
-                            function: read,
-                            arguments: vec![texture, previous, px, py],
-                        },
-                        COLOR,
-                    )
-                };
-                let a = read_at(emit, x0, y0);
-                let b = read_at(emit, x1, y0);
-                let c = read_at(emit, x0, y1);
-                let d = read_at(emit, x1, y1);
-                let top = emit.binary(BinaryOperator::Add, a, b, COLOR);
-                let bottom = emit.binary(BinaryOperator::Add, c, d, COLOR);
-                let sum = emit.binary(BinaryOperator::Add, top, bottom, COLOR);
-                let quarter = emit.float(0.25);
-                let quarters = emit.op(
-                    Operation::MakeVector {
-                        lanes: vec![quarter; 4],
-                    },
-                    COLOR,
-                );
-                let average = emit.binary(BinaryOperator::Multiply, sum, quarters, COLOR);
+                let rows = axis_taps(emit, y, previous_height, last_y);
+                let columns = axis_taps(emit, x, previous_width, last_x);
+                let mut average = None;
+                for (row, row_weight) in rows {
+                    let mut line = None;
+                    for &(column, column_weight) in &columns {
+                        let color = emit.op(
+                            Operation::Call {
+                                function: read,
+                                arguments: vec![texture, previous, column, row],
+                            },
+                            COLOR,
+                        );
+                        let part = weighted(emit, color, column_weight);
+                        line = Some(match line {
+                            None => part,
+                            Some(sum) => emit.binary(BinaryOperator::Add, sum, part, COLOR),
+                        });
+                    }
+                    let line = line.expect("three columns");
+                    let part = weighted(emit, line, row_weight);
+                    average = Some(match average {
+                        None => part,
+                        Some(sum) => emit.binary(BinaryOperator::Add, sum, part, COLOR),
+                    });
+                }
+                let average = average.expect("three rows");
                 emit.op(
                     Operation::Call {
                         function: write,
@@ -2188,6 +2179,57 @@ fn build_mipmaps(
     });
     emit.builder.terminate(Terminator::Return(None));
     emit.finish()
+}
+
+/// Три точки прошлого уровня по одной оси для точки `place` нового и их веса. Чётный размер:
+/// `2·place` и `2·place + 1` пополам (третья — с весом 0). Нечётный `2n + 1`: точки
+/// `2·place`…`2·place + 2` с весами `(n − place, n, place + 1) / (2n + 1)` — каждая точка
+/// прошлого уровня входит целиком, крайние не теряются, яркость сохраняется. Номера — не
+/// дальше `last`.
+fn axis_taps(
+    emit: &mut Emit,
+    place: ValueId,
+    previous_size: ValueId,
+    last: ValueId,
+) -> Vec<(ValueId, ValueId)> {
+    let float = IrType::Float32;
+    let one = emit.integer(1);
+    let two = emit.integer(2);
+    let half_size = emit.binary(BinaryOperator::Divide, previous_size, two, UINT32);
+    let doubled = emit.binary(BinaryOperator::Multiply, half_size, two, UINT32);
+    let odd = emit.compare(Comparison::NotEqual, doubled, previous_size);
+    let span = emit.binary(BinaryOperator::Add, doubled, one, UINT32);
+    let span = emit.convert(span, ConversionMode::Nearest, float.clone());
+    let after = emit.binary(BinaryOperator::Add, place, one, UINT32);
+    let before = emit.binary(BinaryOperator::Subtract, half_size, place, UINT32);
+    let half = emit.float(0.5);
+    let nothing = emit.float(0.0);
+    let mut taps = Vec::new();
+    for (shift, odd_share, even_weight) in
+        [(0, before, half), (1, half_size, half), (2, after, nothing)]
+    {
+        let base = emit.binary(BinaryOperator::Multiply, place, two, UINT32);
+        let offset = emit.integer(shift);
+        let wanted = emit.binary(BinaryOperator::Add, base, offset, UINT32);
+        let beyond = emit.compare(Comparison::Greater, wanted, last);
+        let at = emit.select(beyond, last, wanted, UINT32);
+        let share = emit.convert(odd_share, ConversionMode::Nearest, float.clone());
+        let odd_weight = emit.binary(BinaryOperator::Divide, share, span, float.clone());
+        let weight = emit.select(odd, odd_weight, even_weight, float.clone());
+        taps.push((at, weight));
+    }
+    taps
+}
+
+/// Цвет, умноженный на вес (во всех четырёх числах).
+fn weighted(emit: &mut Emit, color: ValueId, weight: ValueId) -> ValueId {
+    let lanes = emit.op(
+        Operation::MakeVector {
+            lanes: vec![weight; 4],
+        },
+        COLOR,
+    );
+    emit.binary(BinaryOperator::Multiply, color, lanes, COLOR)
 }
 
 /// `GpuMip.Lod(width, height, across, down) → λ`: растяжения `ρ = |d(точка)·размер|` по `x`
