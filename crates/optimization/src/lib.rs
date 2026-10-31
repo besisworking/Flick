@@ -30,6 +30,7 @@
 mod aggregate_fields;
 mod block_parameters;
 mod bounds_checks;
+mod branch_selects;
 mod constant_folding;
 mod dead_code;
 mod inlining;
@@ -46,6 +47,7 @@ use intermediate_representation::{Function, FunctionId, Module, simplify_control
 pub use aggregate_fields::simplify_aggregate_fields;
 pub use block_parameters::remove_redundant_block_parameters;
 pub use bounds_checks::remove_proven_bounds_checks;
+pub use branch_selects::convert_branches_to_selects;
 pub use constant_folding::fold_constants;
 pub use dead_code::remove_dead_code;
 pub use inlining::inline_small_functions;
@@ -165,6 +167,7 @@ fn simplify_repeatedly(function: &mut Function, types: TypeTable) {
         is_changed |= remove_repeated_computations(function);
         is_changed |= hoist_loop_invariants(function, types);
         is_changed |= remove_dead_code(function);
+        is_changed |= convert_branches_to_selects(function);
         let block_count = function.blocks.len();
         simplify_control_flow(function);
         is_changed |= function.blocks.len() != block_count;

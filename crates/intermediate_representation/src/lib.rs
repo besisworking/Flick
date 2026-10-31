@@ -839,6 +839,15 @@ pub enum Operation {
     /// Подсказка процессору, что код ждёт в цикле (`pause` на x86-64): меньше энергии и
     /// помех соседнему потоку ядра. Ничего не вычисляет.
     PauseProcessor,
+    /// Выбор без перехода: `if_true`, если `condition`, иначе `if_false` (`cmov` на x86-64).
+    /// Только числа и `boolean`. Появляется после оптимизаций (вместо ветвления, обе ветви
+    /// которого лишь передают разные значения дальше): непредсказуемое ветвление стоит
+    /// процессору ~15 тактов на каждой ошибке предсказания, выбор — один такт.
+    Select {
+        condition: ValueId,
+        if_true: ValueId,
+        if_false: ValueId,
+    },
     /// Барьер памяти (`mfence` на x86-64): все чтения и записи до него видны другим ядрам и
     /// устройствам раньше любых после него. Оптимизатор не переносит обращения сквозь него.
     MemoryBarrier,
@@ -962,6 +971,15 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         | Operation::PauseProcessor
         | Operation::MemoryBarrier => {}
         Operation::Unary { operand, .. } => visit(operand),
+        Operation::Select {
+            condition,
+            if_true,
+            if_false,
+        } => {
+            visit(condition);
+            visit(if_true);
+            visit(if_false);
+        }
         Operation::KeepValue { value } => visit(value),
         Operation::FunctionAddress { .. } => {}
         Operation::PointerCast { pointer } => visit(pointer),

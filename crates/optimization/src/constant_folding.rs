@@ -99,6 +99,15 @@ fn fold(
     constants: &HashMap<ValueId, Constant>,
 ) -> Option<Constant> {
     match operation {
+        Operation::Select {
+            condition,
+            if_true,
+            if_false,
+        } => match constants.get(condition)? {
+            Constant::Boolean(true) => constants.get(if_true).cloned(),
+            Constant::Boolean(false) => constants.get(if_false).cloned(),
+            _ => None,
+        },
         Operation::Unary { operator, operand } => {
             match (operator, constants.get(operand)?, result_type) {
                 (UnaryOperator::LogicalNot, Constant::Boolean(value), _) => {

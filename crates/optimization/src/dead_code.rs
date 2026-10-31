@@ -43,6 +43,7 @@ pub(crate) fn is_removable(operation: &Operation, value_types: &[IrType]) -> boo
     let is_integer = |value: &ValueId| matches!(value_types[value.0], IrType::Integer(_));
     match operation {
         Operation::Constant(_)
+        | Operation::Select { .. }
         | Operation::Compare { .. }
         | Operation::Convert { .. }
         | Operation::MakeStruct { .. }

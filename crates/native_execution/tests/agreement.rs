@@ -1862,6 +1862,77 @@ fn processor_features_agree_and_include_the_baseline() {
 }
 
 #[test]
+fn choices_without_branches_agree() {
+    // `if` без вычислений в ветвях становится `select`: результаты — как с ветвлением.
+    let module = compile_one(&[
+        "function int64 Choose(int64 value)",
+        "{",
+        "    mutable int64 larger = value",
+        "    if (value < 7)",
+        "    {",
+        "        larger = 7",
+        "    }",
+        "    mutable float64 half = 0.5",
+        "    if (value % 2 == 0)",
+        "    {",
+        "        half = -0.5",
+        "    }",
+        "    mutable boolean flag = false",
+        "    if (value > 100)",
+        "    {",
+        "        flag = true",
+        "    }",
+        "    if (flag)",
+        "    {",
+        "        return larger * 2",
+        "    }",
+        "    if (half < 0.0)",
+        "    {",
+        "        return larger + 1",
+        "    }",
+        "    return larger",
+        "}",
+    ]);
+    let optimized = module
+        .functions
+        .iter()
+        .find(|function| function.name == "game.Choose")
+        .unwrap();
+    let selects = optimized
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| {
+            matches!(
+                instruction.operation,
+                intermediate_representation::Operation::Select { .. }
+            )
+        })
+        .count();
+    assert!(selects >= 1, "{selects} selects");
+    assert_eq!(
+        assert_agreement(
+            &module,
+            "game.Choose",
+            &integers(&[
+                -5,
+                0,
+                1,
+                6,
+                7,
+                8,
+                101,
+                102,
+                i64::MAX as i128,
+                i64::MIN as i128
+            ])
+        ),
+        // `i64::MAX · 2` останавливает программу в обоих исполнителях.
+        9
+    );
+}
+
+#[test]
 fn memory_barrier_keeps_values_in_order() {
     let module = compile_one(&[
         "function int64 Fenced(int64 value)",

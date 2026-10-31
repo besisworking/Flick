@@ -83,6 +83,7 @@ pub fn remove_repeated_computations(function: &mut Function) -> bool {
 fn is_pure(operation: &Operation) -> bool {
     match operation {
         Operation::Constant(_)
+        | Operation::Select { .. }
         | Operation::Unary { .. }
         | Operation::Binary { .. }
         | Operation::Compare { .. }

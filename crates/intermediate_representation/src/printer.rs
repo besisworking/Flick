@@ -162,6 +162,11 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
             Constant::Float(value) => format!("constant {value:?}"),
             Constant::Text(value) => format!("constant {value:?}"),
         },
+        Operation::Select {
+            condition,
+            if_true,
+            if_false,
+        } => format!("select v{}, v{}, v{}", condition.0, if_true.0, if_false.0),
         Operation::Unary { operator, operand } => {
             let name = match operator {
                 UnaryOperator::Negate => "negate",

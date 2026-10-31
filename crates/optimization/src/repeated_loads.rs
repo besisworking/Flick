@@ -143,6 +143,7 @@ pub(crate) fn write_of(operation: &Operation) -> Write {
     match operation {
         Operation::Store { pointer, .. } => Write::To(*pointer),
         Operation::Constant(_)
+        | Operation::Select { .. }
         | Operation::Unary { .. }
         | Operation::Binary { .. }
         | Operation::Compare { .. }

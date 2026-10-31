@@ -564,6 +564,17 @@ impl<'module> Machine<'module> {
                 Constant::Float(value) => Value::Float(round_float(result_type, *value)),
                 Constant::Text(value) => Value::Text(Rc::from(value.as_str())),
             }),
+            Operation::Select {
+                condition,
+                if_true,
+                if_false,
+            } => match get(values, *condition)? {
+                Value::Boolean(true) => Ok(get(values, *if_true)?.clone()),
+                Value::Boolean(false) => Ok(get(values, *if_false)?.clone()),
+                other => Err(Trap::MalformedProgram(format!(
+                    "select on {other}, not a boolean"
+                ))),
+            },
             Operation::Unary { operator, operand } => {
                 let operand_value = get(values, *operand)?;
                 unary(*operator, operand_value, result_type)

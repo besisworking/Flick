@@ -17,7 +17,7 @@ public realtime function void Sort<Comparable T>(exclusive Array<T> values)
         start = start - 1
         SiftDown(values, start, count)
     }
-    // Наибольший — в конец, остаток снова в пирамиду.
+    // Наибольший — в конец, последний — наверх, и он опускается в пирамиду.
     mutable index end = count
     while (end > 1) maximum_iterations count
     {
@@ -29,32 +29,47 @@ public realtime function void Sort<Comparable T>(exclusive Array<T> values)
     }
 }
 
-/// Опускает элемент `start` вниз по пирамиде `values[0..end]`. Высота пирамиды — не больше
-/// 64 уровней (столько бит в `index`).
+/// Опускает элемент `start` в пирамиде `values[0..end]`: он берётся в сторону, на его месте
+/// «дыра». Сначала дыра
+/// спускается до листа по большему потомку — одно сравнение на уровень, потомок
+/// поднимается на место дыры; потом `placed` поднимается от листа, пока родитель меньше
+/// (обычно один-два шага: внизу пирамиды — маленькие). Вдвое меньше сравнений и записей,
+/// чем при обмене на каждом уровне. Высота — не больше 64 уровней.
 realtime function void SiftDown<Comparable T>(exclusive Array<T> values, index start, index end)
 {
-    mutable index root = start
-    while (root < end / 2) maximum_iterations 64
+    let placed = values[start]
+    mutable index hole = start
+    // У дыры два потомка, пока `2·hole + 2 < end`.
+    let lastWithTwo = (end - 1) / 2
+    while (hole < lastWithTwo) maximum_iterations 64
     {
-        let child = root * 2 + 1
-        mutable index largest = root
-        if (values[largest] < values[child])
+        mutable index child = hole * 2 + 1
+        if (values[child] < values[child + 1])
         {
-            largest = child
+            child = child + 1
         }
-        if (child + 1 < end && values[largest] < values[child + 1])
-        {
-            largest = child + 1
-        }
-        if (largest == root)
-        {
-            return
-        }
-        let moved = values[root]
-        values[root] = values[largest]
-        values[largest] = moved
-        root = largest
+        values[hole] = values[child]
+        hole = child
     }
+    // Последний родитель с одним потомком (при чётном `end`).
+    if (end % 2 == 0 && hole == (end - 2) / 2)
+    {
+        let child = end - 1
+        values[hole] = values[child]
+        hole = child
+    }
+    // Подъём `placed` от листа.
+    while (hole > start) maximum_iterations 64
+    {
+        let parent = (hole - 1) / 2
+        if (!(values[parent] < placed))
+        {
+            break
+        }
+        values[hole] = values[parent]
+        hole = parent
+    }
+    values[hole] = placed
 }
 
 /// Отсортирован ли массив по возрастанию.

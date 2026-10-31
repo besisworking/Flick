@@ -1022,6 +1022,16 @@ impl Translator<'_, '_> {
         let result_type = self.ir_type(result).clone();
         let value = match operation {
             Operation::Constant(constant) => self.translate_constant(constant, &result_type)?,
+            Operation::Select {
+                condition,
+                if_true,
+                if_false,
+            } => {
+                let condition = self.value(*condition)?;
+                let if_true = self.value(*if_true)?;
+                let if_false = self.value(*if_false)?;
+                Some(self.builder.ins().select(condition, if_true, if_false))
+            }
             Operation::Unary { operator, operand } => {
                 Some(self.translate_unary(*operator, *operand, &result_type)?)
             }

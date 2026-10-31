@@ -320,6 +320,23 @@ impl FunctionVerifier<'_> {
                     ));
                 }
             }
+            Operation::Select {
+                condition,
+                if_true,
+                if_false,
+            } => {
+                self.expect_type(*condition, &IrType::Boolean, "the condition");
+                self.expect_type(*if_true, &result_type, "the first choice");
+                self.expect_type(*if_false, &result_type, "the second choice");
+                if !matches!(
+                    result_type,
+                    IrType::Integer(_) | IrType::Boolean | IrType::Float32 | IrType::Float64
+                ) {
+                    self.error(format!(
+                        "`select` chooses only numbers, not `{result_type:?}`"
+                    ));
+                }
+            }
             Operation::Unary { operator, operand } => {
                 self.expect_type(*operand, &result_type, "the operand");
                 let is_valid = match operator {
