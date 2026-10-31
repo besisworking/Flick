@@ -300,15 +300,55 @@ pub struct ValueId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlockId(pub usize);
 
+/// Место в тексте программы, откуда взялась команда: номер файла в `Module::source_files`
+/// и байт от начала файла. По нему остановка сообщает, где она случилась.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourcePosition {
+    pub file: u32,
+    pub offset: u32,
+}
+
+/// Файл программы для сообщений: имя и начала строк (строка и столбец по байту).
+#[derive(Debug, Clone, Default)]
+pub struct SourceIndex {
+    pub name: String,
+    pub line_starts: Vec<u32>,
+}
+
+impl SourceIndex {
+    pub fn new(name: String, text: &str) -> Self {
+        let mut line_starts = vec![0];
+        for (offset, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                line_starts.push(u32::try_from(offset + 1).unwrap_or(u32::MAX));
+            }
+        }
+        SourceIndex { name, line_starts }
+    }
+}
+
 /// Вся программа.
 #[derive(Debug, Clone, Default)]
 pub struct Module {
     pub functions: Vec<Function>,
     pub structs: Vec<StructLayout>,
     pub enums: Vec<EnumLayout>,
+    /// Файлы программы (по номеру из `SourcePosition`).
+    pub source_files: Vec<SourceIndex>,
 }
 
 impl Module {
+    /// `файл:строка:столбец` (с единицы), если место известно.
+    pub fn describe_position(&self, position: SourcePosition) -> Option<String> {
+        let file = self.source_files.get(position.file as usize)?;
+        let line = file
+            .line_starts
+            .partition_point(|start| *start <= position.offset)
+            .max(1);
+        let column = position.offset - file.line_starts[line - 1] + 1;
+        Some(format!("{}:{line}:{column}", file.name))
+    }
+
     /// Какие функции нужны, если программа начинается с `roots`: сами корни и всё, до чего
     /// от них дойти вызовом, адресом функции, задачей `parallel`, ядром или шейдером.
     pub fn reachable_from(&self, roots: &[FunctionId]) -> Vec<bool> {
@@ -425,6 +465,8 @@ pub struct Block {
     pub parameters: Vec<ValueId>,
     pub instructions: Vec<Instruction>,
     pub terminator: Terminator,
+    /// Откуда переход блока (для остановки `trap`: предел повторов цикла...).
+    pub position: Option<SourcePosition>,
 }
 
 /// Команда всегда даёт значение; у команд «ради действия» (`store`) его тип — `unit`.
@@ -432,6 +474,8 @@ pub struct Block {
 pub struct Instruction {
     pub result: ValueId,
     pub operation: Operation,
+    /// Место в тексте программы (у команд, созданных оптимизациями, может не быть).
+    pub position: Option<SourcePosition>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

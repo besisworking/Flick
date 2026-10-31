@@ -277,6 +277,7 @@ mod tests {
                     },
                 ],
             }],
+            source_files: Vec::new(),
         };
         let layout = DataLayout::new(&module);
         // flag@0, count@4 (выравнивание 4), small@8; размер 12 (кратен 4).

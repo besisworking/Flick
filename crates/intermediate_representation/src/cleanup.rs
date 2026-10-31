@@ -132,6 +132,7 @@ fn merge_straight_chains(function: &mut Function) {
                     parameters: Vec::new(),
                     instructions: Vec::new(),
                     terminator: Terminator::Unreachable,
+                    position: None,
                 },
             );
             replacements.extend(absorbed.parameters.iter().copied().zip(arguments));
@@ -140,6 +141,7 @@ fn merge_straight_chains(function: &mut Function) {
             let target = &mut function.blocks[first];
             target.instructions.extend(absorbed.instructions);
             target.terminator = absorbed.terminator;
+            target.position = absorbed.position;
         }
     }
     if replacements.is_empty() {
@@ -275,6 +277,7 @@ mod tests {
             functions: vec![builder.finish()],
             structs: Vec::new(),
             enums: Vec::new(),
+            source_files: Vec::new(),
         };
         simplify_module(&mut module);
         assert!(verify_module(&module).is_empty());

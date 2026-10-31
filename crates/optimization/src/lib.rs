@@ -108,6 +108,7 @@ fn optimize_in_module(module: &mut Module, index: usize) {
         functions,
         structs,
         enums,
+        ..
     } = module;
     let types = TypeTable { structs, enums };
     optimize_function_with_types(&mut functions[index], types);

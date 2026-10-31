@@ -83,6 +83,15 @@ pub fn lower_program(
     lowerer.collect_declarations();
     lowerer.lower_all();
     let mut lowered = lowerer.finish();
+    lowered.module.source_files = files
+        .iter()
+        .map(|file| {
+            intermediate_representation::SourceIndex::new(
+                file.source_file.name().to_string(),
+                file.source_file.text(),
+            )
+        })
+        .collect();
     intermediate_representation::simplify_module(&mut lowered.module);
     if lowered.diagnostics.iter().all(Vec::is_empty) {
         constants::evaluate_constants(&mut lowered);

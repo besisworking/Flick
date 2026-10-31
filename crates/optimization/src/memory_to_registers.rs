@@ -78,6 +78,7 @@ fn split_branch_edges(function: &mut Function) {
                         target: *target,
                         arguments: Vec::new(),
                     },
+                    position: None,
                 });
                 new_targets[position] = BlockId(function.blocks.len() - 1);
             }

@@ -79,11 +79,26 @@ impl std::fmt::Display for ExecutionError {
 
 /// Обработчик остановки для машинного кода. Не возвращается: возврат в код, который
 /// нарушил правило языка, невозможен.
-extern "C" fn flick_runtime_trap(code: i32) -> ! {
+extern "C" fn flick_runtime_trap(code: i32, site: i32) -> ! {
     let reason = RuntimeTrap::from_code(code).map_or("an unknown reason", RuntimeTrap::message);
-    eprintln!("the program stopped: {reason}");
+    let place = usize::try_from(site)
+        .ok()
+        .and_then(|site| site.checked_sub(1))
+        .and_then(|site| {
+            TRAP_SITES
+                .lock()
+                .ok()
+                .and_then(|sites| sites.get(site).cloned())
+        })
+        .map(|place| format!(" at {place}"))
+        .unwrap_or_default();
+    eprintln!("the program stopped: {reason}{place}");
     std::process::exit(TRAP_EXIT_CODE)
 }
+
+/// Места остановок выполняемой программы (`файл:строка:столбец`) — их ставит `run` перед
+/// вызовом: обработчик остановки — функция без контекста.
+static TRAP_SITES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 // ----- Регионы -----
 
@@ -183,19 +198,19 @@ fn region_memory(capacity: usize) -> RegionMemory {
     let (size, alignment) = if is_large {
         // Ёмкость больше адресного пространства — нехватка памяти, а не переполнение.
         let Some(size) = size.checked_next_multiple_of(LARGE_PAGE_SIZE) else {
-            flick_runtime_trap(RuntimeTrap::OutOfMemory as i32);
+            flick_runtime_trap(RuntimeTrap::OutOfMemory as i32, 0);
         };
         (size, LARGE_PAGE_SIZE)
     } else {
         (size, REGION_ALIGNMENT)
     };
     let Ok(layout) = std::alloc::Layout::from_size_align(size, alignment) else {
-        flick_runtime_trap(RuntimeTrap::OutOfMemory as i32);
+        flick_runtime_trap(RuntimeTrap::OutOfMemory as i32, 0);
     };
     // SAFETY: размер не нулевой; память освобождает `RegionMemory::drop` с этой раскладкой.
     let start = unsafe { std::alloc::alloc(layout) };
     if start.is_null() {
-        flick_runtime_trap(RuntimeTrap::OutOfMemory as i32);
+        flick_runtime_trap(RuntimeTrap::OutOfMemory as i32, 0);
     }
     if is_large {
         advise_large_pages(start, size);
@@ -828,6 +843,8 @@ pub struct CompiledProgram {
     parameter_types: Vec<IrType>,
     return_type: IrType,
     name: String,
+    /// Места остановок (по номеру из машинного кода).
+    trap_sites: Vec<String>,
 }
 
 impl CompiledProgram {
@@ -856,6 +873,11 @@ impl CompiledProgram {
                 .collect(),
             return_type: ir_function.return_type.clone(),
             name: ir_function.name.clone(),
+            trap_sites: compiled
+                .trap_sites
+                .iter()
+                .map(|position| module.describe_position(*position).unwrap_or_default())
+                .collect(),
         })
     }
 
@@ -888,6 +910,9 @@ impl CompiledProgram {
         let mut kept: Vec<Vec<u64>> = Vec::new();
         for (argument, parameter_type) in arguments.iter().zip(&self.parameter_types) {
             encode_argument(argument, parameter_type, &mut encoded, &mut kept)?;
+        }
+        if let Ok(mut sites) = TRAP_SITES.lock() {
+            sites.clone_from(&self.trap_sites);
         }
         let mut result = [0u64; 2];
         call_trampoline(self.trampoline, &encoded, &mut result);

@@ -834,7 +834,7 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
             match outcome {
                 Ok(value) => result = value,
                 Err(trap) => {
-                    eprintln!("the program stopped: {trap}");
+                    eprintln!("the program stopped: {trap}{}", place(&machine));
                     return ExitCode::from(TRAP_EXIT_CODE as u8);
                 }
             }
@@ -922,7 +922,7 @@ fn run_with_texts(
         match outcome {
             Ok(value) => value,
             Err(trap) => {
-                eprintln!("the program stopped: {trap}");
+                eprintln!("the program stopped: {trap}{}", place(&machine));
                 return ExitCode::from(TRAP_EXIT_CODE as u8);
             }
         }
@@ -1665,4 +1665,12 @@ fn texture_line(texture: &gpu_code::TextureBinding) -> String {
             )
         }
     )
+}
+
+/// ` at файл:строка:столбец` — где остановился интерпретатор (если известно).
+fn place(machine: &Machine) -> String {
+    machine
+        .stop_position()
+        .map(|position| format!(" at {position}"))
+        .unwrap_or_default()
 }

@@ -45,7 +45,21 @@ impl Lowerer<'_> {
         self.lower_type(&value_type, expression.span)
     }
 
+    /// Переводит выражение; его команды помнят место в тексте (для сообщения об остановке:
+    /// переполнение, номер за концом массива...).
     pub(crate) fn lower_expression(
+        &mut self,
+        state: &mut FunctionState,
+        expression: &Expression,
+    ) -> LoweringResult<ValueId> {
+        let outer = state.builder.position;
+        state.builder.position = Some(source_position(state.file, expression.span.start));
+        let result = self.lower_expression_here(state, expression);
+        state.builder.position = outer;
+        result
+    }
+
+    fn lower_expression_here(
         &mut self,
         state: &mut FunctionState,
         expression: &Expression,
@@ -2456,5 +2470,16 @@ fn range_bounds(expression: &Expression) -> (&Expression, &Expression) {
         ExpressionKind::Binary { left, right, .. } => (left, right),
         ExpressionKind::Parenthesized(inner) => range_bounds(inner),
         _ => (expression, expression),
+    }
+}
+
+/// Место в тексте для команд IR.
+pub(crate) fn source_position(
+    file: source_files::FileId,
+    offset: usize,
+) -> intermediate_representation::SourcePosition {
+    intermediate_representation::SourcePosition {
+        file: u32::try_from(file.0).unwrap_or(u32::MAX),
+        offset: u32::try_from(offset).unwrap_or(u32::MAX),
     }
 }

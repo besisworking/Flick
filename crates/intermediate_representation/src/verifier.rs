@@ -1323,6 +1323,7 @@ mod tests {
             functions: vec![function],
             structs: Vec::new(),
             enums: Vec::new(),
+            source_files: Vec::new(),
         }
     }
 

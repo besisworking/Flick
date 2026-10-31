@@ -13,6 +13,7 @@ fn render(function: Function) -> String {
         functions: vec![function],
         structs: Vec::new(),
         enums: Vec::new(),
+        source_files: Vec::new(),
     };
     let errors = verify_module(&module);
     assert!(errors.is_empty(), "the IR is malformed: {errors:?}");
@@ -329,6 +330,7 @@ fn functions_with_calls_are_inlined_but_recursion_is_not() {
         ],
         structs: Vec::new(),
         enums: Vec::new(),
+        source_files: Vec::new(),
     };
     crate::optimize_module(&mut module);
     assert!(verify_module(&module).is_empty());

@@ -82,6 +82,7 @@ pub fn convert_branches_to_selects(function: &mut Function) -> bool {
                     if_true: *first,
                     if_false: *second,
                 },
+                position: None,
             });
             arguments.push(chosen);
         }

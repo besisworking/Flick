@@ -7,6 +7,8 @@ use crate::{
 pub struct FunctionBuilder {
     function: Function,
     current: BlockId,
+    /// Место текста, которое сейчас переводится: его получают новые команды и переходы.
+    pub position: Option<crate::SourcePosition>,
     /// Закрыт ли текущий блок переходом. Команды после закрытия попадают в новый,
     /// недостижимый блок — так проще собирать код после `return`.
     is_terminated: Vec<bool>,
@@ -26,6 +28,7 @@ impl FunctionBuilder {
             },
             current: BlockId(0),
             is_terminated: Vec::new(),
+            position: None,
         };
         let entry = builder.create_block();
         builder.current = entry;
@@ -68,6 +71,7 @@ impl FunctionBuilder {
             parameters: Vec::new(),
             instructions: Vec::new(),
             terminator: Terminator::Unreachable,
+            position: None,
         });
         self.is_terminated.push(false);
         BlockId(self.function.blocks.len() - 1)
@@ -101,7 +105,11 @@ impl FunctionBuilder {
         let result = self.new_value(result_type);
         self.function.blocks[self.current.0]
             .instructions
-            .push(Instruction { result, operation });
+            .push(Instruction {
+                result,
+                operation,
+                position: self.position,
+            });
         result
     }
 
@@ -111,6 +119,7 @@ impl FunctionBuilder {
             return;
         }
         self.function.blocks[self.current.0].terminator = terminator;
+        self.function.blocks[self.current.0].position = self.position;
         self.is_terminated[self.current.0] = true;
     }
 

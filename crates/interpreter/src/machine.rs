@@ -235,6 +235,9 @@ pub struct Machine<'module> {
     /// окружения `FLICK_PROFILE`: грубый профиль, где программа тратит время. Печатается
     /// в поток ошибок, когда машина заканчивает работу.
     profile: Option<std::collections::HashMap<&'module str, u64>>,
+    /// Место в тексте программы команды, которая выполняется сейчас (для сообщения об
+    /// остановке).
+    position: Option<intermediate_representation::SourcePosition>,
     /// Начало отсчёта `Clock.Nanoseconds`.
     started: std::time::Instant,
 }
@@ -273,8 +276,14 @@ impl<'module> Machine<'module> {
             ports: std::collections::HashMap::new(),
             steps: 0,
             profile: std::env::var_os("FLICK_PROFILE").map(|_| std::collections::HashMap::new()),
+            position: None,
             started: std::time::Instant::now(),
         }
+    }
+
+    /// Где в тексте программы машина остановилась (`файл:строка:столбец`), если известно.
+    pub fn stop_position(&self) -> Option<String> {
+        self.module.describe_position(self.position?)
     }
 
     /// Всё, что программа вывела к этому моменту.
@@ -419,6 +428,9 @@ impl<'module> Machine<'module> {
             if let Some(instruction) = block.instructions.get(frame.position) {
                 frame.position += 1;
                 self.steps += 1;
+                if instruction.position.is_some() {
+                    self.position = instruction.position;
+                }
                 if let Some(profile) = &mut self.profile {
                     *profile.entry(function.name.as_str()).or_default() += 1;
                 }
@@ -481,6 +493,9 @@ impl<'module> Machine<'module> {
                     }
                 }
                 continue;
+            }
+            if block.position.is_some() && matches!(block.terminator, Terminator::Trap(_)) {
+                self.position = block.position;
             }
             match &block.terminator {
                 Terminator::Jump { target, arguments } => {

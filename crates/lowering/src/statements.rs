@@ -42,6 +42,21 @@ impl Lowerer<'_> {
         state: &mut FunctionState,
         statement: &Statement,
     ) -> LoweringResult<()> {
+        let outer = state.builder.position;
+        state.builder.position = Some(crate::expressions::source_position(
+            state.file,
+            statement.span.start,
+        ));
+        let result = self.lower_statement_here(state, statement);
+        state.builder.position = outer;
+        result
+    }
+
+    fn lower_statement_here(
+        &mut self,
+        state: &mut FunctionState,
+        statement: &Statement,
+    ) -> LoweringResult<()> {
         match &statement.kind {
             StatementKind::VariableDeclaration(declaration) => {
                 let value = self.lower_expression(state, &declaration.initializer)?;

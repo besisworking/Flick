@@ -79,6 +79,7 @@ pub(crate) fn translate_function<M: CodeModule>(
     function_id: FunctionId,
     context: &mut Context,
     builder_context: &mut FunctionBuilderContext,
+    trap_sites: &mut Vec<intermediate_representation::SourcePosition>,
 ) -> TranslationResult<()> {
     let function = &module.functions[function_id.0];
     let mut external =
@@ -112,8 +113,12 @@ pub(crate) fn translate_function<M: CodeModule>(
         external,
         return_pointer: None,
         array_parts: HashMap::new(),
+        position: None,
+        trap_sites: std::mem::take(trap_sites),
     };
-    translator.translate()?;
+    let translated = translator.translate();
+    *trap_sites = std::mem::take(&mut translator.trap_sites);
+    translated?;
     translator.builder.seal_all_blocks();
     translator.builder.finalize(frontend);
     Ok(())
@@ -646,6 +651,10 @@ enum Callee {
 
 struct Translator<'a, 'b> {
     builder: FunctionBuilder<'b>,
+    /// Место в тексте команды, которая переводится сейчас.
+    position: Option<intermediate_representation::SourcePosition>,
+    /// Места остановок всей программы (номер места — его номер здесь плюс один).
+    trap_sites: Vec<intermediate_representation::SourcePosition>,
     module: &'a Module,
     layout: &'a DataLayout,
     function: &'a Function,
@@ -827,7 +836,18 @@ impl Translator<'_, '_> {
     /// Вызывает обработчик остановки; блок после этого завершён.
     fn emit_trap(&mut self, trap: RuntimeTrap) {
         let code = self.builder.ins().iconst(types::I32, trap as i64);
-        self.builder.ins().call(self.external.trap_handler, &[code]);
+        // Номер места остановки: по нему обработчик скажет, где в тексте она случилась.
+        let site = match self.position {
+            Some(position) => {
+                self.trap_sites.push(position);
+                i64::try_from(self.trap_sites.len()).unwrap_or(0)
+            }
+            None => 0,
+        };
+        let site = self.builder.ins().iconst(types::I32, site);
+        self.builder
+            .ins()
+            .call(self.external.trap_handler, &[code, site]);
         self.builder.ins().trap(TrapCode::unwrap_user(1));
     }
 
@@ -913,7 +933,13 @@ impl Translator<'_, '_> {
                 }
             }
             for instruction in &block.instructions {
+                if instruction.position.is_some() {
+                    self.position = instruction.position;
+                }
                 self.translate_operation(instruction.result, &instruction.operation)?;
+            }
+            if block.position.is_some() {
+                self.position = block.position;
             }
             self.translate_terminator(&block.terminator)?;
         }

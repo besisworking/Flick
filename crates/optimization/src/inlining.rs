@@ -268,9 +268,11 @@ fn inline_call(function: &mut Function, block: usize, position: usize, callee: &
             Instruction {
                 result,
                 operation: Operation::Constant(Constant::Unit),
+                position: None,
             },
         );
     }
+    let old_position = function.blocks[block].position;
     let old_terminator = std::mem::replace(
         &mut function.blocks[block].terminator,
         Terminator::Jump {
@@ -286,6 +288,7 @@ fn inline_call(function: &mut Function, block: usize, position: usize, callee: &
         },
         instructions: tail,
         terminator: old_terminator,
+        position: old_position,
     });
 
     // Копия тела: новые номера значений и блоков.

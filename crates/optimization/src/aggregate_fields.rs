@@ -151,10 +151,12 @@ fn read_fields_directly(function: &mut Function) -> bool {
                             pointer: fresh_loads[value],
                             field: *field,
                         },
+                        position: instruction.position,
                     });
                     rewritten.push(Instruction {
                         result: instruction.result,
                         operation: Operation::Load { pointer: address },
+                        position: instruction.position,
                     });
                     is_changed = true;
                 }
@@ -204,6 +206,7 @@ fn store_fields_separately(function: &mut Function) -> bool {
                         pointer: *pointer,
                         field,
                     },
+                    position: instruction.position,
                 });
                 function.value_types.push(IrType::Unit);
                 rewritten.push(Instruction {
@@ -212,6 +215,7 @@ fn store_fields_separately(function: &mut Function) -> bool {
                         pointer: address,
                         value: *field_value,
                     },
+                    position: instruction.position,
                 });
             }
             // Результат исходного `store` (`unit`) мог где-то упоминаться: он остаётся
@@ -219,6 +223,7 @@ fn store_fields_separately(function: &mut Function) -> bool {
             rewritten.push(Instruction {
                 result: instruction.result,
                 operation: Operation::Constant(intermediate_representation::Constant::Unit),
+                position: instruction.position,
             });
             is_changed = true;
         }

@@ -196,7 +196,11 @@ fn rotate(function: &mut Function, header: usize) {
                 }
             });
             mapping.insert(instruction.result, result);
-            copied.push(Instruction { result, operation });
+            copied.push(Instruction {
+                result,
+                operation,
+                position: instruction.position,
+            });
         }
         let mut edges = Vec::new();
         for (target, parameters) in &region_parameters {
@@ -211,6 +215,7 @@ fn rotate(function: &mut Function, header: usize) {
                     target: BlockId(*target),
                     arguments: edge_arguments,
                 },
+                position: None,
             });
             edges.push(BlockId(function.blocks.len() - 1));
         }

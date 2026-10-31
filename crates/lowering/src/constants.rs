@@ -169,7 +169,11 @@ fn push(
 ) -> ValueId {
     function.value_types.push(value_type);
     let result = ValueId(function.value_types.len() - 1);
-    out.push(Instruction { result, operation });
+    out.push(Instruction {
+        result,
+        operation,
+        position: None,
+    });
     result
 }
 

@@ -628,3 +628,29 @@ fn documentation_lists_public_declarations_with_their_comments() {
         assert!(!page.contains(hidden), "{hidden} must not be listed");
     }
 }
+
+#[test]
+fn stops_say_where_they_happened() {
+    // В файле перед программой — `module game` и пустая строка: строки сдвинуты на 2.
+    let program = [
+        "function int32 Pick(index position)",
+        "{",
+        "    let values = [1, 2, 3]",
+        "    return values[position]",
+        "}",
+        "",
+        "function int32 Divide(int32 by)",
+        "{",
+        "    return 100 / by",
+        "}",
+    ];
+    for options in [&[][..], &["--interpreter"][..]] {
+        let output = run("stop_places", &program, options, "game.Pick", &["7"]);
+        let message = standard_error(&output);
+        assert!(message.contains("main.flick:6:12"), "{message}");
+        let output = run("stop_places", &program, options, "game.Divide", &["0"]);
+        let message = standard_error(&output);
+        assert!(message.contains("division by zero at "), "{message}");
+        assert!(message.contains("main.flick:11:12"), "{message}");
+    }
+}

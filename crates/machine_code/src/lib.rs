@@ -209,6 +209,9 @@ pub struct CompiledFunctions {
     pub texts: HashMap<String, DataId>,
     /// Элементы каждой постоянной таблицы (`constant_array`): функция и значение.
     pub constant_arrays: HashMap<(FunctionId, ValueId), DataId>,
+    /// Места остановок в тексте программы: обработчик остановки получает номер места
+    /// (с единицы; 0 — место неизвестно).
+    pub trap_sites: Vec<intermediate_representation::SourcePosition>,
 }
 
 /// Функции, до которых можно дойти вызовами из `entry` (включая её саму).
@@ -387,6 +390,7 @@ pub fn compile_functions<M: CodeModule>(
 
     let mut trap_signature = target.make_signature();
     trap_signature.params.push(AbiParam::new(types::I32));
+    trap_signature.params.push(AbiParam::new(types::I32));
     let trap_handler = target
         .declare_function(TRAP_HANDLER_NAME, Linkage::Import, &trap_signature)
         .map_err(|error| vec![module_error(TRAP_HANDLER_NAME, error)])?;
@@ -396,6 +400,7 @@ pub fn compile_functions<M: CodeModule>(
         task_thunks: HashMap::new(),
         texts: HashMap::new(),
         constant_arrays: HashMap::new(),
+        trap_sites: Vec::new(),
     };
     define_text_constants(target, module, functions, &mut compiled)
         .map_err(|error| vec![module_error("text constants", *error)])?;
@@ -430,6 +435,7 @@ pub fn compile_functions<M: CodeModule>(
         // Новый контекст построителя для каждой функции: после ошибки перевода старый мог
         // остаться в середине функции.
         let mut builder_context = FunctionBuilderContext::new();
+        let mut trap_sites = std::mem::take(&mut compiled.trap_sites);
         let result = translate::translate_function(
             target,
             module,
@@ -439,7 +445,9 @@ pub fn compile_functions<M: CodeModule>(
             *function,
             &mut context,
             &mut builder_context,
+            &mut trap_sites,
         );
+        compiled.trap_sites = trap_sites;
         match result {
             Ok(()) => {
                 if let Err(error) = target.define_function(id, &mut context) {
