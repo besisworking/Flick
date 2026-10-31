@@ -623,6 +623,7 @@ fn import_errors() {
     let main = lines(&[
         "module game",
         "import engine.geometri.Vector3",
+        "import engine.geometry",
         "import engine.geometry.Vectr",
         "import engine.geometry.Secret",
         "import engine.geometry.Zero",
@@ -637,6 +638,7 @@ fn import_errors() {
         analyze(&[("geometry.flick", &geometry()), ("main.flick", &main)]).messages(),
         vec![
             "error: unknown module `engine.geometri`",
+            "error: `engine.geometry` is a module; `import` brings in one declaration of it",
             "error: module `engine.geometry` has no declaration `Vectr`",
             "warning: import `engine.geometry.Secret` is never used",
             "error: `Secret` is not public",

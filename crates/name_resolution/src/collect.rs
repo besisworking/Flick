@@ -348,6 +348,18 @@ impl Resolver<'_> {
         }
 
         let module_path = join_segments(module_segments);
+        // `import standard.processor`: весь модуль не подключается — только одно объявление.
+        let whole_path = join_segments(&segments);
+        if self.module_by_path.contains_key(&whole_path) {
+            self.error(
+                path.span,
+                format!("`{whole_path}` is a module; `import` brings in one declaration of it"),
+                Some(format!(
+                    "write `import {whole_path}.Name` for each name you need, or use the full path `{whole_path}.Name`"
+                )),
+            );
+            return;
+        }
         let Some(&module) = self.module_by_path.get(&module_path) else {
             let help = most_similar_name(
                 &module_path,
