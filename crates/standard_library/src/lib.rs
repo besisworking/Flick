@@ -122,6 +122,18 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/math/trigonometry.flick"),
     },
     LibraryFile {
+        name: "<standard>/math/exponential.flick",
+        text: include_str!("../../../library/standard/math/exponential.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/math/curves.flick",
+        text: include_str!("../../../library/standard/math/curves.flick"),
+    },
+    LibraryFile {
+        name: "<standard>/math/noise.flick",
+        text: include_str!("../../../library/standard/math/noise.flick"),
+    },
+    LibraryFile {
         name: "<standard>/math/matrix.flick",
         text: include_str!("../../../library/standard/math/matrix.flick"),
     },

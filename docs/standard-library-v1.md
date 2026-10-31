@@ -130,6 +130,14 @@ import standard.math.Clamp
 | `Sine(radians)`, `Cosine(radians)` | `float32`, погрешность < 10⁻⁶; только сложения и умножения — ответ одинаков на любом процессоре, можно в константах |
 | `Tangent(radians)`, `ArcTangent(value)`, `ArcTangent2(y, x)`, `ArcSine(value)`, `ArcCosine(value)` | `float32`, погрешность < 10⁻⁶, тоже только сложения, умножения, деления (и корень у `ArcSine`/`ArcCosine`) — одинаково везде; `ArcTangent2` — угол точки от −π до π |
 | `Pi`, `HalfPi`, `TwoPi` | постоянные |
+| `Exponential(x)`, `Logarithm(x)`, `Power(base, exponent)`, `LogarithmOfTwo` | eˣ, ln x, xʸ (`float32`): только сложения, умножения и биты числа — одинаково везде, можно в константах; погрешность eˣ и ln x — меньше единицы последнего знака `float32` (≈10⁻⁷), у `Power` растёт с \|y·ln x\| |
+| `InverseInterpolate(from, to, value)`, `Remap(value, fromLow, fromHigh, toLow, toHigh)` | где значение между концами; перевод из одного отрезка в другой |
+| `SmoothStep(low, high, value)`, `SmootherStep(...)` | плавные ступеньки 0 → 1 (`3t² − 2t³`, `6t⁵ − 15t⁴ + 10t³`) |
+| `Damp(current, target, rate, seconds)`, `DampVector3(...)` | приближение к цели, не зависящее от частоты кадров: за секунду остаётся `e^(−rate)` расстояния (камера, сглаживание ввода) |
+| `MoveTowards(current, target, maximumStep)`, `WrapAngle(radians)` | шаг к цели без перелёта; угол в −π…π |
+| `CatmullRom(a, b, c, d, amount)`, `CubicBezier(start, startHandle, endHandle, end, amount)` | точки кривых `vector3_float32`: сплайн через все точки пути (от `b` к `c`) и кривая Безье |
+| `EaseIn/Out/InOutQuadratic`, `EaseIn/Out/InOutCubic`, `EaseOutBack`, `EaseOutElastic`, `EaseOutBounce` | кривые движения 0 → 1 для интерфейса и анимации |
+| `Noise3(point)`, `Noise2(point)`, `FractalNoise3(point, octaves)`, `FractalNoise2(...)` | градиентный шум Перлина (улучшенный, 2002): плавное поле около −1…1, ноль на целой решётке, период 256; фрактальный — слои вдвое мельче и слабее. Рельеф, облака, огонь, дрожание камеры; совпадает с образцом Перлина до 10⁻⁶ |
 
 `Matrix4` — матрица 4×4 по столбцам (`column0`…`column3` — `vector4_float32`):
 `Identity()`, `Translation(x, y, z)`, `Scaling(x, y, z)`, `RotationAroundX/Y/Z(radians)`,

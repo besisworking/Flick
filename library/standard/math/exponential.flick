@@ -1,0 +1,124 @@
+module standard.math
+
+/// Натуральный логарифм двух, разбитый на две части: старшая точна в `float32`, поэтому
+/// `n · LogarithmOfTwoHigh` вычисляется без ошибки (приём Коди и Уэйта).
+constant float32 LogarithmOfTwoHigh = 0.693145751953125
+constant float32 LogarithmOfTwoLow = 0.00000142860677
+public constant float32 LogarithmOfTwo = 0.693147181
+
+/// eˣ. Только сложения, умножения и биты числа — ответ одинаков на любом процессоре
+/// (сетевая игра, повторы). Относительная погрешность — меньше 2·10⁻⁷. Больше 88,72 —
+/// бесконечность, меньше −103,97 — ноль.
+public realtime compile_time function float32 Exponential(float32 power)
+{
+    if (power != power)
+    {
+        return power
+    }
+    if (power > 88.7228394)
+    {
+        return float32.FromBits(0x7F800000)
+    }
+    if (power < -103.972084)
+    {
+        return 0.0
+    }
+    // eˣ = 2ⁿ · eʳ, |r| ≤ ln 2 / 2.
+    let whole = (power / LogarithmOfTwo).Round()
+    let rest = power - whole * LogarithmOfTwoHigh - whole * LogarithmOfTwoLow
+    // Ряд Тейлора до r⁸ по схеме Горнера: ошибка меньше 10⁻⁹.
+    let series = 1.0 + rest * (1.0 + rest / 2.0 * (1.0 + rest / 3.0 * (1.0 + rest / 4.0 *
+        (1.0 + rest / 5.0 * (1.0 + rest / 6.0 * (1.0 + rest / 7.0 * (1.0 + rest / 8.0)))))))
+    // 2ⁿ — двумя множителями по очереди: сам 2¹²⁸ (или 2⁻¹⁵⁰) в `float32` не помещается,
+    // а произведение с рядом — помещается.
+    let half = (whole / 2.0).Floor()
+    return series * ExactPowerOfTwo(half) * ExactPowerOfTwo(whole - half)
+}
+
+/// 2ⁿ для целого `n` от −126 до 127: прямо в биты порядка.
+realtime compile_time function float32 ExactPowerOfTwo(float32 whole)
+{
+    // `whole + 127` — целое от 1 до 254: преобразование всегда удаётся.
+    let biased = match (uint32.TryFrom(whole + 127.0))
+    {
+        Some(value) => value
+        None => 1
+    }
+    return float32.FromBits(biased << 23)
+}
+
+/// Натуральный логарифм. Ноль — минус бесконечность, отрицательное — «не число».
+/// Только сложения, умножения, деления и биты; погрешность меньше 2·10⁻⁷ (абсолютная около
+/// 1, относительная — дальше от 1).
+public realtime compile_time function float32 Logarithm(float32 value)
+{
+    if (value != value || value < 0.0)
+    {
+        return float32.FromBits(0x7FC00000)
+    }
+    if (value == 0.0)
+    {
+        return float32.FromBits(0xFF800000)
+    }
+    if (value == float32.FromBits(0x7F800000))
+    {
+        return value
+    }
+    // Очень маленькие числа (без нормального порядка) сначала умножаются на 2²³.
+    mutable float32 x = value
+    mutable float32 extra = 0.0
+    if (x < 0.0000000000000000000000000000000000000117549435)
+    {
+        x = x * 8388608.0
+        extra = -23.0
+    }
+    let bits = x.Bits()
+    mutable float32 exponent = float32.NearestFrom(bits >> 23) - 127.0 + extra
+    // Мантисса m ∈ [1, 2) → [√½, √2): ряд сходится быстро с обеих сторон от 1.
+    mutable float32 mantissa = float32.FromBits(bits & 0x007FFFFF | 0x3F800000)
+    if (mantissa > 1.41421356)
+    {
+        mantissa = mantissa / 2.0
+        exponent = exponent + 1.0
+    }
+    // ln m = 2·artanh(s), s = (m − 1)/(m + 1), |s| ≤ 0,172.
+    let s = (mantissa - 1.0) / (mantissa + 1.0)
+    let square = s * s
+    let series = 2.0 * s * (1.0 + square * (1.0 / 3.0 + square * (1.0 / 5.0 + square *
+        (1.0 / 7.0 + square * (1.0 / 9.0 + square / 11.0)))))
+    return exponent * LogarithmOfTwoHigh + (exponent * LogarithmOfTwoLow + series)
+}
+
+/// `base` в степени `exponent`. Отрицательное основание — только в целой степени (иначе
+/// «не число»); 0⁰ = 1. Через eʸ˙ˡⁿˣ: у больших результатов относительная погрешность
+/// растёт до ~|y·ln x|·10⁻⁷.
+public realtime compile_time function float32 Power(float32 base, float32 exponent)
+{
+    if (exponent == 0.0)
+    {
+        return 1.0
+    }
+    if (base == 0.0)
+    {
+        if (exponent > 0.0)
+        {
+            return 0.0
+        }
+        return float32.FromBits(0x7F800000)
+    }
+    if (base > 0.0)
+    {
+        return Exponential(exponent * Logarithm(base))
+    }
+    if (exponent.Floor() != exponent)
+    {
+        return float32.FromBits(0x7FC00000)
+    }
+    let magnitude = Exponential(exponent * Logarithm(-base))
+    // Нечётная степень отрицательного — отрицательная.
+    if ((exponent / 2.0).Floor() * 2.0 != exponent)
+    {
+        return -magnitude
+    }
+    return magnitude
+}

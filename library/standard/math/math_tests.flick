@@ -221,3 +221,138 @@ test CamerasLookAndProject
     let above = projection * vector4_float32{x: 0.0, y: 1.0, z: -1.0, w: 1.0}
     Test.Expect(Near(above.y / above.w, -1.0))
 }
+
+/// Почти равны: `float32` с относительной погрешностью `tolerance`.
+function boolean NearRelative(float32 actual, float32 expected, float32 tolerance)
+{
+    return (actual - expected).Absolute() <= tolerance * expected.Absolute().Maximum(1.0)
+}
+
+test ExponentialAndLogarithmMatchKnownValues
+{
+    Test.ExpectEqual(Exponential(0.0), 1.0)
+    Test.Expect(NearRelative(Exponential(1.0), 2.71828183, 0.0000002))
+    Test.Expect(NearRelative(Exponential(-5.5), 0.00408677144, 0.0000002))
+    Test.Expect(NearRelative(Exponential(80.0), 55406223843935100000000000000000000.0, 0.0000002))
+    Test.ExpectEqual(Exponential(200.0), float32.FromBits(0x7F800000))
+    Test.ExpectEqual(Exponential(-200.0), 0.0)
+    Test.ExpectEqual(Logarithm(1.0), 0.0)
+    Test.Expect(NearRelative(Logarithm(10.0), 2.30258509, 0.0000002))
+    Test.Expect(NearRelative(Logarithm(0.001), -6.90775528, 0.0000002))
+    Test.ExpectEqual(Logarithm(0.0), float32.FromBits(0xFF800000))
+    let notNumber = Logarithm(-1.0)
+    Test.Expect(notNumber != notNumber)
+    for (let step in 0..40)
+    {
+        let x = float32.NearestFrom(step) * 0.7 - 13.0
+        Test.Expect(NearRelative(Logarithm(Exponential(x)), x, 0.000001))
+    }
+    Test.ExpectEqual(Power(2.0, 10.0), 1024.0)
+    Test.ExpectEqual(Power(-2.0, 3.0), -8.0)
+    Test.ExpectEqual(Power(-2.0, 2.0), 4.0)
+    Test.Expect(NearRelative(Power(9.0, 0.5), 3.0, 0.0000002))
+    Test.ExpectEqual(Power(0.0, 0.0), 1.0)
+    let negativeRoot = Power(-2.0, 0.5)
+    Test.Expect(negativeRoot != negativeRoot)
+}
+
+constant float32 GrowthPerSecond = Exponential(0.25)
+
+test ExponentialWorksInConstants
+{
+    Test.Expect(NearRelative(GrowthPerSecond, 1.28402542, 0.0000002))
+}
+
+test CurvesKeepTheirEnds
+{
+    Test.ExpectEqual(SmoothStep(2.0, 4.0, 1.0), 0.0)
+    Test.ExpectEqual(SmoothStep(2.0, 4.0, 3.0), 0.5)
+    Test.ExpectEqual(SmoothStep(2.0, 4.0, 5.0), 1.0)
+    Test.ExpectEqual(SmootherStep(0.0, 1.0, 0.5), 0.5)
+    Test.ExpectEqual(Remap(5.0, 0.0, 10.0, 100.0, 200.0), 150.0)
+    for (let t in [0.0, 1.0])
+    {
+        Test.ExpectEqual(EaseInQuadratic(t), t)
+        Test.ExpectEqual(EaseOutQuadratic(t), t)
+        Test.ExpectEqual(EaseInOutQuadratic(t), t)
+        Test.ExpectEqual(EaseInCubic(t), t)
+        Test.ExpectEqual(EaseOutCubic(t), t)
+        Test.ExpectEqual(EaseInOutCubic(t), t)
+        Test.Expect(NearRelative(EaseOutBack(t), t, 0.000001))
+        Test.ExpectEqual(EaseOutElastic(t), t)
+        Test.Expect(NearRelative(EaseOutBounce(t), t, 0.000001))
+    }
+    // «Перелёт» у EaseOutBack: где-то посередине больше 1.
+    Test.Expect(EaseOutBack(0.6) > 1.0)
+    Test.ExpectEqual(MoveTowards(0.0, 10.0, 3.0), 3.0)
+    Test.ExpectEqual(MoveTowards(9.0, 10.0, 3.0), 10.0)
+    Test.Expect(NearRelative(WrapAngle(3.0 * Pi), Pi, 0.000001) || NearRelative(
+        WrapAngle(3.0 * Pi),
+        -Pi,
+        0.000001
+    ))
+    Test.Expect(NearRelative(WrapAngle(-0.5), -0.5, 0.000001))
+}
+
+test DampingDoesNotDependOnFrameRate
+{
+    // Секунда одним кадром и десятью — одно и то же место.
+    let once = Damp(0.0, 100.0, 3.0, 1.0)
+    mutable float32 stepped = 0.0
+    for (let _ in 0..10)
+    {
+        stepped = Damp(stepped, 100.0, 3.0, 0.1)
+    }
+    Test.Expect(NearRelative(once, stepped, 0.00001))
+    Test.Expect(NearRelative(once, 100.0 * (1.0 - Exponential(-3.0)), 0.000001))
+    let point = DampVector3(
+        vector3_float32{x: 0.0, y: 0.0, z: 0.0},
+        vector3_float32{x: 10.0, y: 0.0, z: -10.0},
+        3.0,
+        1.0
+    )
+    Test.Expect(NearRelative(point.x, once / 10.0, 0.00001))
+}
+
+test SplinesPassThroughTheirPoints
+{
+    let a = vector3_float32{x: 0.0, y: 0.0, z: 0.0}
+    let b = vector3_float32{x: 1.0, y: 2.0, z: 0.0}
+    let c = vector3_float32{x: 3.0, y: 2.0, z: 1.0}
+    let d = vector3_float32{x: 4.0, y: 0.0, z: 1.0}
+    let atStart = CatmullRom(a, b, c, d, 0.0)
+    let atEnd = CatmullRom(a, b, c, d, 1.0)
+    Test.ExpectEqual(atStart.x, b.x)
+    Test.ExpectEqual(atStart.y, b.y)
+    Test.ExpectEqual(atEnd.x, c.x)
+    Test.ExpectEqual(atEnd.z, c.z)
+    Test.ExpectEqual(CubicBezier(a, b, c, d, 0.0).y, a.y)
+    Test.ExpectEqual(CubicBezier(a, b, c, d, 1.0).x, d.x)
+    Test.ExpectEqual(CubicBezier(a, b, c, d, 0.5).x, 2.0)
+}
+
+test NoiseMatchesPerlinAndIsSmooth
+{
+    // На решётке — ноль; значения — как у образцовой реализации Перлина.
+    Test.ExpectEqual(Noise3(vector3_float32{x: 3.0, y: -2.0, z: 7.0}), 0.0)
+    Test.Expect(NearRelative(
+        Noise3(vector3_float32{x: 3.25, y: -1.5, z: 0.75}),
+        0.354102612,
+        0.00001
+    ))
+    Test.Expect(NearRelative(
+        Noise3(vector3_float32{x: -7.375, y: 2.125, z: 10.5}),
+        0.453378747,
+        0.00001
+    ))
+    for (let step in 0..200)
+    {
+        let x = float32.NearestFrom(step) * 0.173 - 11.0
+        let here = Noise2(vector2_float32{x: x, y: x * 0.5})
+        let next = Noise2(vector2_float32{x: x + 0.001, y: x * 0.5})
+        Test.Expect(here >= -1.0 && here <= 1.0)
+        Test.Expect((here - next).Absolute() < 0.01)
+        let layered = FractalNoise2(vector2_float32{x: x, y: x * 0.5}, 4)
+        Test.Expect(layered >= -1.0 && layered <= 1.0)
+    }
+}
