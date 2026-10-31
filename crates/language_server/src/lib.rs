@@ -10,6 +10,7 @@
 
 mod completion;
 mod json;
+mod outline;
 mod positions;
 mod protocol;
 mod references;
@@ -119,6 +120,8 @@ impl Server {
                         ),
                         ("renameProvider", Json::Boolean(true)),
                         ("documentFormattingProvider", Json::Boolean(true)),
+                        ("documentSymbolProvider", Json::Boolean(true)),
+                        ("inlayHintProvider", Json::Boolean(true)),
                     ]),
                 ),
                 (
@@ -193,6 +196,12 @@ impl Server {
                 .references(&params)
                 .unwrap_or(Json::Array(Vec::new())))),
             "textDocument/rename" => Some(self.rename(&params)),
+            "textDocument/documentSymbol" => Some(Ok(self
+                .document_symbols(&params)
+                .unwrap_or(Json::Array(Vec::new())))),
+            "textDocument/inlayHint" => Some(Ok(self
+                .inlay_hints(&params)
+                .unwrap_or(Json::Array(Vec::new())))),
             _ if id.is_some() => Some(Err((-32601, format!("`{method}` is not supported")))),
             _ => None,
         };
@@ -456,6 +465,47 @@ impl Server {
             .position(|file| file.name() == name)?;
         let offset = offset_of(analysis.source_files[index].text(), line, character);
         Some((analysis, FileId(index), offset))
+    }
+
+    /// Проверка папки файла и номер файла в ней — если проверен именно тот текст, что
+    /// открыт в редакторе (иначе места в проверке уже не совпадают с текстом).
+    fn current_file(&self, params: &Json) -> Option<(&Analysis, FileId, String)> {
+        let uri = params
+            .at(&["textDocument", "uri"])
+            .and_then(Json::as_text)?;
+        let path = path_of_uri(uri)?;
+        let analysis: &Analysis = self.analyses.get(path.parent()?)?;
+        let name = path.display().to_string();
+        let index = analysis
+            .source_files
+            .iter()
+            .position(|file| file.name() == name)?;
+        if let Some(open) = self.documents.get(&path)
+            && open != analysis.source_files[index].text()
+        {
+            return None;
+        }
+        Some((analysis, FileId(index), uri.to_string()))
+    }
+
+    /// Оглавление файла.
+    fn document_symbols(&self, params: &Json) -> Option<Json> {
+        let (analysis, file, uri) = self.current_file(params)?;
+        Some(outline::document_symbols(analysis, file, &uri))
+    }
+
+    /// Типы переменных в видимых строках.
+    fn inlay_hints(&self, params: &Json) -> Option<Json> {
+        let (analysis, file, _) = self.current_file(params)?;
+        let first_line = params
+            .at(&["range", "start", "line"])
+            .and_then(Json::as_index)
+            .unwrap_or(0);
+        let last_line = params
+            .at(&["range", "end", "line"])
+            .and_then(Json::as_index)
+            .unwrap_or(usize::MAX);
+        Some(outline::inlay_hints(analysis, file, first_line, last_line))
     }
 
     /// Тип выражения под курсором (самого короткого, которое его накрывает).

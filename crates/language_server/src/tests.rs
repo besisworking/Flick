@@ -583,3 +583,87 @@ fn definitions_lead_into_the_standard_library() {
                 .is_some_and(|uri| uri == library_uri)
     }));
 }
+
+#[test]
+fn outline_and_type_hints() {
+    let folder = std::env::temp_dir().join(format!("flick-outline-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("main.flick");
+    let text = "module game\n\nstruct Particle\n{\n    public float32 mass\n}\n\nextend Particle\n{\n    public function float32 Weight(this)\n    {\n        return this.mass * 9.8\n    }\n}\n\nfunction float32 Total(Array<Particle> particles, Option<int32> limit)\n{\n    mutable float32 sum = 0.0\n    let first = particles[0]\n    for (let i in 0..particles.count)\n    {\n        sum = sum + particles[i].Weight()\n    }\n    match (limit)\n    {\n        Some(count) => sum = sum + float32.From(count)\n        None => sum = sum + first.mass\n    }\n    return sum\n}\n";
+    std::fs::write(&path, text).unwrap();
+    let uri = uri_of_path(&path);
+    let replies = talk(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"flick","version":1,"text":{}}}}}}}"#,
+            quoted(&uri),
+            quoted(text)
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{{"textDocument":{{"uri":{}}}}}}}"#,
+            quoted(&uri)
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/inlayHint","params":{{"textDocument":{{"uri":{}}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":100,"character":0}}}}}}}}"#,
+            quoted(&uri)
+        ),
+        r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
+    ]);
+    std::fs::remove_dir_all(&folder).ok();
+    let items = |id: usize| -> Vec<Json> {
+        let reply = replies
+            .iter()
+            .find(|reply| reply.get("id").and_then(Json::as_index) == Some(id))
+            .unwrap();
+        let Some(Json::Array(items)) = reply.get("result") else {
+            panic!("no items for {id}");
+        };
+        items.clone()
+    };
+    let symbols: Vec<(String, usize, Option<String>)> = items(2)
+        .iter()
+        .map(|item| {
+            (
+                item.get("name")
+                    .and_then(Json::as_text)
+                    .unwrap()
+                    .to_string(),
+                item.get("kind").and_then(Json::as_index).unwrap(),
+                item.get("containerName")
+                    .and_then(Json::as_text)
+                    .map(str::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        symbols,
+        [
+            ("Particle".to_string(), 23, None),
+            ("Weight".to_string(), 6, Some("Particle".to_string())),
+            ("Total".to_string(), 12, None),
+        ]
+    );
+    // У `sum` тип записан, у `first`, `i` и `count` — подсказан.
+    let hints: Vec<(usize, String)> = items(3)
+        .iter()
+        .map(|item| {
+            (
+                item.at(&["position", "line"])
+                    .and_then(Json::as_index)
+                    .unwrap(),
+                item.get("label")
+                    .and_then(Json::as_text)
+                    .unwrap()
+                    .to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        hints,
+        [
+            (18, "Particle".to_string()),
+            (19, "index".to_string()),
+            (25, "int32".to_string()),
+        ]
+    );
+}
