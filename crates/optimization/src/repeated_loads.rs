@@ -144,6 +144,7 @@ pub(crate) fn write_of(operation: &Operation) -> Write {
         Operation::Store { pointer, .. } => Write::To(*pointer),
         Operation::Constant(_)
         | Operation::Select { .. }
+        | Operation::ReadBytes { .. }
         | Operation::Unary { .. }
         | Operation::Binary { .. }
         | Operation::Compare { .. }

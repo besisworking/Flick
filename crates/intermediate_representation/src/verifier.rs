@@ -320,6 +320,39 @@ impl FunctionVerifier<'_> {
                     ));
                 }
             }
+            Operation::ReadBytes {
+                array,
+                index,
+                width,
+                ..
+            }
+            | Operation::WriteBytes {
+                array,
+                index,
+                width,
+                ..
+            } => {
+                self.expect_type(
+                    *array,
+                    &IrType::Array(Box::new(IrType::integer(8, false))),
+                    "the bytes",
+                );
+                self.expect_type(
+                    *index,
+                    &IrType::Integer(crate::IntegerType::INDEX),
+                    "the number",
+                );
+                if !matches!(width, 2 | 4 | 8) {
+                    self.error(format!("bytes are read by 2, 4 or 8, not by {width}"));
+                }
+                let number = IrType::integer(u32::from(*width) * 8, false);
+                if let Operation::WriteBytes { value, .. } = operation {
+                    self.expect_type(*value, &number, "the value");
+                    self.expect_result(&result_type, &IrType::Unit);
+                } else {
+                    self.expect_result(&result_type, &number);
+                }
+            }
             Operation::Select {
                 condition,
                 if_true,

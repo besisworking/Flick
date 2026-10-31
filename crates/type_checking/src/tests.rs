@@ -3454,3 +3454,30 @@ fn arrays_of_resources_lend_and_take_their_elements() {
         ]
     );
 }
+
+#[test]
+fn numbers_are_read_only_from_bytes() {
+    assert_eq!(
+        analyze_one(&[
+            "function uint32 Good(Array<uint8> bytes, exclusive Array<uint8> output)",
+            "{",
+            "    output.WriteBigEndian16(0, 7)",
+            "    return bytes.ReadLittleEndian32(4) + uint32.From(bytes.ReadBigEndian16(0))",
+            "}",
+            "",
+            "function uint64 Bad(Array<int32> numbers, Array<uint8> bytes)",
+            "{",
+            "    bytes.WriteLittleEndian64(0, 1)",
+            "    return numbers.ReadLittleEndian64(0)",
+            "}",
+        ])
+        .messages()
+        .into_iter()
+        .filter(|message| message.starts_with("error"))
+        .collect::<Vec<_>>(),
+        vec![
+            "error: `WriteLittleEndian64` changes its value, but `bytes` is a `shared` parameter",
+            "error: `ReadLittleEndian64` reads bytes, but the elements are `int32`",
+        ]
+    );
+}

@@ -289,7 +289,20 @@ function Match FindMatch(Deflater deflater, index position, index chainLimit)
         if (input[start + best.length.Minimum(limit - 1)] ==
             input[position + best.length.Minimum(limit - 1)])
         {
+            // По 8 байтов: первый отличный байт — по младшему отличному биту разности.
             mutable index length = 0
+            while (length + 8 <= limit) maximum_iterations LongestMatch
+            {
+                let difference = input.ReadLittleEndian64(start + length) ^
+                    input.ReadLittleEndian64(position + length)
+                if (difference != 0)
+                {
+                    length = length + index.From(difference.TrailingZeros() / 8)
+                    break
+                }
+                length = length + 8
+            }
+            // Хвост короче 8 байтов (после найденного различия цикл сразу кончается).
             while (length < limit && input[start + length] == input[position + length])
             {
                 length = length + 1

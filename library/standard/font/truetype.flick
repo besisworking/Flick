@@ -533,7 +533,7 @@ realtime function boolean Fits(Array<uint8> bytes, index start, index count)
 /// Числа файла: старший байт первым.
 realtime function uint32 Unsigned16(Array<uint8> bytes, index start)
 {
-    return uint32.From(bytes[start]) << 8 | uint32.From(bytes[start + 1])
+    return uint32.From(bytes.ReadBigEndian16(start))
 }
 
 realtime function int32 Signed16(Array<uint8> bytes, index start)
@@ -548,5 +548,5 @@ realtime function int32 Signed16(Array<uint8> bytes, index start)
 
 realtime function uint32 Unsigned32(Array<uint8> bytes, index start)
 {
-    return Unsigned16(bytes, start) << 16 | Unsigned16(bytes, start + 2)
+    return bytes.ReadBigEndian32(start)
 }

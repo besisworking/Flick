@@ -61,8 +61,8 @@ public function Result<Image, ImageError> DecodePng(shared Region frame, shared 
         mutable index filled = 0
         while (position + 12 <= bytes.count)
         {
-            let length = index.From(BigEndian(bytes, position))
-            if (BigEndian(bytes, position + 4) == DataChunk)
+            let length = index.From(bytes.ReadBigEndian32(position))
+            if (bytes.ReadBigEndian32(position + 4) == DataChunk)
             {
                 for (let offset in 0..length)
                 {
@@ -124,17 +124,17 @@ function Result<PngLayout, ImageError> ReadPngChunks(Array<uint8> bytes)
         {
             return error(ImageError.Damaged)
         }
-        let length = index.From(BigEndian(bytes, position))
+        let length = index.From(bytes.ReadBigEndian32(position))
         let data = position + 8
         if (length > bytes.count - data - 4)
         {
             return error(ImageError.Damaged)
         }
-        if (Crc32(bytes[position + 4..data + length]) != BigEndian(bytes, data + length))
+        if (Crc32(bytes[position + 4..data + length]) != bytes.ReadBigEndian32(data + length))
         {
             return error(ImageError.Damaged)
         }
-        let kind = BigEndian(bytes, position + 4)
+        let kind = bytes.ReadBigEndian32(position + 4)
         if (kind == HeaderChunk)
         {
             if (length != 13 || hasHeader)
@@ -142,8 +142,8 @@ function Result<PngLayout, ImageError> ReadPngChunks(Array<uint8> bytes)
                 return error(ImageError.Damaged)
             }
             hasHeader = true
-            layout.width = BigEndian(bytes, data)
-            layout.height = BigEndian(bytes, data + 4)
+            layout.width = bytes.ReadBigEndian32(data)
+            layout.height = bytes.ReadBigEndian32(data + 4)
             layout.depth = uint32.From(bytes[data + 8])
             layout.colorType = uint32.From(bytes[data + 9])
             if (bytes[data + 10] != 0 || bytes[data + 11] != 0)

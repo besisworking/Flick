@@ -839,6 +839,23 @@ pub enum Operation {
     /// Подсказка процессору, что код ждёт в цикле (`pause` на x86-64): меньше энергии и
     /// помех соседнему потоку ядра. Ничего не вычисляет.
     PauseProcessor,
+    /// `bytes.ReadLittleEndian32(at)`: `width` байтов (2, 4 или 8) массива `array<u8>` с
+    /// номера `index` — числом без знака; младший байт первый, или старший при
+    /// `big_endian`. Все байты должны быть в массиве — иначе остановка, как у номера.
+    ReadBytes {
+        array: ValueId,
+        index: ValueId,
+        width: u8,
+        big_endian: bool,
+    },
+    /// `bytes.WriteBigEndian16(at, value)`: число `value` в `width` байтов массива.
+    WriteBytes {
+        array: ValueId,
+        index: ValueId,
+        value: ValueId,
+        width: u8,
+        big_endian: bool,
+    },
     /// Выбор без перехода: `if_true`, если `condition`, иначе `if_false` (`cmov` на x86-64).
     /// Только числа и `boolean`. Появляется после оптимизаций (вместо ветвления, обе ветви
     /// которого лишь передают разные значения дальше): непредсказуемое ветвление стоит
@@ -971,6 +988,20 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         | Operation::PauseProcessor
         | Operation::MemoryBarrier => {}
         Operation::Unary { operand, .. } => visit(operand),
+        Operation::ReadBytes { array, index, .. } => {
+            visit(array);
+            visit(index);
+        }
+        Operation::WriteBytes {
+            array,
+            index,
+            value,
+            ..
+        } => {
+            visit(array);
+            visit(index);
+            visit(value);
+        }
         Operation::Select {
             condition,
             if_true,

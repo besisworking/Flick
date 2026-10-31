@@ -594,6 +594,60 @@ impl<'module> Machine<'module> {
                 Constant::Float(value) => Value::Float(round_float(result_type, *value)),
                 Constant::Text(value) => Value::Text(Rc::from(value.as_str())),
             }),
+            Operation::ReadBytes {
+                array,
+                index,
+                width,
+                big_endian,
+            } => {
+                let handle = get(values, *array)?;
+                let start = self.byte_run_start(&handle, get(values, *index)?, *width)?;
+                let elements = self.array_elements(&handle)?;
+                let mut number: i128 = 0;
+                for place in 0..usize::from(*width) {
+                    let at = if *big_endian {
+                        place
+                    } else {
+                        usize::from(*width) - 1 - place
+                    };
+                    let Value::Integer(byte) = &elements[start + at] else {
+                        return Err(Trap::UninitializedRead);
+                    };
+                    number = number << 8 | byte;
+                }
+                Ok(Value::Integer(number))
+            }
+            Operation::WriteBytes {
+                array,
+                index,
+                value,
+                width,
+                big_endian,
+            } => {
+                let handle = get(values, *array)?;
+                let start = self.byte_run_start(&handle, get(values, *index)?, *width)?;
+                let Value::Integer(number) = get(values, *value)? else {
+                    return Err(Trap::MalformedProgram("bytes of a non-number".to_string()));
+                };
+                let Value::Array {
+                    storage,
+                    start: first,
+                    ..
+                } = handle
+                else {
+                    return Err(Trap::MalformedProgram("not an array".to_string()));
+                };
+                for place in 0..usize::from(*width) {
+                    let shift = if *big_endian {
+                        8 * (usize::from(*width) - 1 - place)
+                    } else {
+                        8 * place
+                    };
+                    let address = storage.child(first + start + place);
+                    *self.at_mut(&address)? = Value::Integer(number >> shift & 0xFF);
+                }
+                Ok(Value::Unit)
+            }
             Operation::Select {
                 condition,
                 if_true,
@@ -1250,6 +1304,23 @@ impl<'module> Machine<'module> {
                 ))),
             },
         }
+    }
+
+    /// Номер первого байта `width` байтов подряд; все должны быть в массиве.
+    fn byte_run_start(&self, handle: &Value, index: Value, width: u8) -> Result<usize, Trap> {
+        let Value::Integer(position) = index else {
+            return Err(Trap::MalformedProgram(
+                "byte index is not an integer".to_string(),
+            ));
+        };
+        let count = self.array_elements(handle)?.len();
+        if position < 0 || position + i128::from(width) > count as i128 {
+            return Err(Trap::IndexOutOfBounds {
+                index: position + i128::from(width) - 1,
+                count,
+            });
+        }
+        Ok(position as usize)
     }
 
     fn array_elements(&self, handle: &Value) -> Result<&[Value], Trap> {

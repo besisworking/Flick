@@ -1022,6 +1022,44 @@ impl Translator<'_, '_> {
         let result_type = self.ir_type(result).clone();
         let value = match operation {
             Operation::Constant(constant) => self.translate_constant(constant, &result_type)?,
+            Operation::ReadBytes {
+                array,
+                index,
+                width,
+                big_endian,
+            } => {
+                let address = self.byte_run_address(*array, *index, *width)?;
+                let machine = Self::bytes_type(*width);
+                // Невыровненное чтение: на x86-64 — одна команда `mov`.
+                let loaded =
+                    self.builder
+                        .ins()
+                        .load(machine, MemFlagsData::new().with_notrap(), address, 0);
+                Some(if *big_endian {
+                    self.builder.ins().bswap(loaded)
+                } else {
+                    loaded
+                })
+            }
+            Operation::WriteBytes {
+                array,
+                index,
+                value,
+                width,
+                big_endian,
+            } => {
+                let address = self.byte_run_address(*array, *index, *width)?;
+                let value = self.value(*value)?;
+                let value = if *big_endian {
+                    self.builder.ins().bswap(value)
+                } else {
+                    value
+                };
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::new().with_notrap(), value, address, 0);
+                None
+            }
             Operation::Select {
                 condition,
                 if_true,
@@ -1798,6 +1836,39 @@ impl Translator<'_, '_> {
     }
 
     /// Адрес элементов и число элементов массива.
+    /// Адрес первого из `width` байтов массива; остановка, если хоть один за концом
+    /// (`index > count − width`, без переполнения при `count < width`).
+    fn byte_run_address(
+        &mut self,
+        array: ValueId,
+        index: ValueId,
+        width: u8,
+    ) -> TranslationResult<Value> {
+        let (data, count) = self.array_parts_of(array)?;
+        let index = self.value(index)?;
+        let width = self.integer_constant(self.pointer, i128::from(width));
+        let is_short = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, count, width);
+        let last_start = self.builder.ins().isub(count, width);
+        let is_beyond = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, index, last_start);
+        let is_outside = self.builder.ins().bor(is_short, is_beyond);
+        self.trap_if(is_outside, RuntimeTrap::IndexOutOfBounds);
+        Ok(self.builder.ins().iadd(data, index))
+    }
+
+    fn bytes_type(width: u8) -> types::Type {
+        match width {
+            2 => types::I16,
+            4 => types::I32,
+            _ => types::I64,
+        }
+    }
+
     fn array_parts_of(&mut self, array: ValueId) -> TranslationResult<(Value, Value)> {
         if let Some(parts) = self.array_parts.get(&array).copied() {
             return Ok(parts);

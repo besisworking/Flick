@@ -1720,6 +1720,48 @@ impl Lowerer<'_> {
         if name == "NewArray" {
             return self.lower_new_array(state, callee, arguments, expression, result_type);
         }
+        if let Some((width, big_endian, is_write)) = type_checking::byte_method(&name)
+            && let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).location.is_none()
+            && self.program.symbol(owner).name == "Array"
+        {
+            let ExpressionKind::Member { object, .. } = &callee.kind else {
+                return unsupported(expression.span, format!("`{name}` without bytes"));
+            };
+            let array = self.lower_expression(state, object)?;
+            let Some(at) = arguments.first() else {
+                return unsupported(expression.span, format!("`{name}` without a number"));
+            };
+            let index = self.lower_expression(state, &at.value)?;
+            if is_write {
+                let Some(value) = arguments.get(1) else {
+                    return unsupported(expression.span, format!("`{name}` without a value"));
+                };
+                let value = self.lower_expression(state, &value.value)?;
+                self.append(
+                    state,
+                    Operation::WriteBytes {
+                        array,
+                        index,
+                        value,
+                        width,
+                        big_endian,
+                    },
+                    IrType::Unit,
+                );
+                return Ok(self.constant(state, Constant::Unit, IrType::Unit));
+            }
+            return Ok(self.append(
+                state,
+                Operation::ReadBytes {
+                    array,
+                    index,
+                    width,
+                    big_endian,
+                },
+                result_type,
+            ));
+        }
         if name == "Take"
             && let SymbolKind::Method { owner } = self.program.symbol(method).kind
             && self.program.symbol(owner).location.is_none()

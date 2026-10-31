@@ -136,6 +136,9 @@ pub(crate) fn is_removable(operation: &Operation, value_types: &[IrType]) -> boo
         | Operation::TextFromBytes { .. }
         | Operation::TextFormat { .. }
         | Operation::DeviceRead { .. }
-        | Operation::DeviceWrite { .. } => false,
+        | Operation::DeviceWrite { .. }
+        // Чтение байтов может остановить программу (номер за концом) и читает память.
+        | Operation::ReadBytes { .. }
+        | Operation::WriteBytes { .. } => false,
     }
 }

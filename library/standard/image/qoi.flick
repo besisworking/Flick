@@ -36,8 +36,8 @@ public function Result<Image, ImageError> DecodeQoi(shared Region frame, shared 
     {
         return error(ImageError.WrongFormat)
     }
-    let width = BigEndian(bytes, 4)
-    let height = BigEndian(bytes, 8)
+    let width = bytes.ReadBigEndian32(4)
+    let height = bytes.ReadBigEndian32(8)
     if (width == 0 || height == 0 || width > 16384 || height > 16384)
     {
         return error(ImageError.WrongFormat)
@@ -153,13 +153,4 @@ public function Result<Image, ImageError> DecodeQoi(shared Region frame, shared 
         }
     }
     return ok(Image{width: width, height: height, pixels: pixels})
-}
-
-/// Число из четырёх байтов, старший первым.
-realtime function uint32 BigEndian(Array<uint8> bytes, index start)
-{
-    return uint32.From(bytes[start]) << 24 |
-        uint32.From(bytes[start + 1]) << 16 |
-        uint32.From(bytes[start + 2]) << 8 |
-        uint32.From(bytes[start + 3])
 }

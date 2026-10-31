@@ -1933,6 +1933,42 @@ fn choices_without_branches_agree() {
 }
 
 #[test]
+fn numbers_from_bytes_agree() {
+    // Чтение и запись чисел байтами в обоих порядках; за концом — остановка в обоих.
+    let module = compile_one(&[
+        "function uint64 Mixed(index at)",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        uint8 zero = 0",
+        "        match (frame.NewArray(16, zero))",
+        "        {",
+        "            Ok(made) =>",
+        "            {",
+        "                var bytes = made",
+        "                for (let i in 0..bytes.count)",
+        "                {",
+        "                    bytes[i] = uint8.WrappingFrom(i * 37 + 11)",
+        "                }",
+        "                bytes.WriteBigEndian16(at, 0xBEEF)",
+        "                mutable uint64 total = uint64.From(bytes.ReadLittleEndian16(at))",
+        "                total = total * 65536 + uint64.From(bytes.ReadBigEndian32(at))",
+        "                total = total.WrappingMultiply(31).WrappingAdd(bytes.ReadLittleEndian64(at))",
+        "                bytes.WriteLittleEndian32(at, 0xCAFEF00D)",
+        "                return total.WrappingAdd(bytes.ReadBigEndian64(at))",
+        "            }",
+        "            Error(_) => return 0",
+        "        }",
+        "    }",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(&module, "game.Mixed", &integers(&[0, 3, 8, 9, 15, 16, 100])),
+        3
+    );
+}
+
+#[test]
 fn memory_barrier_keeps_values_in_order() {
     let module = compile_one(&[
         "function int64 Fenced(int64 value)",

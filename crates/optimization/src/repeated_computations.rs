@@ -153,6 +153,9 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::TextFromBytes { .. }
         | Operation::TextFormat { .. }
         | Operation::DeviceRead { .. }
-        | Operation::DeviceWrite { .. } => false,
+        | Operation::DeviceWrite { .. }
+        // Чтение байтов может остановить программу (номер за концом) и читает память.
+        | Operation::ReadBytes { .. }
+        | Operation::WriteBytes { .. } => false,
     }
 }

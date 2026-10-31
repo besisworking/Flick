@@ -21,7 +21,7 @@ struct OggPackets
 /// Пакеты первого потока файла: данные — в регионе `frame`.
 function Result<OggPackets, AudioError> ReadOggPackets(shared Region frame, Array<uint8> bytes)
 {
-    if (bytes.count < 27 || LittleEndian(bytes, 0, 4) != OggCapture)
+    if (bytes.count < 27 || bytes.ReadLittleEndian32(0) != OggCapture)
     {
         return error(AudioError.WrongFormat)
     }
@@ -36,7 +36,7 @@ function Result<OggPackets, AudioError> ReadOggPackets(shared Region frame, Arra
     while (position < bytes.count)
     {
         let page = try CheckOggPage(bytes, position, table)
-        let pageSerial = LittleEndian(bytes, position + 14, 4)
+        let pageSerial = bytes.ReadLittleEndian32(position + 14)
         if (first)
         {
             serial = pageSerial
@@ -81,7 +81,7 @@ function Result<OggPackets, AudioError> ReadOggPackets(shared Region frame, Arra
     while (position < bytes.count)
     {
         let page = try CheckOggPage(bytes, position, table)
-        if (LittleEndian(bytes, position + 14, 4) == serial)
+        if (bytes.ReadLittleEndian32(position + 14) == serial)
         {
             let segments = index.From(bytes[position + 26])
             mutable index body = position + 27 + segments
@@ -114,7 +114,7 @@ function Result<index, AudioError> CheckOggPage(
     Array<uint32> table
 )
 {
-    if (bytes.count - position < 27 || LittleEndian(bytes, position, 4) != OggCapture)
+    if (bytes.count - position < 27 || bytes.ReadLittleEndian32(position) != OggCapture)
     {
         return error(AudioError.Damaged)
     }
@@ -148,7 +148,7 @@ function Result<index, AudioError> CheckOggPage(
         }
         crc = (crc << 8) ^ table[index.From(((crc >> 24) ^ uint32.From(byte)) & 0xFF)]
     }
-    if (crc != LittleEndian(bytes, position + 22, 4))
+    if (crc != bytes.ReadLittleEndian32(position + 22))
     {
         return error(AudioError.Damaged)
     }
@@ -158,9 +158,7 @@ function Result<index, AudioError> CheckOggPage(
 /// Отметка времени страницы (−1 — нет конца пакета на странице).
 realtime function int64 GranuleOf(Array<uint8> bytes, index position)
 {
-    let low = uint64.From(LittleEndian(bytes, position + 6, 4))
-    let high = uint64.From(LittleEndian(bytes, position + 10, 4))
-    return int64.WrappingFrom((high << 32) | low)
+    return int64.WrappingFrom(bytes.ReadLittleEndian64(position + 6))
 }
 
 /// Таблица CRC Ogg: многочлен 0x04C11DB7, старший бит первым, без отражения.

@@ -94,6 +94,24 @@ impl Checker<'_> {
                     )
                 })
             }
+            name if byte_method(name).is_some() => {
+                let object_type = self
+                    .expression_types
+                    .get(&self.location(object.span))?
+                    .clone();
+                let element = self.array_element(&object_type)?;
+                let is_byte =
+                    matches!(self.underlying(&element), Type::Primitive(Primitive::UInt8));
+                (!is_byte).then(|| {
+                    (
+                        format!(
+                            "`{name}` reads bytes, but the elements are `{}`",
+                            self.describe(&element)
+                        ),
+                        "it is a method of `Array<uint8>`: numbers are put together from bytes of a file or a stream".to_string(),
+                    )
+                })
+            }
             "Take" => {
                 let object_type = self
                     .expression_types
@@ -860,6 +878,34 @@ impl Checker<'_> {
         }
         if Some(owner) == self.library.gpu_array {
             return self.gpu_array_method_signature(method, owner);
+        }
+        // `bytes.ReadLittleEndian32(at)`, `bytes.WriteBigEndian16(at, value)`.
+        if Some(owner) == self.library.array
+            && let Some((width, _, is_write)) = byte_method(self.symbol_name(method))
+        {
+            let element = TypeParameter { owner, index: 0 };
+            let number = Type::Primitive(match width {
+                2 => Primitive::UInt16,
+                4 => Primitive::UInt32,
+                _ => Primitive::UInt64,
+            });
+            let mut parameters = vec![FieldInfo::new(Some("at".to_string()), Type::index())];
+            if is_write {
+                parameters.push(FieldInfo::new(Some("value".to_string()), number.clone()));
+            }
+            return Some(Signature {
+                inferred_parameters: vec![element],
+                explicit_parameters: Vec::new(),
+                receiver: Some((
+                    is_write.then_some(PassingMode::Exclusive),
+                    Type::Named {
+                        symbol: owner,
+                        arguments: vec![Type::Parameter(element)],
+                    },
+                )),
+                parameters,
+                return_type: if is_write { Type::void() } else { number },
+            });
         }
         // `slots.Take(i)`: элемент массива ресурсов уходит вызывающему, на его месте — `None`.
         if Some(owner) == self.library.array && self.symbol_name(method) == "Take" {
@@ -2689,4 +2735,23 @@ fn bits_type(float: Primitive) -> Primitive {
     } else {
         Primitive::UInt32
     }
+}
+
+/// Метод чтения или записи числа байтами: ширина, старший ли байт первый, запись ли.
+pub fn byte_method(name: &str) -> Option<(u8, bool, bool)> {
+    let (is_write, rest) = match name.strip_prefix("Read") {
+        Some(rest) => (false, rest),
+        None => (true, name.strip_prefix("Write")?),
+    };
+    let (big_endian, bits) = match rest.strip_prefix("LittleEndian") {
+        Some(bits) => (false, bits),
+        None => (true, rest.strip_prefix("BigEndian")?),
+    };
+    let width = match bits {
+        "16" => 2,
+        "32" => 4,
+        "64" => 8,
+        _ => return None,
+    };
+    Some((width, big_endian, is_write))
 }

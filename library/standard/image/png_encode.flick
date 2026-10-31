@@ -31,8 +31,8 @@ public function Result<Array<uint8>, MemoryError> EncodePng(shared Region frame,
         mutable index position = PngSignature.count
         // IHDR: ширина, высота, 8 бит, RGBA (6), сжатие 0, фильтры 0, без чересстрочности.
         let header = position + 8
-        PutBigEndian(file, header, image.width)
-        PutBigEndian(file, header + 4, image.height)
+        file.WriteBigEndian32(header, image.width)
+        file.WriteBigEndian32(header + 4, image.height)
         file[header + 8] = 8
         file[header + 9] = 6
         position = FinishChunk(file, position, HeaderChunk, 13)
@@ -51,19 +51,11 @@ public function Result<Array<uint8>, MemoryError> EncodePng(shared Region frame,
 /// данных. Ответ — место следующего куска.
 function index FinishChunk(exclusive Array<uint8> file, index start, uint32 kind, index size)
 {
-    PutBigEndian(file, start, uint32.WrappingFrom(size))
-    PutBigEndian(file, start + 4, kind)
+    file.WriteBigEndian32(start, uint32.WrappingFrom(size))
+    file.WriteBigEndian32(start + 4, kind)
     let checksum = Crc32(file[start + 4..start + 8 + size])
-    PutBigEndian(file, start + 8 + size, checksum)
+    file.WriteBigEndian32(start + 8 + size, checksum)
     return start + 12 + size
-}
-
-function void PutBigEndian(exclusive Array<uint8> bytes, index start, uint32 value)
-{
-    bytes[start] = uint8.WrappingFrom(value >> 24)
-    bytes[start + 1] = uint8.WrappingFrom(value >> 16)
-    bytes[start + 2] = uint8.WrappingFrom(value >> 8)
-    bytes[start + 3] = uint8.WrappingFrom(value)
 }
 
 /// Строка `row` после лучшего из пяти фильтров: байт фильтра, затем разности.

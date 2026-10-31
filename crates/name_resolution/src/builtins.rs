@@ -60,7 +60,22 @@ pub(crate) const LIBRARY_TYPES: [&str; 26] = [
 /// запасное (оно вычисляется всегда, как любой аргумент).
 pub(crate) const OPTION_METHODS: [&str; 3] = ["IsSome", "IsNone", "Or"];
 /// Массив ресурсов (`Array<Option<R>>`): `slots.Take(i)` забирает элемент, оставляя `None`.
-pub(crate) const ARRAY_METHODS: [&str; 1] = ["Take"];
+/// Массив байтов: числа из 2, 4, 8 байтов подряд (`bytes.ReadLittleEndian32(at)`).
+pub(crate) const ARRAY_METHODS: [&str; 13] = [
+    "Take",
+    "ReadLittleEndian16",
+    "ReadLittleEndian32",
+    "ReadLittleEndian64",
+    "ReadBigEndian16",
+    "ReadBigEndian32",
+    "ReadBigEndian64",
+    "WriteLittleEndian16",
+    "WriteLittleEndian32",
+    "WriteLittleEndian64",
+    "WriteBigEndian16",
+    "WriteBigEndian32",
+    "WriteBigEndian64",
+];
 
 /// Методы `Result<T, E>`: `IsOk()`, `IsError()`, `Or(fallback)`.
 pub(crate) const RESULT_METHODS: [&str; 3] = ["IsOk", "IsError", "Or"];

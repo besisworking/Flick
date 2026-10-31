@@ -77,8 +77,8 @@ public function Result<Sound, AudioError> DecodeWav(shared Region frame, shared 
 /// Заголовок RIFF, блоки `fmt ` и `data`; остальные блоки пропускаются.
 function Result<WaveLayout, AudioError> ReadWaveLayout(Array<uint8> bytes)
 {
-    if (bytes.count < 12 || LittleEndian(bytes, 0, 4) != 0x46464952 ||
-        LittleEndian(bytes, 8, 4) != 0x45564157)
+    if (bytes.count < 12 || bytes.ReadLittleEndian32(0) != 0x46464952 ||
+        bytes.ReadLittleEndian32(8) != 0x45564157)
     {
         return error(AudioError.WrongFormat)
     }
@@ -94,8 +94,8 @@ function Result<WaveLayout, AudioError> ReadWaveLayout(Array<uint8> bytes)
     mutable index position = 12
     while (position + 8 <= bytes.count) maximum_iterations bytes.count
     {
-        let kind = LittleEndian(bytes, position, 4)
-        let size = index.From(LittleEndian(bytes, position + 4, 4))
+        let kind = bytes.ReadLittleEndian32(position)
+        let size = index.From(bytes.ReadLittleEndian32(position + 4))
         let start = position + 8
         if (size > bytes.count - start)
         {
@@ -108,7 +108,7 @@ function Result<WaveLayout, AudioError> ReadWaveLayout(Array<uint8> bytes)
             {
                 return error(AudioError.Damaged)
             }
-            mutable uint32 encoding = LittleEndian(bytes, start, 2)
+            mutable uint32 encoding = uint32.From(bytes.ReadLittleEndian16(start))
             if (encoding == 0xFFFE)
             {
                 // Расширенный вид: настоящий — первые два байта подвида.
@@ -116,12 +116,12 @@ function Result<WaveLayout, AudioError> ReadWaveLayout(Array<uint8> bytes)
                 {
                     return error(AudioError.Damaged)
                 }
-                encoding = LittleEndian(bytes, start + 24, 2)
+                encoding = uint32.From(bytes.ReadLittleEndian16(start + 24))
             }
             layout.encoding = uint16.WrappingFrom(encoding)
-            layout.channels = LittleEndian(bytes, start + 2, 2)
-            layout.sampleRate = LittleEndian(bytes, start + 4, 4)
-            layout.bitsPerSample = LittleEndian(bytes, start + 14, 2)
+            layout.channels = uint32.From(bytes.ReadLittleEndian16(start + 2))
+            layout.sampleRate = bytes.ReadLittleEndian32(start + 4)
+            layout.bitsPerSample = uint32.From(bytes.ReadLittleEndian16(start + 14))
             hasFormat = true
         }
         else if (kind == 0x61746164)
@@ -188,7 +188,8 @@ realtime function float32 SampleAt(Array<uint8> bytes, index start, WaveLayout l
     return float32.NearestFrom(signed) / scale
 }
 
-/// `count` байтов (до 4) с места `start`, младший первым.
+/// `count` байтов (до 4) с места `start`, младший первым: у звука бывает 3 байта на
+/// отсчёт, поэтому не `ReadLittleEndian32`.
 realtime function uint32 LittleEndian(Array<uint8> bytes, index start, index count)
 {
     mutable uint32 value = 0

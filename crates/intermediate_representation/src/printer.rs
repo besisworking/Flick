@@ -162,6 +162,32 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
             Constant::Float(value) => format!("constant {value:?}"),
             Constant::Text(value) => format!("constant {value:?}"),
         },
+        Operation::ReadBytes {
+            array,
+            index,
+            width,
+            big_endian,
+        } => format!(
+            "read_bytes.{}{} v{}[v{}]",
+            if *big_endian { "big" } else { "little" },
+            u32::from(*width) * 8,
+            array.0,
+            index.0
+        ),
+        Operation::WriteBytes {
+            array,
+            index,
+            value,
+            width,
+            big_endian,
+        } => format!(
+            "write_bytes.{}{} v{}[v{}], v{}",
+            if *big_endian { "big" } else { "little" },
+            u32::from(*width) * 8,
+            array.0,
+            index.0,
+            value.0
+        ),
         Operation::Select {
             condition,
             if_true,
