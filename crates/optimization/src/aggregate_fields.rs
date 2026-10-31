@@ -92,6 +92,7 @@ fn may_write_memory(operation: &Operation) -> bool {
             | Operation::TextFormat { .. }
             | Operation::TextFromBytes { .. }
             | Operation::PauseProcessor
+            | Operation::MemoryBarrier
             | Operation::RegionCreate { .. }
             | Operation::RegionRelease { .. }
             | Operation::RegionAllocateArray { .. }

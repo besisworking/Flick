@@ -799,6 +799,9 @@ pub enum Operation {
     /// Подсказка процессору, что код ждёт в цикле (`pause` на x86-64): меньше энергии и
     /// помех соседнему потоку ядра. Ничего не вычисляет.
     PauseProcessor,
+    /// Барьер памяти (`mfence` на x86-64): все чтения и записи до него видны другим ядрам и
+    /// устройствам раньше любых после него. Оптимизатор не переносит обращения сквозь него.
+    MemoryBarrier,
     /// `Benchmark.Keep(value)`: значение считается использованным — ни оптимизатор, ни
     /// генератор кода не убирают вычисления, которые его дали. Само по себе ничего не делает.
     KeepValue {
@@ -916,7 +919,8 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         | Operation::ReadTimestampCounter
         | Operation::TimestampCounterFrequency
         | Operation::ProcessorFeatures
-        | Operation::PauseProcessor => {}
+        | Operation::PauseProcessor
+        | Operation::MemoryBarrier => {}
         Operation::Unary { operand, .. } => visit(operand),
         Operation::KeepValue { value } => visit(value),
         Operation::FunctionAddress { .. } => {}

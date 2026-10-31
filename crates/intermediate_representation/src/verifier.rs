@@ -916,7 +916,9 @@ impl FunctionVerifier<'_> {
             | Operation::ProcessorFeatures => {
                 self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
             }
-            Operation::PauseProcessor => self.expect_result(&result_type, &IrType::Unit),
+            Operation::PauseProcessor | Operation::MemoryBarrier => {
+                self.expect_result(&result_type, &IrType::Unit)
+            }
             Operation::KeepValue { value } => {
                 if !matches!(
                     self.value_type(*value),

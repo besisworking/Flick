@@ -144,6 +144,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::PortWrite { .. }
         | Operation::ReadTimestampCounter
         | Operation::PauseProcessor
+        | Operation::MemoryBarrier
         | Operation::KeepValue { .. }
         | Operation::Parallel { .. }
         | Operation::Print { .. }

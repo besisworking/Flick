@@ -127,6 +127,7 @@ pub(crate) fn is_removable(operation: &Operation, value_types: &[IrType]) -> boo
         | Operation::PortWrite { .. }
         | Operation::ReadTimestampCounter
         | Operation::PauseProcessor
+        | Operation::MemoryBarrier
         | Operation::KeepValue { .. }
         | Operation::Parallel { .. }
         | Operation::Print { .. }

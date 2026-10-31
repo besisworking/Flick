@@ -970,7 +970,7 @@ impl Checker<'_> {
         if Some(owner) == self.library.processor {
             let (parameters, return_type) = match self.symbol_name(method) {
                 "ReadTimestampCounter" => (Vec::new(), Type::Primitive(Primitive::UInt64)),
-                "Pause" => (Vec::new(), Type::void()),
+                "Pause" | "MemoryBarrier" => (Vec::new(), Type::void()),
                 // Биты возможностей процессора; разбирает их `standard.processor`.
                 "Features" => (Vec::new(), Type::Primitive(Primitive::UInt64)),
                 // `Processor.WaitUntil(status.Read().ready, timeoutMicroseconds: 500)`:

@@ -1862,6 +1862,24 @@ fn processor_features_agree_and_include_the_baseline() {
 }
 
 #[test]
+fn memory_barrier_keeps_values_in_order() {
+    let module = compile_one(&[
+        "function int64 Fenced(int64 value)",
+        "{",
+        "    mutable int64 data = value",
+        "    Processor.MemoryBarrier()",
+        "    data = data * 2",
+        "    Processor.MemoryBarrier()",
+        "    return data + 1",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(&module, "game.Fenced", &integers(&[0, 1, -7, 1000])),
+        4
+    );
+}
+
+#[test]
 fn waiting_ends_by_condition_or_deadline() {
     let module = compile_one(&[
         "hardware_permissions",

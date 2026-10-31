@@ -2001,9 +2001,13 @@ impl Lowerer<'_> {
         if name == "WaitUntil" {
             return self.lower_wait_until(state, arguments, expression, result_type);
         }
-        if matches!(name.as_str(), "ReadTimestampCounter" | "Pause" | "Features") {
+        if matches!(
+            name.as_str(),
+            "ReadTimestampCounter" | "Pause" | "Features" | "MemoryBarrier"
+        ) {
             let operation = match name.as_str() {
                 "Pause" => Operation::PauseProcessor,
+                "MemoryBarrier" => Operation::MemoryBarrier,
                 "Features" => Operation::ProcessorFeatures,
                 _ => Operation::ReadTimestampCounter,
             };

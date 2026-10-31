@@ -1003,7 +1003,10 @@ impl<'module> Machine<'module> {
             // У интерпретатора нет настоящих тактов: счётчик — число выполненных шагов.
             // Он, как и настоящий, только растёт.
             Operation::ReadTimestampCounter => Ok(Value::Integer(i128::from(self.steps))),
-            Operation::PauseProcessor | Operation::KeepValue { .. } => Ok(Value::Unit),
+            // Интерпретатор исполняет обращения по порядку: барьер ничего не меняет.
+            Operation::PauseProcessor | Operation::MemoryBarrier | Operation::KeepValue { .. } => {
+                Ok(Value::Unit)
+            }
             // Один шаг интерпретатора считается микросекундой.
             Operation::TimestampCounterFrequency => Ok(Value::Integer(1_000_000)),
             Operation::ProcessorFeatures => Ok(Value::Integer(i128::from(

@@ -1505,6 +1505,10 @@ impl Translator<'_, '_> {
                 self.builder.ins().call(function, &[word]);
                 None
             }
+            Operation::MemoryBarrier => {
+                self.builder.ins().fence();
+                None
+            }
             Operation::PauseProcessor => {
                 let function = self
                     .external
