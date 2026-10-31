@@ -4,12 +4,17 @@
 //! `dma_release`). Ресурс без своего метода, который держит ресурсы, освобождается по
 //! частям: поля по порядку, у перечисления — данные того варианта, что лежит в значении.
 
-use intermediate_representation::{Comparison, Constant, IntegerType, IrType, Operation, ValueId};
+use intermediate_representation::{
+    ArithmeticMode, BinaryOperator, Comparison, Constant, IntegerType, IrType, Operation, ValueId,
+};
 use name_resolution::{Location, SymbolId};
 use source_files::Span;
+use syntax_tree::{Argument, Expression, ExpressionKind};
 use type_checking::Type;
 
-use crate::lowerer::{FunctionState, Local, Lowerer, LoweringResult, Substitution, substitute};
+use crate::lowerer::{
+    FunctionState, Local, Lowerer, LoweringResult, Substitution, substitute, unsupported,
+};
 
 impl Lowerer<'_> {
     fn location(&self, state: &FunctionState, span: Span) -> Location {
@@ -128,6 +133,13 @@ impl Lowerer<'_> {
             return Ok(());
         }
         let value_type = self.without_distinct(value_type);
+        // Массив ресурсов: каждый элемент по порядку.
+        if let Type::Named { symbol, arguments } = &value_type
+            && Some(*symbol) == self.typed.array_symbol
+            && let Some(element_type) = arguments.first()
+        {
+            return self.clean_array_elements(state, value, element_type, span);
+        }
         if let Type::Named { symbol, arguments } = &value_type
             && let Some(&method) = self.typed.cleanups.methods.get(symbol)
         {
@@ -172,6 +184,143 @@ impl Lowerer<'_> {
             return Ok(());
         }
         self.clean_parts(state, value, &value_type, span)
+    }
+
+    /// Освобождает элементы массива ресурсов, от первого к последнему.
+    fn clean_array_elements(
+        &mut self,
+        state: &mut FunctionState,
+        array: ValueId,
+        element_type: &Type,
+        span: Span,
+    ) -> LoweringResult<()> {
+        let element_ir = self.lower_type(element_type, span)?;
+        let count = state.builder.append(
+            Operation::ArrayCount { array },
+            IrType::Integer(IntegerType::INDEX),
+        );
+        let element_type = element_type.clone();
+        self.index_loop_over(state, count, &mut |lowerer, state, index| {
+            let pointer = state.builder.append(
+                Operation::ArrayElementAddressInside { array, index },
+                IrType::pointer_to(element_ir.clone()),
+            );
+            let element = state
+                .builder
+                .append(Operation::Load { pointer }, element_ir.clone());
+            lowerer.clean_value(state, element, &element_type, span)
+        })
+    }
+
+    /// `slots.Take(i)`: элемент (номер проверяется), на его месте — `Option.None`.
+    pub(crate) fn lower_array_take(
+        &mut self,
+        state: &mut FunctionState,
+        callee: &Expression,
+        arguments: &[Argument],
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let (ExpressionKind::Member { object, .. }, [index]) = (&callee.kind, arguments) else {
+            return unsupported(expression.span, "`Take` without an array and a number");
+        };
+        let IrType::Enum(layout) = result_type.clone() else {
+            return unsupported(
+                expression.span,
+                "`Take` of an array that is not of `Option`",
+            );
+        };
+        let Some(none) = self.module.enums[layout.0]
+            .variants
+            .iter()
+            .position(|variant| variant.name == "None")
+        else {
+            return unsupported(
+                expression.span,
+                "`Take` of an array that is not of `Option`",
+            );
+        };
+        let array = self.lower_expression(state, object)?;
+        let index = self.lower_expression(state, &index.value)?;
+        let pointer = state.builder.append(
+            Operation::ArrayElementAddress { array, index },
+            IrType::pointer_to(result_type.clone()),
+        );
+        let taken = state
+            .builder
+            .append(Operation::Load { pointer }, result_type.clone());
+        let empty = state.builder.append(
+            Operation::MakeVariant {
+                layout,
+                variant: none,
+                payload: Vec::new(),
+            },
+            result_type,
+        );
+        state.builder.append(
+            Operation::Store {
+                pointer,
+                value: empty,
+            },
+            IrType::Unit,
+        );
+        Ok(taken)
+    }
+
+    /// Цикл `for (index in 0..count)` по `index`; тело строит `body`.
+    fn index_loop_over(
+        &mut self,
+        state: &mut FunctionState,
+        count: ValueId,
+        body: &mut dyn FnMut(&mut Self, &mut FunctionState, ValueId) -> LoweringResult<()>,
+    ) -> LoweringResult<()> {
+        let index_type = IrType::Integer(IntegerType::INDEX);
+        let header = state.builder.create_block();
+        let counter = state
+            .builder
+            .add_block_parameter(header, index_type.clone());
+        let check = state.builder.create_block();
+        let inside = state.builder.create_block();
+        let step = state.builder.create_block();
+        let next = state.builder.add_block_parameter(step, index_type.clone());
+        let exit = state.builder.create_block();
+        let zero = state.builder.append(
+            Operation::Constant(Constant::Integer(0)),
+            index_type.clone(),
+        );
+        state.builder.jump(header, vec![zero]);
+        state.builder.switch_to(header);
+        state.builder.enter_loop(check, exit, step);
+        state.builder.switch_to(check);
+        let more = state.builder.append(
+            Operation::Compare {
+                comparison: Comparison::Less,
+                left: counter,
+                right: count,
+            },
+            IrType::Boolean,
+        );
+        state.builder.branch(more, inside, exit, inside);
+        state.builder.switch_to(inside);
+        body(self, state, counter)?;
+        let one = state.builder.append(
+            Operation::Constant(Constant::Integer(1)),
+            index_type.clone(),
+        );
+        let following = state.builder.append(
+            Operation::Binary {
+                operator: BinaryOperator::Add,
+                left: counter,
+                right: one,
+                mode: ArithmeticMode::Wrapping,
+            },
+            index_type,
+        );
+        state.builder.jump(step, vec![following]);
+        state.builder.switch_to(step);
+        state.builder.jump(header, vec![next]);
+        state.builder.switch_to(exit);
+        Ok(())
     }
 
     /// Освобождает части значения: поля структуры или данные варианта перечисления.

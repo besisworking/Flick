@@ -59,6 +59,8 @@ pub(crate) const LIBRARY_TYPES: [&str; 26] = [
 /// Методы `Option<T>`: `found.IsSome()`, `found.IsNone()`, `found.Or(fallback)` — значение или
 /// запасное (оно вычисляется всегда, как любой аргумент).
 pub(crate) const OPTION_METHODS: [&str; 3] = ["IsSome", "IsNone", "Or"];
+/// Массив ресурсов (`Array<Option<R>>`): `slots.Take(i)` забирает элемент, оставляя `None`.
+pub(crate) const ARRAY_METHODS: [&str; 1] = ["Take"];
 
 /// Методы `Result<T, E>`: `IsOk()`, `IsError()`, `Or(fallback)`.
 pub(crate) const RESULT_METHODS: [&str; 3] = ["IsOk", "IsError", "Or"];

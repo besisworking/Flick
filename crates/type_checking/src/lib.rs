@@ -39,6 +39,8 @@ pub use types::{Contract, FunctionEffects, FunctionType, Primitive, Type, TypePa
 /// Результат проверки типов.
 #[derive(Debug)]
 pub struct TypedProgram {
+    /// Встроенный `Array`: массив ресурсов освобождает свои элементы.
+    pub array_symbol: Option<SymbolId>,
     /// Тип каждого выражения программы.
     pub expression_types: BTreeMap<Location, Type>,
     /// Какую функцию или метод вызывает каждый вызов (место — всё выражение вызова).
@@ -129,6 +131,7 @@ impl TypedProgram {
                 distinct_bases: &self.distinct_bases,
                 struct_fields: &self.struct_fields,
                 enum_variants: &self.enum_variants,
+                array_symbol: self.array_symbol,
             },
             value_type,
             0,
@@ -142,6 +145,7 @@ pub(crate) struct TypeTables<'a> {
     pub(crate) distinct_bases: &'a HashMap<SymbolId, Type>,
     pub(crate) struct_fields: &'a HashMap<SymbolId, Vec<FieldInfo>>,
     pub(crate) enum_variants: &'a HashMap<SymbolId, Vec<VariantInfo>>,
+    pub(crate) array_symbol: Option<SymbolId>,
 }
 
 pub(crate) fn cleanup_needed(tables: &TypeTables, value_type: &Type, depth: usize) -> bool {
@@ -157,6 +161,12 @@ pub(crate) fn cleanup_needed(tables: &TypeTables, value_type: &Type, depth: usiz
     }
     if let Some(base) = tables.distinct_bases.get(symbol) {
         return cleanup_needed(tables, base, depth + 1);
+    }
+    // Массив ресурсов: при освобождении — каждый его элемент.
+    if Some(*symbol) == tables.array_symbol {
+        return arguments
+            .first()
+            .is_some_and(|element| cleanup_needed(tables, element, depth + 1));
     }
     let parts: Vec<&Type> = match (
         tables.struct_fields.get(symbol),

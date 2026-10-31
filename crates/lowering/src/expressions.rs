@@ -1720,6 +1720,13 @@ impl Lowerer<'_> {
         if name == "NewArray" {
             return self.lower_new_array(state, callee, arguments, expression, result_type);
         }
+        if name == "Take"
+            && let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).location.is_none()
+            && self.program.symbol(owner).name == "Array"
+        {
+            return self.lower_array_take(state, callee, arguments, expression, result_type);
+        }
         if name == "NewColumns" {
             return self.lower_new_columns(state, callee, arguments, expression, result_type);
         }

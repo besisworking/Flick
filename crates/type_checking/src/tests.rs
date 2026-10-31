@@ -3380,3 +3380,77 @@ fn columns_store_the_fields_of_a_struct() {
         ]
     );
 }
+
+#[test]
+fn arrays_of_resources_lend_and_take_their_elements() {
+    assert_eq!(
+        analyze_one(&[
+            "resource struct Handle",
+            "{",
+            "    int32 id",
+            "}",
+            "",
+            "extend Handle",
+            "{",
+            "    cleanup function void Close(owned this)",
+            "    {",
+            "    }",
+            "}",
+            "",
+            "function int32 Good(Region frame)",
+            "{",
+            "    match (frame.NewArray<Option<Handle>>(4, Option.None))",
+            "    {",
+            "        Ok(created) =>",
+            "        {",
+            "            var slots = created",
+            "            slots[0] = Option.Some(Handle{id: 1})",
+            "            slots[1] = Option.None",
+            "            let taken = slots.Take(0)",
+            "            match (slots[1])",
+            "            {",
+            "                Some(handle) => return handle.id",
+            "                None => return 0",
+            "            }",
+            "        }",
+            "        Error(_) => return -1",
+            "    }",
+            "}",
+            "",
+            "function void Bad(Region frame, exclusive Array<Option<Handle>> slots)",
+            "{",
+            "    let copy = slots[0]",
+            "    let part = slots[0..2]",
+            "    for (let slot in slots)",
+            "    {",
+            "    }",
+            "    let filled = frame.NewArray(2, Option.Some(Handle{id: 1}))",
+            "    match (frame.NewArray(2, 5))",
+            "    {",
+            "        Ok(numbers) =>",
+            "        {",
+            "            var plain = numbers",
+            "            let _ = plain.Take(0)",
+            "        }",
+            "        Error(_) => {}",
+            "    }",
+            "}",
+            "",
+            "realtime function void Drop(owned Array<Option<Handle>> slots)",
+            "{",
+            "}",
+        ])
+        .messages()
+        .into_iter()
+        .filter(|message| message.starts_with("error"))
+        .collect::<Vec<_>>(),
+        vec![
+            "error: a resource cannot be taken out of an array element",
+            "error: an array of resources has no slices: its elements would get a second owner",
+            "error: a loop over an array of resources would copy each one",
+            "error: an array of `Option<Handle>` starts empty: a resource cannot be copied into every element",
+            "error: this resource would be lost: it is only looked at here, and nothing owns it",
+            "error: `Take` needs an array of `Option`, but the elements are `int32`",
+        ]
+    );
+}

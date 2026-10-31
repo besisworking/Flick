@@ -293,6 +293,15 @@ impl Checker<'_> {
         let Type::Named { symbol, arguments } = self.underlying(value_type) else {
             return;
         };
+        // Массив ресурсов освобождает каждый элемент.
+        if Some(symbol) == self.library.array {
+            if let Some(element) = arguments.first()
+                && self.needs_cleanup(element)
+            {
+                self.collect_cleanup_methods(element, methods, depth + 1);
+            }
+            return;
+        }
         let parts: Vec<Type> = match (
             self.struct_fields.get(&symbol),
             self.enum_variants.get(&symbol),
@@ -617,7 +626,8 @@ impl Checker<'_> {
                 }
             }
             ExpressionKind::Member { object, .. } => {
-                if takes && is_place(object) {
+                // `Option.None` — вариант, а не поле.
+                if takes && is_place(object) && self.referenced_type(object).is_none() {
                     record(
                         walk,
                         expression.span,
@@ -631,6 +641,14 @@ impl Checker<'_> {
                 }
             }
             ExpressionKind::Index { object, index } => {
+                if takes && is_place(object) {
+                    record(
+                        walk,
+                        expression.span,
+                        "a resource cannot be taken out of an array element".to_string(),
+                        "take it with `slots.Take(i)` (it leaves `Option.None`), or lend it where it lies: `match (slots[i]) { ... }`".to_string(),
+                    );
+                }
                 self.walk_expression(walk, object, false);
                 self.walk_expression(walk, index, false);
             }

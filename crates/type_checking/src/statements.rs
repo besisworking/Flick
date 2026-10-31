@@ -242,6 +242,15 @@ impl Checker<'_> {
                         Some("write `for (let i in 0..particles.count)` and use `particles[i].position`".to_string()),
                     );
                     Type::Error
+                } else if let Some(element) = self.array_element(&iterable_type)
+                    && self.is_resource(&element)
+                {
+                    self.error(
+                        for_statement.iterable.span,
+                        "a loop over an array of resources would copy each one".to_string(),
+                        Some("go by number and lend each in place: `for (let i in 0..slots.count) { match (slots[i]) { ... } }`".to_string()),
+                    );
+                    Type::Error
                 } else if let Some(element) = self.array_element(&iterable_type) {
                     element
                 } else if let Type::Range(bound) = &iterable_type {

@@ -11,7 +11,7 @@ pub(crate) const STANDARD_FILE_PREFIX: &str = "<standard>/";
 use syntax_tree::Name;
 
 use crate::builtins::{
-    ATOMIC_METHODS, BENCHMARK_METHODS, CLOCK_METHODS, CONSOLE_METHODS, CONTRACTS,
+    ARRAY_METHODS, ATOMIC_METHODS, BENCHMARK_METHODS, CLOCK_METHODS, CONSOLE_METHODS, CONTRACTS,
     CONVERSION_METHODS, DMA_METHODS, FILE_ERROR_TYPE, FILE_ERROR_VARIANTS, FILE_METHODS,
     FLOAT_METHODS, FLOAT_TYPES, GPU_ARRAY_METHODS, GPU_ATOMIC_ARRAY_METHODS,
     GPU_DEPTH_BUFFER_METHODS, GPU_ERROR_TYPE, GPU_ERROR_VARIANTS, GPU_FLOAT_TEXTURE_METHODS,
@@ -181,6 +181,7 @@ impl<'a> Resolver<'a> {
             (["Hash"].as_slice(), HASH_METHODS.as_slice()),
             (["Text"].as_slice(), TEXT_METHODS.as_slice()),
             (["Option"].as_slice(), OPTION_METHODS.as_slice()),
+            (["Array"].as_slice(), ARRAY_METHODS.as_slice()),
             (["Result"].as_slice(), RESULT_METHODS.as_slice()),
             (["Benchmark"].as_slice(), BENCHMARK_METHODS.as_slice()),
             (["DmaRegion"].as_slice(), DMA_METHODS.as_slice()),

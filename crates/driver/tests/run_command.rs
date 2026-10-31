@@ -534,3 +534,63 @@ fn resources_are_released_when_their_owner_ends() {
         );
     }
 }
+
+#[test]
+fn arrays_of_resources_release_what_they_hold() {
+    let program = [
+        "resource struct Handle",
+        "{",
+        "    int32 number",
+        "}",
+        "",
+        "extend Handle",
+        "{",
+        "    may_block cleanup function void Close(owned this)",
+        "    {",
+        "        Console.Print(this.number)",
+        "        Console.Print(\" \")",
+        "    }",
+        "",
+        "    function int32 Number(this)",
+        "    {",
+        "        return this.number",
+        "    }",
+        "}",
+        "",
+        "may_block function int32 Main(Array<Text> arguments)",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        var slots = match (frame.NewArray<Option<Handle>>(4, Option.None))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return 1",
+        "        }",
+        "        slots[0] = Option.Some(Handle{number: 10})",
+        "        slots[2] = Option.Some(Handle{number: 12})",
+        "        slots[2] = Option.Some(Handle{number: 22})",
+        "        mutable int32 total = 0",
+        "        for (let i in 0..slots.count)",
+        "        {",
+        "            match (slots[i])",
+        "            {",
+        "                Some(handle) => total = total + handle.Number()",
+        "                None => {}",
+        "            }",
+        "        }",
+        "        Console.Print(total)",
+        "        Console.Print(\" \")",
+        "        let taken = slots.Take(0)",
+        "        Console.Print(slots[0].IsNone())",
+        "        Console.Print(\" \")",
+        "    }",
+        "    return 0",
+        "}",
+    ];
+    for options in [&[][..], &["--interpreter"][..]] {
+        let output = run("resource_arrays", &program, options, "--", &[]);
+        assert_eq!(output.status.code(), Some(0), "{}", standard_error(&output));
+        // 12 — при перезаписи, 10 — владелец `taken`, 22 — сам массив в конце блока.
+        assert_eq!(standard_output(&output), "12 32 true 10 22");
+    }
+}

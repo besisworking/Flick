@@ -23,6 +23,10 @@ impl Checker<'_> {
         span: Span,
     ) -> Type {
         let result = self.call_unchecked(callee, type_arguments, arguments, expected, span);
+        if let Some(problem) = self.resource_array_problem(callee, arguments, &result) {
+            self.error(span, problem.0, Some(problem.1));
+            return Type::Error;
+        }
         // `frame.NewColumns(count, initial)`: столбцами хранятся только поля структуры.
         if let Type::Named {
             arguments: result_arguments,
@@ -38,6 +42,78 @@ impl Checker<'_> {
             return Type::Error;
         }
         result
+    }
+
+    /// Массив ресурсов создаётся пустым (`frame.NewArray(count, Option.None)`), а `Take`
+    /// бывает только у массива из `Option`: иначе на месте взятого не осталось бы ничего.
+    fn resource_array_problem(
+        &self,
+        callee: &Expression,
+        arguments: &[Argument],
+        result: &Type,
+    ) -> Option<(String, String)> {
+        let ExpressionKind::Member { object, member } = &callee.kind else {
+            return None;
+        };
+        match member.text.as_str() {
+            "NewArray" => {
+                let Type::Named {
+                    symbol,
+                    arguments: result_arguments,
+                } = result
+                else {
+                    return None;
+                };
+                if Some(*symbol) != self.library.result {
+                    return None;
+                }
+                let element = self.array_element(result_arguments.first()?)?;
+                if !self.is_resource(&element) {
+                    return None;
+                }
+                let initial = arguments
+                    .iter()
+                    .find(|argument| {
+                        argument
+                            .name
+                            .as_ref()
+                            .is_some_and(|name| name.text == "initial")
+                    })
+                    .or_else(|| arguments.get(1))?;
+                let is_none = matches!(&initial.value.kind,
+                    ExpressionKind::Member { object, member }
+                        if member.text == "None"
+                            && matches!(&object.kind, ExpressionKind::Name(name) if name.text == "Option"));
+                (!is_none).then(|| {
+                    (
+                        format!(
+                            "an array of `{}` starts empty: a resource cannot be copied into every element",
+                            self.describe(&element)
+                        ),
+                        "make an array of `Option`: `frame.NewArray(count, Option.None)`, then put each resource in: `slots[i] = Option.Some(resource)`".to_string(),
+                    )
+                })
+            }
+            "Take" => {
+                let object_type = self
+                    .expression_types
+                    .get(&self.location(object.span))?
+                    .clone();
+                let element = self.array_element(&object_type)?;
+                let is_option = matches!(self.underlying(&element),
+                    Type::Named { symbol, .. } if Some(symbol) == self.library.option);
+                (!is_option).then(|| {
+                    (
+                        format!(
+                            "`Take` needs an array of `Option`, but the elements are `{}`",
+                            self.describe(&element)
+                        ),
+                        "`Take` leaves `Option.None` in the place it takes from".to_string(),
+                    )
+                })
+            }
+            _ => None,
+        }
     }
 
     fn call_unchecked(
@@ -785,6 +861,23 @@ impl Checker<'_> {
         if Some(owner) == self.library.gpu_array {
             return self.gpu_array_method_signature(method, owner);
         }
+        // `slots.Take(i)`: элемент массива ресурсов уходит вызывающему, на его месте — `None`.
+        if Some(owner) == self.library.array && self.symbol_name(method) == "Take" {
+            let element = TypeParameter { owner, index: 0 };
+            return Some(Signature {
+                inferred_parameters: vec![element],
+                explicit_parameters: Vec::new(),
+                receiver: Some((
+                    Some(PassingMode::Exclusive),
+                    Type::Named {
+                        symbol: owner,
+                        arguments: vec![Type::Parameter(element)],
+                    },
+                )),
+                parameters: vec![FieldInfo::new(Some("index".to_string()), Type::index())],
+                return_type: Type::Parameter(element),
+            });
+        }
         if Some(owner) == self.library.gpu_atomic_array {
             return self.gpu_atomic_array_method_signature(method, owner);
         }
@@ -1385,7 +1478,9 @@ impl Checker<'_> {
         };
         Some(Signature {
             inferred_parameters: vec![element_parameter],
-            explicit_parameters: Vec::new(),
+            // `frame.NewArray<Option<GpuTexture>>(count, Option.None)`: тип элемента можно
+            // написать, когда из `initial` его не узнать.
+            explicit_parameters: vec![element_parameter],
             receiver: Some((None, self.region_type())),
             // `frame.CopyOf(array)`: копия элементов в регионе — изменяемая, даже если
             // исходный массив — постоянная таблица.

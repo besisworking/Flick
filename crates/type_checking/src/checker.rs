@@ -642,6 +642,7 @@ impl<'a> Checker<'a> {
             contract_implementations: self.contract_implementations,
             cursor_methods: self.cursor_methods,
             cleanups: self.cleanups,
+            array_symbol: self.library.array,
             kernels: self.kernels,
             group_plans: self.group_plans,
             gpu_runs: self.gpu_runs,
@@ -872,9 +873,16 @@ impl<'a> Checker<'a> {
             // Обобщённый код копирует свои значения (`let x = values[i]`), поэтому ресурс
             // в него не попадает. Исключение — `Option` и `Result`: они только несут
             // значение, а владельца проверяет проверка ресурсов.
+            // `Array<Option<GpuTexture>>` и `frame.NewArray(count, Option.None)` — массив
+            // ресурсов: элементы только одалживаются на месте и забираются `Take`.
+            let is_array_of_resources = Some(parameter.owner) == self.library.array
+                || (self.symbol_name(parameter.owner) == "NewArray"
+                    && matches!(self.symbol_kind(parameter.owner), SymbolKind::Method { owner }
+                        if Some(owner) == self.library.region));
             if self.is_resource(value)
                 && Some(parameter.owner) != self.library.option
                 && Some(parameter.owner) != self.library.result
+                && !is_array_of_resources
             {
                 let message = format!(
                     "`{}` is a resource, so it cannot be a type argument of `{owner_name}`",
@@ -884,7 +892,7 @@ impl<'a> Checker<'a> {
                     span,
                     message,
                     Some(
-                        "generic code may copy its values, and a resource has one owner; only `Option` and `Result` can carry a resource"
+                        "generic code may copy its values, and a resource has one owner; only `Option`, `Result` and `Array` can carry a resource"
                             .to_string(),
                     ),
                 );
@@ -959,7 +967,8 @@ impl<'a> Checker<'a> {
             Type::Named { symbol, arguments } => {
                 self.resource_types.contains(&symbol)
                     || ((Some(symbol) == self.library.option
-                        || Some(symbol) == self.library.result)
+                        || Some(symbol) == self.library.result
+                        || Some(symbol) == self.library.array)
                         && arguments.iter().any(|argument| self.is_resource(argument)))
             }
             _ => false,
@@ -1011,6 +1020,7 @@ impl<'a> Checker<'a> {
                 distinct_bases: &self.distinct_bases,
                 struct_fields: &self.struct_fields,
                 enum_variants: &self.enum_variants,
+                array_symbol: self.library.array,
             },
             &self.underlying(value_type),
             0,

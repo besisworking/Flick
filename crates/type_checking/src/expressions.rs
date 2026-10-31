@@ -120,10 +120,20 @@ impl Checker<'_> {
                 }
                 match self.array_element(&object_type) {
                     // `values[start..end]`: срез — ручка на часть тех же элементов.
-                    Some(_) if is_range(index) => {
+                    Some(element) if is_range(index) => {
                         let (start, end) = range_bounds(index);
                         self.check_expression_against(start, &Type::index());
                         self.check_expression_against(end, &Type::index());
+                        if self.is_resource(&element) {
+                            // Срез — вторая ручка на те же элементы: у ресурса был бы второй
+                            // владелец.
+                            self.error(
+                                index.span,
+                                "an array of resources has no slices: its elements would get a second owner".to_string(),
+                                Some("pass the whole array, or take an element: `slots.Take(i)`".to_string()),
+                            );
+                            return Type::Error;
+                        }
                         object_type
                     }
                     Some(element) => {
