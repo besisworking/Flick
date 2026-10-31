@@ -1670,12 +1670,29 @@ impl Translator<'_, '_> {
                         .atomic_load(machine, MemFlagsData::new(), address),
                 )
             }
-            Operation::AtomicStore { pointer, value, .. } => {
+            Operation::AtomicStore {
+                pointer,
+                value,
+                ordering,
+            } => {
                 let address = self.value(*pointer)?;
                 let value = self.value(*value)?;
-                self.builder
-                    .ins()
-                    .atomic_store(MemFlagsData::new(), value, address);
+                // `atomic_store` Cranelift — всегда полный порядок: запись и `mfence` (десятки
+                // тактов). На x86-64 обычная запись уже не переставляется с прошлыми чтениями
+                // и записями (модель TSO) — это и есть `Release` (и `Relaxed`). Cranelift
+                // сам записи тоже не переставляет: у них побочное действие.
+                let needs_fence = !cfg!(target_arch = "x86_64")
+                    || *ordering
+                        == intermediate_representation::MemoryOrdering::SequentiallyConsistent;
+                if needs_fence {
+                    self.builder
+                        .ins()
+                        .atomic_store(MemFlagsData::new(), value, address);
+                } else {
+                    self.builder
+                        .ins()
+                        .store(MemFlagsData::new(), value, address, 0);
+                }
                 None
             }
             Operation::AtomicUpdate {
