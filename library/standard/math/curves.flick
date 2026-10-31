@@ -155,17 +155,20 @@ public realtime compile_time function float32 EaseInOutQuadratic(float32 t)
     return 1.0 - 2.0 * (1.0 - t) * (1.0 - t)
 }
 
+/// Разгон сильнее квадратичного.
 public realtime compile_time function float32 EaseInCubic(float32 t)
 {
     return t * t * t
 }
 
+/// Торможение сильнее квадратичного.
 public realtime compile_time function float32 EaseOutCubic(float32 t)
 {
     let rest = 1.0 - t
     return 1.0 - rest * rest * rest
 }
 
+/// Разгон и торможение, сильнее квадратичных.
 public realtime compile_time function float32 EaseInOutCubic(float32 t)
 {
     if (t < 0.5)

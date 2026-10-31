@@ -594,3 +594,37 @@ fn arrays_of_resources_release_what_they_hold() {
         assert_eq!(standard_output(&output), "12 32 true 10 22");
     }
 }
+
+#[test]
+fn documentation_lists_public_declarations_with_their_comments() {
+    let folder: PathBuf = std::env::temp_dir().join(format!("flick-doc-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("временная папка создаётся");
+    let source = "module game.parts\n\n/// Деталь машины.\npublic struct Part\n{\n    /// Масса в килограммах.\n    public float32 mass\n    int32 secret\n}\n\nextend Part\n{\n    /// Вес на Земле.\n    public function float32 Weight(this)\n    {\n        return this.mass * 9.8\n    }\n\n    function float32 Hidden(this)\n    {\n        return 0.0\n    }\n}\n\n/// Сколько деталей влезает в ящик: `count < 10`.\npublic constant int32 BoxSize = 10\n\nfunction int32 Private()\n{\n    return 1\n}\n";
+    std::fs::write(folder.join("parts.flick"), source).expect("файл пишется");
+    let page_path = folder.join("api.html");
+    let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .arg("doc")
+        .arg(&folder)
+        .arg(&page_path)
+        .output()
+        .expect("flick запускается");
+    assert_eq!(output.status.code(), Some(0), "{}", standard_error(&output));
+    let page = std::fs::read_to_string(&page_path).expect("справочник записан");
+    let _ = std::fs::remove_dir_all(&folder);
+    for expected in [
+        "game.parts",
+        "public struct Part",
+        "Деталь машины.",
+        "public float32 mass",
+        "Масса в килограммах.",
+        "public function float32 Weight(this)",
+        "Вес на Земле.",
+        "public constant int32 BoxSize = 10",
+        "<code>count &lt; 10</code>",
+    ] {
+        assert!(page.contains(expected), "{expected} is missing");
+    }
+    for hidden in ["secret", "Hidden", "Private", "standard.math"] {
+        assert!(!page.contains(hidden), "{hidden} must not be listed");
+    }
+}

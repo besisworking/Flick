@@ -4,6 +4,7 @@ module standard.math
 /// `n · LogarithmOfTwoHigh` вычисляется без ошибки (приём Коди и Уэйта).
 constant float32 LogarithmOfTwoHigh = 0.693145751953125
 constant float32 LogarithmOfTwoLow = 0.00000142860677
+/// ln 2: `Exponential(x · LogarithmOfTwo)` — это 2ˣ.
 public constant float32 LogarithmOfTwo = 0.693147181
 
 /// eˣ. Только сложения, умножения и биты числа — ответ одинаков на любом процессоре

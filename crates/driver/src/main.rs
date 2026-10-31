@@ -11,6 +11,7 @@
 //! `flick test [--interpreter] <путь> [часть имени]` запускает проверки (`test Name { ... }`),
 //! `flick benchmark <путь> [часть имени]` замеряет `benchmark Name { ... }`,
 //! `flick format [--check] <путь>` приводит файлы к одному виду,
+//! `flick doc <путь> <файл.html>` пишет справочник по открытым объявлениям,
 //! `flick lsp` обслуживает редактор (сообщения, типы, переходы, форматирование).
 //! Остальные команды появятся вместе с генератором машинного кода.
 
@@ -18,6 +19,8 @@ use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+
+mod documentation;
 
 use diagnostics::{Diagnostic, Severity, has_errors};
 use intermediate_representation::{IrType, Module, render_module, verify_module};
@@ -65,6 +68,10 @@ Usage:
   flick format [--check] <path>
                          bring the files to one style (indentation, spaces, blank lines);
                          --check only lists the files that would change
+  flick doc <path> <output.html>
+                         write a reference of the program's public declarations (types,
+                         functions, constants, fields, methods) with their `///` comments
+                         as one HTML page, for example: flick doc library/standard api.html
   flick lsp              serve an editor (Language Server Protocol over standard input
                          and output): errors while typing, types under the cursor,
                          going to declarations, formatting
@@ -106,6 +113,12 @@ fn main() -> ExitCode {
             }
         },
         [command, path] if command == "format" => format_files(path, false),
+        [command, path, output] if command == "doc" => run_on_program(
+            path,
+            &ProgramOutput::Documentation {
+                output: output.clone(),
+            },
+        ),
         [command, flag, path] if command == "format" && flag == "--check" => {
             format_files(path, true)
         }
@@ -216,6 +229,10 @@ enum ProgramOutput {
     Gpu {
         output: String,
     },
+    /// Справочник по открытым объявлениям — страница HTML в файл `output`.
+    Documentation {
+        output: String,
+    },
     /// Перевести в IR и выполнить функцию.
     Run(RunOptions),
     /// Перевести в IR и запустить все проверки.
@@ -305,8 +322,32 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     let program = &checked.program;
     let typed_program = &checked.typed;
 
+    if let ProgramOutput::Documentation { output } = output_kind {
+        // Справочник пишется и при ошибках в программе: он нужен по тексту объявлений.
+        let title = Path::new(path).file_name().map_or_else(
+            || path.to_string(),
+            |name| name.to_string_lossy().to_string(),
+        );
+        let page = documentation::render_documentation(
+            &source_files,
+            &checked.parsed,
+            &user_modules,
+            &format!("{title}: справочник"),
+        );
+        return match std::fs::write(output, page) {
+            Ok(()) => {
+                println!("wrote {output}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("error: cannot write `{output}`: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let output = match output_kind {
         ProgramOutput::DiagnosticsOnly
+        | ProgramOutput::Documentation { .. }
         | ProgramOutput::Ir { .. }
         | ProgramOutput::Gpu { .. }
         | ProgramOutput::Run(_)
