@@ -490,7 +490,30 @@ impl Parser<'_> {
 
     /// `Образец => выражение` или `Образец =>` и блок на следующей строке.
     fn parse_match_arm(&mut self) -> ParseResult<MatchArm> {
-        let pattern = self.parse_pattern()?;
+        let first = self.parse_pattern()?;
+        // `Circle(_) | Square(_) =>`: несколько шаблонов одной ветки.
+        let pattern = if self.at(TokenKind::BitwiseOr) {
+            let mut choices = vec![first];
+            while self.at(TokenKind::BitwiseOr) {
+                self.advance();
+                self.skip_line_breaks();
+                choices.push(self.parse_pattern()?);
+            }
+            let span = Span::new(choices[0].span.start, choices[choices.len() - 1].span.end);
+            Pattern {
+                kind: PatternKind::Alternatives(choices),
+                span,
+            }
+        } else {
+            first
+        };
+        // `Some(speed) if speed > limit =>`.
+        let guard = if self.at(TokenKind::Keyword(Keyword::If)) {
+            self.advance();
+            Some(self.parse_expression()?)
+        } else {
+            None
+        };
         self.expect(TokenKind::FatArrow, "`=>`")?;
         self.skip_line_breaks();
 
@@ -521,6 +544,7 @@ impl Parser<'_> {
         self.expect_end_of_line()?;
         Ok(MatchArm {
             pattern,
+            guard,
             body,
             span,
         })

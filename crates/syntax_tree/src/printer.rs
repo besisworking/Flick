@@ -181,6 +181,22 @@ fn render_pattern(pattern: &Pattern) -> String {
             let rendered: Vec<String> = parts.iter().map(render_pattern).collect();
             format!("({})", rendered.join(", "))
         }
+        PatternKind::Alternatives(choices) => {
+            let rendered: Vec<String> = choices.iter().map(render_pattern).collect();
+            rendered.join(" | ")
+        }
+    }
+}
+
+/// Шаблон ветки с условием: `Some(speed) if speed > limit`.
+fn render_arm_pattern(arm: &MatchArm) -> String {
+    match &arm.guard {
+        Some(guard) => format!(
+            "{} if {}",
+            render_pattern(&arm.pattern),
+            render_top_level(guard)
+        ),
+        None => render_pattern(&arm.pattern),
     }
 }
 
@@ -195,7 +211,7 @@ fn render_match_inline(match_expression: &MatchExpression) -> String {
                 MatchArmBody::Expression(expression) => render_top_level(expression),
                 MatchArmBody::Block(_) => "{...}".to_string(),
             };
-            format!("{} => {}", render_pattern(&arm.pattern), body)
+            format!("{} => {}", render_arm_pattern(arm), body)
         })
         .collect();
     format!(
@@ -543,7 +559,7 @@ impl Printer {
         ));
         self.indented(|printer| {
             for arm in &match_expression.arms {
-                let pattern = render_pattern(&arm.pattern);
+                let pattern = render_arm_pattern(arm);
                 match &arm.body {
                     MatchArmBody::Expression(body) => {
                         printer.expression_lines(&format!("{pattern} => "), body);

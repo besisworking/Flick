@@ -90,6 +90,28 @@ impl Lowerer<'_> {
     }
 
     /// `first && second()`: `second` вычисляется, только если `first` — правда.
+    /// `first || second`: `second` вычисляется, только если `first` ложно.
+    pub(crate) fn or_else(
+        &mut self,
+        state: &mut FunctionState,
+        first: ValueId,
+        second: &mut dyn FnMut(&mut Self, &mut FunctionState) -> LoweringResult<ValueId>,
+    ) -> LoweringResult<ValueId> {
+        let skip = state.builder.create_block();
+        let evaluate = state.builder.create_block();
+        let merge = state.builder.create_block();
+        let result = state.builder.add_block_parameter(merge, IrType::Boolean);
+        state.builder.branch(first, skip, evaluate, merge);
+        state.builder.switch_to(evaluate);
+        let value = second(self, state)?;
+        state.builder.jump(merge, vec![value]);
+        state.builder.switch_to(skip);
+        let true_value = self.constant(state, Constant::Boolean(true), IrType::Boolean);
+        state.builder.jump(merge, vec![true_value]);
+        state.builder.switch_to(merge);
+        Ok(result)
+    }
+
     pub(crate) fn and_then(
         &mut self,
         state: &mut FunctionState,

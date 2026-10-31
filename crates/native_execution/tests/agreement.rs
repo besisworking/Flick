@@ -1969,6 +1969,58 @@ fn numbers_from_bytes_agree() {
 }
 
 #[test]
+fn match_guards_and_alternatives_agree() {
+    let module = compile_one(&[
+        "enum Shape",
+        "{",
+        "    Circle(float32 radius)",
+        "    Point",
+        "    Line(int32 length)",
+        "}",
+        "",
+        "function int32 Classify(int32 value)",
+        "{",
+        "    let maybe = IfPositive(value)",
+        "    let shape = match (value % 3)",
+        "    {",
+        "        0 => Shape.Point",
+        "        1 => Shape.Line(value)",
+        "        _ => Shape.Circle(1.0)",
+        "    }",
+        "    let kind = match (shape)",
+        "    {",
+        "        Point | Circle(_) => 100",
+        "        Line(length) if length > 50 => 200",
+        "        Line(_) => 300",
+        "    }",
+        "    return kind + match (maybe, Option.Some(value % 4))",
+        "    {",
+        "        (Some(a), Some(b)) if a % 4 == b && a > 10 => 1",
+        "        (Some(_), None) | (None, Some(_)) => 2",
+        "        _ => 3",
+        "    }",
+        "}",
+        "",
+        "function Option<int32> IfPositive(int32 value)",
+        "{",
+        "    if (value > 0)",
+        "    {",
+        "        return Option.Some(value)",
+        "    }",
+        "    return Option.None",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(
+            &module,
+            "game.Classify",
+            &integers(&[-7, -1, 0, 1, 5, 11, 12, 52, 55, 100])
+        ),
+        10
+    );
+}
+
+#[test]
 fn memory_barrier_keeps_values_in_order() {
     let module = compile_one(&[
         "function int64 Fenced(int64 value)",

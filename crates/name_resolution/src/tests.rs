@@ -1123,3 +1123,24 @@ fn resolver_survives_truncated_programs() {
         }
     }
 }
+
+#[test]
+fn alternatives_in_patterns_name_no_values() {
+    let main = lines(&[
+        "module game",
+        "function int32 Named(Option<int32> value)",
+        "{",
+        "    return match (value)",
+        "    {",
+        "        Some(x) | None => 1",
+        "    }",
+        "}",
+    ]);
+    assert_eq!(
+        analyze(&[("main.flick", &main)]).messages(),
+        vec![
+            "error: a pattern with `|` cannot name values, but `x` is a new name",
+            "warning: pattern variable `x` is never used",
+        ]
+    );
+}

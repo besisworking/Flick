@@ -3481,3 +3481,58 @@ fn numbers_are_read_only_from_bytes() {
         ]
     );
 }
+
+#[test]
+fn guards_and_alternatives_in_match() {
+    assert_eq!(
+        analyze_one(&[
+            "enum Shape",
+            "{",
+            "    Circle(float32 radius)",
+            "    Point",
+            "    Line(float32 length)",
+            "}",
+            "",
+            "function int32 Good(Option<int32> value, Shape shape)",
+            "{",
+            "    let size = match (shape)",
+            "    {",
+            "        Circle(_) | Line(_) => 1",
+            "        Point => 0",
+            "    }",
+            "    return match (value)",
+            "    {",
+            "        Some(x) if x > size => 2",
+            "        Some(_) => 1",
+            "        None => 0",
+            "    }",
+            "}",
+            "",
+            "function int32 OnlyGuarded(Option<int32> value)",
+            "{",
+            "    return match (value)",
+            "    {",
+            "        Some(x) if x > 10 => 2",
+            "        None => 0",
+            "    }",
+            "}",
+            "",
+            "function int32 NotBoolean(Option<int32> value)",
+            "{",
+            "    return match (value)",
+            "    {",
+            "        Some(x) if x => 1",
+            "        _ => 0",
+            "    }",
+            "}",
+        ])
+        .messages()
+        .into_iter()
+        .filter(|message| message.starts_with("error"))
+        .collect::<Vec<_>>(),
+        vec![
+            "error: `match` does not handle `Some`",
+            "error: expected `boolean`, found `int32`",
+        ]
+    );
+}

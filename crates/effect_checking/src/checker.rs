@@ -612,6 +612,9 @@ impl<'a> EffectChecker<'a> {
                     self.walk_expression(scrutinee, context);
                 }
                 for arm in &match_expression.arms {
+                    if let Some(guard) = &arm.guard {
+                        self.walk_expression(guard, context);
+                    }
                     match &arm.body {
                         MatchArmBody::Expression(expression) => {
                             self.walk_expression(expression, context);

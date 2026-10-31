@@ -301,6 +301,9 @@ impl Walker<'_> {
                     self.expression(scrutinee);
                 }
                 for arm in &match_expression.arms {
+                    if let Some(guard) = &arm.guard {
+                        self.expression(guard);
+                    }
                     match &arm.body {
                         MatchArmBody::Expression(value) => self.expression(value),
                         MatchArmBody::Block(block) => self.block(block),

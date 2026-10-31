@@ -502,6 +502,9 @@ impl Resolver<'_> {
             // Переменные шаблона видны только в своей ветке.
             self.push_scope();
             self.resolve_pattern(&arm.pattern);
+            if let Some(guard) = &arm.guard {
+                self.resolve_expression(guard);
+            }
             match &arm.body {
                 MatchArmBody::Expression(expression) => self.resolve_expression(expression),
                 MatchArmBody::Block(block) => self.resolve_block(block),
@@ -549,7 +552,39 @@ impl Resolver<'_> {
                     self.resolve_pattern(part);
                 }
             }
+            PatternKind::Alternatives(choices) => {
+                for choice in choices {
+                    if let Some(name) = first_binding(choice) {
+                        self.error(
+                            name.span,
+                            format!(
+                                "a pattern with `|` cannot name values, but `{}` is a new name",
+                                name.text
+                            ),
+                            Some(
+                                "use `_` here, or write a separate arm for each pattern"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                    self.resolve_pattern(choice);
+                }
+            }
         }
+    }
+}
+
+/// Первая новая переменная шаблона (имя со строчной буквы).
+fn first_binding(pattern: &Pattern) -> Option<&Name> {
+    match &pattern.kind {
+        PatternKind::Name(path) => match path.segments.as_slice() {
+            [name] if starts_with_lowercase(&name.text) => Some(name),
+            _ => None,
+        },
+        PatternKind::Constructor { arguments, .. }
+        | PatternKind::Tuple(arguments)
+        | PatternKind::Alternatives(arguments) => arguments.iter().find_map(first_binding),
+        PatternKind::Wildcard | PatternKind::Literal(_) => None,
     }
 }
 

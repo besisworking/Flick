@@ -1062,6 +1062,9 @@ impl<'a> FunctionChecker<'a> {
                     }
                 }
             }
+            if let Some(guard) = &arm.guard {
+                let _ = self.origins_of(guard, regions);
+            }
             match &arm.body {
                 MatchArmBody::Expression(value) => origins.extend(self.origins_of(value, regions)),
                 MatchArmBody::Block(block) => self.walk_block(block, regions),
@@ -1103,7 +1106,9 @@ impl<'a> FunctionChecker<'a> {
                     self.add_origins(symbol, origins);
                 }
             }
-            PatternKind::Constructor { arguments, .. } | PatternKind::Tuple(arguments) => {
+            PatternKind::Constructor { arguments, .. }
+            | PatternKind::Tuple(arguments)
+            | PatternKind::Alternatives(arguments) => {
                 for argument in arguments {
                     self.bind_pattern(argument, origins, regions);
                 }

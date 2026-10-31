@@ -101,9 +101,27 @@ impl Checker<'_> {
         match_expression: &MatchExpression,
         scrutinee_types: &[Type],
     ) {
+        // Для полноты: ветка `A | B` — это ветки `A` и `B`; ветка с условием (`if`) не
+        // покрывает ничего — условие может оказаться ложным.
+        let mut expanded = match_expression.clone();
+        expanded.arms = match_expression
+            .arms
+            .iter()
+            .filter(|arm| arm.guard.is_none())
+            .flat_map(|arm| match &arm.pattern.kind {
+                PatternKind::Alternatives(choices) => choices
+                    .iter()
+                    .map(|choice| syntax_tree::MatchArm {
+                        pattern: choice.clone(),
+                        ..arm.clone()
+                    })
+                    .collect::<Vec<_>>(),
+                _ => vec![arm.clone()],
+            })
+            .collect();
         match scrutinee_types {
-            [single] => self.check_exhaustive_single(match_expression, single),
-            several => self.check_exhaustive_several(match_expression, several),
+            [single] => self.check_exhaustive_single(&expanded, single),
+            several => self.check_exhaustive_several(&expanded, several),
         }
     }
 

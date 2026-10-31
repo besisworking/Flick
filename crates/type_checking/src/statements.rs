@@ -608,6 +608,9 @@ impl Checker<'_> {
         let mut result_type: Option<Type> = expected.cloned();
         for arm in &match_expression.arms {
             self.check_arm_pattern(&arm.pattern, &scrutinee_types);
+            if let Some(guard) = &arm.guard {
+                self.check_expression_against(guard, &Type::boolean());
+            }
             match &arm.body {
                 MatchArmBody::Expression(expression) if as_statement => {
                     self.check_discarded_expression(expression);
@@ -648,6 +651,12 @@ impl Checker<'_> {
     /// Шаблон ветки: при одном разбираемом значении — обычный шаблон, при нескольких —
     /// набор `(шаблон, шаблон)` по одному на значение или `_` для всех сразу.
     fn check_arm_pattern(&mut self, pattern: &Pattern, scrutinee_types: &[Type]) {
+        if let PatternKind::Alternatives(choices) = &pattern.kind {
+            for choice in choices {
+                self.check_arm_pattern(choice, scrutinee_types);
+            }
+            return;
+        }
         if let [single] = scrutinee_types {
             self.check_pattern(pattern, single);
             return;
@@ -690,6 +699,16 @@ impl Checker<'_> {
     fn check_pattern(&mut self, pattern: &Pattern, expected: &Type) {
         match &pattern.kind {
             PatternKind::Wildcard => {}
+            PatternKind::Alternatives(choices) => {
+                self.error(
+                    pattern.span,
+                    "patterns with `|` stand only for a whole arm of a `match`".to_string(),
+                    Some("write a separate arm for each choice".to_string()),
+                );
+                for choice in choices {
+                    self.check_pattern(choice, &Type::Error);
+                }
+            }
             PatternKind::Tuple(parts) => {
                 self.error(
                     pattern.span,

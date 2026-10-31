@@ -725,6 +725,9 @@ pub struct MatchExpression {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchArm {
     pub pattern: Pattern,
+    /// `Some(speed) if speed > limit =>`: ветка подходит, только если условие истинно
+    /// (переменные шаблона в нём уже видны).
+    pub guard: Option<Expression>,
     pub body: MatchArmBody,
     pub span: Span,
 }
@@ -755,4 +758,7 @@ pub enum PatternKind {
     /// Шаблоны нескольких разбираемых значений: `(Ok(level), Some(player))`. Только
     /// целиком в ветке `match` с несколькими значениями.
     Tuple(Vec<Pattern>),
+    /// `KeyPressed(_) | KeyReleased(_)`: подходит, если подходит любой. Только целиком в
+    /// ветке `match`; переменных такие шаблоны не вводят.
+    Alternatives(Vec<Pattern>),
 }

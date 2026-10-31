@@ -813,6 +813,9 @@ impl Checker<'_> {
             walk.state = start.clone();
             walk.scopes.push(Vec::new());
             self.bind_pattern(walk, &arm.pattern, lends);
+            if let Some(guard) = &arm.guard {
+                self.walk_expression(walk, guard, false);
+            }
             let body_span = match &arm.body {
                 MatchArmBody::Expression(value) => {
                     self.walk_expression(walk, value, true);
@@ -853,6 +856,9 @@ impl Checker<'_> {
             walk.state = start.clone();
             walk.scopes.push(Vec::new());
             self.bind_pattern(walk, &arm.pattern, false);
+            if let Some(guard) = &arm.guard {
+                self.walk_expression(walk, guard, false);
+            }
             let body_span = match &arm.body {
                 MatchArmBody::Expression(value) => {
                     self.walk_expression(walk, value, true);
@@ -905,7 +911,9 @@ impl Checker<'_> {
                     }
                 }
             }
-            PatternKind::Constructor { arguments, .. } | PatternKind::Tuple(arguments) => {
+            PatternKind::Constructor { arguments, .. }
+            | PatternKind::Tuple(arguments)
+            | PatternKind::Alternatives(arguments) => {
                 for argument in arguments {
                     self.bind_pattern(walk, argument, lends);
                 }

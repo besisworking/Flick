@@ -515,6 +515,9 @@ impl EffectChecker<'_> {
                     self.gpu_expression(file, scrutinee, walk, name, found);
                 }
                 for arm in &match_expression.arms {
+                    if let Some(guard) = &arm.guard {
+                        self.gpu_expression(file, guard, walk, name, found);
+                    }
                     match &arm.body {
                         MatchArmBody::Expression(value) => {
                             self.gpu_expression(file, value, walk, name, found);

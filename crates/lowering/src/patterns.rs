@@ -51,6 +51,19 @@ impl Lowerer<'_> {
             // Сначала только проверка (без привязок): подходит ли ветка. Затем — развилка,
             // и уже в ветке достаются данные и привязываются переменные.
             let matches = self.arm_condition(state, &arm.pattern, &scrutinees, &scrutinee_types)?;
+            // `Some(speed) if speed > limit`: условие — после проверки шаблона, с уже
+            // привязанными переменными (в ветке они привязываются заново).
+            let matches = match &arm.guard {
+                Some(guard) => self.and_then(state, matches, &mut |lowerer, state| {
+                    let outer = state.wildcard_parts.take();
+                    let bound =
+                        lowerer.bind_arm(state, &arm.pattern, &scrutinees, &scrutinee_types);
+                    state.wildcard_parts = outer;
+                    bound?;
+                    lowerer.lower_expression(state, guard)
+                })?,
+                None => matches,
+            };
             self.chain_case(state, &mut chain, matches);
             let outer_parts = state.wildcard_parts.replace(Vec::new());
             let bound = self.bind_arm(state, &arm.pattern, &scrutinees, &scrutinee_types);
@@ -102,6 +115,19 @@ impl Lowerer<'_> {
         values: &[ValueId],
         types: &[Type],
     ) -> LoweringResult<ValueId> {
+        // `A | B`: подходит любой.
+        if let PatternKind::Alternatives(choices) = &pattern.kind {
+            let Some((first, rest)) = choices.split_first() else {
+                return Ok(self.constant(state, Constant::Boolean(false), IrType::Boolean));
+            };
+            let mut result = self.arm_condition(state, first, values, types)?;
+            for choice in rest {
+                result = self.or_else(state, result, &mut |lowerer, state| {
+                    lowerer.arm_condition(state, choice, values, types)
+                })?;
+            }
+            return Ok(result);
+        }
         if let ([value], [value_type]) = (values, types) {
             return self.pattern_condition(state, pattern, *value, value_type);
         }
@@ -135,6 +161,16 @@ impl Lowerer<'_> {
         values: &[ValueId],
         types: &[Type],
     ) -> LoweringResult<()> {
+        // `A | B` переменных не вводит: забранное значение целиком — «без имени»
+        // (освобождается по своему варианту).
+        if matches!(pattern.kind, PatternKind::Alternatives(_)) {
+            if let Some(parts) = &mut state.wildcard_parts {
+                for (value, value_type) in values.iter().zip(types) {
+                    parts.push((*value, value_type.clone()));
+                }
+            }
+            return Ok(());
+        }
         if let ([value], [value_type]) = (values, types) {
             return self.bind_pattern(state, pattern, *value, value_type);
         }
@@ -158,6 +194,9 @@ impl Lowerer<'_> {
         match &pattern.kind {
             PatternKind::Wildcard => {
                 Ok(self.constant(state, Constant::Boolean(true), IrType::Boolean))
+            }
+            PatternKind::Alternatives(_) => {
+                self.arm_condition(state, pattern, &[value], std::slice::from_ref(value_type))
             }
             PatternKind::Literal(expression) => {
                 let literal = self.lower_expression(state, expression)?;
@@ -253,7 +292,7 @@ impl Lowerer<'_> {
         value_type: &Type,
     ) -> LoweringResult<()> {
         match &pattern.kind {
-            PatternKind::Wildcard => {
+            PatternKind::Wildcard | PatternKind::Alternatives(_) => {
                 if let Some(parts) = &mut state.wildcard_parts {
                     parts.push((value, value_type.clone()));
                 }

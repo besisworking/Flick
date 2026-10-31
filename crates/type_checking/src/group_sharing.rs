@@ -450,9 +450,16 @@ impl Checker<'_> {
                     .scrutinees
                     .iter()
                     .any(|scrutinee| self.contains_share_in_expression(scrutinee))
-                    || match_expression.arms.iter().any(|arm| match &arm.body {
-                        MatchArmBody::Expression(value) => self.contains_share_in_expression(value),
-                        MatchArmBody::Block(block) => self.contains_share_in_block(block),
+                    || match_expression.arms.iter().any(|arm| {
+                        arm.guard
+                            .as_ref()
+                            .is_some_and(|guard| self.contains_share_in_expression(guard))
+                            || match &arm.body {
+                                MatchArmBody::Expression(value) => {
+                                    self.contains_share_in_expression(value)
+                                }
+                                MatchArmBody::Block(block) => self.contains_share_in_block(block),
+                            }
                     })
             }
             _ => false,
