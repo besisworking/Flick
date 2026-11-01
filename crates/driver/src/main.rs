@@ -949,7 +949,9 @@ fn run_with_texts(
 }
 
 /// Итог проверки в интерпретаторе: успех или остановка — и что проверка вывела.
-type InterpretedTest = (Result<(), interpreter::Trap>, String);
+/// Итог проверки в интерпретаторе: ошибка с местом остановки (` at файл:строка:столбец`)
+/// и вывод.
+type InterpretedTest = (Result<(), (interpreter::Trap, String)>, String);
 
 /// Проверки интерпретатором, по ядрам процессора: ответ — по порядку `tests`.
 fn interpret_tests(
@@ -974,7 +976,10 @@ fn interpret_tests(
                             break;
                         };
                         let mut machine = Machine::new(module);
-                        let outcome = machine.call(*test, Vec::new()).map(|_| ());
+                        let outcome = machine
+                            .call(*test, Vec::new())
+                            .map(|_| ())
+                            .map_err(|trap| (trap, place(&machine)));
                         let output = machine.output().to_string();
                         *results[position]
                             .lock()
@@ -1036,7 +1041,7 @@ fn run_tests(
                 Ok(_) => {
                     problems.push("the test was expected to stop, but it finished".to_string())
                 }
-                Err(interpreter::Trap::ExpectationFailed) => {
+                Err((interpreter::Trap::ExpectationFailed, _)) => {
                     problems.push(expected_output.trim_end().to_string());
                 }
                 Err(_) => {
@@ -1046,12 +1051,12 @@ fn run_tests(
                     }
                 }
             }
-        } else if let Err(trap) = &outcome {
+        } else if let Err((trap, place)) = &outcome {
             if !expected_output.is_empty() {
                 problems.push(expected_output.trim_end().to_string());
             }
             if !matches!(trap, interpreter::Trap::ExpectationFailed) {
-                problems.push(format!("the test stopped: {trap}"));
+                problems.push(format!("the test stopped: {trap}{place}"));
             }
         } else if !use_interpreter_only {
             match native_outputs.get(name) {
@@ -1667,10 +1672,26 @@ fn texture_line(texture: &gpu_code::TextureBinding) -> String {
     )
 }
 
-/// ` at файл:строка:столбец` — где остановился интерпретатор (если известно).
+/// ` at файл:строка:столбец` — где остановился интерпретатор (если известно), и строки
+/// `called from ...` — откуда вызывалась функция остановки.
 fn place(machine: &Machine) -> String {
-    machine
+    let mut text = machine
         .stop_position()
         .map(|position| format!(" at {position}"))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Одинаковые подряд (рекурсия) — одной строкой с числом.
+    let callers = machine.stop_callers();
+    let mut index = 0;
+    while index < callers.len() {
+        let repeats = callers[index..]
+            .iter()
+            .take_while(|caller| **caller == callers[index])
+            .count();
+        text.push_str(&format!("\n    called from {}", callers[index]));
+        if repeats > 1 {
+            text.push_str(&format!(" ({repeats} times)"));
+        }
+        index += repeats;
+    }
+    text
 }

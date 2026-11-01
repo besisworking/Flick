@@ -238,6 +238,9 @@ pub struct Machine<'module> {
     /// Место в тексте программы команды, которая выполняется сейчас (для сообщения об
     /// остановке).
     position: Option<intermediate_representation::SourcePosition>,
+    /// Места вызовов, через которые пришли к остановке (от ближнего к первому), — их
+    /// запоминает остановка.
+    callers: Vec<intermediate_representation::SourcePosition>,
     /// Начало отсчёта `Clock.Nanoseconds`.
     started: std::time::Instant,
 }
@@ -277,8 +280,19 @@ impl<'module> Machine<'module> {
             steps: 0,
             profile: std::env::var_os("FLICK_PROFILE").map(|_| std::collections::HashMap::new()),
             position: None,
+            callers: Vec::new(),
             started: std::time::Instant::now(),
         }
+    }
+
+    /// Откуда вызывалась функция, в которой случилась остановка: места вызовов
+    /// (`файл:строка:столбец`), от ближнего к первому. Встроенные оптимизатором вызовы
+    /// отдельного места не имеют.
+    pub fn stop_callers(&self) -> Vec<String> {
+        self.callers
+            .iter()
+            .filter_map(|position| self.module.describe_position(*position))
+            .collect()
     }
 
     /// Где в тексте программы машина остановилась (`файл:строка:столбец`), если известно.
@@ -372,7 +386,14 @@ impl<'module> Machine<'module> {
         let mut tasks = vec![Task::new(Frame::new(function, arguments, None), None)];
         let mut current = 0;
         loop {
-            match self.advance(&mut tasks[current])? {
+            let step = match self.advance(&mut tasks[current]) {
+                Ok(step) => step,
+                Err(trap) => {
+                    self.callers = callers_of(&tasks[current]);
+                    return Err(trap);
+                }
+            };
+            match step {
                 Step::Yield => current = next_runnable(&tasks, current),
                 Step::Finished(value) => {
                     tasks[current].is_finished = true;
@@ -1801,4 +1822,22 @@ fn file_error_name(error: &std::io::Error) -> &'static str {
         std::io::ErrorKind::PermissionDenied => "AccessDenied",
         _ => "Failed",
     }
+}
+
+/// Места вызовов задачи: у каждой рамки, кроме последней, последняя выполненная команда —
+/// вызов следующей.
+fn callers_of(task: &Task) -> Vec<intermediate_representation::SourcePosition> {
+    let count = task.frames.len();
+    task.frames
+        .iter()
+        .take(count.saturating_sub(1))
+        .rev()
+        .filter_map(|frame| {
+            let block = frame.function.blocks.get(frame.block.0)?;
+            block
+                .instructions
+                .get(frame.position.checked_sub(1)?)?
+                .position
+        })
+        .collect()
 }

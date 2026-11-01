@@ -653,4 +653,31 @@ fn stops_say_where_they_happened() {
         assert!(message.contains("division by zero at "), "{message}");
         assert!(message.contains("main.flick:11:12"), "{message}");
     }
+    // Интерпретатор показывает и цепочку вызовов (рекурсия — одной строкой с числом).
+    let recursive = [
+        "function int32 Factorial(int32 value)",
+        "{",
+        "    if (value <= 1)",
+        "    {",
+        "        return 1",
+        "    }",
+        "    return value * Factorial(value - 1)",
+        "}",
+    ];
+    let output = run(
+        "stop_callers",
+        &recursive,
+        &["--interpreter"],
+        "game.Factorial",
+        &["20"],
+    );
+    let message = standard_error(&output);
+    assert!(
+        message.contains("integer overflow in `*` at ") && message.contains("main.flick:9:12"),
+        "{message}"
+    );
+    assert!(
+        message.contains("called from ") && message.contains("main.flick:9:20 (7 times)"),
+        "{message}"
+    );
 }
