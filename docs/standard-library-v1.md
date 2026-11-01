@@ -118,7 +118,14 @@ import standard.math.Clamp
 | `FirstNotLess(values, value)` | двоичный поиск в отсортированном: номер первого элемента, не меньшего `value` (место вставки) |
 | `FindSorted(values, value)` | `Option<index>`: номер равного элемента (первого из равных) |
 
-Пирамидальная сортировка: O(n log n) в худшем случае, без рекурсии и без памяти — `realtime`.
+| `SortBy(values, isBefore)` | любой тип по правилу `realtime function boolean(T, T)`: `SortBy(enemies, IsCloser)` |
+| `SortByKey(values, key)` | по числу-ключу `realtime function float32(T)`: `SortByKey(sprites, DepthOf)` — ключ считается заново при каждом сравнении, поэтому дешёвый (поле) |
+| `SortStableBy(values, scratch, isBefore)` | как `SortBy`, но равные остаются в исходном порядке; `scratch` — массив той же длины (обычно из кадрового региона) |
+
+`Sort`, `SortBy`, `SortByKey` — пирамидальная сортировка: O(n log n) в худшем случае, без
+рекурсии и без памяти — `realtime`. `SortStableBy` — слияние: вставками по 16, затем
+слияние снизу вверх через `scratch`; тоже O(n log n) и `realtime`. Стабильность нужна,
+когда порядок равных виден: прозрачные спрайты одной глубины не должны мерцать от кадра к кадру.
 
 ## `standard.math`
 

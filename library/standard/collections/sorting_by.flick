@@ -1,0 +1,212 @@
+module standard.collections
+
+/// Сортирует по своему правилу: `isBefore(a, b)` — должен ли `a` стоять раньше `b` (строгий
+/// порядок: для равных — `false`). Для структур, которые не `Comparable`: частицы по
+/// глубине, вызовы рисования по материалу. Пирамидальная сортировка, как `Sort`: O(n log n),
+/// без рекурсии и памяти — `realtime`. Порядок равных может поменяться (сохраняет его
+/// `SortStableBy`).
+public realtime function void SortBy<T>(
+    exclusive Array<T> values,
+    realtime function boolean(T, T) isBefore
+)
+{
+    let count = values.count
+    if (count < 2)
+    {
+        return
+    }
+    mutable index start = count / 2
+    while (start > 0) maximum_iterations count
+    {
+        start = start - 1
+        SiftDownBy(values, start, count, isBefore)
+    }
+    mutable index end = count
+    while (end > 1) maximum_iterations count
+    {
+        end = end - 1
+        let largest = values[0]
+        values[0] = values[end]
+        values[end] = largest
+        SiftDownBy(values, 0, end, isBefore)
+    }
+}
+
+/// `SiftDown` с правилом `isBefore` вместо `<` (та же «дыра» и спуск до листа).
+realtime function void SiftDownBy<T>(
+    exclusive Array<T> values,
+    index start,
+    index end,
+    realtime function boolean(T, T) isBefore
+)
+{
+    let placed = values[start]
+    mutable index hole = start
+    let lastWithTwo = (end - 1) / 2
+    while (hole < lastWithTwo) maximum_iterations 64
+    {
+        mutable index child = hole * 2 + 1
+        if (isBefore(values[child], values[child + 1]))
+        {
+            child = child + 1
+        }
+        values[hole] = values[child]
+        hole = child
+    }
+    if (end % 2 == 0 && hole == (end - 2) / 2)
+    {
+        let child = end - 1
+        values[hole] = values[child]
+        hole = child
+    }
+    while (hole > start) maximum_iterations 64
+    {
+        let parent = (hole - 1) / 2
+        if (!isBefore(values[parent], placed))
+        {
+            break
+        }
+        values[hole] = values[parent]
+        hole = parent
+    }
+    values[hole] = placed
+}
+
+/// Сортирует по возрастанию числа `key(элемент)`: прозрачное — от дальнего к ближнему
+/// (`key` — минус расстояние до камеры), очередь — по времени. Ключ считается при каждом
+/// сравнении; если он дорогой, посчитайте его заранее в поле.
+public realtime function void SortByKey<T>(
+    exclusive Array<T> values,
+    realtime function float32(T) key
+)
+{
+    let count = values.count
+    if (count < 2)
+    {
+        return
+    }
+    mutable index start = count / 2
+    while (start > 0) maximum_iterations count
+    {
+        start = start - 1
+        SiftDownByKey(values, start, count, key)
+    }
+    mutable index end = count
+    while (end > 1) maximum_iterations count
+    {
+        end = end - 1
+        let largest = values[0]
+        values[0] = values[end]
+        values[end] = largest
+        SiftDownByKey(values, 0, end, key)
+    }
+}
+
+realtime function void SiftDownByKey<T>(
+    exclusive Array<T> values,
+    index start,
+    index end,
+    realtime function float32(T) key
+)
+{
+    let placed = values[start]
+    let placedKey = key(placed)
+    mutable index hole = start
+    let lastWithTwo = (end - 1) / 2
+    while (hole < lastWithTwo) maximum_iterations 64
+    {
+        mutable index child = hole * 2 + 1
+        if (key(values[child]) < key(values[child + 1]))
+        {
+            child = child + 1
+        }
+        values[hole] = values[child]
+        hole = child
+    }
+    if (end % 2 == 0 && hole == (end - 2) / 2)
+    {
+        let child = end - 1
+        values[hole] = values[child]
+        hole = child
+    }
+    while (hole > start) maximum_iterations 64
+    {
+        let parent = (hole - 1) / 2
+        if (!(key(values[parent]) < placedKey))
+        {
+            break
+        }
+        values[hole] = values[parent]
+        hole = parent
+    }
+    values[hole] = placed
+}
+
+/// Устойчивая сортировка: равные (`isBefore` — `false` в обе стороны) остаются в прежнем
+/// порядке — вызовы рисования одной глубины не «мигают» от кадра к кадру. Слияние снизу
+/// вверх: O(n log n), без рекурсии — `realtime`; нужна рабочая память `scratch` не короче
+/// `values` (её содержимое после — любое).
+public realtime function void SortStableBy<T>(
+    exclusive Array<T> values,
+    exclusive Array<T> scratch,
+    realtime function boolean(T, T) isBefore
+)
+{
+    let count = values.count
+    if (count < 2)
+    {
+        return
+    }
+    // Короткие отрезки — вставками (устойчиво и быстро на малом).
+    index run = 16
+    mutable index first = 0
+    while (first < count) maximum_iterations count
+    {
+        let last = (first + run).Minimum(count)
+        for (let position in first + 1..last)
+        {
+            let moving = values[position]
+            mutable index place = position
+            while (place > first && isBefore(moving, values[place - 1])) maximum_iterations run
+            {
+                values[place] = values[place - 1]
+                place = place - 1
+            }
+            values[place] = moving
+        }
+        first = last
+    }
+    // Слияние соседних отрезков удвоенной длины: в `scratch`, затем обратно. При равных
+    // берётся левый — так порядок равных сохраняется.
+    mutable index width = run
+    while (width < count) maximum_iterations 64
+    {
+        mutable index left = 0
+        while (left < count) maximum_iterations count
+        {
+            let middle = (left + width).Minimum(count)
+            let right = (left + 2 * width).Minimum(count)
+            mutable index from = left
+            mutable index second = middle
+            for (let place in left..right)
+            {
+                if (from < middle && (second >= right || !isBefore(values[second], values[from])))
+                {
+                    scratch[place] = values[from]
+                    from = from + 1
+                }
+                else
+                {
+                    scratch[place] = values[second]
+                    second = second + 1
+                }
+            }
+            for (let place in left..right)
+            {
+                values[place] = scratch[place]
+            }
+            left = right
+        }
+        width = width * 2
+    }
+}

@@ -980,6 +980,15 @@ pub(crate) fn substitute(value_type: &Type, substitution: &Substitution) -> Type
                 .collect(),
         },
         Type::Range(bound) => Type::Range(Box::new(substitute(bound, substitution))),
+        Type::Function(function) => Type::Function(Box::new(type_checking::FunctionType {
+            effects: function.effects,
+            parameters: function
+                .parameters
+                .iter()
+                .map(|(passing, parameter)| (*passing, substitute(parameter, substitution)))
+                .collect(),
+            return_type: substitute(&function.return_type, substitution),
+        })),
         _ => value_type.clone(),
     }
 }

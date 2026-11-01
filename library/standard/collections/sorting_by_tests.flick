@@ -1,0 +1,118 @@
+module standard.collections
+
+struct Particle
+{
+    float32 depth
+    uint32 order
+}
+
+realtime function boolean Closer(Particle first, Particle second)
+{
+    return first.depth < second.depth
+}
+
+realtime function float32 DepthOf(Particle particle)
+{
+    return particle.depth
+}
+
+/// Частицы с глубинами 0…24 вперемешку и повторами; `order` — исходное место.
+function Result<Array<Particle>, MemoryError> Particles(shared Region frame, index count)
+{
+    var particles = try frame.NewArray(count, Particle{depth: 0.0, order: 0})
+    mutable uint32 seed = 99
+    for (let i in 0..count)
+    {
+        seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
+        particles[i] = Particle{
+            depth: float32.NearestFrom((seed >> 16) % 25),
+            order: uint32.WrappingFrom(i)
+        }
+    }
+    return ok(particles)
+}
+
+/// По неубыванию глубины, и это те же частицы (сумма номеров не изменилась).
+function boolean IsOrderedByDepth(Array<Particle> particles, index count)
+{
+    mutable uint64 orders = 0
+    for (let i in 0..particles.count)
+    {
+        orders = orders + uint64.From(particles[i].order)
+        if (i > 0 && particles[i].depth < particles[i - 1].depth)
+        {
+            return false
+        }
+    }
+    if (count == 0)
+    {
+        return orders == 0
+    }
+    let expected = uint64.From(count) * uint64.From(count - 1) / 2
+    return orders == expected
+}
+
+test StructuresSortByARuleAndByAKey
+{
+    region frame capacity 1000000
+    {
+        for (let size in [0, 1, 2, 3, 17, 100, 1001])
+        {
+            let count = index.WrappingFrom(size)
+            match (Particles(frame, count))
+            {
+                Ok(made) =>
+                {
+                    var byRule = made
+                    SortBy(byRule, Closer)
+                    Test.Expect(IsOrderedByDepth(byRule, count))
+                }
+                Error(_) => Test.Expect(false)
+            }
+            match (Particles(frame, count))
+            {
+                Ok(made) =>
+                {
+                    var byKey = made
+                    SortByKey(byKey, DepthOf)
+                    Test.Expect(IsOrderedByDepth(byKey, count))
+                }
+                Error(_) => Test.Expect(false)
+            }
+        }
+    }
+}
+
+test StableSortKeepsTheOrderOfEqualElements
+{
+    region frame capacity 1000000
+    {
+        for (let size in [0, 1, 2, 15, 16, 17, 33, 500, 1000])
+        {
+            let count = index.WrappingFrom(size)
+            match (Particles(frame, count))
+            {
+                Ok(made) =>
+                {
+                    var particles = made
+                    var scratch = match (frame.NewArray(count, Particle{depth: 0.0, order: 0}))
+                    {
+                        Ok(space) => space
+                        Error(_) => return
+                    }
+                    SortStableBy(particles, scratch, Closer)
+                    Test.Expect(IsOrderedByDepth(particles, count))
+                    // Равные глубины — в исходном порядке.
+                    for (let i in 1..particles.count)
+                    {
+                        if (particles[i].depth == particles[i - 1].depth)
+                        {
+                            Test.Expect(particles[i].order > particles[i - 1].order)
+                        }
+                    }
+                }
+                Error(_) => Test.Expect(false)
+            }
+        }
+    }
+}

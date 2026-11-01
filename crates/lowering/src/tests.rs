@@ -517,6 +517,31 @@ fn generic_functions_get_one_copy_per_type() {
 }
 
 #[test]
+fn generic_functions_take_functions_of_their_type_parameters() {
+    let compiled = lower_one(&[
+        "function boolean Less(int32 first, int32 second)",
+        "{",
+        "    return first < second",
+        "}",
+        "",
+        "function T Pick<T>(T first, T second, function boolean(T, T) isBefore)",
+        "{",
+        "    if (isBefore(second, first))",
+        "    {",
+        "        return second",
+        "    }",
+        "    return first",
+        "}",
+        "",
+        "function int32 Smaller()",
+        "{",
+        "    return Pick(5, 3, Less)",
+        "}",
+    ]);
+    assert_eq!(run(&compiled, "game.Smaller", vec![]), Ok(integer(3)));
+}
+
+#[test]
 fn match_tests_patterns_in_order() {
     let compiled = lower_one(&[
         "constant int32 Special = 42",
