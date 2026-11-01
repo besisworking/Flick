@@ -1,0 +1,12 @@
+[package]
+name = "screen"
+version.workspace = true
+edition.workspace = true
+
+# Экран и ввод (`Screen`): окно Windows (user32, gdi32) или экран без окна (кадры — в файл).
+# Третий модуль, где разрешён `unsafe`: с окнами Windows говорят только через их функции.
+[dependencies]
+
+[lints.rust]
+unsafe_code = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(flick_check_windows)'] }

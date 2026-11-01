@@ -1967,6 +1967,12 @@ impl Lowerer<'_> {
             };
             return Ok(self.append(state, operation, result_type));
         }
+        if let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).location.is_none()
+            && self.program.symbol(owner).name == "Screen"
+        {
+            return self.lower_screen_method(state, &name, arguments, expression, result_type);
+        }
         if name == "NewDynamic" {
             return self.lower_new_dynamic(state, callee, arguments, expression, result_type);
         }

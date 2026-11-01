@@ -13,8 +13,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module as CodeModule};
 use intermediate_representation::{
     ArithmeticMode, BinaryOperator, BlockId, Comparison, Constant, ConversionMode, DataLayout,
-    EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation, Terminator,
-    TrapCode as IrTrapCode, UnaryOperator, ValueId,
+    EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation,
+    ScreenRequest, Terminator, TrapCode as IrTrapCode, UnaryOperator, ValueId,
 };
 
 use crate::{CompiledFunctions, RuntimeTrap, is_aggregate, machine_type, register_fields};
@@ -47,6 +47,8 @@ struct ExternalFunctions {
     port_write: Option<FuncRef>,
     /// Файлы и время: чтение, запись, есть ли, удаление, наносекунды, сон.
     system_functions: Option<[FuncRef; 6]>,
+    /// Экран: открыть, показать, вопрос о вводе, мышь, закрыть (`SCREEN_OPEN_NAME`…).
+    screen_functions: Option<[FuncRef; 5]>,
     /// `Benchmark.Keep`: пустая функция среды выполнения, которой отдаётся значение.
     keep_value: Option<FuncRef>,
     /// `Gpu.Run` и `Gpu.Draw` на видеокарте (`GPU_RUN_NAME`, `GPU_DRAW_NAME`).
@@ -483,6 +485,45 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let screen_functions = if uses(|operation| matches!(operation, Operation::Screen { .. })) {
+        let pointer = target.target_config().pointer_type();
+        let signatures: [(&str, Vec<types::Type>, Option<types::Type>); 5] = [
+            (
+                crate::SCREEN_OPEN_NAME,
+                vec![types::I32, types::I32, pointer, types::I64],
+                Some(types::I8),
+            ),
+            (
+                crate::SCREEN_SHOW_NAME,
+                vec![pointer, types::I64, types::I32, types::I32, types::I8],
+                Some(types::I8),
+            ),
+            (
+                crate::SCREEN_QUERY_NAME,
+                vec![types::I32, types::I32],
+                Some(types::I8),
+            ),
+            (crate::SCREEN_MOUSE_NAME, vec![types::I8], Some(types::F32)),
+            (crate::SCREEN_CLOSE_NAME, Vec::new(), None),
+        ];
+        let mut references = Vec::new();
+        for (name, parameters, returned) in signatures {
+            let mut signature = target.make_signature();
+            for parameter in parameters {
+                signature.params.push(AbiParam::new(parameter));
+            }
+            if let Some(returned) = returned {
+                signature.returns.push(AbiParam::new(returned));
+            }
+            let id = target
+                .declare_function(name, Linkage::Import, &signature)
+                .map_err(|error| error.to_string())?;
+            references.push(target.declare_func_in_func(id, &mut context.func));
+        }
+        references.try_into().ok()
+    } else {
+        None
+    };
     let gpu_run = if uses(|operation| matches!(operation, Operation::GpuRun { .. })) {
         let pointer = target.target_config().pointer_type();
         let mut signature = target.make_signature();
@@ -634,6 +675,7 @@ fn declare_external_functions<M: CodeModule>(
         port_read,
         port_write,
         system_functions,
+        screen_functions,
         timestamp_counter_frequency,
         processor_features,
         pause_processor,
@@ -1357,6 +1399,11 @@ impl Translator<'_, '_> {
                 let status = self.builder.inst_results(call)[0];
                 Some(self.file_result(*result, status, None)?)
             }
+            Operation::Screen {
+                request,
+                arguments,
+                result,
+            } => self.translate_screen(*request, arguments, *result)?,
             Operation::ClockNanoseconds => {
                 let [.., nanoseconds, _] = self.system_functions()?;
                 let call = self.builder.ins().call(nanoseconds, &[]);
@@ -2256,6 +2303,99 @@ impl Translator<'_, '_> {
         self.external
             .system_functions
             .ok_or_else(|| "the file and clock functions are not declared".to_string())
+    }
+
+    /// Экран и ввод: вызов функции среды выполнения (`SCREEN_OPEN_NAME`…).
+    fn translate_screen(
+        &mut self,
+        request: ScreenRequest,
+        arguments: &[ValueId],
+        result: Option<EnumId>,
+    ) -> TranslationResult<Option<Value>> {
+        let [open, show, query, mouse, close] = self
+            .external
+            .screen_functions
+            .ok_or("the screen functions are not declared")?;
+        let status = match request {
+            ScreenRequest::Open => {
+                let [width, height, title] = arguments else {
+                    return Err("`screen open` takes three values".to_string());
+                };
+                let width = self.value(*width)?;
+                let height = self.value(*height)?;
+                let (title_address, title_count) = self.array_parts_of(*title)?;
+                let call = self
+                    .builder
+                    .ins()
+                    .call(open, &[width, height, title_address, title_count]);
+                self.builder.inst_results(call)[0]
+            }
+            ScreenRequest::Show => {
+                let [texels, width, height, srgb] = arguments else {
+                    return Err("`screen show` takes four values".to_string());
+                };
+                let (address, count) = self.array_parts_of(*texels)?;
+                let width = self.value(*width)?;
+                let height = self.value(*height)?;
+                let srgb = self.value(*srgb)?;
+                let call = self
+                    .builder
+                    .ins()
+                    .call(show, &[address, count, width, height, srgb]);
+                self.builder.inst_results(call)[0]
+            }
+            ScreenRequest::IsOpen | ScreenRequest::IsKeyDown | ScreenRequest::WasKeyPressed => {
+                let question = match request {
+                    ScreenRequest::IsOpen => 0,
+                    ScreenRequest::IsKeyDown => 1,
+                    _ => 2,
+                };
+                let question = self.builder.ins().iconst(types::I32, question);
+                let key = match arguments {
+                    [key] => self.value(*key)?,
+                    _ => self.builder.ins().iconst(types::I32, 0),
+                };
+                let call = self.builder.ins().call(query, &[question, key]);
+                return Ok(Some(self.builder.inst_results(call)[0]));
+            }
+            ScreenRequest::MouseX | ScreenRequest::MouseY => {
+                let vertical = i64::from(request == ScreenRequest::MouseY);
+                let vertical = self.builder.ins().iconst(types::I8, vertical);
+                let call = self.builder.ins().call(mouse, &[vertical]);
+                return Ok(Some(self.builder.inst_results(call)[0]));
+            }
+            ScreenRequest::Close => {
+                self.builder.ins().call(close, &[]);
+                return Ok(None);
+            }
+        };
+        let result = result.ok_or("`screen` open and show give a `Result`")?;
+        Ok(Some(self.screen_result(result, status)?))
+    }
+
+    /// `Result<unit, ScreenError>` по состоянию: 1 — `Ok`, 0 — `Unavailable`, 2 — `AlreadyOpen`,
+    /// 3 — `NotOpen`, иначе — `Failed`.
+    fn screen_result(&mut self, result: EnumId, status: Value) -> TranslationResult<Value> {
+        let ok_index = self.variant_index(result, "Ok")?;
+        let error_index = self.variant_index(result, "Error")?;
+        let IrType::Enum(screen_error) =
+            self.module.enums[result.0].variants[error_index].payload[0]
+        else {
+            return Err("`ScreenError` is missing".to_string());
+        };
+        let failed_index = self.variant_index(screen_error, "Failed")?;
+        let failed = self.make_variant(screen_error, failed_index, &[]);
+        let mut chosen = self.make_variant(result, error_index, &[failed]);
+        for (code, name) in [(0, "Unavailable"), (2, "AlreadyOpen"), (3, "NotOpen")] {
+            let index = self.variant_index(screen_error, name)?;
+            let reason = self.make_variant(screen_error, index, &[]);
+            let error = self.make_variant(result, error_index, &[reason]);
+            let matches = self.builder.ins().icmp_imm_u(IntCC::Equal, status, code);
+            chosen = self.builder.ins().select(matches, error, chosen);
+        }
+        let ok_value = self.make_variant(result, ok_index, &[]);
+        let is_ok = self.builder.ins().icmp_imm_u(IntCC::Equal, status, 1);
+        Ok(self.builder.ins().select(is_ok, ok_value, chosen))
     }
 
     /// `Result<…, FileError>` по состоянию функции файлов (см. `FILE_READ_NAME`):

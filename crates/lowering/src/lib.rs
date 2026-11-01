@@ -27,6 +27,7 @@ mod hardware;
 mod lowerer;
 mod patterns;
 mod registers;
+mod screen;
 mod split;
 mod statements;
 mod structured;

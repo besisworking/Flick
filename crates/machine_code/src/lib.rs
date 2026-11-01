@@ -69,6 +69,18 @@ pub const FILE_DELETE_NAME: &str = "flick_runtime_file_delete";
 pub const CLOCK_NANOSECONDS_NAME: &str = "flick_runtime_clock_nanoseconds";
 pub const CLOCK_SLEEP_NAME: &str = "flick_runtime_clock_sleep";
 
+/// Экран и ввод (`Screen`). Состояние открытия и показа: 1 — удалось, 0 — показать негде,
+/// 2 — уже открыт, 3 — не открыт, 4 — система отказала.
+/// `open(ширина u32, высота u32, адрес заголовка, длина) -> i8`,
+/// `show(адрес точек, число точек, ширина, высота, sRGB ли: i8) -> i8`,
+/// `query(вопрос: 0 — открыт ли, 1 — нажата ли, 2 — нажималась ли; клавиша u32) -> i8`,
+/// `mouse(по вертикали ли: i8) -> f32`, `close()`.
+pub const SCREEN_OPEN_NAME: &str = "flick_runtime_screen_open";
+pub const SCREEN_SHOW_NAME: &str = "flick_runtime_screen_show";
+pub const SCREEN_QUERY_NAME: &str = "flick_runtime_screen_query";
+pub const SCREEN_MOUSE_NAME: &str = "flick_runtime_screen_mouse";
+pub const SCREEN_CLOSE_NAME: &str = "flick_runtime_screen_close";
+
 /// Функции среды выполнения для `Processor`: счётчик тактов (`u64`) и пауза в цикле
 /// ожидания. В ядре Clutch OS это будут команды `rdtsc` и `pause` прямо в коде.
 pub const READ_TIMESTAMP_COUNTER_NAME: &str = "flick_runtime_read_timestamp_counter";

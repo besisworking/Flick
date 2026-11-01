@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 intermediate_representation = { path = "../intermediate_representation" }
+screen = { path = "../screen" }
 
 [lints]
 workspace = true

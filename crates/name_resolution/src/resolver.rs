@@ -16,9 +16,10 @@ use crate::builtins::{
     FLOAT_METHODS, FLOAT_TYPES, GPU_ARRAY_METHODS, GPU_ATOMIC_ARRAY_METHODS,
     GPU_DEPTH_BUFFER_METHODS, GPU_ERROR_TYPE, GPU_ERROR_VARIANTS, GPU_FLOAT_TEXTURE_METHODS,
     GPU_METHODS, GPU_TEXTURE_METHODS, GPU_THREAD_METHODS, GROUP_VALUES_METHODS, HASH_METHODS,
-    INTEGER_METHODS, INTEGER_TYPES, LIBRARY_TYPES, MEMORY_ERROR_TYPE, MEMORY_ERROR_VARIANTS,
-    NUMERIC_TYPES, OPTION_METHODS, OPTION_TYPE, OPTION_VARIANTS, PORT_METHODS, PRIMITIVE_TYPES,
-    PROCESSOR_METHODS, REGION_METHODS, RESULT_METHODS, TEST_METHODS, TEXT_ERROR_TYPE,
+    INTEGER_METHODS, INTEGER_TYPES, KEY_TYPE, KEY_VARIANTS, LIBRARY_TYPES, MEMORY_ERROR_TYPE,
+    MEMORY_ERROR_VARIANTS, NUMERIC_TYPES, OPTION_METHODS, OPTION_TYPE, OPTION_VARIANTS,
+    PORT_METHODS, PRIMITIVE_TYPES, PROCESSOR_METHODS, REGION_METHODS, RESULT_METHODS,
+    SCREEN_ERROR_TYPE, SCREEN_ERROR_VARIANTS, SCREEN_METHODS, TEST_METHODS, TEXT_ERROR_TYPE,
     TEXT_ERROR_VARIANTS, TEXT_METHODS, VECTOR_METHODS, VECTOR_TYPES, WAIT_ERROR_TYPE,
     WAIT_ERROR_VARIANTS,
 };
@@ -149,7 +150,10 @@ impl<'a> Resolver<'a> {
         // `MemoryError`: почему не удалось выделить память в регионе (правило B).
         // `WaitError`: ожидание `Processor.WaitUntil` кончилось по дедлайну.
         // `TextError`: текст из байтов не получился (места нет или байты — не UTF-8).
-        let error_enums: [(&str, &[&str]); 5] = [
+        // `ScreenError`: экран не открылся; `Key`: клавиши и кнопки мыши для `Screen`.
+        let error_enums: [(&str, &[&str]); 7] = [
+            (SCREEN_ERROR_TYPE, SCREEN_ERROR_VARIANTS.as_slice()),
+            (KEY_TYPE, KEY_VARIANTS.as_slice()),
             (GPU_ERROR_TYPE, GPU_ERROR_VARIANTS.as_slice()),
             (MEMORY_ERROR_TYPE, MEMORY_ERROR_VARIANTS.as_slice()),
             (WAIT_ERROR_TYPE, WAIT_ERROR_VARIANTS.as_slice()),
@@ -188,6 +192,7 @@ impl<'a> Resolver<'a> {
             (["Port"].as_slice(), PORT_METHODS.as_slice()),
             (["File"].as_slice(), FILE_METHODS.as_slice()),
             (["Clock"].as_slice(), CLOCK_METHODS.as_slice()),
+            (["Screen"].as_slice(), SCREEN_METHODS.as_slice()),
             (["Gpu"].as_slice(), GPU_METHODS.as_slice()),
             (["GpuArray"].as_slice(), GPU_ARRAY_METHODS.as_slice()),
             (["GpuTexture"].as_slice(), GPU_TEXTURE_METHODS.as_slice()),

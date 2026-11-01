@@ -992,3 +992,79 @@ fn split_columns_give_the_same_answer() {
         assert_eq!(standard_output(&together), standard_output(&alone));
     }
 }
+
+#[test]
+fn a_screen_without_a_window_shows_frames_and_closes() {
+    let folder: PathBuf =
+        std::env::temp_dir().join(format!("flick-run-screen-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("временная папка создаётся");
+    let source = [
+        "module game",
+        "",
+        "may_block function int32 Main()",
+        "{",
+        "    match (Screen.Open(4, 2, \"проверка\"))",
+        "    {",
+        "        Ok(_) => {}",
+        "        Error(_) => { return 1 }",
+        "    }",
+        "    match (Screen.Open(4, 2, \"второй\"))",
+        "    {",
+        "        Error(AlreadyOpen) => {}",
+        "        _ => { return 2 }",
+        "    }",
+        "    var frame = match (Gpu.NewTexture(4, 2, vector4_float32{x: 1.0, y: 0.5, z: 0.0, w: 1.0}))",
+        "    {",
+        "        Ok(texture) => texture",
+        "        Error(_) => { return 3 }",
+        "    }",
+        "    mutable int32 frames = 0",
+        "    while (Screen.IsOpen())",
+        "    {",
+        "        if (Screen.IsKeyDown(Key.Escape) || Screen.WasKeyPressed(Key.MouseLeft))",
+        "        {",
+        "            return 4",
+        "        }",
+        "        match (Screen.Show(frame))",
+        "        {",
+        "            Ok(_) => {}",
+        "            Error(_) => { return 5 }",
+        "        }",
+        "        frames = frames + 1",
+        "    }",
+        "    Screen.Close()",
+        "    match (Screen.Show(frame))",
+        "    {",
+        "        Error(NotOpen) => {}",
+        "        _ => { return 6 }",
+        "    }",
+        "    Console.PrintLine(frames)",
+        "    return 0",
+        "}",
+    ];
+    std::fs::write(folder.join("main.flick"), source.join("\n")).expect("файл пишется");
+    for options in [&[][..], &["--interpreter"][..]] {
+        let capture = folder.join("frame.bmp");
+        let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+            .arg("run")
+            .args(options)
+            .arg(&folder)
+            .env("FLICK_SCREEN", "headless")
+            .env("FLICK_SCREEN_FRAMES", "3")
+            .env("FLICK_SCREEN_CAPTURE", &capture)
+            .output()
+            .expect("flick запускается");
+        assert_eq!(
+            standard_output(&output),
+            "3",
+            "{options:?}: {}",
+            standard_error(&output)
+        );
+        let bitmap = std::fs::read(&capture).expect("кадр записан");
+        assert_eq!(bitmap.len(), 54 + 4 * 2 * 4);
+        // Линейная яркость 0.5 (ступень 128) кодируется в sRGB (188); порядок — BGRA.
+        assert_eq!(&bitmap[54..58], &[0, 188, 255, 255]);
+        let _ = std::fs::remove_file(&capture);
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}

@@ -1,0 +1,135 @@
+module game
+
+// Окно, клавиатура и мышь: шар летит стрелками или WASD, щелчок мыши переносит цель,
+// пробел — рывок, Escape — выход. Картинку рисует ядро (на видеокарте, если она есть).
+//   flick run examples/screen
+// Без окна (проверка): FLICK_SCREEN=headless FLICK_SCREEN_FRAMES=120 flick run examples/screen
+
+constant uint32 Width = 640
+constant uint32 Height = 360
+
+/// Кадр: небо с полосами, цель-кольцо и шар.
+kernel(8, 8) function void Paint(
+    GpuThread thread,
+    exclusive GpuTexture frame,
+    vector2_float32 ball,
+    vector2_float32 target,
+    float32 time
+)
+{
+    let point = vector2_float32{x: float32.NearestFrom(thread.x), y: float32.NearestFrom(thread.y)}
+    let height = point.y / float32.NearestFrom(Height)
+    let wave = (point.x + point.y * 0.5 + time * 40.0) / 24.0
+    let stripe = wave - wave.Floor()
+    var color = vector4_float32{x: 0.02, y: 0.03 + 0.05 * height, z: 0.10 + 0.12 * height, w: 1.0}
+    if (stripe < 0.08)
+    {
+        color = color + vector4_float32{x: 0.01, y: 0.02, z: 0.04, w: 0.0}
+    }
+    let toTarget = (point - target).Length()
+    if (toTarget > 9.0 && toTarget < 12.0)
+    {
+        color = vector4_float32{x: 0.9, y: 0.6, z: 0.1, w: 1.0}
+    }
+    let toBall = (point - ball).Length()
+    if (toBall < 14.0)
+    {
+        let light = 1.0 - toBall / 20.0
+        color = vector4_float32{x: 0.2 + 0.8 * light, y: 0.8 * light, z: 0.3 + 0.7 * light, w: 1.0}
+    }
+    frame.Write(thread.x, thread.y, color)
+}
+
+/// Куда тянут клавиши: −1, 0 или 1 по каждой оси.
+function vector2_float32 KeyDirection()
+{
+    var direction = vector2_float32.Filled(0.0)
+    if (Screen.IsKeyDown(Key.Left) || Screen.IsKeyDown(Key.A))
+    {
+        direction.x = direction.x - 1.0
+    }
+    if (Screen.IsKeyDown(Key.Right) || Screen.IsKeyDown(Key.D))
+    {
+        direction.x = direction.x + 1.0
+    }
+    if (Screen.IsKeyDown(Key.Up) || Screen.IsKeyDown(Key.W))
+    {
+        direction.y = direction.y - 1.0
+    }
+    if (Screen.IsKeyDown(Key.Down) || Screen.IsKeyDown(Key.S))
+    {
+        direction.y = direction.y + 1.0
+    }
+    return direction
+}
+
+may_block function int32 Main()
+{
+    match (Screen.Open(1280, 720, "Flick — шар"))
+    {
+        Ok(_) => {}
+        Error(Unavailable) =>
+        {
+            Console.PrintLine("здесь нет экрана: FLICK_SCREEN=headless — без окна")
+            return 1
+        }
+        Error(_) => { return 2 }
+    }
+    var frame = match (Gpu.NewSrgbTexture(Width, Height, vector4_float32.Filled(0.0)))
+    {
+        Ok(texture) => texture
+        Error(_) => { return 3 }
+    }
+    var ball = vector2_float32{x: 320.0, y: 180.0}
+    var velocity = vector2_float32.Filled(0.0)
+    var target = ball
+    let started = Clock.Nanoseconds()
+    mutable uint64 previous = started
+    mutable uint64 frames = 0
+    while (Screen.IsOpen())
+    {
+        if (Screen.WasKeyPressed(Key.Escape))
+        {
+            break
+        }
+        let now = Clock.Nanoseconds()
+        let elapsed = float32.NearestFrom(now - previous) / 1000000000.0
+        previous = now
+        if (Screen.IsKeyDown(Key.MouseLeft))
+        {
+            target = vector2_float32{x: Screen.MouseX(), y: Screen.MouseY()}
+        }
+        let keys = KeyDirection()
+        if (keys.Dot(keys) > 0.0)
+        {
+            target = ball + keys.Scaled(60.0)
+        }
+        // Пружина к цели с затуханием — не зависит от частоты кадров.
+        let pull = (target - ball).Scaled(30.0) - velocity.Scaled(9.0)
+        velocity = velocity + pull.Scaled(elapsed)
+        if (Screen.WasKeyPressed(Key.Space))
+        {
+            velocity = velocity.Scaled(3.0)
+        }
+        ball = ball + velocity.Scaled(elapsed)
+        let time = float32.NearestFrom(now - started) / 1000000000.0
+        match (Gpu.Run(Paint, Width, Height, frame, ball, target, time))
+        {
+            Ok(_) => {}
+            Error(_) => { return 4 }
+        }
+        match (Screen.Show(frame))
+        {
+            Ok(_) => {}
+            Error(_) => { return 5 }
+        }
+        frames = frames + 1
+    }
+    Screen.Close()
+    let seconds = float32.NearestFrom(Clock.Nanoseconds() - started) / 1000000000.0
+    Console.Print("кадров: ")
+    Console.PrintLine(frames)
+    Console.Print("кадров в секунду: ")
+    Console.PrintLine(float32.NearestFrom(frames) / seconds)
+    return 0
+}

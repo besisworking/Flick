@@ -137,6 +137,7 @@ function engine.math.SumOfSquares(v0: i64) -> i64
 | `file_read[.text] p in r` | файл целиком в регион: `Result<Array<u8> \| Text, FileError>` |
 | `file_write p, d`, `file_exists p`, `file_delete p` | службы файлов системы (`d` — байты или текст) |
 | `clock_nanoseconds`, `clock_sleep µs` | монотонное время и сон |
+| `screen_open w, h, t`, `screen_show точки, w, h, srgb`, `screen_is_open`, `screen_is_key_down k`, `screen_was_key_pressed k`, `screen_mouse_x`, `screen_mouse_y`, `screen_close` | экран и ввод (`Screen`); `k` — тег варианта `Key` |
 
 **Режимы арифметики** (только для целых):
 

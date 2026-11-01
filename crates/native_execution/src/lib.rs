@@ -25,9 +25,11 @@ use machine_code::{
     PORT_READ_NAME, PORT_WRITE_NAME, PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME,
     PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME, PROCESSOR_FEATURES_NAME,
     READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME,
-    RUN_PARALLEL_NAME, RuntimeTrap, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME,
-    TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME,
-    TRAP_HANDLER_NAME, compile_functions, define_entry_trampoline, reachable_functions,
+    RUN_PARALLEL_NAME, RuntimeTrap, SCREEN_CLOSE_NAME, SCREEN_MOUSE_NAME, SCREEN_OPEN_NAME,
+    SCREEN_QUERY_NAME, SCREEN_SHOW_NAME, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME,
+    TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME,
+    TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
+    define_entry_trampoline, reachable_functions,
 };
 
 mod gpu_runtime;
@@ -618,6 +620,61 @@ extern "C" fn flick_runtime_clock_sleep(microseconds: u64) {
     std::thread::sleep(std::time::Duration::from_micros(microseconds));
 }
 
+/// Состояние экрана для машинного кода (`SCREEN_OPEN_NAME`): 1 — удалось, иначе — ошибка.
+fn screen_status(outcome: Result<(), screen::ScreenError>) -> i8 {
+    match outcome {
+        Ok(()) => 1,
+        Err(screen::ScreenError::Unavailable) => 0,
+        Err(screen::ScreenError::AlreadyOpen) => 2,
+        Err(screen::ScreenError::NotOpen) => 3,
+        Err(screen::ScreenError::Failed) => 4,
+    }
+}
+
+extern "C" fn flick_runtime_screen_open(
+    width: u32,
+    height: u32,
+    title_address: u64,
+    title_count: u64,
+) -> i8 {
+    let title = std::str::from_utf8(text_bytes(title_address, title_count)).unwrap_or("Flick");
+    screen_status(screen::open(width, height, title))
+}
+
+#[allow(unsafe_code)]
+extern "C" fn flick_runtime_screen_show(
+    address: u64,
+    count: u64,
+    width: u32,
+    height: u32,
+    srgb: i8,
+) -> i8 {
+    let texels: &[u32] = if count == 0 {
+        &[]
+    } else {
+        // SAFETY: ручка массива точек текстуры указывает на `count` живых чисел `u32`
+        // (регион выравнивает элементы); срез живёт только во время вызова.
+        unsafe { std::slice::from_raw_parts(address as *const u32, count as usize) }
+    };
+    screen_status(screen::show(texels, width, height, srgb != 0))
+}
+
+extern "C" fn flick_runtime_screen_query(question: u32, key: u32) -> i8 {
+    i8::from(match question {
+        0 => screen::is_open(),
+        1 => screen::is_key_down(key),
+        _ => screen::was_key_pressed(key),
+    })
+}
+
+extern "C" fn flick_runtime_screen_mouse(vertical: i8) -> f32 {
+    screen::mouse(vertical != 0)
+}
+
+extern "C" fn flick_runtime_screen_close() {
+    screen::close();
+}
+
 /// `frame.TextFromBytes(bytes)`: 1 — текст в регионе, 0 — места нет, 2 — байты не UTF-8.
 extern "C" fn flick_runtime_text_from_bytes(
     header: *mut u64,
@@ -1060,6 +1117,11 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
         flick_runtime_clock_nanoseconds as *const u8,
     );
     builder.symbol(CLOCK_SLEEP_NAME, flick_runtime_clock_sleep as *const u8);
+    builder.symbol(SCREEN_OPEN_NAME, flick_runtime_screen_open as *const u8);
+    builder.symbol(SCREEN_SHOW_NAME, flick_runtime_screen_show as *const u8);
+    builder.symbol(SCREEN_QUERY_NAME, flick_runtime_screen_query as *const u8);
+    builder.symbol(SCREEN_MOUSE_NAME, flick_runtime_screen_mouse as *const u8);
+    builder.symbol(SCREEN_CLOSE_NAME, flick_runtime_screen_close as *const u8);
     builder.symbol(
         REGION_PARTITION_NAME,
         flick_runtime_region_partition as *const u8,

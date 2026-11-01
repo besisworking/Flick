@@ -1,0 +1,433 @@
+//! Окно Windows: user32 (окно и сообщения), gdi32 (картинка), dwmapi (ожидание обновления
+//! экрана). Без сторонних библиотек: подписи функций — из документации Windows.
+
+use std::ffi::c_void;
+
+use crate::{Input, ScreenError, linear_to_srgb_table, to_bgra, with_input};
+
+type Handle = *mut c_void;
+
+#[repr(C)]
+struct WindowClass {
+    size: u32,
+    style: u32,
+    procedure: unsafe extern "system" fn(Handle, u32, usize, isize) -> isize,
+    class_extra: i32,
+    window_extra: i32,
+    instance: Handle,
+    icon: Handle,
+    cursor: Handle,
+    background: Handle,
+    menu_name: *const u16,
+    class_name: *const u16,
+    small_icon: Handle,
+}
+
+#[repr(C)]
+struct Message {
+    window: Handle,
+    message: u32,
+    word_parameter: usize,
+    long_parameter: isize,
+    time: u32,
+    point_x: i32,
+    point_y: i32,
+    private: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Rectangle {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    size_image: u32,
+    x_pixels_per_meter: i32,
+    y_pixels_per_meter: i32,
+    colors_used: u32,
+    colors_important: u32,
+    colors: [u32; 1],
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassExW(class: *const WindowClass) -> u16;
+    fn CreateWindowExW(
+        extended_style: u32,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: Handle,
+        menu: Handle,
+        instance: Handle,
+        parameter: *mut c_void,
+    ) -> Handle;
+    fn DefWindowProcW(window: Handle, message: u32, word: usize, long: isize) -> isize;
+    fn PeekMessageW(
+        message: *mut Message,
+        window: Handle,
+        filter_minimum: u32,
+        filter_maximum: u32,
+        remove: u32,
+    ) -> i32;
+    fn TranslateMessage(message: *const Message) -> i32;
+    fn DispatchMessageW(message: *const Message) -> isize;
+    fn GetDC(window: Handle) -> Handle;
+    fn ReleaseDC(window: Handle, context: Handle) -> i32;
+    fn GetClientRect(window: Handle, rectangle: *mut Rectangle) -> i32;
+    fn AdjustWindowRect(rectangle: *mut Rectangle, style: u32, has_menu: i32) -> i32;
+    fn DestroyWindow(window: Handle) -> i32;
+    fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
+    fn SetProcessDPIAware() -> i32;
+    fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> Handle;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn StretchDIBits(
+        context: Handle,
+        destination_x: i32,
+        destination_y: i32,
+        destination_width: i32,
+        destination_height: i32,
+        source_x: i32,
+        source_y: i32,
+        source_width: i32,
+        source_height: i32,
+        bits: *const c_void,
+        info: *const BitmapInfo,
+        usage: u32,
+        operation: u32,
+    ) -> i32;
+    fn SetStretchBltMode(context: Handle, mode: i32) -> i32;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmFlush() -> i32;
+}
+
+const WINDOW_STYLE: u32 = 0x00CF_0000; // WS_OVERLAPPEDWINDOW
+const VISIBLE: u32 = 0x1000_0000; // WS_VISIBLE
+const USE_DEFAULT: i32 = i32::MIN; // CW_USEDEFAULT
+const REMOVE: u32 = 1; // PM_REMOVE
+const ARROW: usize = 32512; // IDC_ARROW
+const OWN_DEVICE_CONTEXT: u32 = 0x0020; // CS_OWNDC
+
+const SET_FOCUS_LOST: u32 = 0x0008; // WM_KILLFOCUS
+const CLOSE: u32 = 0x0010; // WM_CLOSE
+const ERASE_BACKGROUND: u32 = 0x0014; // WM_ERASEBKGND
+const KEY_DOWN: u32 = 0x0100;
+const KEY_UP: u32 = 0x0101;
+const SYSTEM_KEY_DOWN: u32 = 0x0104;
+const SYSTEM_KEY_UP: u32 = 0x0105;
+const MOUSE_MOVE: u32 = 0x0200;
+const LEFT_DOWN: u32 = 0x0201;
+const LEFT_UP: u32 = 0x0202;
+const RIGHT_DOWN: u32 = 0x0204;
+const RIGHT_UP: u32 = 0x0205;
+const MIDDLE_DOWN: u32 = 0x0207;
+const MIDDLE_UP: u32 = 0x0208;
+
+/// Открытое окно. Ручка — числом: окно принадлежит потоку, который его создал, и только он
+/// показывает кадры (проверяется).
+#[derive(Clone)]
+pub(crate) struct Window {
+    handle: usize,
+    thread: std::thread::ThreadId,
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+impl Window {
+    pub(crate) fn open(width: u32, height: u32, title: &str) -> Result<Window, ScreenError> {
+        let class_name = wide("FlickScreen");
+        let title = wide(title);
+        // SAFETY: все указатели — на живые значения этой функции; строки кончаются нулём.
+        unsafe {
+            SetProcessDPIAware();
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class = WindowClass {
+                size: std::mem::size_of::<WindowClass>() as u32,
+                style: OWN_DEVICE_CONTEXT,
+                procedure: window_procedure,
+                class_extra: 0,
+                window_extra: 0,
+                instance,
+                icon: std::ptr::null_mut(),
+                cursor: LoadCursorW(std::ptr::null_mut(), ARROW as *const u16),
+                background: std::ptr::null_mut(),
+                menu_name: std::ptr::null(),
+                class_name: class_name.as_ptr(),
+                small_icon: std::ptr::null_mut(),
+            };
+            // Повторная регистрация (второе окно за работу) отвечает ошибкой — класс уже есть.
+            RegisterClassExW(&class);
+            let mut frame = Rectangle {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            };
+            AdjustWindowRect(&mut frame, WINDOW_STYLE, 0);
+            let handle = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WINDOW_STYLE | VISIBLE,
+                USE_DEFAULT,
+                USE_DEFAULT,
+                frame.right - frame.left,
+                frame.bottom - frame.top,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null_mut(),
+            );
+            if handle.is_null() {
+                return Err(ScreenError::Failed);
+            }
+            let window = Window {
+                handle: handle as usize,
+                thread: std::thread::current().id(),
+            };
+            window.pump_messages();
+            Ok(window)
+        }
+    }
+
+    fn handle(&self) -> Handle {
+        self.handle as Handle
+    }
+
+    /// Рисует кадр на всё окно и ждёт обновления экрана.
+    pub(crate) fn present(
+        &self,
+        pixels: &[u32],
+        width: u32,
+        height: u32,
+        srgb: bool,
+    ) -> Result<(), ScreenError> {
+        if std::thread::current().id() != self.thread {
+            return Err(ScreenError::Failed);
+        }
+        let table = (!srgb).then(linear_to_srgb_table);
+        let converted: Vec<u32> = pixels
+            .iter()
+            .map(|pixel| to_bgra(*pixel, table.as_ref()))
+            .collect();
+        let info = BitmapInfo {
+            size: 40,
+            width: width as i32,
+            // Отрицательная высота — строки сверху вниз.
+            height: -(height as i32),
+            planes: 1,
+            bit_count: 32,
+            compression: 0,
+            size_image: 0,
+            x_pixels_per_meter: 0,
+            y_pixels_per_meter: 0,
+            colors_used: 0,
+            colors_important: 0,
+            colors: [0],
+        };
+        let mut client = Rectangle::default();
+        // SAFETY: окно живо (его закрывает только `destroy` этого же потока); буфер точек
+        // — `width × height` чисел, как сказано в заголовке картинки.
+        unsafe {
+            GetClientRect(self.handle(), &mut client);
+            let context = GetDC(self.handle());
+            if context.is_null() {
+                return Err(ScreenError::Failed);
+            }
+            SetStretchBltMode(context, 3); // COLORONCOLOR: быстро, без сглаживания
+            StretchDIBits(
+                context,
+                0,
+                0,
+                client.right - client.left,
+                client.bottom - client.top,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                converted.as_ptr().cast(),
+                &info,
+                0,           // DIB_RGB_COLORS
+                0x00CC_0020, // SRCCOPY
+            );
+            ReleaseDC(self.handle(), context);
+            DwmFlush();
+        }
+        Ok(())
+    }
+
+    /// Принимает все сообщения окна, накопившиеся с прошлого раза.
+    pub(crate) fn pump_messages(&self) {
+        if std::thread::current().id() != self.thread {
+            return;
+        }
+        let mut message = std::mem::MaybeUninit::<Message>::zeroed();
+        // SAFETY: `PeekMessageW` заполняет сообщение целиком, когда отвечает не нулём.
+        unsafe {
+            while PeekMessageW(message.as_mut_ptr(), std::ptr::null_mut(), 0, 0, REMOVE) != 0 {
+                TranslateMessage(message.as_ptr());
+                DispatchMessageW(message.as_ptr());
+            }
+        }
+    }
+
+    /// Размер внутренней части окна по оси (`vertical` — высота).
+    pub(crate) fn client_size(&self, vertical: bool) -> Option<u32> {
+        let mut client = Rectangle::default();
+        // SAFETY: окно живо; прямоугольник — значение этой функции.
+        let succeeded = unsafe { GetClientRect(self.handle(), &mut client) } != 0;
+        let size = if vertical {
+            client.bottom - client.top
+        } else {
+            client.right - client.left
+        };
+        (succeeded && size > 0).then_some(size as u32)
+    }
+
+    pub(crate) fn destroy(self) {
+        if std::thread::current().id() == self.thread {
+            // SAFETY: окно создано этим потоком и больше не используется.
+            unsafe {
+                DestroyWindow(self.handle());
+            }
+            self.pump_messages();
+        }
+    }
+}
+
+/// Обработчик сообщений окна: меняет только состояние ввода.
+unsafe extern "system" fn window_procedure(
+    window: Handle,
+    message: u32,
+    word: usize,
+    long: isize,
+) -> isize {
+    match message {
+        CLOSE => {
+            with_input(Input::request_close);
+            return 0;
+        }
+        ERASE_BACKGROUND => return 1,
+        SET_FOCUS_LOST => with_input(Input::release_all),
+        KEY_DOWN | KEY_UP | SYSTEM_KEY_DOWN | SYSTEM_KEY_UP => {
+            let is_down = matches!(message, KEY_DOWN | SYSTEM_KEY_DOWN);
+            let scan_code = ((long >> 16) & 0xFF) as u32;
+            let extended = (long >> 24) & 1 != 0;
+            if let Some(code) = hid_code(word as u32, scan_code, extended) {
+                with_input(|input| input.set_key(code, is_down));
+            }
+            if matches!(message, KEY_DOWN | KEY_UP) {
+                return 0;
+            }
+            // Системные клавиши (Alt, F10) — дальше системе: Alt+F4 закрывает окно.
+        }
+        MOUSE_MOVE => {
+            let x = (long & 0xFFFF) as i16;
+            let y = ((long >> 16) & 0xFFFF) as i16;
+            with_input(|input| input.move_mouse(f32::from(x), f32::from(y)));
+            return 0;
+        }
+        LEFT_DOWN | LEFT_UP => {
+            with_input(|input| input.set_key(1, message == LEFT_DOWN));
+            return 0;
+        }
+        RIGHT_DOWN | RIGHT_UP => {
+            with_input(|input| input.set_key(2, message == RIGHT_DOWN));
+            return 0;
+        }
+        MIDDLE_DOWN | MIDDLE_UP => {
+            with_input(|input| input.set_key(3, message == MIDDLE_DOWN));
+            return 0;
+        }
+        _ => {}
+    }
+    // SAFETY: прочие сообщения обрабатывает система, как у любого окна.
+    unsafe { DefWindowProcW(window, message, word, long) }
+}
+
+/// Код USB HID клавиши по виртуальному коду Windows. Буквы и цифры — по месту клавиши
+/// (на русской раскладке «Ф» — это `A`).
+fn hid_code(virtual_key: u32, scan_code: u32, extended: bool) -> Option<u8> {
+    let code = match virtual_key {
+        0x41..=0x5A => virtual_key - 0x41 + 4,  // A…Z
+        0x31..=0x39 => virtual_key - 0x31 + 30, // 1…9
+        0x30 => 39,
+        0x0D => 40,
+        0x1B => 41,
+        0x08 => 42,
+        0x09 => 43,
+        0x20 => 44,
+        0xBD => 45,
+        0xBB => 46,
+        0xDB => 47,
+        0xDD => 48,
+        0xDC => 49,
+        0xBA => 51,
+        0xDE => 52,
+        0xC0 => 53,
+        0xBC => 54,
+        0xBE => 55,
+        0xBF => 56,
+        0x70..=0x7B => virtual_key - 0x70 + 58, // F1…F12
+        0x2D => 73,
+        0x24 => 74,
+        0x21 => 75,
+        0x2E => 76,
+        0x23 => 77,
+        0x22 => 78,
+        0x27 => 79,
+        0x25 => 80,
+        0x28 => 81,
+        0x26 => 82,
+        0x10 => {
+            // Shift: левый или правый — по коду клавиши.
+            // SAFETY: простое преобразование кодов, без указателей.
+            let side = unsafe { MapVirtualKeyW(scan_code, 3) }; // MAPVK_VSC_TO_VK_EX
+            if side == 0xA1 { 229 } else { 225 }
+        }
+        0x11 => {
+            if extended {
+                228
+            } else {
+                224
+            }
+        }
+        0x12 => {
+            if extended {
+                230
+            } else {
+                226
+            }
+        }
+        _ => return None,
+    };
+    u8::try_from(code).ok()
+}

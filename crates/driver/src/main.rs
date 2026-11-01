@@ -980,6 +980,8 @@ fn interpret_tests(
                             .call(*test, Vec::new())
                             .map(|_| ())
                             .map_err(|trap| (trap, place(&machine)));
+                        // Экран проверки закрывается с ней: следующая откроет свой.
+                        screen::close();
                         let output = machine.output().to_string();
                         *results[position]
                             .lock()
@@ -1011,6 +1013,7 @@ fn run_tests(
     path: &str,
     use_interpreter_only: bool,
 ) -> ExitCode {
+    screen::use_only_headless_screens();
     let mut report = String::new();
     let mut failed = 0;
     // Машинный код — одним процессом (разбор и перевод программы — один раз на все), и
@@ -1234,6 +1237,7 @@ fn parse_native_records(
 /// кода завершает процесс посреди проверки, и `flick test` это видит.
 fn run_native_tests(module: &Module, names: &[String]) -> ExitCode {
     use std::io::Write as _;
+    screen::use_only_headless_screens();
     let mut stdout = std::io::stdout();
     for name in names {
         let _ = writeln!(stdout, "{NATIVE_TEST_MARK}start {name}");
@@ -1256,6 +1260,7 @@ fn run_native_tests(module: &Module, names: &[String]) -> ExitCode {
                 format!("{NATIVE_TEST_MARK}error {name} {message}\n")
             }
         };
+        screen::close();
         let _ = stdout.write_all(record.as_bytes());
         let _ = stdout.flush();
     }

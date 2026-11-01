@@ -689,6 +689,17 @@ impl<'a> EffectChecker<'a> {
                     ..EffectSet::default()
                 };
             }
+            // Экран: открыть, показать кадр (ждёт обновления экрана) и закрыть — ожидание
+            // системы; вопросы о клавишах и мыши — чтение готового состояния.
+            if owner.location.is_none()
+                && owner.name == "Screen"
+                && matches!(symbol.name.as_str(), "Open" | "Show" | "Close")
+            {
+                return EffectSet {
+                    may_block: true,
+                    ..EffectSet::default()
+                };
+            }
             // Запуск ядра ждёт видеокарту; память видеокарты выдаёт система.
             if owner.location.is_none() && owner.name == "Gpu" {
                 return EffectSet {

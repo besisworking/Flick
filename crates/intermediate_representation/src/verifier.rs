@@ -767,6 +767,56 @@ impl FunctionVerifier<'_> {
                 self.expect_type(*path, &IrType::Text, "the path");
                 self.expect_result(&result_type, &IrType::Enum(*result));
             }
+            Operation::Screen {
+                request,
+                arguments,
+                result,
+            } => {
+                use crate::ScreenRequest;
+                let uint32 = IrType::integer(32, false);
+                let expected: Vec<IrType> = match request {
+                    ScreenRequest::Open => vec![uint32.clone(), uint32, IrType::Text],
+                    ScreenRequest::Show => vec![
+                        IrType::Array(Box::new(uint32.clone())),
+                        uint32.clone(),
+                        uint32,
+                        IrType::Boolean,
+                    ],
+                    ScreenRequest::IsKeyDown | ScreenRequest::WasKeyPressed => {
+                        vec![IrType::Integer(crate::IntegerType::TAG)]
+                    }
+                    _ => Vec::new(),
+                };
+                if arguments.len() != expected.len() {
+                    self.error(format!(
+                        "`screen {}` takes {} values",
+                        request.name(),
+                        expected.len()
+                    ));
+                    return;
+                }
+                for (argument, wanted) in arguments.iter().zip(&expected) {
+                    self.expect_type(*argument, wanted, "the screen value");
+                }
+                let returned = match (request, result) {
+                    (ScreenRequest::Open | ScreenRequest::Show, Some(result)) => {
+                        IrType::Enum(*result)
+                    }
+                    (ScreenRequest::Open | ScreenRequest::Show, None) => {
+                        self.error("`screen` open and show give a `Result`".to_string());
+                        return;
+                    }
+                    (
+                        ScreenRequest::IsOpen
+                        | ScreenRequest::IsKeyDown
+                        | ScreenRequest::WasKeyPressed,
+                        _,
+                    ) => IrType::Boolean,
+                    (ScreenRequest::MouseX | ScreenRequest::MouseY, _) => IrType::Float32,
+                    (ScreenRequest::Close, _) => IrType::Unit,
+                };
+                self.expect_result(&result_type, &returned);
+            }
             Operation::ClockNanoseconds => {
                 self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
             }

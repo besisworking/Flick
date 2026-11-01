@@ -1,0 +1,83 @@
+//! Экран и ввод (`Screen`): одна команда IR `screen` на вызов.
+
+use intermediate_representation::{IntegerType, IrType, Operation, ScreenRequest, ValueId};
+use syntax_tree::{Argument, Expression};
+
+use crate::lowerer::{FunctionState, Lowerer, LoweringResult, unsupported};
+
+impl Lowerer<'_> {
+    /// `Screen.Open(width, height, title)`, `Screen.Show(texture)`, вопросы о клавишах и мыши,
+    /// `Screen.Close()`.
+    pub(crate) fn lower_screen_method(
+        &mut self,
+        state: &mut FunctionState,
+        name: &str,
+        arguments: &[Argument],
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let request = match name {
+            "Open" => ScreenRequest::Open,
+            "Show" => ScreenRequest::Show,
+            "IsOpen" => ScreenRequest::IsOpen,
+            "IsKeyDown" => ScreenRequest::IsKeyDown,
+            "WasKeyPressed" => ScreenRequest::WasKeyPressed,
+            "MouseX" => ScreenRequest::MouseX,
+            "MouseY" => ScreenRequest::MouseY,
+            "Close" => ScreenRequest::Close,
+            _ => return unsupported(expression.span, format!("`Screen.{name}`")),
+        };
+        let mut values = Vec::new();
+        for argument in arguments {
+            values.push(self.lower_expression(state, &argument.value)?);
+        }
+        let values = match (request, values.as_slice()) {
+            // Текстура — структура `{ регион, ширина, высота, точки, уровни, sRGB }`
+            // (`gpu_texture_layout`): показу нужны точки уровня 0, размеры и гамма.
+            (ScreenRequest::Show, [texture]) => {
+                let uint32 = IrType::Integer(IntegerType::UINT32);
+                let fields = [
+                    (3, IrType::Array(Box::new(uint32.clone()))),
+                    (1, uint32.clone()),
+                    (2, uint32),
+                    (5, IrType::Boolean),
+                ];
+                fields
+                    .into_iter()
+                    .map(|(field, field_type)| {
+                        self.append(
+                            state,
+                            Operation::ExtractField {
+                                value: *texture,
+                                field,
+                            },
+                            field_type,
+                        )
+                    })
+                    .collect()
+            }
+            // Клавиша — номер варианта `Key`.
+            (ScreenRequest::IsKeyDown | ScreenRequest::WasKeyPressed, [key]) => {
+                vec![self.append(
+                    state,
+                    Operation::VariantTag { value: *key },
+                    IrType::Integer(IntegerType::TAG),
+                )]
+            }
+            _ => values,
+        };
+        let result = match &result_type {
+            IrType::Enum(layout) => Some(*layout),
+            _ => None,
+        };
+        Ok(self.append(
+            state,
+            Operation::Screen {
+                request,
+                arguments: values,
+                result,
+            },
+            result_type,
+        ))
+    }
+}

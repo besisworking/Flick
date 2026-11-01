@@ -621,6 +621,43 @@ pub enum ConversionMode {
     Nearest,
 }
 
+/// Что спрашивают у экрана (`Operation::Screen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenRequest {
+    /// `[width: u32, height: u32, title: Text]` → `Result<unit, ScreenError>`.
+    Open,
+    /// `[texels: Array<u32>, width: u32, height: u32, srgb: bool]` → `Result<unit, ScreenError>`.
+    Show,
+    /// `[]` → `bool`.
+    IsOpen,
+    /// `[key]` (тег варианта `Key`) → `bool`.
+    IsKeyDown,
+    /// `[key]` → `bool`: нажималась ли с прошлого кадра.
+    WasKeyPressed,
+    /// `[]` → `f32`.
+    MouseX,
+    /// `[]` → `f32`.
+    MouseY,
+    /// `[]` → `unit`.
+    Close,
+}
+
+impl ScreenRequest {
+    /// Имя для печати IR.
+    pub fn name(self) -> &'static str {
+        match self {
+            ScreenRequest::Open => "open",
+            ScreenRequest::Show => "show",
+            ScreenRequest::IsOpen => "is_open",
+            ScreenRequest::IsKeyDown => "is_key_down",
+            ScreenRequest::WasKeyPressed => "was_key_pressed",
+            ScreenRequest::MouseX => "mouse_x",
+            ScreenRequest::MouseY => "mouse_y",
+            ScreenRequest::Close => "close",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Operation {
     Constant(Constant),
@@ -781,6 +818,13 @@ pub enum Operation {
     FileDelete {
         path: ValueId,
         result: EnumId,
+    },
+    /// Экран и ввод (`Screen`), см. `ScreenRequest`. `result` — раскладка
+    /// `Result<unit, ScreenError>` у `Open` и `Show`.
+    Screen {
+        request: ScreenRequest,
+        arguments: Vec<ValueId>,
+        result: Option<EnumId>,
     },
     /// Монотонное время в наносекундах (`u64`): только растёт, не зависит от часов системы.
     ClockNanoseconds,
@@ -1163,6 +1207,11 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::FileExists { path } | Operation::FileDelete { path, .. } => visit(path),
         Operation::ClockNanoseconds => {}
         Operation::ClockSleep { microseconds } => visit(microseconds),
+        Operation::Screen { arguments, .. } => {
+            for value in arguments.iter_mut() {
+                visit(value);
+            }
+        }
         Operation::GpuRun {
             counts, arguments, ..
         } => {

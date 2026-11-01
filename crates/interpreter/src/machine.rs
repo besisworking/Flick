@@ -9,8 +9,8 @@ use intermediate_representation::arithmetic::{
 use intermediate_representation::text_format;
 use intermediate_representation::{
     ArithmeticMode, BinaryOperator, BlockId, Comparison, Constant, ConversionMode, DataLayout,
-    EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation, Terminator,
-    TrapCode, UnaryOperator, ValueId,
+    EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation,
+    ScreenRequest, Terminator, TrapCode, UnaryOperator, ValueId,
 };
 
 use crate::value::{Address, Value};
@@ -1068,6 +1068,11 @@ impl<'module> Machine<'module> {
             Operation::ClockNanoseconds => {
                 Ok(Value::Integer(self.started.elapsed().as_nanos() as i128))
             }
+            Operation::Screen {
+                request,
+                arguments,
+                result,
+            } => self.screen(*request, arguments, *result, values),
             // Интерпретатор — эталон на процессоре: ядро всегда выполняется циклами.
             Operation::GpuRun { .. } | Operation::GpuDraw { .. } => Ok(Value::Boolean(false)),
             Operation::ClockSleep { microseconds } => {
@@ -1570,6 +1575,72 @@ impl<'module> Machine<'module> {
 
     /// `Error(reason)` с раскладкой `result`: `reason` — вариант без данных перечисления
     /// ошибок (`MemoryError`, `TextError`).
+    /// Экран и ввод — настоящие (окно или экран без окна), как файлы и часы.
+    fn screen(
+        &mut self,
+        request: ScreenRequest,
+        arguments: &[ValueId],
+        result: Option<EnumId>,
+        values: &[Option<Value>],
+    ) -> Result<Value, Trap> {
+        let number = |value: Value| match value {
+            Value::Integer(number) => Ok(number),
+            other => Err(Trap::MalformedProgram(format!("{other} is not a number"))),
+        };
+        let outcome = match (request, arguments) {
+            (ScreenRequest::Open, [width, height, title]) => {
+                let width = number(get(values, *width)?)? as u32;
+                let height = number(get(values, *height)?)? as u32;
+                let title = text_value(&get(values, *title)?)?;
+                screen::open(width, height, &title)
+            }
+            (ScreenRequest::Show, [texels, width, height, srgb]) => {
+                let pixels = self
+                    .array_elements(&get(values, *texels)?)?
+                    .iter()
+                    .map(|texel| number(texel.clone()).map(|texel| texel as u32))
+                    .collect::<Result<Vec<u32>, Trap>>()?;
+                let width = number(get(values, *width)?)? as u32;
+                let height = number(get(values, *height)?)? as u32;
+                let srgb = matches!(get(values, *srgb)?, Value::Boolean(true));
+                screen::show(&pixels, width, height, srgb)
+            }
+            (ScreenRequest::IsOpen, []) => return Ok(Value::Boolean(screen::is_open())),
+            (ScreenRequest::IsKeyDown, [key]) => {
+                let key = number(get(values, *key)?)? as u32;
+                return Ok(Value::Boolean(screen::is_key_down(key)));
+            }
+            (ScreenRequest::WasKeyPressed, [key]) => {
+                let key = number(get(values, *key)?)? as u32;
+                return Ok(Value::Boolean(screen::was_key_pressed(key)));
+            }
+            (ScreenRequest::MouseX | ScreenRequest::MouseY, []) => {
+                let vertical = request == ScreenRequest::MouseY;
+                return Ok(Value::Float(f64::from(screen::mouse(vertical))));
+            }
+            (ScreenRequest::Close, []) => {
+                screen::close();
+                return Ok(Value::Unit);
+            }
+            _ => {
+                return Err(Trap::MalformedProgram(format!(
+                    "`screen {}` with wrong values",
+                    request.name()
+                )));
+            }
+        };
+        let result = result.ok_or_else(|| {
+            Trap::MalformedProgram("`screen` open and show give a `Result`".to_string())
+        })?;
+        match outcome {
+            Ok(()) => Ok(Value::Variant {
+                tag: self.variant_index(result, "Ok")?,
+                payload: Vec::new(),
+            }),
+            Err(error) => self.error_variant(result, screen_error_name(error)),
+        }
+    }
+
     fn error_variant(&self, result: EnumId, reason: &str) -> Result<Value, Trap> {
         let error_tag = self.variant_index(result, "Error")?;
         let Some(IrType::Enum(error_enum)) = self.module.enums[result.0].variants[error_tag]
@@ -1845,6 +1916,16 @@ fn text_value(value: &Value) -> Result<Rc<str>, Trap> {
     match value {
         Value::Text(text) => Ok(text.clone()),
         other => Err(Trap::MalformedProgram(format!("{other} is not a text"))),
+    }
+}
+
+/// Вариант `ScreenError`.
+fn screen_error_name(error: screen::ScreenError) -> &'static str {
+    match error {
+        screen::ScreenError::Unavailable => "Unavailable",
+        screen::ScreenError::AlreadyOpen => "AlreadyOpen",
+        screen::ScreenError::NotOpen => "NotOpen",
+        screen::ScreenError::Failed => "Failed",
     }
 }
 

@@ -873,6 +873,9 @@ impl Checker<'_> {
         if Some(owner) == self.library.file || Some(owner) == self.library.clock {
             return self.system_method_signature(method, owner);
         }
+        if Some(owner) == self.library.screen {
+            return self.screen_method_signature(method);
+        }
         if Some(owner) == self.library.option || Some(owner) == self.library.result {
             return self.option_method_signature(method, owner);
         }
@@ -1268,6 +1271,72 @@ impl Checker<'_> {
                 "Delete" => (vec![path()], file_result(Type::void())?),
                 _ => return None,
             }
+        };
+        Some(Signature {
+            inferred_parameters: Vec::new(),
+            explicit_parameters: Vec::new(),
+            receiver: None,
+            parameters,
+            return_type,
+        })
+    }
+
+    /// Экран и ввод: `Screen.Open(width, height, title)`, `Screen.Show(texture)`, вопросы о
+    /// клавишах и мыши, `Screen.Close()`.
+    fn screen_method_signature(&self, method: SymbolId) -> Option<Signature> {
+        let screen_result = || -> Option<Type> {
+            Some(Type::Named {
+                symbol: self.library.result?,
+                arguments: vec![
+                    Type::void(),
+                    Type::Named {
+                        symbol: self.library.screen_error?,
+                        arguments: Vec::new(),
+                    },
+                ],
+            })
+        };
+        let key = || -> Option<FieldInfo> {
+            Some(FieldInfo::new(
+                Some("key".to_string()),
+                Type::Named {
+                    symbol: self.library.key?,
+                    arguments: Vec::new(),
+                },
+            ))
+        };
+        let uint32 =
+            |name: &str| FieldInfo::new(Some(name.to_string()), Type::Primitive(Primitive::UInt32));
+        let (parameters, return_type) = match self.symbol_name(method) {
+            "Open" => (
+                vec![
+                    uint32("width"),
+                    uint32("height"),
+                    FieldInfo::new(
+                        Some("title".to_string()),
+                        Type::Named {
+                            symbol: self.library.text?,
+                            arguments: Vec::new(),
+                        },
+                    ),
+                ],
+                screen_result()?,
+            ),
+            "Show" => (
+                vec![FieldInfo::new(
+                    Some("texture".to_string()),
+                    Type::Named {
+                        symbol: self.library.gpu_texture?,
+                        arguments: Vec::new(),
+                    },
+                )],
+                screen_result()?,
+            ),
+            "IsOpen" => (Vec::new(), Type::boolean()),
+            "IsKeyDown" | "WasKeyPressed" => (vec![key()?], Type::boolean()),
+            "MouseX" | "MouseY" => (Vec::new(), Type::Primitive(Primitive::Float32)),
+            "Close" => (Vec::new(), Type::void()),
+            _ => return None,
         };
         Some(Signature {
             inferred_parameters: Vec::new(),

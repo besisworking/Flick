@@ -613,6 +613,71 @@ may_block function int32 Main(Array<Text> arguments)
 программы. `Main()` или `Main(Array<Text> arguments)`; целый результат становится кодом
 завершения процесса. В Clutch OS тот же `Main` будет точкой входа приложения.
 
+## Экран и ввод: `Screen`
+
+Экран — один на программу, как у игровой приставки: игра владеет им целиком. `Screen` встроен
+в язык (как `Console`); в Windows это окно, в Clutch OS — весь дисплей.
+
+| Вызов | Что делает |
+|---|---|
+| `Screen.Open(width, height, title)` | `Result<void, ScreenError>`: открывает экран (в Windows — окно с внутренней частью `width × height` точек); `may_block` |
+| `Screen.Show(texture)` | `Result<void, ScreenError>`: показывает `GpuTexture` (уровень 0) на всём экране, растягивая её; ждёт обновления экрана (вертикальная синхронизация), затем принимает ввод; `may_block` |
+| `Screen.IsOpen()` | `boolean`: экран открыт и пользователь не попросил его закрыть (крестик окна, Alt+F4) |
+| `Screen.IsKeyDown(key)` | `boolean`: клавиша или кнопка мыши нажата сейчас |
+| `Screen.WasKeyPressed(key)` | `boolean`: нажималась с прошлого кадра — короткое нажатие между кадрами не теряется |
+| `Screen.MouseX()`, `Screen.MouseY()` | `float32`: мышь в точках последнего показанного кадра (не окна) |
+| `Screen.Close()` | закрывает экран; `may_block` |
+
+Вопросы о вводе не ждут и ничего не выделяют — их можно задавать в `realtime`-коде (это
+чтение готового состояния, которое `Show` обновляет раз в кадр). Ядра и шейдеры экран не
+видят.
+
+`Key` — встроенное перечисление: `Key.A`…`Key.Z`, `Key.Digit0`…`Key.Digit9`, `Key.F1`…`Key.F12`,
+`Key.Left`, `Right`, `Up`, `Down`, `Space`, `Enter`, `Escape`, `Tab`, `Backspace`, `Insert`,
+`Delete`, `Home`, `End`, `PageUp`, `PageDown`, `LeftShift`, `RightShift`, `LeftControl`,
+`RightControl`, `LeftAlt`, `RightAlt`, знаки (`Minus`, `Equals`, `LeftBracket`, `RightBracket`,
+`Backslash`, `Semicolon`, `Apostrophe`, `Grave`, `Comma`, `Period`, `Slash`) и кнопки мыши
+`MouseLeft`, `MouseRight`, `MouseMiddle`. Клавиши названы **по месту** на клавиатуре (коды USB
+HID): на русской раскладке клавиша «Ф» — это `Key.A`, поэтому WASD работает при любой
+раскладке. `ScreenError`: `Unavailable` (показать негде), `AlreadyOpen`, `NotOpen`, `Failed`.
+
+```flick
+may_block function int32 Main()
+{
+    if (Screen.Open(1280, 720, "Игра").IsError())
+    {
+        return 1
+    }
+    var frame = match (Gpu.NewSrgbTexture(640, 360, vector4_float32.Filled(0.0)))
+    {
+        Ok(texture) => texture
+        Error(_) => { return 2 }
+    }
+    while (Screen.IsOpen() && !Screen.WasKeyPressed(Key.Escape))
+    {
+        let jump = Screen.IsKeyDown(Key.Space)
+        // ... шаг игры ...
+        if (Gpu.Run(Paint, 640, 360, frame, jump).IsError() || Screen.Show(frame).IsError())
+        {
+            return 3
+        }
+    }
+    Screen.Close()
+    return 0
+}
+```
+
+Цвета: текстура sRGB (`Gpu.NewSrgbTexture`) показывается как есть, обычная — как линейная
+яркость (показ кодирует её в sRGB). Пример — `examples/screen` (шар на стрелках, WASD и мыши).
+
+**Как это сделано сейчас.** В Windows — окно user32, картинка — `StretchDIBits` (gdi32),
+ожидание кадра — `DwmFlush`; клавиши — из сообщений окна. Экран принадлежит потоку, который
+его открыл (главная задача программы). Без окна (другие системы, проверки) экран работает
+«вслепую»: `FLICK_SCREEN=headless` включает это и в Windows, `FLICK_SCREEN_CAPTURE=кадр.bmp`
+записывает каждый показанный кадр, `FLICK_SCREEN_FRAMES=N` закрывает экран после N кадров.
+`flick test` всегда без окон, у каждой проверки свой экран. Показ через Vulkan (кадр не
+уходит с видеокарты) — следующий шаг; в Clutch OS кадр уходит прямо в видеовыход.
+
 ## Как библиотека проверяется памятью
 
 Коллекция кладёт элементы в свой массив. Компилятор не знает заранее, откуда эти элементы

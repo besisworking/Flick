@@ -27,8 +27,9 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 26] = [
+pub(crate) const LIBRARY_TYPES: [&str; 27] = [
     "Console",
+    "Screen",
     "Gpu",
     "GpuArray",
     "GpuTexture",
@@ -207,6 +208,114 @@ pub(crate) const GROUP_VALUES_METHODS: [&str; 1] = ["Count"];
 /// Ошибки видеокарты: нет памяти, устройство пропало.
 pub(crate) const GPU_ERROR_TYPE: &str = "GpuError";
 pub(crate) const GPU_ERROR_VARIANTS: [&str; 2] = ["OutOfMemory", "DeviceLost"];
+
+/// Экран и ввод (`Screen`): один на программу. `Open(width, height, title)`, `Show(texture)`,
+/// `IsOpen()`, `IsKeyDown(key)`, `WasKeyPressed(key)`, `MouseX()`, `MouseY()`, `Close()`.
+pub(crate) const SCREEN_METHODS: [&str; 8] = [
+    "Open",
+    "Show",
+    "IsOpen",
+    "IsKeyDown",
+    "WasKeyPressed",
+    "MouseX",
+    "MouseY",
+    "Close",
+];
+
+/// Ошибки экрана: показать негде, уже открыт, не открыт, система отказала.
+pub(crate) const SCREEN_ERROR_TYPE: &str = "ScreenError";
+pub(crate) const SCREEN_ERROR_VARIANTS: [&str; 4] =
+    ["Unavailable", "AlreadyOpen", "NotOpen", "Failed"];
+
+/// Клавиши и кнопки мыши (`Key.Space`, `Key.MouseLeft`). Порядок — как в таблице `screen::KEYS`
+/// (там же коды USB HID).
+pub(crate) const KEY_TYPE: &str = "Key";
+pub(crate) const KEY_VARIANTS: [&str; 84] = [
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "Digit1",
+    "Digit2",
+    "Digit3",
+    "Digit4",
+    "Digit5",
+    "Digit6",
+    "Digit7",
+    "Digit8",
+    "Digit9",
+    "Digit0",
+    "Enter",
+    "Escape",
+    "Backspace",
+    "Tab",
+    "Space",
+    "Minus",
+    "Equals",
+    "LeftBracket",
+    "RightBracket",
+    "Backslash",
+    "Semicolon",
+    "Apostrophe",
+    "Grave",
+    "Comma",
+    "Period",
+    "Slash",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+    "Insert",
+    "Home",
+    "PageUp",
+    "Delete",
+    "End",
+    "PageDown",
+    "Right",
+    "Left",
+    "Down",
+    "Up",
+    "LeftControl",
+    "LeftShift",
+    "LeftAlt",
+    "RightControl",
+    "RightShift",
+    "RightAlt",
+    "MouseLeft",
+    "MouseRight",
+    "MouseMiddle",
+    "Unknown",
+];
 
 /// Время: `Clock.Nanoseconds()` — монотонное время, `Clock.Sleep(microseconds)` — ждать.
 pub(crate) const CLOCK_METHODS: [&str; 2] = ["Nanoseconds", "Sleep"];

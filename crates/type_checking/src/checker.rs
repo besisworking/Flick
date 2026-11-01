@@ -144,6 +144,9 @@ pub(crate) struct LibraryTypes {
     pub(crate) group_values: Option<SymbolId>,
     pub(crate) gpu_thread: Option<SymbolId>,
     pub(crate) gpu_error: Option<SymbolId>,
+    pub(crate) screen: Option<SymbolId>,
+    pub(crate) screen_error: Option<SymbolId>,
+    pub(crate) key: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -380,6 +383,18 @@ impl<'a> Checker<'a> {
                     self.library.gpu_error = Some(symbol_id);
                     0
                 }
+                "Screen" => {
+                    self.library.screen = Some(symbol_id);
+                    0
+                }
+                "ScreenError" => {
+                    self.library.screen_error = Some(symbol_id);
+                    0
+                }
+                "Key" => {
+                    self.library.key = Some(symbol_id);
+                    0
+                }
                 // Массив в памяти видеокарты — ресурс: освобождается сам, когда кончается
                 // владелец.
                 "GpuArray" => {
@@ -592,6 +607,8 @@ impl<'a> Checker<'a> {
             self.library.text_error,
             self.library.file_error,
             self.library.gpu_error,
+            self.library.screen_error,
+            self.library.key,
         ]
         .into_iter()
         .flatten()

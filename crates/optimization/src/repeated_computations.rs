@@ -140,6 +140,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::FileDelete { .. }
         | Operation::ClockNanoseconds
         | Operation::ClockSleep { .. }
+        | Operation::Screen { .. }
         | Operation::GpuRun { .. }
         | Operation::GpuDraw { .. }
         | Operation::PortWrite { .. }

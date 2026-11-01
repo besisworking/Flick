@@ -456,6 +456,17 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::FileExists { path } => format!("file_exists v{}", path.0),
         Operation::FileDelete { path, .. } => format!("file_delete v{}", path.0),
         Operation::ClockNanoseconds => "clock_nanoseconds".to_string(),
+        Operation::Screen {
+            request, arguments, ..
+        } => {
+            let values: Vec<String> = arguments
+                .iter()
+                .map(|value| format!("v{}", value.0))
+                .collect();
+            format!("screen_{} {}", request.name(), values.join(", "))
+                .trim_end()
+                .to_string()
+        }
         Operation::ClockSleep { microseconds } => format!("clock_sleep v{}", microseconds.0),
         Operation::GpuDraw {
             vertex,
