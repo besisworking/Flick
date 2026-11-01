@@ -1,0 +1,116 @@
+module standard.text
+
+test SplitKeepsEmptyParts
+{
+    let expected = ["a", "", "bc", ""]
+    mutable index count = 0
+    for (let part in Split("a,,bc,", ",")) maximum_iterations 10
+    {
+        Test.Expect(count < expected.count && part == expected[count])
+        count = count + 1
+    }
+    Test.Expect(count == 4)
+}
+
+test SplitByALongSeparator
+{
+    let expected = ["key", "value = 2"]
+    mutable index count = 0
+    for (let part in Split("key = value = 2", " = ")) maximum_iterations 10
+    {
+        if (count == 0)
+        {
+            Test.Expect(part == expected[0])
+        }
+        count = count + 1
+    }
+    Test.Expect(count == 3)
+    mutable index whole = 0
+    for (let part in Split("", ",")) maximum_iterations 10
+    {
+        Test.Expect(part == "")
+        whole = whole + 1
+    }
+    Test.Expect(whole == 1)
+}
+
+test LinesDropCarriageReturnsAndTheLastNewline
+{
+    let expected = ["first", "", "third"]
+    mutable index count = 0
+    for (let line in Lines("first\r\n\nthird\n")) maximum_iterations 10
+    {
+        Test.Expect(count < expected.count && line == expected[count])
+        count = count + 1
+    }
+    Test.Expect(count == 3)
+    mutable index none = 0
+    for (let _ in Lines("")) maximum_iterations 10
+    {
+        none = none + 1
+    }
+    Test.Expect(none == 0)
+}
+
+test WordsSkipRunsOfSpaces
+{
+    let expected = ["move", "10", "-20"]
+    mutable index count = 0
+    for (let word in Words("  move \t 10\n-20  ")) maximum_iterations 10
+    {
+        Test.Expect(count < expected.count && word == expected[count])
+        count = count + 1
+    }
+    Test.Expect(count == 3)
+}
+
+test TrimRemovesSpacesAtTheEdges
+{
+    Test.Expect(Trim("  width = 1920 \r\n") == "width = 1920")
+    Test.Expect(Trim(" \t ") == "")
+    Test.Expect(TrimStart("  ёж ") == "ёж ")
+    Test.Expect(TrimEnd("  ёж ") == "  ёж")
+}
+
+test ASettingsFileIsReadLineByLine
+{
+    mutable int32 width = 0
+    mutable int32 height = 0
+    for (let line in Lines("# экран\nwidth = 1920\n\nheight= 1080\n")) maximum_iterations 10
+    {
+        let clean = Trim(line)
+        if (clean.byteCount == 0 || StartsWith(clean, "#"))
+        {
+            continue
+        }
+        mutable index field = 0
+        mutable Text name = ""
+        for (let part in Split(clean, "=")) maximum_iterations 3
+        {
+            if (field == 0)
+            {
+                name = Trim(part)
+            }
+            else
+            {
+                match (int32.Parse(Trim(part)))
+                {
+                    Some(value) =>
+                    {
+                        if (name == "width")
+                        {
+                            width = value
+                        }
+                        if (name == "height")
+                        {
+                            height = value
+                        }
+                    }
+                    None => Test.Expect(false)
+                }
+            }
+            field = field + 1
+        }
+    }
+    Test.Expect(width == 1920 && height == 1080)
+}

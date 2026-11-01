@@ -1,0 +1,163 @@
+module standard.text
+
+// Разбор текста на части без копирования: каждая часть — `Part` того же текста и живёт
+// столько же, сколько он. Нужен для настроек, уровней в текстовом виде, команд консоли.
+
+/// Курсор частей между разделителями: `for (let field in Split(line, ","))`.
+/// Пустые части сохраняются (`"a,,b"` → `a`, пустая, `b`); текст без разделителя — одна
+/// часть; пустой текст — одна пустая часть. Пустой разделитель — весь текст одной частью.
+public struct TextParts
+{
+    Text text
+    Text separator
+    index position
+    boolean finished
+}
+
+/// Части `text` между вхождениями `separator`.
+public realtime function TextParts Split(Text text, Text separator)
+{
+    return TextParts{text: text, separator: separator, position: 0, finished: false}
+}
+
+extend TextParts
+{
+    public realtime function Option<Text> Next(exclusive this)
+    {
+        if (this.finished)
+        {
+            return Option.None
+        }
+        let bytes = this.text.Bytes()
+        let wanted = this.separator.Bytes()
+        let start = this.position
+        if (wanted.count > 0 && wanted.count <= bytes.count)
+        {
+            for (index at in start..bytes.count - wanted.count + 1)
+            {
+                if (bytes[at] == wanted[0] && SameBytes(bytes, at, wanted))
+                {
+                    this.position = at + wanted.count
+                    return Option.Some(this.text.Part(start, at))
+                }
+            }
+        }
+        this.finished = true
+        return Option.Some(this.text.Part(start, bytes.count))
+    }
+}
+
+/// Курсор строк: `for (let line in Lines(file))`. Разделитель — `\n`; `\r` перед ним
+/// отбрасывается (файлы Windows). Перевод строки в самом конце не даёт лишней пустой
+/// строки; пустой текст — ни одной строки.
+public struct TextLines
+{
+    Text text
+    index position
+}
+
+/// Строки текста.
+public realtime function TextLines Lines(Text text)
+{
+    return TextLines{text: text, position: 0}
+}
+
+extend TextLines
+{
+    public realtime function Option<Text> Next(exclusive this)
+    {
+        let bytes = this.text.Bytes()
+        let start = this.position
+        if (start >= bytes.count)
+        {
+            return Option.None
+        }
+        mutable index end = start
+        while (end < bytes.count && bytes[end] != 10) maximum_iterations bytes.count
+        {
+            end = end + 1
+        }
+        this.position = end + 1
+        mutable index lineEnd = end
+        if (lineEnd > start && bytes[lineEnd - 1] == 13)
+        {
+            lineEnd = lineEnd - 1
+        }
+        return Option.Some(this.text.Part(start, lineEnd))
+    }
+}
+
+/// Курсор слов: части между пробелами, табуляциями и переводами строк; пустых слов нет.
+/// `for (let word in Words("move  10 20"))` → `move`, `10`, `20`.
+public struct TextWords
+{
+    Text text
+    index position
+}
+
+/// Слова текста.
+public realtime function TextWords Words(Text text)
+{
+    return TextWords{text: text, position: 0}
+}
+
+extend TextWords
+{
+    public realtime function Option<Text> Next(exclusive this)
+    {
+        let bytes = this.text.Bytes()
+        mutable index start = this.position
+        while (start < bytes.count && IsSpace(bytes[start])) maximum_iterations bytes.count
+        {
+            start = start + 1
+        }
+        if (start >= bytes.count)
+        {
+            this.position = start
+            return Option.None
+        }
+        mutable index end = start
+        while (end < bytes.count && !IsSpace(bytes[end])) maximum_iterations bytes.count
+        {
+            end = end + 1
+        }
+        this.position = end
+        return Option.Some(this.text.Part(start, end))
+    }
+}
+
+/// Текст без пробелов, табуляций и переводов строк по краям (та же память).
+public realtime function Text Trim(Text text)
+{
+    return TrimEnd(TrimStart(text))
+}
+
+/// Текст без пробелов в начале.
+public realtime function Text TrimStart(Text text)
+{
+    let bytes = text.Bytes()
+    mutable index start = 0
+    while (start < bytes.count && IsSpace(bytes[start])) maximum_iterations bytes.count
+    {
+        start = start + 1
+    }
+    return text.Part(start, bytes.count)
+}
+
+/// Текст без пробелов в конце.
+public realtime function Text TrimEnd(Text text)
+{
+    let bytes = text.Bytes()
+    mutable index end = bytes.count
+    while (end > 0 && IsSpace(bytes[end - 1])) maximum_iterations bytes.count
+    {
+        end = end - 1
+    }
+    return text.Part(0, end)
+}
+
+/// Пробел, табуляция, перевод строки, возврат каретки.
+realtime function boolean IsSpace(uint8 byte)
+{
+    return byte == 32 || byte == 9 || byte == 10 || byte == 13
+}

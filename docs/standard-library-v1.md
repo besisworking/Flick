@@ -525,6 +525,30 @@ match (line.ToText(frame)) { ... }
 `EndsWith(text, suffix)`, `Contains(text, part)`, `FindByte(text, part)` → `Option<index>`
 (номер байта), `CharacterByteCount(code)` (сколько байтов UTF-8 у символа).
 
+Разбор текста без копирования — каждая часть есть `Part` исходного текста и живёт столько
+же, сколько он; всё `realtime`:
+
+| Функция | Что даёт |
+|---|---|
+| `Lines(text)` | курсор строк: разделитель `\n`, `\r` перед ним отбрасывается; перевод строки в конце не даёт пустой строки |
+| `Split(text, separator)` | курсор частей между разделителями; пустые части сохраняются (`"a,,b"` → три части) |
+| `Words(text)` | курсор слов между пробелами, табуляциями и переводами строк; пустых нет |
+| `Trim(text)`, `TrimStart(text)`, `TrimEnd(text)` | текст без пробельных символов по краям |
+
+```flick
+for (let line in Lines(settings)) maximum_iterations 1000
+{
+    let clean = Trim(line)
+    if (clean.byteCount == 0 || StartsWith(clean, "#"))
+    {
+        continue
+    }
+    for (let word in Words(clean)) maximum_iterations 16 { ... }
+}
+```
+
+Числа из частей — `int32.Parse(part)`, `float32.Parse(part)`.
+
 ## `standard.processor`
 
 `DetectProcessorFeatures()` → `ProcessorFeatures` — что умеет процессор, с учётом того, что
