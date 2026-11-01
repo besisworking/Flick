@@ -1031,6 +1031,9 @@ impl Translator<'_, '_> {
             Terminator::Trap(IrTrapCode::RegionFull) => {
                 self.emit_trap(RuntimeTrap::RegionFull);
             }
+            Terminator::Trap(IrTrapCode::SplitLengthsDiffer) => {
+                self.emit_trap(RuntimeTrap::SplitLengthsDiffer);
+            }
         }
         Ok(())
     }

@@ -3574,3 +3574,63 @@ fn a_region_lent_to_an_inner_region_is_not_used() {
         vec!["error: `frame` is lent to the region `scratch` until the end of its block"]
     );
 }
+
+#[test]
+fn split_arguments_divide_arrays_between_task_pieces() {
+    assert_eq!(
+        analyze_one(&[
+            "task void Move(exclusive Array<float32> values, shared Array<float32> settings)",
+            "{",
+            "}",
+            "",
+            "task void Fill(exclusive Array<float32> values, exclusive Array<float32> total)",
+            "{",
+            "}",
+            "",
+            "task void Count(shared Array<float32> values, shared Region frame)",
+            "{",
+            "}",
+            "",
+            "task void Scale(exclusive Array<float32> values, float32 factor)",
+            "{",
+            "}",
+            "",
+            "function void Use(",
+            "    exclusive Array<float32> values,",
+            "    exclusive Array<float32> other,",
+            "    shared Array<float32> settings,",
+            "    shared Region frame,",
+            "    float32 factor",
+            ")",
+            "{",
+            "    parallel",
+            "    {",
+            "        Move(split values, settings)",
+            "    }",
+            "    parallel",
+            "    {",
+            "        Fill(split values, other)",
+            "    }",
+            "    parallel",
+            "    {",
+            "        Count(split settings, frame)",
+            "    }",
+            "    parallel",
+            "    {",
+            "        Scale(split values, split factor)",
+            "    }",
+            "    Move(split values, settings)",
+            "}",
+        ])
+        .messages()
+        .into_iter()
+        .filter(|message| message.starts_with("error"))
+        .collect::<Vec<_>>(),
+        vec![
+            "error: every piece of `Fill` would change this at the same time: it is `exclusive` but not split",
+            "error: every piece of `Count` would allocate in this region at the same time",
+            "error: only an `Array` can be split, not `float32`",
+            "error: `split` divides an array between the pieces of a task in `parallel`",
+        ]
+    );
+}

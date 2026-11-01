@@ -647,6 +647,9 @@ pub enum ExpressionKind {
 pub struct Argument {
     pub name: Option<Name>,
     pub value: Expression,
+    /// `split bodies` в вызове задачи `parallel`: массив делится на куски, задача идёт на
+    /// каждом куске на своём ядре.
+    pub is_split: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

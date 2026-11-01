@@ -289,7 +289,7 @@ impl Lowerer<'_> {
         self.u32_binary(state, BinaryOperator::Add, partial, plane)
     }
 
-    fn index_binary(
+    pub(crate) fn index_binary(
         &mut self,
         state: &mut FunctionState,
         operator: BinaryOperator,

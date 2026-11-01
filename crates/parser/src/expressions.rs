@@ -349,8 +349,19 @@ impl Parser<'_> {
         } else {
             None
         };
+        // `split bodies`: слово `split` перед именем (а не имя `split` само по себе).
+        let is_split = self.at(TokenKind::Identifier)
+            && self.text_of(self.current()) == "split"
+            && self.nth(1).kind == TokenKind::Identifier;
+        if is_split {
+            self.advance();
+        }
         let value = self.parse_expression()?;
-        Ok(Argument { name, value })
+        Ok(Argument {
+            name,
+            value,
+            is_split,
+        })
     }
 
     // ----- Простые выражения -----

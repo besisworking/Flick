@@ -160,9 +160,16 @@ fn is_wrapped_in_parentheses(expression: &Expression) -> bool {
 fn render_arguments(arguments: &[Argument]) -> String {
     let rendered: Vec<String> = arguments
         .iter()
-        .map(|argument| match &argument.name {
-            Some(name) => format!("{}: {}", name.text, render_top_level(&argument.value)),
-            None => render_top_level(&argument.value),
+        .map(|argument| {
+            let split = if argument.is_split { "split " } else { "" };
+            match &argument.name {
+                Some(name) => format!(
+                    "{}: {split}{}",
+                    name.text,
+                    render_top_level(&argument.value)
+                ),
+                None => format!("{split}{}", render_top_level(&argument.value)),
+            }
         })
         .collect();
     rendered.join(", ")

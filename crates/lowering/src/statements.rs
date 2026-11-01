@@ -214,36 +214,7 @@ impl Lowerer<'_> {
                     "`assembly` (it needs the Flick code generator of stage 2)",
                 );
             }
-            StatementKind::Parallel(body) => {
-                let mut calls = Vec::new();
-                for task_statement in &body.statements {
-                    let StatementKind::Expression(expression) = &task_statement.kind else {
-                        return unsupported(task_statement.span, "a `parallel` statement");
-                    };
-                    let ExpressionKind::Call {
-                        callee, arguments, ..
-                    } = &expression.kind
-                    else {
-                        return unsupported(expression.span, "a `parallel` statement");
-                    };
-                    let location = name_resolution::Location {
-                        file: state.file,
-                        span: expression.span,
-                    };
-                    let Some(&target) = self.typed.call_targets.get(&location) else {
-                        return unsupported(expression.span, "a call of an unknown task");
-                    };
-                    let (function, arguments) =
-                        self.lower_call_parts(state, target, callee, arguments, expression)?;
-                    calls.push(intermediate_representation::ParallelCall {
-                        function,
-                        arguments,
-                    });
-                }
-                state
-                    .builder
-                    .append(Operation::Parallel { calls }, IrType::Unit);
-            }
+            StatementKind::Parallel(body) => self.lower_parallel(state, body)?,
             StatementKind::Region(region) => {
                 let capacity = self.lower_expression(state, &region.capacity)?;
                 let (handle, open) = match &region.parent {

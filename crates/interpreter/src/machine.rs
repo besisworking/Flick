@@ -52,6 +52,8 @@ pub enum Trap {
     PointOutsideTexture,
     /// Внутренний регион не поместился в остаток своего региона.
     RegionFull,
+    /// Массивы `split` одной задачи разной длины.
+    SplitLengthsDiffer,
     /// Число не помещается в битовое поле регистра устройства.
     BitFieldOverflow,
     /// Не сбылось ожидание проверки (`Test.Expect`).
@@ -97,6 +99,10 @@ impl fmt::Display for Trap {
             Trap::PointOutsideTexture => {
                 write!(formatter, "a point outside a texture or a depth buffer")
             }
+            Trap::SplitLengthsDiffer => write!(
+                formatter,
+                "the arrays split between the pieces of a `parallel` task have different lengths"
+            ),
             Trap::RegionFull => write!(
                 formatter,
                 "an inner region does not fit into the rest of its parent region"
@@ -579,6 +585,9 @@ impl<'module> Machine<'module> {
                 }
                 Terminator::Trap(TrapCode::RegionFull) => {
                     return Err(Trap::RegionFull);
+                }
+                Terminator::Trap(TrapCode::SplitLengthsDiffer) => {
+                    return Err(Trap::SplitLengthsDiffer);
                 }
                 Terminator::Trap(TrapCode::DeviceAccessOutOfBounds) => {
                     return Err(Trap::DeviceAccessOutOfBounds);

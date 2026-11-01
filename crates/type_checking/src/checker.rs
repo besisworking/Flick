@@ -203,6 +203,8 @@ pub(crate) struct Checker<'a> {
     /// Регионы, отданные внутреннему (`region scratch capacity N in frame`), и имя
     /// внутреннего: пока идёт его блок, ими пользоваться нельзя.
     pub(crate) lent_regions: Vec<(SymbolId, String)>,
+    /// Вызовы задач блоков `parallel` (место вызова): только в них можно `split`.
+    pub(crate) parallel_calls: std::collections::HashSet<Span>,
     /// Методы `cleanup` и места, где компилятор освобождает ресурсы.
     pub(crate) cleanups: crate::Cleanups,
     /// Ядра видеокарты и размеры их групп потоков.
@@ -273,6 +275,7 @@ impl<'a> Checker<'a> {
             registers: HashMap::new(),
             hardware_depth: 0,
             lent_regions: Vec::new(),
+            parallel_calls: std::collections::HashSet::new(),
             cleanups: crate::Cleanups::default(),
             kernels: HashMap::new(),
             group_plans: HashMap::new(),

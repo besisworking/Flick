@@ -1500,4 +1500,6 @@ pub enum TrapCode {
     /// Внутренний регион (`region scratch capacity N in frame`) не поместился в остаток
     /// своего региона.
     RegionFull,
+    /// Массивы `split` одной задачи `parallel` разной длины.
+    SplitLengthsDiffer,
 }

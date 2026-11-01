@@ -2515,6 +2515,15 @@ impl Checker<'_> {
         span: Span,
         mut inference: Inference,
     ) -> Type {
+        for argument in arguments.iter().filter(|argument| argument.is_split) {
+            if !self.parallel_calls.contains(&span) {
+                self.error(
+                    argument.value.span,
+                    "`split` divides an array between the pieces of a task in `parallel`".to_string(),
+                    Some("write it in a task call of a `parallel` block: `parallel { Move(split bodies) }`".to_string()),
+                );
+            }
+        }
         if !explicit_type_arguments.is_empty() {
             let lowered: Vec<Type> = explicit_type_arguments
                 .iter()
@@ -2754,4 +2763,26 @@ pub fn byte_method(name: &str) -> Option<(u8, bool, bool)> {
         _ => return None,
     };
     Some((width, big_endian, is_write))
+}
+
+/// Аргументы в порядке параметров: сначала позиционные, затем именованные.
+pub(crate) fn order_arguments_of<'e>(
+    arguments: &'e [Argument],
+    parameters: &[FieldInfo],
+) -> Vec<Option<&'e Argument>> {
+    let mut ordered: Vec<Option<&Argument>> = vec![None; parameters.len()];
+    for (position, argument) in arguments.iter().enumerate() {
+        let index = match &argument.name {
+            Some(name) => parameters
+                .iter()
+                .position(|parameter| parameter.name.as_deref() == Some(name.text.as_str())),
+            None => Some(position),
+        };
+        if let Some(index) = index
+            && index < ordered.len()
+        {
+            ordered[index] = Some(argument);
+        }
+    }
+    ordered
 }

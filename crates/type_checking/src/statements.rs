@@ -133,6 +133,12 @@ impl Checker<'_> {
                 _ => None,
             };
             let is_task_call = task.is_some();
+            if let (Some(task), StatementKind::Expression(expression)) = (task, &statement.kind)
+                && let ExpressionKind::Call { arguments, .. } = &expression.kind
+                && arguments.iter().any(|argument| argument.is_split)
+            {
+                self.check_split_call(task, arguments);
+            }
             // Задача в `parallel` ничего не возвращает: результат некому было бы взять.
             if let Some(task) = task
                 && let Some(signature) = self.functions.get(&task)
@@ -154,6 +160,54 @@ impl Checker<'_> {
                     statement.span,
                     "a `parallel` block may only call tasks".to_string(),
                     Some("declare the work as `task void Name(...)` and call it here".to_string()),
+                );
+            }
+        }
+    }
+
+    /// Задача с `split`: куски массивов идут разным ядрам, остальное — всем кускам сразу.
+    /// Поэтому делятся только массивы, а то, что получают все куски, менять нельзя (одно
+    /// место меняли бы несколько ядер) и регион не передаётся (сдвигали бы один указатель).
+    fn check_split_call(&mut self, task: SymbolId, arguments: &[syntax_tree::Argument]) {
+        let Some(signature) = self.functions.get(&task).cloned() else {
+            return;
+        };
+        let ordered = crate::calls::order_arguments_of(arguments, &signature.parameters);
+        let task_name = self.symbol_name(task).to_string();
+        for (argument, parameter) in ordered.into_iter().zip(&signature.parameters) {
+            let Some(argument) = argument else {
+                continue;
+            };
+            let argument_type = self
+                .expression_types
+                .get(&self.location(argument.value.span))
+                .cloned()
+                .unwrap_or(Type::Error);
+            if argument.is_split {
+                if !argument_type.is_error() && self.array_element(&argument_type).is_none() {
+                    let description = self.describe(&argument_type);
+                    self.error(
+                        argument.value.span,
+                        format!("only an `Array` can be split, not `{description}`"),
+                        None,
+                    );
+                }
+                continue;
+            }
+            if parameter.passing == Some(syntax_tree::PassingMode::Exclusive) {
+                self.error(
+                    argument.value.span,
+                    format!(
+                        "every piece of `{task_name}` would change this at the same time: it is `exclusive` but not split"
+                    ),
+                    Some("split it too (`split values`), or pass it as `shared`".to_string()),
+                );
+            } else if matches!(self.underlying(&argument_type), Type::Named { symbol, .. } if Some(symbol) == self.library.region)
+            {
+                self.error(
+                    argument.value.span,
+                    format!("every piece of `{task_name}` would allocate in this region at the same time"),
+                    Some("give the task its results as split `exclusive` arrays instead".to_string()),
                 );
             }
         }
@@ -332,6 +386,11 @@ impl Checker<'_> {
             }
             StatementKind::Loop(body) => self.check_block(body),
             StatementKind::Parallel(body) => {
+                for task_statement in &body.statements {
+                    if let StatementKind::Expression(expression) = &task_statement.kind {
+                        self.parallel_calls.insert(expression.span);
+                    }
+                }
                 self.check_block(body);
                 self.check_parallel_block(body);
             }
