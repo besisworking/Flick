@@ -3629,7 +3629,7 @@ fn split_arguments_divide_arrays_between_task_pieces() {
         vec![
             "error: every piece of `Fill` would change this at the same time: it is `exclusive` but not split",
             "error: every piece of `Count` would allocate in this region at the same time",
-            "error: only an `Array` can be split, not `float32`",
+            "error: only an `Array` or `Columns` can be split, not `float32`",
             "error: `split` divides an array between the pieces of a task in `parallel`",
         ]
     );

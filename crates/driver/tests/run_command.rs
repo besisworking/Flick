@@ -893,3 +893,102 @@ fn split_tasks_give_the_same_answer_on_all_cores() {
         );
     }
 }
+
+#[test]
+fn split_columns_give_the_same_answer() {
+    let program = [
+        "struct Body",
+        "{",
+        "    public vector3_float32 position",
+        "    public vector3_float32 velocity",
+        "    public float32 mass",
+        "}",
+        "",
+        "realtime task void Move(exclusive Columns<Body> bodies, shared Array<float32> settings)",
+        "{",
+        "    let gravity = vector3_float32{x: 0.0, y: settings[0], z: 0.0}",
+        "    let step = settings[1]",
+        "    for (let i in 0..bodies.count)",
+        "    {",
+        "        for (let _ in 0..8)",
+        "        {",
+        "            bodies[i].velocity = bodies[i].velocity + gravity.Scaled(step * bodies[i].mass)",
+        "            bodies[i].position = bodies[i].position + bodies[i].velocity.Scaled(step)",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "may_block function float64 Run(index count, uint32 frames, boolean split)",
+        "{",
+        "    region world capacity 100000000",
+        "    {",
+        "        let zero = vector3_float32{x: 0.0, y: 0.0, z: 0.0}",
+        "        float32 none = 0.0",
+        "        var bodies = match (world.NewColumns(count, Body{position: zero, velocity: zero, mass: 1.0}))",
+        "        {",
+        "            Ok(made) => made",
+        "            Error(_) => return -1.0",
+        "        }",
+        "        var settings = match (world.NewArray(2, none))",
+        "        {",
+        "            Ok(made) => made",
+        "            Error(_) => return -1.0",
+        "        }",
+        "        settings[0] = -9.8",
+        "        settings[1] = 0.002",
+        "        for (let i in 0..count)",
+        "        {",
+        "            let f = float32.NearestFrom(i % 1000)",
+        "            bodies[i] = Body{",
+        "                position: vector3_float32{x: f, y: 10.0, z: 0.0},",
+        "                velocity: vector3_float32{x: 1.0, y: f * 0.001, z: 0.0},",
+        "                mass: 1.0 + f * 0.001",
+        "            }",
+        "        }",
+        "        for (let _ in 0..frames)",
+        "        {",
+        "            if (split)",
+        "            {",
+        "                parallel",
+        "                {",
+        "                    Move(split bodies, settings)",
+        "                }",
+        "            }",
+        "            else",
+        "            {",
+        "                Move(bodies, settings)",
+        "            }",
+        "        }",
+        "        mutable float64 sum = 0.0",
+        "        for (let i in 0..count)",
+        "        {",
+        "            sum = sum + float64.From(bodies[i].position.y) + float64.From(bodies[i].velocity.x)",
+        "        }",
+        "        return sum",
+        "    }",
+        "}",
+    ];
+    for options in [&[][..], &["--interpreter"][..]] {
+        let together = run(
+            "split_columns",
+            &program,
+            options,
+            "game.Run",
+            &["5000", "2", "true"],
+        );
+        let alone = run(
+            "split_columns",
+            &program,
+            options,
+            "game.Run",
+            &["5000", "2", "false"],
+        );
+        assert_eq!(
+            together.status.code(),
+            Some(0),
+            "{}",
+            standard_error(&together)
+        );
+        assert_eq!(standard_output(&together), standard_output(&alone));
+    }
+}

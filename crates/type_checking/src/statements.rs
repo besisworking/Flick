@@ -184,11 +184,14 @@ impl Checker<'_> {
                 .cloned()
                 .unwrap_or(Type::Error);
             if argument.is_split {
-                if !argument_type.is_error() && self.array_element(&argument_type).is_none() {
+                if !argument_type.is_error()
+                    && self.array_element(&argument_type).is_none()
+                    && self.columns_element(&argument_type).is_none()
+                {
                     let description = self.describe(&argument_type);
                     self.error(
                         argument.value.span,
-                        format!("only an `Array` can be split, not `{description}`"),
+                        format!("only an `Array` or `Columns` can be split, not `{description}`"),
                         None,
                     );
                 }

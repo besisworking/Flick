@@ -103,9 +103,7 @@ impl Lowerer<'_> {
                     }
                 })
                 .collect();
-            let count = state
-                .builder
-                .append(Operation::ArrayCount { array: arrays[0].0 }, INDEX);
+            let count = length_of(state, arrays[0].0, &arrays[0].1);
             self.require_equal_lengths(state, count, &arrays[1..]);
             if alone {
                 // Короткий массив — прямо здесь, одним вызовом.
@@ -168,14 +166,8 @@ impl Lowerer<'_> {
         for piece in 0..PIECES {
             let mut arguments = task.arguments.clone();
             for (&(position, exclusive), (array, array_type)) in task.splits.iter().zip(arrays) {
-                let slice = state.builder.append(
-                    Operation::ArraySlice {
-                        array: *array,
-                        start: bounds[piece],
-                        end: bounds[piece + 1],
-                    },
-                    array_type.clone(),
-                );
+                let slice =
+                    self.piece_of(state, *array, array_type, bounds[piece], bounds[piece + 1]);
                 arguments[position] = if exclusive {
                     let place = state.builder.append(
                         Operation::StackSlot {
@@ -203,6 +195,54 @@ impl Lowerer<'_> {
         calls
     }
 
+    /// Кусок `[start, end)`: у массива — срез, у `Columns` — срезы всех столбцов и новое
+    /// число элементов.
+    fn piece_of(
+        &mut self,
+        state: &mut FunctionState,
+        value: ValueId,
+        value_type: &IrType,
+        start: ValueId,
+        end: ValueId,
+    ) -> ValueId {
+        let IrType::Struct(layout) = value_type else {
+            return state.builder.append(
+                Operation::ArraySlice {
+                    array: value,
+                    start,
+                    end,
+                },
+                value_type.clone(),
+            );
+        };
+        let field_types: Vec<IrType> = self.module.structs[layout.0]
+            .fields
+            .iter()
+            .map(|(_, field_type)| field_type.clone())
+            .collect();
+        let mut fields = vec![self.index_binary(state, BinaryOperator::Subtract, end, start)];
+        for (field, field_type) in field_types.iter().enumerate().skip(1) {
+            let column = state
+                .builder
+                .append(Operation::ExtractField { value, field }, field_type.clone());
+            fields.push(state.builder.append(
+                Operation::ArraySlice {
+                    array: column,
+                    start,
+                    end,
+                },
+                field_type.clone(),
+            ));
+        }
+        state.builder.append(
+            Operation::MakeStruct {
+                layout: *layout,
+                fields,
+            },
+            value_type.clone(),
+        )
+    }
+
     /// Остальные массивы `split` — той же длины, что первый; иначе остановка.
     fn require_equal_lengths(
         &mut self,
@@ -210,10 +250,8 @@ impl Lowerer<'_> {
         count: ValueId,
         others: &[(ValueId, IrType)],
     ) {
-        for (array, _) in others {
-            let other = state
-                .builder
-                .append(Operation::ArrayCount { array: *array }, INDEX);
+        for (array, array_type) in others {
+            let other = length_of(state, *array, array_type);
             let same = state.builder.append(
                 Operation::Compare {
                     comparison: Comparison::Equal,
@@ -231,5 +269,17 @@ impl Lowerer<'_> {
                 .terminate(Terminator::Trap(TrapCode::SplitLengthsDiffer));
             state.builder.switch_to(fine);
         }
+    }
+}
+
+/// Число элементов массива или `Columns` (первое поле — число).
+fn length_of(state: &mut FunctionState, value: ValueId, value_type: &IrType) -> ValueId {
+    match value_type {
+        IrType::Struct(_) => state
+            .builder
+            .append(Operation::ExtractField { value, field: 0 }, INDEX),
+        _ => state
+            .builder
+            .append(Operation::ArrayCount { array: value }, INDEX),
     }
 }
