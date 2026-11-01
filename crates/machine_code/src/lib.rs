@@ -217,6 +217,9 @@ pub struct CompiledFunctions {
     /// Места остановок в тексте программы: обработчик остановки получает номер места
     /// (с единицы; 0 — место неизвестно).
     pub trap_sites: Vec<intermediate_representation::SourcePosition>,
+    /// Вызовы в машинном коде каждой функции: `(начало, конец, номер места)` — смещения от
+    /// начала функции; номер — в `trap_sites` (с единицы).
+    pub call_sites: HashMap<FuncId, Vec<(u32, u32, u32)>>,
 }
 
 /// Функции, до которых можно дойти вызовами из `entry` (включая её саму).
@@ -396,6 +399,9 @@ pub fn compile_functions<M: CodeModule>(
     let mut trap_signature = target.make_signature();
     trap_signature.params.push(AbiParam::new(types::I32));
     trap_signature.params.push(AbiParam::new(types::I32));
+    trap_signature
+        .params
+        .push(AbiParam::new(target.target_config().pointer_type()));
     let trap_handler = target
         .declare_function(TRAP_HANDLER_NAME, Linkage::Import, &trap_signature)
         .map_err(|error| vec![module_error(TRAP_HANDLER_NAME, error)])?;
@@ -406,6 +412,7 @@ pub fn compile_functions<M: CodeModule>(
         texts: HashMap::new(),
         constant_arrays: HashMap::new(),
         trap_sites: Vec::new(),
+        call_sites: HashMap::new(),
     };
     define_text_constants(target, module, functions, &mut compiled)
         .map_err(|error| vec![module_error("text constants", *error)])?;
@@ -457,6 +464,17 @@ pub fn compile_functions<M: CodeModule>(
             Ok(()) => {
                 if let Err(error) = target.define_function(id, &mut context) {
                     errors.push(module_error(&ir_function.name, error));
+                } else if let Some(code) = context.compiled_code() {
+                    let calls: Vec<(u32, u32, u32)> = code
+                        .buffer
+                        .get_srclocs_sorted()
+                        .iter()
+                        .filter(|place| !place.loc.is_default())
+                        .map(|place| (place.start, place.end, place.loc.bits()))
+                        .collect();
+                    if !calls.is_empty() {
+                        compiled.call_sites.insert(id, calls);
+                    }
                 }
             }
             Err(message) => errors.push(CodeGenerationError {

@@ -79,7 +79,7 @@ impl std::fmt::Display for ExecutionError {
 
 /// Обработчик остановки для машинного кода. Не возвращается: возврат в код, который
 /// нарушил правило языка, невозможен.
-extern "C" fn flick_runtime_trap(code: i32, site: i32) -> ! {
+extern "C" fn flick_runtime_trap(code: i32, site: i32, frame: *const u64) -> ! {
     let reason = RuntimeTrap::from_code(code).map_or("an unknown reason", RuntimeTrap::message);
     let place = usize::try_from(site)
         .ok()
@@ -93,8 +93,71 @@ extern "C" fn flick_runtime_trap(code: i32, site: i32) -> ! {
         .map(|place| format!(" at {place}"))
         .unwrap_or_default();
     eprintln!("the program stopped: {reason}{place}");
+    for line in calls_from(frame) {
+        eprintln!("    called from {line}");
+    }
     std::process::exit(TRAP_EXIT_CODE)
 }
+
+/// Места вызовов по цепочке кадров машинного кода, начиная с кадра `frame`: в кадре по
+/// указателю — указатель кадра вызывающего, за ним — адрес возврата. Идти дальше можно,
+/// только пока адрес возврата — внутри нашего кода (там кадры точно с указателями);
+/// одинаковые подряд (рекурсия) — одной строкой с числом.
+#[allow(unsafe_code)]
+fn calls_from(frame: *const u64) -> Vec<String> {
+    let Ok(calls) = CALL_SITES.lock() else {
+        return Vec::new();
+    };
+    let Ok(sites) = TRAP_SITES.lock() else {
+        return Vec::new();
+    };
+    let mut places: Vec<String> = Vec::new();
+    let mut current = frame;
+    for _ in 0..10_000 {
+        if current.is_null() || !(current as usize).is_multiple_of(8) {
+            break;
+        }
+        // SAFETY: `current` — указатель кадра функции нашего машинного кода (первый — от
+        // самой остановки, следующие — только после проверки, что адрес возврата ведёт в
+        // наш код): по нему лежат два слова — прежний указатель кадра и адрес возврата.
+        let (previous, return_address) = unsafe { (*current, *current.add(1)) };
+        let at = return_address.wrapping_sub(1) as usize;
+        let place = calls
+            .partition_point(|(start, _, _)| *start <= at)
+            .checked_sub(1)
+            .map(|index| calls[index])
+            .filter(|(_, end, _)| at < *end);
+        let Some((_, _, site)) = place else {
+            break;
+        };
+        if let Some(text) = (site as usize)
+            .checked_sub(1)
+            .and_then(|index| sites.get(index))
+        {
+            places.push(text.clone());
+        }
+        current = previous as *const u64;
+    }
+    let mut lines = Vec::new();
+    let mut index = 0;
+    while index < places.len() {
+        let repeats = places[index..]
+            .iter()
+            .take_while(|place| **place == places[index])
+            .count();
+        if repeats > 1 {
+            lines.push(format!("{} ({repeats} times)", places[index]));
+        } else {
+            lines.push(places[index].clone());
+        }
+        index += repeats;
+    }
+    lines
+}
+
+/// Вызовы в машинном коде выполняемой программы: `(начало, конец, номер места)` —
+/// адреса, по возрастанию.
+static CALL_SITES: std::sync::Mutex<Vec<(usize, usize, u32)>> = std::sync::Mutex::new(Vec::new());
 
 /// Места остановок выполняемой программы (`файл:строка:столбец`) — их ставит `run` перед
 /// вызовом: обработчик остановки — функция без контекста.
@@ -198,19 +261,19 @@ fn region_memory(capacity: usize) -> RegionMemory {
     let (size, alignment) = if is_large {
         // Ёмкость больше адресного пространства — нехватка памяти, а не переполнение.
         let Some(size) = size.checked_next_multiple_of(LARGE_PAGE_SIZE) else {
-            flick_runtime_trap(RuntimeTrap::OutOfMemory as i32, 0);
+            flick_runtime_trap(RuntimeTrap::OutOfMemory as i32, 0, std::ptr::null());
         };
         (size, LARGE_PAGE_SIZE)
     } else {
         (size, REGION_ALIGNMENT)
     };
     let Ok(layout) = std::alloc::Layout::from_size_align(size, alignment) else {
-        flick_runtime_trap(RuntimeTrap::OutOfMemory as i32, 0);
+        flick_runtime_trap(RuntimeTrap::OutOfMemory as i32, 0, std::ptr::null());
     };
     // SAFETY: размер не нулевой; память освобождает `RegionMemory::drop` с этой раскладкой.
     let start = unsafe { std::alloc::alloc(layout) };
     if start.is_null() {
-        flick_runtime_trap(RuntimeTrap::OutOfMemory as i32, 0);
+        flick_runtime_trap(RuntimeTrap::OutOfMemory as i32, 0, std::ptr::null());
     }
     if is_large {
         advise_large_pages(start, size);
@@ -845,6 +908,8 @@ pub struct CompiledProgram {
     name: String,
     /// Места остановок (по номеру из машинного кода).
     trap_sites: Vec<String>,
+    /// Вызовы машинного кода: адреса и номер места.
+    call_sites: Vec<(usize, usize, u32)>,
 }
 
 impl CompiledProgram {
@@ -863,6 +928,18 @@ impl CompiledProgram {
         jit.finalize_definitions()
             .map_err(|error| ExecutionError::Setup(error.to_string()))?;
         let address = jit.get_finalized_function(trampoline);
+        // Адреса вызовов: начало функции в памяти плюс смещения из перевода.
+        let mut call_sites: Vec<(usize, usize, u32)> = compiled
+            .call_sites
+            .iter()
+            .flat_map(|(id, calls)| {
+                let start = jit.get_finalized_function(*id) as usize;
+                calls.iter().map(move |(from, to, site)| {
+                    (start + *from as usize, start + *to as usize, *site)
+                })
+            })
+            .collect();
+        call_sites.sort_unstable();
         Ok(CompiledProgram {
             _module: jit,
             trampoline: address,
@@ -873,6 +950,7 @@ impl CompiledProgram {
                 .collect(),
             return_type: ir_function.return_type.clone(),
             name: ir_function.name.clone(),
+            call_sites,
             trap_sites: compiled
                 .trap_sites
                 .iter()
@@ -914,6 +992,9 @@ impl CompiledProgram {
         if let Ok(mut sites) = TRAP_SITES.lock() {
             sites.clone_from(&self.trap_sites);
         }
+        if let Ok(mut calls) = CALL_SITES.lock() {
+            calls.clone_from(&self.call_sites);
+        }
         let mut result = [0u64; 2];
         call_trampoline(self.trampoline, &encoded, &mut result);
         Ok(decode_result(result, &self.return_type))
@@ -946,6 +1027,10 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     // остальные Cranelift сам кладёт в скрытую область памяти.
     flags
         .set("enable_multi_ret_implicit_sret", "true")
+        .map_err(|error| setup(error.to_string()))?;
+    // Указатель кадра в каждой функции: по нему остановка проходит цепочку вызовов.
+    flags
+        .set("preserve_frame_pointers", "true")
         .map_err(|error| setup(error.to_string()))?;
     let isa = cranelift_native::builder()
         .map_err(|error| setup(format!("this processor is not supported: {error}")))?

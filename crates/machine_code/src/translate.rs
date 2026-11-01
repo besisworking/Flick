@@ -845,9 +845,11 @@ impl Translator<'_, '_> {
             None => 0,
         };
         let site = self.builder.ins().iconst(types::I32, site);
+        // Указатель кадра: от него обработчик пройдёт по цепочке вызовов.
+        let frame = self.builder.ins().get_frame_pointer(self.pointer);
         self.builder
             .ins()
-            .call(self.external.trap_handler, &[code, site]);
+            .call(self.external.trap_handler, &[code, site, frame]);
         self.builder.ins().trap(TrapCode::unwrap_user(1));
     }
 
@@ -936,8 +938,27 @@ impl Translator<'_, '_> {
                 if instruction.position.is_some() {
                     self.position = instruction.position;
                 }
+                // Вызов помечается номером своего места: по адресу возврата обработчик
+                // остановки найдёт, откуда вызвана функция (цепочка вызовов).
+                let is_call = matches!(
+                    instruction.operation,
+                    Operation::Call { .. } | Operation::CallIndirect { .. }
+                );
+                match self.position {
+                    Some(position) if is_call => {
+                        self.trap_sites.push(position);
+                        let site = u32::try_from(self.trap_sites.len()).unwrap_or(0);
+                        self.builder
+                            .set_srcloc(cranelift_codegen::ir::SourceLoc::new(site));
+                    }
+                    _ => self
+                        .builder
+                        .set_srcloc(cranelift_codegen::ir::SourceLoc::default()),
+                }
                 self.translate_operation(instruction.result, &instruction.operation)?;
             }
+            self.builder
+                .set_srcloc(cranelift_codegen::ir::SourceLoc::default());
             if block.position.is_some() {
                 self.position = block.position;
             }

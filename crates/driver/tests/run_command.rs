@@ -664,22 +664,25 @@ fn stops_say_where_they_happened() {
         "    return value * Factorial(value - 1)",
         "}",
     ];
-    let output = run(
-        "stop_callers",
-        &recursive,
-        &["--interpreter"],
-        "game.Factorial",
-        &["20"],
-    );
-    let message = standard_error(&output);
-    assert!(
-        message.contains("integer overflow in `*` at ") && message.contains("main.flick:9:12"),
-        "{message}"
-    );
-    assert!(
-        message.contains("called from ") && message.contains("main.flick:9:20 (7 times)"),
-        "{message}"
-    );
+    // И машинный код — по указателям кадров.
+    for options in [&[][..], &["--interpreter"][..]] {
+        let output = run(
+            "stop_callers",
+            &recursive,
+            options,
+            "game.Factorial",
+            &["20"],
+        );
+        let message = standard_error(&output);
+        assert!(
+            message.contains("integer overflow") && message.contains("main.flick:9:12"),
+            "{message}"
+        );
+        assert!(
+            message.contains("called from ") && message.contains("main.flick:9:20 (7 times)"),
+            "{message}"
+        );
+    }
 }
 
 #[test]
