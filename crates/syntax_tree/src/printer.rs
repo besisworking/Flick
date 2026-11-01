@@ -520,8 +520,13 @@ impl Printer {
                 });
             }
             StatementKind::Region(region) => {
+                let parent = region
+                    .parent
+                    .as_ref()
+                    .map(|parent| format!(" in {}", render_top_level(parent)))
+                    .unwrap_or_default();
                 self.line(&format!(
-                    "region {} capacity {}",
+                    "region {} capacity {}{parent}",
                     region.name.text,
                     render_top_level(&region.capacity)
                 ));

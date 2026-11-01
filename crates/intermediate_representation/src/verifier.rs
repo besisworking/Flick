@@ -320,6 +320,19 @@ impl FunctionVerifier<'_> {
                     ));
                 }
             }
+            Operation::RegionMark { region } => {
+                self.expect_type(*region, &IrType::Region, "the region");
+                self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
+            }
+            Operation::RegionRewind { region, mark } => {
+                self.expect_type(*region, &IrType::Region, "the region");
+                self.expect_type(
+                    *mark,
+                    &IrType::Integer(crate::IntegerType::INDEX),
+                    "the mark",
+                );
+                self.expect_result(&result_type, &IrType::Unit);
+            }
             Operation::ReadBytes {
                 array,
                 index,

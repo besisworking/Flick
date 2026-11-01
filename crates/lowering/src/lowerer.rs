@@ -55,7 +55,7 @@ pub(crate) struct FunctionState {
     )>,
     /// Открытые сейчас регионы, от внешнего к внутреннему. При любом выходе из блока
     /// региона (`return`, `break`, `try`) регион освобождается.
-    pub(crate) regions: Vec<ValueId>,
+    pub(crate) regions: Vec<OpenRegion>,
     /// Тип результата функции (уже с подставленными параметрами типа).
     pub(crate) return_type: Type,
     /// `this` метода `cleanup`, тело которого строится: в конце освобождаются его части.
@@ -121,7 +121,7 @@ pub(crate) struct Lowerer<'a> {
     struct_instances: HashMap<(SymbolId, Vec<Type>), StructId>,
     enum_instances: HashMap<(SymbolId, Vec<Type>), EnumId>,
     pub(crate) result_symbol: Option<SymbolId>,
-    region_symbol: Option<SymbolId>,
+    pub(crate) region_symbol: Option<SymbolId>,
     pub(crate) device_registers_symbol: Option<SymbolId>,
     pub(crate) array_symbol: Option<SymbolId>,
     pub(crate) columns_symbol: Option<SymbolId>,
@@ -982,4 +982,12 @@ pub(crate) fn substitute(value_type: &Type, substitution: &Substitution) -> Type
         Type::Range(bound) => Type::Range(Box::new(substitute(bound, substitution))),
         _ => value_type.clone(),
     }
+}
+
+/// Открытый регион блока `region`: свой (память у системы, освобождается) или кусок
+/// другого (`in frame`: при выходе тот возвращается к отметке).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OpenRegion {
+    Own(ValueId),
+    Inside { parent: ValueId, mark: ValueId },
 }

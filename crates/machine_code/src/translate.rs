@@ -1007,6 +1007,9 @@ impl Translator<'_, '_> {
             Terminator::Trap(IrTrapCode::DeviceAccessOutOfBounds) => {
                 self.emit_trap(RuntimeTrap::DeviceAccessOutOfBounds);
             }
+            Terminator::Trap(IrTrapCode::RegionFull) => {
+                self.emit_trap(RuntimeTrap::RegionFull);
+            }
         }
         Ok(())
     }
@@ -1048,6 +1051,21 @@ impl Translator<'_, '_> {
         let result_type = self.ir_type(result).clone();
         let value = match operation {
             Operation::Constant(constant) => self.translate_constant(constant, &result_type)?,
+            // Заголовок региона: `[адрес памяти, занято, ёмкость]`.
+            Operation::RegionMark { region } => {
+                let header = self.value(*region)?;
+                Some(
+                    self.builder
+                        .ins()
+                        .load(types::I64, memory_flags(), header, 8),
+                )
+            }
+            Operation::RegionRewind { region, mark } => {
+                let header = self.value(*region)?;
+                let mark = self.value(*mark)?;
+                self.builder.ins().store(memory_flags(), mark, header, 8);
+                None
+            }
             Operation::ReadBytes {
                 array,
                 index,

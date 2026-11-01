@@ -883,6 +883,17 @@ pub enum Operation {
     /// Подсказка процессору, что код ждёт в цикле (`pause` на x86-64): меньше энергии и
     /// помех соседнему потоку ядра. Ничего не вычисляет.
     PauseProcessor,
+    /// Сколько байтов региона занято (`index`) — отметка, к которой его можно вернуть.
+    RegionMark {
+        region: ValueId,
+    },
+    /// Возвращает регион к отметке `RegionMark`: всё выделенное после неё свободно. Так
+    /// кончается `region scratch capacity N in frame { ... }` — память `scratch` была
+    /// куском `frame`.
+    RegionRewind {
+        region: ValueId,
+        mark: ValueId,
+    },
     /// `bytes.ReadLittleEndian32(at)`: `width` байтов (2, 4 или 8) массива `array<u8>` с
     /// номера `index` — числом без знака; младший байт первый, или старший при
     /// `big_endian`. Все байты должны быть в массиве — иначе остановка, как у номера.
@@ -1035,6 +1046,11 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::ReadBytes { array, index, .. } => {
             visit(array);
             visit(index);
+        }
+        Operation::RegionMark { region } => visit(region),
+        Operation::RegionRewind { region, mark } => {
+            visit(region);
+            visit(mark);
         }
         Operation::WriteBytes {
             array,
@@ -1481,4 +1497,7 @@ pub enum TrapCode {
     DeviceAccessOutOfBounds,
     /// Точка за краем текстуры видеокарты.
     PointOutsideTexture,
+    /// Внутренний регион (`region scratch capacity N in frame`) не поместился в остаток
+    /// своего региона.
+    RegionFull,
 }

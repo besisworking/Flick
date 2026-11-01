@@ -237,6 +237,9 @@ impl Walker<'_> {
             | StatementKind::Parallel(body) => self.block(body),
             StatementKind::Region(region) => {
                 self.expression(&region.capacity);
+                if let Some(parent) = &region.parent {
+                    self.expression(parent);
+                }
                 self.block(&region.body);
             }
             StatementKind::Return(Some(value)) => self.expression(value),

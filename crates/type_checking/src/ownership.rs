@@ -556,6 +556,9 @@ impl Checker<'_> {
             }
             StatementKind::Region(region) => {
                 self.walk_expression(walk, &region.capacity, false);
+                if let Some(parent) = &region.parent {
+                    self.walk_expression(walk, parent, false);
+                }
                 self.walk_block(walk, &region.body);
             }
         }

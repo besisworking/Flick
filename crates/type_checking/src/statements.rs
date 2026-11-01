@@ -344,12 +344,29 @@ impl Checker<'_> {
             StatementKind::Region(region) => {
                 self.check_expression_against(&region.capacity, &Type::index());
                 let region_type = self.region_type();
+                // `in frame`: пока блок идёт, `frame` отдан ему — выделение в `frame`
+                // пропало бы при возврате куска.
+                let lent = region.parent.as_ref().and_then(|parent| {
+                    self.check_expression_against(parent, &region_type);
+                    match (&parent.kind, self.resolution(parent.span)) {
+                        (ExpressionKind::Name(_), Some(Resolution::Reference(symbol))) => {
+                            Some(*symbol)
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some(parent) = lent {
+                    self.lent_regions.push((parent, region.name.text.clone()));
+                }
                 self.remember_local(
                     &region.name,
                     region_type,
                     Access::ReadOnly(ReadOnlyReason::Region),
                 );
                 self.check_block(&region.body);
+                if lent.is_some() {
+                    self.lent_regions.pop();
+                }
             }
             StatementKind::Return(value) => self.check_return(value.as_ref(), statement.span),
             StatementKind::Break | StatementKind::Continue => {}

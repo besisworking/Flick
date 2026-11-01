@@ -200,6 +200,9 @@ pub(crate) struct Checker<'a> {
     pub(crate) registers: HashMap<SymbolId, Vec<RegisterInfo>>,
     /// Сколько блоков `hardware` окружают проверяемый код.
     pub(crate) hardware_depth: usize,
+    /// Регионы, отданные внутреннему (`region scratch capacity N in frame`), и имя
+    /// внутреннего: пока идёт его блок, ими пользоваться нельзя.
+    pub(crate) lent_regions: Vec<(SymbolId, String)>,
     /// Методы `cleanup` и места, где компилятор освобождает ресурсы.
     pub(crate) cleanups: crate::Cleanups,
     /// Ядра видеокарты и размеры их групп потоков.
@@ -269,6 +272,7 @@ impl<'a> Checker<'a> {
             current_return_type: Type::void(),
             registers: HashMap::new(),
             hardware_depth: 0,
+            lent_regions: Vec::new(),
             cleanups: crate::Cleanups::default(),
             kernels: HashMap::new(),
             group_plans: HashMap::new(),

@@ -478,18 +478,22 @@ impl<'a> EffectChecker<'a> {
             StatementKind::Region(region) => {
                 // Правило G: создание региона — запрос памяти у системы, его время не ограничено.
                 // Выделение внутри уже созданного региона — сдвиг указателя, оно разрешено.
-                if effects.is_bounded() {
+                // Кусок другого региона (`in frame`) — сдвиг указателя: можно везде.
+                if effects.is_bounded() && region.parent.is_none() {
                     let word = self.bounded_word(context);
                     self.error(
                         statement.span,
                         format!("a region cannot be created in `{word}` code"),
                         Some(
-                            "create the region outside and pass it in: `shared Region frame`"
+                            "take a piece of a region passed in: `region scratch capacity 65536 in frame { ... }`"
                                 .to_string(),
                         ),
                     );
                 }
                 self.walk_expression(&region.capacity, context);
+                if let Some(parent) = &region.parent {
+                    self.walk_expression(parent, context);
+                }
                 self.walk_block(&region.body, context);
             }
         }

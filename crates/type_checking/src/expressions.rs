@@ -403,6 +403,25 @@ impl Checker<'_> {
             return Type::Error;
         };
         let symbol = *symbol;
+        if let Some((_, inner)) = self
+            .lent_regions
+            .iter()
+            .rev()
+            .find(|(lent, _)| *lent == symbol)
+            .cloned()
+        {
+            self.error(
+                name.span,
+                format!(
+                    "`{}` is lent to the region `{inner}` until the end of its block",
+                    name.text
+                ),
+                Some(format!(
+                    "allocate in `{inner}`: what is allocated there is returned to `{}` when the block ends",
+                    name.text
+                )),
+            );
+        }
         match self.symbol_kind(symbol) {
             SymbolKind::Parameter
             | SymbolKind::Variable { .. }

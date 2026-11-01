@@ -570,6 +570,9 @@ pub struct RegionStatement {
     pub name: Name,
     /// Ёмкость в байтах (`index`).
     pub capacity: Expression,
+    /// `region scratch capacity N in frame`: память — кусок региона `frame`, после блока
+    /// она возвращается ему (без запроса к системе — можно и в `realtime`).
+    pub parent: Option<Expression>,
     pub body: Block,
 }
 

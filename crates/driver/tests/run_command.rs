@@ -681,3 +681,70 @@ fn stops_say_where_they_happened() {
         "{message}"
     );
 }
+
+#[test]
+fn inner_regions_return_their_memory() {
+    // 1000 «кадров» по 64 КБ в регионе на 1 МБ: без возврата памяти не хватило бы на 16-й.
+    let program = [
+        "realtime function uint64 Frame(shared Region frame, uint64 seed)",
+        "{",
+        "    region scratch capacity 65536 in frame",
+        "    {",
+        "        uint64 zero = 0",
+        "        match (scratch.NewArray(4000, zero))",
+        "        {",
+        "            Ok(made) =>",
+        "            {",
+        "                var values = made",
+        "                for (let i in 0..values.count)",
+        "                {",
+        "                    values[i] = seed.WrappingMultiply(uint64.WrappingFrom(i) + 1)",
+        "                }",
+        "                return values[3999]",
+        "            }",
+        "            Error(_) => return 0",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "may_block function uint64 Run(uint64 frames)",
+        "{",
+        "    region frame capacity 1048576",
+        "    {",
+        "        mutable uint64 total = 0",
+        "        for (let index in 0..frames) maximum_iterations 100000",
+        "        {",
+        "            total = total.WrappingAdd(Frame(frame, index))",
+        "        }",
+        "        return total",
+        "    }",
+        "}",
+        "",
+        "function uint64 TooBig()",
+        "{",
+        "    region frame capacity 1000",
+        "    {",
+        "        region scratch capacity 5000 in frame",
+        "        {",
+        "            uint64 zero = 0",
+        "            match (scratch.NewArray(1, zero))",
+        "            {",
+        "                Ok(values) => return values[0]",
+        "                Error(_) => return 1",
+        "            }",
+        "        }",
+        "    }",
+        "}",
+    ];
+    for options in [&[][..], &["--interpreter"][..]] {
+        let output = run("inner_regions", &program, options, "game.Run", &["1000"]);
+        assert_eq!(output.status.code(), Some(0), "{}", standard_error(&output));
+        assert_eq!(standard_output(&output).trim(), "1998000000");
+        let output = run("inner_regions", &program, options, "game.TooBig", &[]);
+        let message = standard_error(&output);
+        assert!(
+            message.contains("an inner region does not fit into the rest of its parent region"),
+            "{message}"
+        );
+    }
+}

@@ -375,6 +375,9 @@ impl Resolver<'_> {
             StatementKind::Region(region) => {
                 // Ёмкость считается до появления региона: в ней имя региона ещё не видно.
                 self.resolve_expression(&region.capacity);
+                if let Some(parent) = &region.parent {
+                    self.resolve_expression(parent);
+                }
                 self.push_scope();
                 self.declare_local(&region.name, SymbolKind::Region, true);
                 self.resolve_block(&region.body);

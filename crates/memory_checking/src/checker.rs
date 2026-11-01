@@ -771,6 +771,8 @@ impl<'a> FunctionChecker<'a> {
             }
             StatementKind::Return(None) | StatementKind::Break | StatementKind::Continue => {}
             StatementKind::Region(region) => {
+                // Регион-родитель (`in frame`) — не данные: его проверяет проверка типов
+                // (пока блок идёт, `frame` отдан внутреннему региону).
                 self.origins_of(&region.capacity, regions);
                 if let Some(symbol) = self.declared_at(region.name.span) {
                     self.regions.insert(symbol, regions.clone());

@@ -162,6 +162,10 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
             Constant::Float(value) => format!("constant {value:?}"),
             Constant::Text(value) => format!("constant {value:?}"),
         },
+        Operation::RegionMark { region } => format!("region_mark v{}", region.0),
+        Operation::RegionRewind { region, mark } => {
+            format!("region_rewind v{}, v{}", region.0, mark.0)
+        }
         Operation::ReadBytes {
             array,
             index,

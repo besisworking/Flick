@@ -3536,3 +3536,41 @@ fn guards_and_alternatives_in_match() {
         ]
     );
 }
+
+#[test]
+fn a_region_lent_to_an_inner_region_is_not_used() {
+    assert_eq!(
+        analyze_one(&[
+            "function uint64 UsesParent(shared Region frame)",
+            "{",
+            "    region scratch capacity 1024 in frame",
+            "    {",
+            "        uint64 zero = 0",
+            "        match (frame.NewArray(4, zero))",
+            "        {",
+            "            Ok(values) => return values[0]",
+            "            Error(_) => return 0",
+            "        }",
+            "    }",
+            "}",
+            "",
+            "function uint64 AfterTheBlock(shared Region frame)",
+            "{",
+            "    region scratch capacity 1024 in frame",
+            "    {",
+            "    }",
+            "    uint64 zero = 0",
+            "    return match (frame.NewArray(4, zero))",
+            "    {",
+            "        Ok(values) => values[0]",
+            "        Error(_) => 0",
+            "    }",
+            "}",
+        ])
+        .messages()
+        .into_iter()
+        .filter(|message| message.starts_with("error"))
+        .collect::<Vec<_>>(),
+        vec!["error: `frame` is lent to the region `scratch` until the end of its block"]
+    );
+}

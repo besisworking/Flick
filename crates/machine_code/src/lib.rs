@@ -140,6 +140,7 @@ pub enum RuntimeTrap {
     TextSplitsCharacter = 11,
     DeviceAccessOutOfBounds = 12,
     PointOutsideTexture = 13,
+    RegionFull = 14,
 }
 
 impl RuntimeTrap {
@@ -158,6 +159,7 @@ impl RuntimeTrap {
             11 => RuntimeTrap::TextSplitsCharacter,
             12 => RuntimeTrap::DeviceAccessOutOfBounds,
             13 => RuntimeTrap::PointOutsideTexture,
+            14 => RuntimeTrap::RegionFull,
             _ => return None,
         })
     }
@@ -181,6 +183,9 @@ impl RuntimeTrap {
             RuntimeTrap::TextSplitsCharacter => "a text part starts or ends inside a character",
             RuntimeTrap::DeviceAccessOutOfBounds => "an access outside the device memory",
             RuntimeTrap::PointOutsideTexture => "a point outside a texture or a depth buffer",
+            RuntimeTrap::RegionFull => {
+                "an inner region does not fit into the rest of its parent region"
+            }
         }
     }
 }

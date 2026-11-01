@@ -3,9 +3,9 @@
 use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
-    AssemblyOperand, AssemblyOperandKind, AssemblyStatement, Block, ElseBranch, ExpressionKind,
-    ForStatement, IfStatement, LoopVariable, RegionStatement, Statement, StatementKind,
-    VariableDeclaration, WhileStatement,
+    AssemblyOperand, AssemblyOperandKind, AssemblyStatement, Block, ElseBranch, Expression,
+    ExpressionKind, ForStatement, IfStatement, LoopVariable, RegionStatement, Statement,
+    StatementKind, VariableDeclaration, WhileStatement,
 };
 
 use crate::parser::{Abort, ParseResult, Parser};
@@ -388,10 +388,21 @@ impl Parser<'_> {
         }
         self.advance();
         let capacity = self.parse_expression()?;
+        // `in frame`: кусок другого региона.
+        let parent = if self.eat_keyword(Keyword::In).is_some() {
+            let parent = self.expect_identifier()?;
+            Some(Expression {
+                span: parent.span,
+                kind: ExpressionKind::Name(parent),
+            })
+        } else {
+            None
+        };
         let body = self.parse_block()?;
         Ok(RegionStatement {
             name,
             capacity,
+            parent,
             body,
         })
     }

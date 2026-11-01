@@ -10,7 +10,9 @@ use syntax_tree::{
     ForStatement, IfStatement, PassingMode, Statement, StatementKind, WhileStatement,
 };
 
-use crate::lowerer::{FunctionState, Local, Lowerer, LoweringResult, substitute, unsupported};
+use crate::lowerer::{
+    FunctionState, Local, Lowerer, LoweringResult, OpenRegion, substitute, unsupported,
+};
 
 impl Lowerer<'_> {
     pub(crate) fn lower_block(
@@ -244,25 +246,34 @@ impl Lowerer<'_> {
             }
             StatementKind::Region(region) => {
                 let capacity = self.lower_expression(state, &region.capacity)?;
-                let handle = state.builder.append(
-                    Operation::RegionCreate {
-                        capacity,
-                        for_gpu: false,
-                    },
-                    IrType::Region,
-                );
+                let (handle, open) = match &region.parent {
+                    None => {
+                        let handle = state.builder.append(
+                            Operation::RegionCreate {
+                                capacity,
+                                for_gpu: false,
+                            },
+                            IrType::Region,
+                        );
+                        (handle, OpenRegion::Own(handle))
+                    }
+                    Some(parent) => {
+                        let parent = self.lower_expression(state, parent)?;
+                        let handle = self.lower_inner_region(state, parent, capacity, statement)?;
+                        let mark = handle.1;
+                        (handle.0, OpenRegion::Inside { parent, mark })
+                    }
+                };
                 if let Some(symbol) = self.symbol_at(state.file, region.name.span) {
                     state.locals.insert(symbol, Local::Value(handle));
                 }
-                state.regions.push(handle);
+                state.regions.push(open);
                 self.lower_block(state, &region.body)?;
                 state.regions.pop();
                 // Обычный выход из блока; выходы через `return`, `break` и `try` освобождают
                 // регион сами.
                 if !state.builder.is_current_terminated() {
-                    state
-                        .builder
-                        .append(Operation::RegionRelease { region: handle }, IrType::Unit);
+                    close_region(state, open);
                 }
             }
         }
@@ -275,12 +286,88 @@ impl Lowerer<'_> {
         if state.builder.is_current_terminated() {
             return;
         }
-        let to_release: Vec<ValueId> = state.regions[keep..].iter().rev().copied().collect();
+        let to_release: Vec<OpenRegion> = state.regions[keep..].iter().rev().copied().collect();
         for region in to_release {
-            state
-                .builder
-                .append(Operation::RegionRelease { region }, IrType::Unit);
+            close_region(state, region);
         }
+    }
+
+    /// `region scratch capacity N in frame`: отметка `frame`, затем раздел `frame` на `N`
+    /// байт (не поместился — остановка). Ответ — регион и отметка.
+    fn lower_inner_region(
+        &mut self,
+        state: &mut FunctionState,
+        parent: ValueId,
+        capacity: ValueId,
+        statement: &Statement,
+    ) -> LoweringResult<(ValueId, ValueId)> {
+        let mark = state.builder.append(
+            Operation::RegionMark { region: parent },
+            IrType::Integer(intermediate_representation::IntegerType::INDEX),
+        );
+        let (Some(result), Some(memory_error), Some(region)) = (
+            self.result_symbol,
+            self.memory_error_symbol,
+            self.region_symbol,
+        ) else {
+            return unsupported(statement.span, "an inner region without `Result`");
+        };
+        let result_type = type_checking::Type::Named {
+            symbol: result,
+            arguments: vec![
+                type_checking::Type::Named {
+                    symbol: region,
+                    arguments: Vec::new(),
+                },
+                type_checking::Type::Named {
+                    symbol: memory_error,
+                    arguments: Vec::new(),
+                },
+            ],
+        };
+        let layout = self.enum_layout(&result_type, statement.span)?;
+        let made = state.builder.append(
+            Operation::RegionPartition {
+                region: parent,
+                capacity,
+                result: layout,
+            },
+            IrType::Enum(layout),
+        );
+        let ok = self.result_variant(layout, "Ok");
+        let tag = state.builder.append(
+            Operation::VariantTag { value: made },
+            IrType::Integer(intermediate_representation::IntegerType::TAG),
+        );
+        let expected = state.builder.append(
+            Operation::Constant(Constant::Integer(ok as i128)),
+            IrType::Integer(intermediate_representation::IntegerType::TAG),
+        );
+        let fits = state.builder.append(
+            Operation::Compare {
+                comparison: Comparison::Equal,
+                left: tag,
+                right: expected,
+            },
+            IrType::Boolean,
+        );
+        let inside = state.builder.create_block();
+        let full = state.builder.create_block();
+        state.builder.branch(fits, inside, full, inside);
+        state.builder.switch_to(full);
+        state.builder.terminate(Terminator::Trap(
+            intermediate_representation::TrapCode::RegionFull,
+        ));
+        state.builder.switch_to(inside);
+        let handle = state.builder.append(
+            Operation::ExtractVariantField {
+                value: made,
+                variant: ok,
+                field: 0,
+            },
+            IrType::Region,
+        );
+        Ok((handle, mark))
     }
 
     /// Кладёт значение в новое место памяти: так живут изменяемые переменные.
@@ -921,5 +1008,25 @@ impl Lowerer<'_> {
             .cloned()
             .unwrap_or(type_checking::Type::Error);
         substitute(&value_type, &state.substitution)
+    }
+}
+
+/// Закрывает регион блока: свой — освобождает, кусок другого — возвращает тому.
+fn close_region(state: &mut FunctionState, region: OpenRegion) {
+    match region {
+        OpenRegion::Own(region) => {
+            state
+                .builder
+                .append(Operation::RegionRelease { region }, IrType::Unit);
+        }
+        OpenRegion::Inside { parent, mark } => {
+            state.builder.append(
+                Operation::RegionRewind {
+                    region: parent,
+                    mark,
+                },
+                IrType::Unit,
+            );
+        }
     }
 }

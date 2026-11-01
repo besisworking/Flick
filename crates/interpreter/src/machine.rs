@@ -50,6 +50,8 @@ pub enum Trap {
     DeviceAccessOutOfBounds,
     /// Точка за краем текстуры видеокарты.
     PointOutsideTexture,
+    /// Внутренний регион не поместился в остаток своего региона.
+    RegionFull,
     /// Число не помещается в битовое поле регистра устройства.
     BitFieldOverflow,
     /// Не сбылось ожидание проверки (`Test.Expect`).
@@ -95,6 +97,10 @@ impl fmt::Display for Trap {
             Trap::PointOutsideTexture => {
                 write!(formatter, "a point outside a texture or a depth buffer")
             }
+            Trap::RegionFull => write!(
+                formatter,
+                "an inner region does not fit into the rest of its parent region"
+            ),
             Trap::IterationLimitExceeded => {
                 write!(
                     formatter,
@@ -571,6 +577,9 @@ impl<'module> Machine<'module> {
                 Terminator::Trap(TrapCode::PointOutsideTexture) => {
                     return Err(Trap::PointOutsideTexture);
                 }
+                Terminator::Trap(TrapCode::RegionFull) => {
+                    return Err(Trap::RegionFull);
+                }
                 Terminator::Trap(TrapCode::DeviceAccessOutOfBounds) => {
                     return Err(Trap::DeviceAccessOutOfBounds);
                 }
@@ -630,6 +639,21 @@ impl<'module> Machine<'module> {
                 Constant::Float(value) => Value::Float(round_float(result_type, *value)),
                 Constant::Text(value) => Value::Text(Rc::from(value.as_str())),
             }),
+            Operation::RegionMark { region } => {
+                let (_, used, _) = self.region_counters(&get(values, *region)?)?;
+                Ok(Value::Integer(used))
+            }
+            Operation::RegionRewind { region, mark } => {
+                let (address, _, capacity) = self.region_counters(&get(values, *region)?)?;
+                let Value::Integer(mark) = get(values, *mark)? else {
+                    return Err(Trap::MalformedProgram(
+                        "the mark is not a number".to_string(),
+                    ));
+                };
+                *self.at_mut(&address)? =
+                    Value::Struct(vec![Value::Integer(mark), Value::Integer(capacity)]);
+                Ok(Value::Unit)
+            }
             Operation::ReadBytes {
                 array,
                 index,
