@@ -895,6 +895,12 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
             ),
             None => eprintln!("interpreter: ran in {run_time:.3} ms{runs}"),
         }
+        let (by_window, by_video_card, without_window) = screen::frame_counts();
+        if by_window + by_video_card + without_window > 0 {
+            eprintln!(
+                "screen: {by_video_card} frames shown by the video card (Vulkan), {by_window} by the window (GDI), {without_window} without a window"
+            );
+        }
     }
     entry_exit_code.unwrap_or(exit_code)
 }

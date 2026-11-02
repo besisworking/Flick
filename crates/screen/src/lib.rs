@@ -12,7 +12,7 @@
 //! каждой свой экран.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(any(windows, flick_check_windows))]
@@ -222,6 +222,21 @@ pub(crate) fn with_input<R>(work: impl FnOnce(&mut Input) -> R) -> R {
     INPUT.with(|input| work(&mut input.borrow_mut()))
 }
 
+/// Сколько кадров показано каким путём за работу процесса (для `flick run --time`): окном
+/// (gdi32), видеокартой прямо в окно (Vulkan), без окна.
+static FRAMES_BY_WINDOW: AtomicU64 = AtomicU64::new(0);
+static FRAMES_BY_VIDEO_CARD: AtomicU64 = AtomicU64::new(0);
+static FRAMES_WITHOUT_WINDOW: AtomicU64 = AtomicU64::new(0);
+
+/// Кадры по путям: окном, видеокартой, без окна.
+pub fn frame_counts() -> (u64, u64, u64) {
+    (
+        FRAMES_BY_WINDOW.load(Ordering::Relaxed),
+        FRAMES_BY_VIDEO_CARD.load(Ordering::Relaxed),
+        FRAMES_WITHOUT_WINDOW.load(Ordering::Relaxed),
+    )
+}
+
 /// Только экраны без окон (проверки `flick test`: окна не всплывают).
 static ONLY_HEADLESS: AtomicBool = AtomicBool::new(false);
 
@@ -302,6 +317,7 @@ pub fn show(texels: &[u32], width: u32, height: u32, srgb: bool) -> Result<(), S
                 capture,
                 frame_limit,
             } => {
+                FRAMES_WITHOUT_WINDOW.fetch_add(1, Ordering::Relaxed);
                 if let Some(path) = capture {
                     // Запись кадра — для проверки; ошибка файла не мешает игре.
                     let _ = std::fs::write(path, bitmap_file(pixels, width, height, srgb));
@@ -312,7 +328,10 @@ pub fn show(texels: &[u32], width: u32, height: u32, srgb: bool) -> Result<(), S
                 Ok(None)
             }
             #[cfg(any(windows, flick_check_windows))]
-            Backend::Window(window) => Ok(Some(window.clone())),
+            Backend::Window(window) => {
+                FRAMES_BY_WINDOW.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(window.clone()))
+            }
         }
     })?;
     // Окно рисуется и принимает сообщения без замка экрана: обработчик сообщений берёт
@@ -357,6 +376,7 @@ pub fn client_size() -> Option<(u32, u32)> {
 /// Кадр `width × height` показан мимо экрана (видеокартой прямо в окно): учёт кадра, как у
 /// `show`, и сообщения окна.
 pub fn frame_shown_elsewhere(width: u32, height: u32) -> Result<(), ScreenError> {
+    FRAMES_BY_VIDEO_CARD.fetch_add(1, Ordering::Relaxed);
     let window = with_screen(|screen| -> Result<Option<Surface>, ScreenError> {
         let Some(screen) = screen.as_mut() else {
             return Err(ScreenError::NotOpen);
