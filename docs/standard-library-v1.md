@@ -716,8 +716,15 @@ may_block function int32 Main()
 `GamepadButton`: `A`, `B`, `X`, `Y`, `LeftShoulder`, `RightShoulder`, `Back`, `Start`, `LeftStick`,
 `RightStick` (нажатие стика), `Up`, `Down`, `Left`, `Right` (крестовина). Всё можно звать в
 `realtime`-коде. Ввод идёт только активному окну: пока игра в фоне, геймпады молчат и не
-вибрируют. Сейчас в Windows — XInput (геймпады Xbox и совместимые; пустое гнездо опрашивается
-раз в секунду — опрос неподключённого дорог); в Clutch OS — свой драйвер USB.
+вибрируют. Кнопки Sony названы по месту, как у Xbox: крест — `A`, круг — `B`, квадрат — `X`,
+треугольник — `Y`, Create/Share — `Back`, Options — `Start`.
+
+Сейчас в Windows: геймпады Xbox и совместимые — через XInput (на своих гнёздах; пустое гнездо
+опрашивается раз в секунду — опрос неподключённого дорог); DualSense и DualShock 4 — напрямую
+через HID, как это делает Steam (XInput их не видит): занимают свободные гнёзда по порядку
+подключения, новые ищутся раз в 2 секунды; USB и Bluetooth, вибрация — DualSense везде,
+DualShock 4 — по USB. Отчёты Sony разбираются по раскладке драйвера Linux `hid-playstation`.
+В Clutch OS — свои драйверы USB и Bluetooth.
 
 ## Вывод звука: `AudioOutput`
 

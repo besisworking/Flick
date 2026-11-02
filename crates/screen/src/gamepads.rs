@@ -80,7 +80,7 @@ impl Gamepads {
 
 /// Стик из чисел устройства (−32768…32767) с круглой мёртвой зоной `dead_zone`: внутри — 0,
 /// дальше — от 0 до 1 по длине, направление сохраняется. `y` устройства — вверх, ответ — вниз.
-#[cfg_attr(not(any(windows, flick_check_windows)), allow(dead_code))]
+#[cfg_attr(not(any(windows, flick_check_windows, test)), allow(dead_code))]
 pub(crate) fn stick(x: i16, y: i16, dead_zone: f32) -> (f32, f32) {
     let x = f32::from(x).max(-32767.0);
     let y = -f32::from(y).max(-32767.0);
@@ -93,7 +93,7 @@ pub(crate) fn stick(x: i16, y: i16, dead_zone: f32) -> (f32, f32) {
 }
 
 /// Курок (0…255) с порогом `threshold`: до порога — 0, дальше — до 1.
-#[cfg_attr(not(any(windows, flick_check_windows)), allow(dead_code))]
+#[cfg_attr(not(any(windows, flick_check_windows, test)), allow(dead_code))]
 pub(crate) fn trigger(value: u8, threshold: u8) -> f32 {
     if value <= threshold {
         return 0.0;

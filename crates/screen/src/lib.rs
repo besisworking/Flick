@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 
 mod gamepads;
 #[cfg(any(windows, flick_check_windows))]
+mod hid;
+mod sony;
+#[cfg(any(windows, flick_check_windows))]
 mod windows;
 
 pub use gamepads::{BUTTONS as GAMEPAD_BUTTONS, GamepadState};

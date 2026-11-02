@@ -654,9 +654,47 @@ const LEFT_DEAD_ZONE: f32 = 7849.0;
 const RIGHT_DEAD_ZONE: f32 = 8689.0;
 const TRIGGER_THRESHOLD: u8 = 30;
 
+/// Кто в гнезде игрока: геймпад XInput (номер его гнезда) или Sony (номер устройства).
+#[derive(Clone, Copy, PartialEq)]
+enum SlotOwner {
+    Empty,
+    Xinput(usize),
+    Sony(u64),
+}
+
+static SLOTS: std::sync::Mutex<[SlotOwner; gamepads::PLAYERS]> =
+    std::sync::Mutex::new([SlotOwner::Empty; gamepads::PLAYERS]);
+
+/// Опрос геймпадов: XInput (Xbox и совместимые) — на своих гнёздах, Sony (DualSense,
+/// DualShock 4, через HID) — на свободных, по порядку подключения.
+pub(crate) fn poll_gamepads() -> [GamepadState; gamepads::PLAYERS] {
+    let mut result = poll_xinput();
+    let mut owners = [SlotOwner::Empty; gamepads::PLAYERS];
+    for (player, state) in result.iter().enumerate() {
+        if state.connected {
+            owners[player] = SlotOwner::Xinput(player);
+        }
+    }
+    let free_slots: Vec<usize> = (0..gamepads::PLAYERS)
+        .filter(|player| !result[*player].connected)
+        .collect();
+    let mut free = free_slots.into_iter();
+    for (id, state) in crate::hid::states() {
+        let Some(player) = free.next() else {
+            break;
+        };
+        result[player] = state;
+        owners[player] = SlotOwner::Sony(id);
+    }
+    *SLOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = owners;
+    result
+}
+
 /// Опрос геймпадов. Пустое гнездо опрашивается не чаще раза в секунду: у XInput опрос
 /// неподключённого геймпада дорог (до миллисекунды).
-pub(crate) fn poll_gamepads() -> [GamepadState; gamepads::PLAYERS] {
+fn poll_xinput() -> [GamepadState; gamepads::PLAYERS] {
     static LAST_PROBE: std::sync::Mutex<[Option<std::time::Instant>; gamepads::PLAYERS]> =
         std::sync::Mutex::new([None; gamepads::PLAYERS]);
     static CONNECTED: std::sync::Mutex<[bool; gamepads::PLAYERS]> =
@@ -712,6 +750,17 @@ pub(crate) fn poll_gamepads() -> [GamepadState; gamepads::PLAYERS] {
 
 /// Вибрация геймпада игрока (моторы 0…1).
 pub(crate) fn set_vibration(player: usize, low: f32, high: f32) {
+    let owner = SLOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)[player];
+    match owner {
+        SlotOwner::Empty => {}
+        SlotOwner::Sony(id) => crate::hid::set_rumble(id, low, high),
+        SlotOwner::Xinput(slot) => set_xinput_vibration(slot, low, high),
+    }
+}
+
+fn set_xinput_vibration(player: usize, low: f32, high: f32) {
     let Some((_, set_state)) = xinput() else {
         return;
     };
