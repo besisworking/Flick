@@ -22,14 +22,15 @@ use machine_code::{
     AUDIO_CLOSE_NAME, AUDIO_FRAMES_WANTED_NAME, AUDIO_IS_OPEN_NAME, AUDIO_OPEN_NAME,
     AUDIO_WRITE_NAME, CLOCK_NANOSECONDS_NAME, CLOCK_SLEEP_NAME, CodeGenerationError,
     DMA_ALLOCATE_NAME, DMA_RELEASE_NAME, FILE_DELETE_NAME, FILE_EXISTS_NAME, FILE_READ_NAME,
-    FILE_WRITE_NAME, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, KEEP_VALUE_NAME,
-    PAUSE_PROCESSOR_NAME, PORT_READ_NAME, PORT_WRITE_NAME, PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME,
-    PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME,
-    PROCESSOR_FEATURES_NAME, READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME,
-    REGION_PARTITION_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap, SCREEN_CLOSE_NAME,
-    SCREEN_MOUSE_NAME, SCREEN_OPEN_NAME, SCREEN_QUERY_NAME, SCREEN_SHOW_NAME,
-    TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME,
-    TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
+    FILE_WRITE_NAME, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, GAMEPAD_AXIS_NAME,
+    GAMEPAD_QUERY_NAME, GAMEPAD_VIBRATE_NAME, KEEP_VALUE_NAME, PAUSE_PROCESSOR_NAME,
+    PORT_READ_NAME, PORT_WRITE_NAME, PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME,
+    PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME, PROCESSOR_FEATURES_NAME,
+    READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME,
+    RUN_PARALLEL_NAME, RuntimeTrap, SCREEN_CLOSE_NAME, SCREEN_MOUSE_NAME, SCREEN_OPEN_NAME,
+    SCREEN_QUERY_NAME, SCREEN_SHOW_NAME, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME,
+    TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME,
+    TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
     define_entry_trampoline, reachable_functions,
 };
 
@@ -721,6 +722,22 @@ extern "C" fn flick_runtime_screen_mouse(question: i8) -> f32 {
     }
 }
 
+extern "C" fn flick_runtime_gamepad_query(question: u32, player: u32, button: u32) -> i8 {
+    i8::from(match question {
+        0 => screen::gamepad_connected(player),
+        1 => screen::gamepad_button_down(player, button),
+        _ => screen::gamepad_button_pressed(player, button),
+    })
+}
+
+extern "C" fn flick_runtime_gamepad_axis(player: u32, axis: u32) -> f32 {
+    screen::gamepad_axis(player, axis)
+}
+
+extern "C" fn flick_runtime_gamepad_vibrate(player: u32, low: f32, high: f32) {
+    screen::gamepad_vibrate(player, low, high);
+}
+
 extern "C" fn flick_runtime_screen_close() {
     gpu_runtime::forget_presenter();
     screen::close();
@@ -1173,6 +1190,12 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     builder.symbol(SCREEN_QUERY_NAME, flick_runtime_screen_query as *const u8);
     builder.symbol(SCREEN_MOUSE_NAME, flick_runtime_screen_mouse as *const u8);
     builder.symbol(SCREEN_CLOSE_NAME, flick_runtime_screen_close as *const u8);
+    builder.symbol(GAMEPAD_QUERY_NAME, flick_runtime_gamepad_query as *const u8);
+    builder.symbol(GAMEPAD_AXIS_NAME, flick_runtime_gamepad_axis as *const u8);
+    builder.symbol(
+        GAMEPAD_VIBRATE_NAME,
+        flick_runtime_gamepad_vibrate as *const u8,
+    );
     builder.symbol(AUDIO_OPEN_NAME, flick_runtime_audio_open as *const u8);
     builder.symbol(
         AUDIO_FRAMES_WANTED_NAME,

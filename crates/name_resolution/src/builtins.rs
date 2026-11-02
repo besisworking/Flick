@@ -27,9 +27,10 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 28] = [
+pub(crate) const LIBRARY_TYPES: [&str; 29] = [
     "Console",
     "Screen",
+    "Gamepad",
     "AudioOutput",
     "Gpu",
     "GpuArray",
@@ -237,6 +238,38 @@ pub(crate) const AUDIO_OUTPUT_METHODS: [&str; 5] =
 pub(crate) const AUDIO_ERROR_TYPE: &str = "AudioError";
 pub(crate) const AUDIO_ERROR_VARIANTS: [&str; 4] =
     ["Unavailable", "AlreadyOpen", "NotOpen", "Failed"];
+
+/// Геймпады (`Gamepad`): игрок 0…3. Кнопки, стики (`vector2_float32`, x — вправо, y — вниз),
+/// курки (0…1), вибрация.
+pub(crate) const GAMEPAD_METHODS: [&str; 8] = [
+    "IsConnected",
+    "IsButtonDown",
+    "WasButtonPressed",
+    "LeftStick",
+    "RightStick",
+    "LeftTrigger",
+    "RightTrigger",
+    "Vibrate",
+];
+
+/// Кнопки геймпада. Порядок — как в `screen::GAMEPAD_BUTTONS`.
+pub(crate) const GAMEPAD_BUTTON_TYPE: &str = "GamepadButton";
+pub(crate) const GAMEPAD_BUTTON_VARIANTS: [&str; 14] = [
+    "A",
+    "B",
+    "X",
+    "Y",
+    "LeftShoulder",
+    "RightShoulder",
+    "Back",
+    "Start",
+    "LeftStick",
+    "RightStick",
+    "Up",
+    "Down",
+    "Left",
+    "Right",
+];
 
 /// Ошибки экрана: показать негде, уже открыт, не открыт, система отказала.
 pub(crate) const SCREEN_ERROR_TYPE: &str = "ScreenError";

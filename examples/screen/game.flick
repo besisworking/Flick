@@ -8,7 +8,8 @@ import standard.math.Sine
 
 // Окно, клавиатура, мышь и звук: шар летит стрелками или WASD, щелчок мыши переносит цель,
 // пробел — рывок со звуком (слева или справа — где шар), колесо — размер шара, C — захват
-// мыши (курсор скрыт, цель ведёт движение мыши), Escape — выход. Картинку рисует ядро (на
+// мыши (курсор скрыт, цель ведёт движение мыши), Escape — выход. Геймпад: левый стик — полёт,
+// A — рывок с вибрацией. Картинку рисует ядро (на
 // видеокарте, если она есть); в фоне звук заглушён, захват снят.
 //   flick run examples/screen
 // Без окна и звуковой карты (проверка):
@@ -161,6 +162,8 @@ may_block function uint64 Play(
     var target = ball
     mutable float32 radius = 14.0
     mutable boolean captured = false
+    // Сколько секунд ещё вибрирует геймпад после рывка.
+    mutable float32 rumble = 0.0
     let started = Clock.Nanoseconds()
     mutable uint64 previous = started
     mutable uint64 frames = 0
@@ -194,7 +197,8 @@ may_block function uint64 Play(
         {
             target = vector2_float32{x: Screen.MouseX(), y: Screen.MouseY()}
         }
-        let keys = KeyDirection()
+        // Клавиши или левый стик геймпада первого игрока.
+        let keys = KeyDirection() + Gamepad.LeftStick(0)
         if (keys.Dot(keys) > 0.0)
         {
             target = ball + keys.Scaled(60.0)
@@ -202,14 +206,24 @@ may_block function uint64 Play(
         // Пружина к цели с затуханием — не зависит от частоты кадров.
         let pull = (target - ball).Scaled(30.0) - velocity.Scaled(9.0)
         velocity = velocity + pull.Scaled(elapsed)
-        if (Screen.WasKeyPressed(Key.Space))
+        if (Screen.WasKeyPressed(Key.Space) || Gamepad.WasButtonPressed(0, GamepadButton.A))
         {
             velocity = velocity.Scaled(3.0)
+            rumble = 0.15
             // Слева или справа — там, где шар.
             let pan = ball.x / float32.NearestFrom(Width) * 2.0 - 1.0
             let _ = mixer.Play(boom, volume: 0.8, pan: pan, speed: 1.0, looping: false)
         }
         ball = ball + velocity.Scaled(elapsed)
+        rumble = (rumble - elapsed).Maximum(0.0)
+        if (rumble > 0.0)
+        {
+            Gamepad.Vibrate(0, 0.7, 0.3)
+        }
+        else
+        {
+            Gamepad.Vibrate(0, 0.0, 0.0)
+        }
         // Звук — столько, сколько нужно до запаса; в фоне — тишина, но звуки идут дальше.
         if (hasSound)
         {

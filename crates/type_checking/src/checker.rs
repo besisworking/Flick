@@ -149,6 +149,8 @@ pub(crate) struct LibraryTypes {
     pub(crate) key: Option<SymbolId>,
     pub(crate) audio_output: Option<SymbolId>,
     pub(crate) audio_error: Option<SymbolId>,
+    pub(crate) gamepad: Option<SymbolId>,
+    pub(crate) gamepad_button: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -405,6 +407,14 @@ impl<'a> Checker<'a> {
                     self.library.audio_error = Some(symbol_id);
                     0
                 }
+                "Gamepad" => {
+                    self.library.gamepad = Some(symbol_id);
+                    0
+                }
+                "GamepadButton" => {
+                    self.library.gamepad_button = Some(symbol_id);
+                    0
+                }
                 // Массив в памяти видеокарты — ресурс: освобождается сам, когда кончается
                 // владелец.
                 "GpuArray" => {
@@ -620,6 +630,7 @@ impl<'a> Checker<'a> {
             self.library.screen_error,
             self.library.key,
             self.library.audio_error,
+            self.library.gamepad_button,
         ]
         .into_iter()
         .flatten()

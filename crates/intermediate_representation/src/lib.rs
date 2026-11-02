@@ -676,6 +676,16 @@ pub enum ScreenRequest {
     MouseMovementY,
     /// `[captured: bool]` → `unit`.
     CaptureMouse,
+    /// `[player: u32]` → `bool` (`Gamepad.IsConnected`).
+    GamepadConnected,
+    /// `[player: u32, button]` (тег варианта `GamepadButton`) → `bool`.
+    GamepadButtonDown,
+    /// `[player: u32, button]` → `bool`: нажималась ли с прошлого кадра.
+    GamepadButtonPressed,
+    /// `[player: u32, axis: u32]` → `f32`: 0, 1 — левый стик, 2, 3 — правый, 4, 5 — курки.
+    GamepadAxis,
+    /// `[player: u32, low: f32, high: f32]` → `unit`.
+    GamepadVibrate,
     /// `[]` → `unit`.
     Close,
 }
@@ -696,6 +706,11 @@ impl ScreenRequest {
             ScreenRequest::MouseMovementX => "mouse_movement_x",
             ScreenRequest::MouseMovementY => "mouse_movement_y",
             ScreenRequest::CaptureMouse => "capture_mouse",
+            ScreenRequest::GamepadConnected => "gamepad_connected",
+            ScreenRequest::GamepadButtonDown => "gamepad_button_down",
+            ScreenRequest::GamepadButtonPressed => "gamepad_button_pressed",
+            ScreenRequest::GamepadAxis => "gamepad_axis",
+            ScreenRequest::GamepadVibrate => "gamepad_vibrate",
             ScreenRequest::Close => "close",
         }
     }

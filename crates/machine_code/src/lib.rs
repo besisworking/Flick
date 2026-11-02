@@ -81,6 +81,12 @@ pub const SCREEN_SHOW_NAME: &str = "flick_runtime_screen_show";
 pub const SCREEN_QUERY_NAME: &str = "flick_runtime_screen_query";
 pub const SCREEN_MOUSE_NAME: &str = "flick_runtime_screen_mouse";
 pub const SCREEN_CLOSE_NAME: &str = "flick_runtime_screen_close";
+/// Геймпады: `gamepad_query(вопрос: 0 — подключён ли, 1 — нажата ли, 2 — нажималась ли;
+/// игрок u32; кнопка u32) -> i8`, `gamepad_axis(игрок, ось) -> f32`,
+/// `gamepad_vibrate(игрок, низкий f32, высокий f32)`.
+pub const GAMEPAD_QUERY_NAME: &str = "flick_runtime_gamepad_query";
+pub const GAMEPAD_AXIS_NAME: &str = "flick_runtime_gamepad_axis";
+pub const GAMEPAD_VIBRATE_NAME: &str = "flick_runtime_gamepad_vibrate";
 
 /// Вывод звука (`AudioOutput`). `open(частота u32) -> i8` (состояние — как у экрана: 1 —
 /// удалось, 0 — выводить некуда, 2 — уже открыт, 4 — система отказала),

@@ -15,8 +15,12 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod gamepads;
 #[cfg(any(windows, flick_check_windows))]
 mod windows;
+
+pub use gamepads::{BUTTONS as GAMEPAD_BUTTONS, GamepadState};
+use gamepads::{Gamepads, PLAYERS};
 
 /// Почему экран не открылся или кадр не показан (`ScreenError` во Flick, варианты — в этом
 /// порядке).
@@ -149,6 +153,8 @@ pub(crate) struct Input {
     capture_wanted: bool,
     /// Захват действует сейчас (игра впереди): окно прячет курсор.
     capture_active: bool,
+    /// Геймпады: состояние кадра.
+    gamepads: Gamepads,
 }
 
 impl Input {
@@ -164,6 +170,7 @@ impl Input {
         movement_y: 0.0,
         capture_wanted: false,
         capture_active: false,
+        gamepads: Gamepads::NONE,
     };
 
     pub(crate) fn set_key(&mut self, code: u8, is_down: bool) {
@@ -473,6 +480,7 @@ fn finish_frame() {
                 let _ = (capture, was_capturing);
             }
         }
+        update_gamepads(&screen.backend, background);
         let rate = background_frame_rate();
         if !background || rate == 0 {
             screen.background_deadline = None;
@@ -491,6 +499,105 @@ fn finish_frame() {
     if let Some(deadline) = deadline {
         wait_until(deadline);
     }
+}
+
+/// Геймпады на новый кадр: в фоне молчат (и не вибрируют), иначе — опрос устройств.
+fn update_gamepads(backend: &Backend, background: bool) {
+    let fresh = if background {
+        [GamepadState::default(); PLAYERS]
+    } else {
+        match backend {
+            #[cfg(any(windows, flick_check_windows))]
+            Backend::Window(_) => windows::poll_gamepads(),
+            Backend::Headless { .. } => with_input(|input| input.gamepads.simulated),
+        }
+    };
+    let changes = with_input(|input| {
+        let gamepads = &mut input.gamepads;
+        gamepads.update(fresh);
+        let mut changes = Vec::new();
+        for player in 0..PLAYERS {
+            let wanted = if background || !gamepads.states[player].connected {
+                (0.0, 0.0)
+            } else {
+                gamepads.vibration[player]
+            };
+            if wanted != gamepads.applied[player] {
+                gamepads.applied[player] = wanted;
+                changes.push((player, wanted));
+            }
+        }
+        changes
+    });
+    match backend {
+        #[cfg(any(windows, flick_check_windows))]
+        Backend::Window(_) => {
+            for (player, (low, high)) in changes {
+                windows::set_vibration(player, low, high);
+            }
+        }
+        Backend::Headless { .. } => {
+            let _ = changes;
+        }
+    }
+}
+
+/// Подключён ли геймпад игрока `player` (0…3) — на этом кадре.
+pub fn gamepad_connected(player: u32) -> bool {
+    gamepad(player, |gamepads, player| gamepads.states[player].connected)
+}
+
+/// Нажата ли кнопка (номер варианта `GamepadButton`) у игрока.
+pub fn gamepad_button_down(player: u32, button: u32) -> bool {
+    gamepad(player, |gamepads, player| {
+        button < 16 && gamepads.states[player].buttons & (1 << button) != 0
+    })
+}
+
+/// Нажималась ли кнопка с прошлого кадра.
+pub fn gamepad_button_pressed(player: u32, button: u32) -> bool {
+    gamepad(player, |gamepads, player| {
+        button < 16 && gamepads.pressed[player] & (1 << button) != 0
+    })
+}
+
+/// Ось: 0, 1 — левый стик (x, y), 2, 3 — правый, 4, 5 — левый и правый курки.
+pub fn gamepad_axis(player: u32, axis: u32) -> f32 {
+    gamepad(player, |gamepads, player| {
+        gamepads.states[player]
+            .axes
+            .get(axis as usize)
+            .copied()
+            .unwrap_or(0.0)
+    })
+}
+
+/// Вибрация игрока: низкий (сильный) и высокий (лёгкий) моторы, 0…1; с конца кадра.
+pub fn gamepad_vibrate(player: u32, low: f32, high: f32) {
+    let clamp = |value: f32| {
+        if value.is_nan() {
+            0.0
+        } else {
+            value.clamp(0.0, 1.0)
+        }
+    };
+    if (player as usize) < PLAYERS {
+        with_input(|input| input.gamepads.vibration[player as usize] = (clamp(low), clamp(high)));
+    }
+}
+
+/// Геймпад для проверок экрана без окна: его увидит следующий кадр.
+pub fn simulate_gamepad(player: u32, state: GamepadState) {
+    if (player as usize) < PLAYERS {
+        with_input(|input| input.gamepads.simulated[player as usize] = state);
+    }
+}
+
+fn gamepad<R: Default>(player: u32, read: impl FnOnce(&Gamepads, usize) -> R) -> R {
+    if (player as usize) >= PLAYERS {
+        return R::default();
+    }
+    with_input(|input| read(&input.gamepads, player as usize))
 }
 
 /// Ждёт до `deadline`: сон до последней миллисекунды, затем короткие уступки ядра — так
@@ -742,6 +849,38 @@ mod tests {
         simulate_background(false);
         show(&[0; 4], 2, 2, true).unwrap();
         assert!(with_input(|input| input.is_capturing()));
+        close();
+    }
+
+    #[test]
+    fn gamepads_are_read_once_per_frame_and_fall_silent_in_the_background() {
+        if !headless_wanted() {
+            return;
+        }
+        close();
+        open(2, 2, "test").unwrap();
+        let mut pad = GamepadState {
+            connected: true,
+            buttons: 1,
+            axes: [0.5, -0.25, 0.0, 0.0, 1.0, 0.0],
+        };
+        simulate_gamepad(2, pad);
+        assert!(!gamepad_connected(2));
+        show(&[0; 4], 2, 2, true).unwrap();
+        assert!(gamepad_connected(2) && gamepad_button_down(2, 0) && gamepad_button_pressed(2, 0));
+        assert_eq!((gamepad_axis(2, 1), gamepad_axis(2, 4)), (-0.25, 1.0));
+        pad.buttons = 0b11;
+        simulate_gamepad(2, pad);
+        show(&[0; 4], 2, 2, true).unwrap();
+        assert!(!gamepad_button_pressed(2, 0) && gamepad_button_pressed(2, 1));
+        gamepad_vibrate(2, 2.0, 0.5);
+        show(&[0; 4], 2, 2, true).unwrap();
+        assert_eq!(with_input(|input| input.gamepads.applied[2]), (1.0, 0.5));
+        simulate_background(true);
+        show(&[0; 4], 2, 2, true).unwrap();
+        assert!(!gamepad_connected(2) && !gamepad_button_down(2, 0));
+        assert_eq!(with_input(|input| input.gamepads.applied[2]), (0.0, 0.0));
+        assert!(!gamepad_connected(9));
         close();
     }
 

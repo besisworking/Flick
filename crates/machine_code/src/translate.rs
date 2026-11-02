@@ -48,7 +48,7 @@ struct ExternalFunctions {
     /// Файлы и время: чтение, запись, есть ли, удаление, наносекунды, сон.
     system_functions: Option<[FuncRef; 6]>,
     /// Экран: открыть, показать, вопрос о вводе, мышь, закрыть (`SCREEN_OPEN_NAME`…).
-    screen_functions: Option<[FuncRef; 5]>,
+    screen_functions: Option<[FuncRef; 8]>,
     /// Вывод звука: открыть, сколько нужно, отдать, открыт ли, закрыть (`AUDIO_OPEN_NAME`…).
     audio_functions: Option<[FuncRef; 5]>,
     /// `Benchmark.Keep`: пустая функция среды выполнения, которой отдаётся значение.
@@ -489,7 +489,7 @@ fn declare_external_functions<M: CodeModule>(
     };
     let screen_functions = if uses(|operation| matches!(operation, Operation::Screen { .. })) {
         let pointer = target.target_config().pointer_type();
-        let signatures: [(&str, Vec<types::Type>, Option<types::Type>); 5] = [
+        let signatures: [(&str, Vec<types::Type>, Option<types::Type>); 8] = [
             (
                 crate::SCREEN_OPEN_NAME,
                 vec![types::I32, types::I32, pointer, types::I64],
@@ -507,6 +507,21 @@ fn declare_external_functions<M: CodeModule>(
             ),
             (crate::SCREEN_MOUSE_NAME, vec![types::I8], Some(types::F32)),
             (crate::SCREEN_CLOSE_NAME, Vec::new(), None),
+            (
+                crate::GAMEPAD_QUERY_NAME,
+                vec![types::I32, types::I32, types::I32],
+                Some(types::I8),
+            ),
+            (
+                crate::GAMEPAD_AXIS_NAME,
+                vec![types::I32, types::I32],
+                Some(types::F32),
+            ),
+            (
+                crate::GAMEPAD_VIBRATE_NAME,
+                vec![types::I32, types::F32, types::F32],
+                None,
+            ),
         ];
         let mut references = Vec::new();
         for (name, parameters, returned) in signatures {
@@ -2395,7 +2410,16 @@ impl Translator<'_, '_> {
         arguments: &[ValueId],
         result: Option<EnumId>,
     ) -> TranslationResult<Option<Value>> {
-        let [open, show, query, mouse, close] = self
+        let [
+            open,
+            show,
+            query,
+            mouse,
+            close,
+            gamepad_query,
+            gamepad_axis,
+            gamepad_vibrate,
+        ] = self
             .external
             .screen_functions
             .ok_or("the screen functions are not declared")?;
@@ -2460,6 +2484,46 @@ impl Translator<'_, '_> {
                 let question = self.builder.ins().iconst(types::I8, question);
                 let call = self.builder.ins().call(mouse, &[question]);
                 return Ok(Some(self.builder.inst_results(call)[0]));
+            }
+            ScreenRequest::GamepadConnected
+            | ScreenRequest::GamepadButtonDown
+            | ScreenRequest::GamepadButtonPressed => {
+                let question = match request {
+                    ScreenRequest::GamepadConnected => 0,
+                    ScreenRequest::GamepadButtonDown => 1,
+                    _ => 2,
+                };
+                let question = self.builder.ins().iconst(types::I32, question);
+                let (player, button) = match arguments {
+                    [player] => (
+                        self.value(*player)?,
+                        self.builder.ins().iconst(types::I32, 0),
+                    ),
+                    [player, button] => (self.value(*player)?, self.value(*button)?),
+                    _ => return Err("`screen gamepad` with wrong values".to_string()),
+                };
+                let call = self
+                    .builder
+                    .ins()
+                    .call(gamepad_query, &[question, player, button]);
+                return Ok(Some(self.builder.inst_results(call)[0]));
+            }
+            ScreenRequest::GamepadAxis => {
+                let [player, axis] = arguments else {
+                    return Err("`screen gamepad_axis` takes two values".to_string());
+                };
+                let player = self.value(*player)?;
+                let axis = self.value(*axis)?;
+                let call = self.builder.ins().call(gamepad_axis, &[player, axis]);
+                return Ok(Some(self.builder.inst_results(call)[0]));
+            }
+            ScreenRequest::GamepadVibrate => {
+                let [player, low, high] = arguments else {
+                    return Err("`screen gamepad_vibrate` takes three values".to_string());
+                };
+                let values = [self.value(*player)?, self.value(*low)?, self.value(*high)?];
+                self.builder.ins().call(gamepad_vibrate, &values);
+                return Ok(None);
             }
             ScreenRequest::CaptureMouse => {
                 let [captured] = arguments else {

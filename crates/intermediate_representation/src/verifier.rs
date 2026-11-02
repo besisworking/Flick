@@ -823,6 +823,17 @@ impl FunctionVerifier<'_> {
                         vec![IrType::Integer(crate::IntegerType::TAG)]
                     }
                     ScreenRequest::CaptureMouse => vec![IrType::Boolean],
+                    ScreenRequest::GamepadConnected => vec![IrType::integer(32, false)],
+                    ScreenRequest::GamepadButtonDown | ScreenRequest::GamepadButtonPressed => vec![
+                        IrType::integer(32, false),
+                        IrType::Integer(crate::IntegerType::TAG),
+                    ],
+                    ScreenRequest::GamepadAxis => {
+                        vec![IrType::integer(32, false), IrType::integer(32, false)]
+                    }
+                    ScreenRequest::GamepadVibrate => {
+                        vec![IrType::integer(32, false), IrType::Float32, IrType::Float32]
+                    }
                     _ => Vec::new(),
                 };
                 if arguments.len() != expected.len() {
@@ -848,7 +859,10 @@ impl FunctionVerifier<'_> {
                         ScreenRequest::IsOpen
                         | ScreenRequest::IsInBackground
                         | ScreenRequest::IsKeyDown
-                        | ScreenRequest::WasKeyPressed,
+                        | ScreenRequest::WasKeyPressed
+                        | ScreenRequest::GamepadConnected
+                        | ScreenRequest::GamepadButtonDown
+                        | ScreenRequest::GamepadButtonPressed,
                         _,
                     ) => IrType::Boolean,
                     (
@@ -856,10 +870,16 @@ impl FunctionVerifier<'_> {
                         | ScreenRequest::MouseY
                         | ScreenRequest::MouseWheel
                         | ScreenRequest::MouseMovementX
-                        | ScreenRequest::MouseMovementY,
+                        | ScreenRequest::MouseMovementY
+                        | ScreenRequest::GamepadAxis,
                         _,
                     ) => IrType::Float32,
-                    (ScreenRequest::Close | ScreenRequest::CaptureMouse, _) => IrType::Unit,
+                    (
+                        ScreenRequest::Close
+                        | ScreenRequest::CaptureMouse
+                        | ScreenRequest::GamepadVibrate,
+                        _,
+                    ) => IrType::Unit,
                 };
                 self.expect_result(&result_type, &returned);
             }

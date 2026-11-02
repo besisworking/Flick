@@ -1685,6 +1685,40 @@ impl<'module> Machine<'module> {
                 let vertical = request == ScreenRequest::MouseMovementY;
                 return Ok(Value::Float(f64::from(screen::mouse_movement(vertical))));
             }
+            (ScreenRequest::GamepadConnected, [player]) => {
+                let player = number(get(values, *player)?)? as u32;
+                return Ok(Value::Boolean(screen::gamepad_connected(player)));
+            }
+            (
+                ScreenRequest::GamepadButtonDown | ScreenRequest::GamepadButtonPressed,
+                [player, button],
+            ) => {
+                let player = number(get(values, *player)?)? as u32;
+                let button = number(get(values, *button)?)? as u32;
+                return Ok(Value::Boolean(
+                    if request == ScreenRequest::GamepadButtonDown {
+                        screen::gamepad_button_down(player, button)
+                    } else {
+                        screen::gamepad_button_pressed(player, button)
+                    },
+                ));
+            }
+            (ScreenRequest::GamepadAxis, [player, axis]) => {
+                let player = number(get(values, *player)?)? as u32;
+                let axis = number(get(values, *axis)?)? as u32;
+                return Ok(Value::Float(f64::from(screen::gamepad_axis(player, axis))));
+            }
+            (ScreenRequest::GamepadVibrate, [player, low, high]) => {
+                let player = number(get(values, *player)?)? as u32;
+                let float = |value: Value| match value {
+                    Value::Float(value) => Ok(value as f32),
+                    other => Err(Trap::MalformedProgram(format!("{other} is not a number"))),
+                };
+                let low = float(get(values, *low)?)?;
+                let high = float(get(values, *high)?)?;
+                screen::gamepad_vibrate(player, low, high);
+                return Ok(Value::Unit);
+            }
             (ScreenRequest::CaptureMouse, [captured]) => {
                 screen::capture_mouse(matches!(get(values, *captured)?, Value::Boolean(true)));
                 return Ok(Value::Unit);

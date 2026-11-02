@@ -1975,6 +1975,12 @@ impl Lowerer<'_> {
         }
         if let SymbolKind::Method { owner } = self.program.symbol(method).kind
             && self.program.symbol(owner).location.is_none()
+            && self.program.symbol(owner).name == "Gamepad"
+        {
+            return self.lower_gamepad_method(state, &name, arguments, expression, result_type);
+        }
+        if let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).location.is_none()
             && self.program.symbol(owner).name == "AudioOutput"
         {
             return self.lower_audio_output_method(

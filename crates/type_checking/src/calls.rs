@@ -876,6 +876,9 @@ impl Checker<'_> {
         if Some(owner) == self.library.screen {
             return self.screen_method_signature(method);
         }
+        if Some(owner) == self.library.gamepad {
+            return self.gamepad_method_signature(method);
+        }
         if Some(owner) == self.library.audio_output {
             return self.audio_output_method_signature(method);
         }
@@ -1274,6 +1277,45 @@ impl Checker<'_> {
                 "Delete" => (vec![path()], file_result(Type::void())?),
                 _ => return None,
             }
+        };
+        Some(Signature {
+            inferred_parameters: Vec::new(),
+            explicit_parameters: Vec::new(),
+            receiver: None,
+            parameters,
+            return_type,
+        })
+    }
+
+    /// Геймпады: `Gamepad.IsConnected(player)`, кнопки, стики, курки, вибрация.
+    fn gamepad_method_signature(&self, method: SymbolId) -> Option<Signature> {
+        let player = || {
+            FieldInfo::new(
+                Some("player".to_string()),
+                Type::Primitive(Primitive::UInt32),
+            )
+        };
+        let button = || -> Option<FieldInfo> {
+            Some(FieldInfo::new(
+                Some("button".to_string()),
+                Type::Named {
+                    symbol: self.library.gamepad_button?,
+                    arguments: Vec::new(),
+                },
+            ))
+        };
+        let float = |name: &str| {
+            FieldInfo::new(Some(name.to_string()), Type::Primitive(Primitive::Float32))
+        };
+        let (parameters, return_type) = match self.symbol_name(method) {
+            "IsConnected" => (vec![player()], Type::boolean()),
+            "IsButtonDown" | "WasButtonPressed" => (vec![player(), button()?], Type::boolean()),
+            "LeftStick" | "RightStick" => {
+                (vec![player()], Type::Primitive(Primitive::Vector2Float32))
+            }
+            "LeftTrigger" | "RightTrigger" => (vec![player()], Type::Primitive(Primitive::Float32)),
+            "Vibrate" => (vec![player(), float("low"), float("high")], Type::void()),
+            _ => return None,
         };
         Some(Signature {
             inferred_parameters: Vec::new(),

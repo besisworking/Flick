@@ -1,7 +1,7 @@
 //! Экран и ввод (`Screen`) и вывод звука (`AudioOutput`): одна команда IR на вызов.
 
 use intermediate_representation::{
-    AudioRequest, IntegerType, IrType, Operation, ScreenRequest, ValueId,
+    AudioRequest, Constant, IntegerType, IrType, Operation, ScreenRequest, ValueId,
 };
 use syntax_tree::{Argument, Expression};
 
@@ -123,5 +123,73 @@ impl Lowerer<'_> {
             },
             result_type,
         ))
+    }
+
+    /// `Gamepad.IsConnected(player)`, кнопки, стики (две оси → вектор), курки, вибрация.
+    pub(crate) fn lower_gamepad_method(
+        &mut self,
+        state: &mut FunctionState,
+        name: &str,
+        arguments: &[Argument],
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let mut values = Vec::new();
+        for argument in arguments {
+            values.push(self.lower_expression(state, &argument.value)?);
+        }
+        let uint32 = IrType::Integer(IntegerType::UINT32);
+        let screen = |request: ScreenRequest, arguments: Vec<ValueId>| Operation::Screen {
+            request,
+            arguments,
+            result: None,
+        };
+        match (name, values.as_slice()) {
+            ("IsConnected", [player]) => Ok(self.append(
+                state,
+                screen(ScreenRequest::GamepadConnected, vec![*player]),
+                result_type,
+            )),
+            ("IsButtonDown" | "WasButtonPressed", [player, button]) => {
+                let tag = self.append(
+                    state,
+                    Operation::VariantTag { value: *button },
+                    IrType::Integer(IntegerType::TAG),
+                );
+                let request = if name == "IsButtonDown" {
+                    ScreenRequest::GamepadButtonDown
+                } else {
+                    ScreenRequest::GamepadButtonPressed
+                };
+                Ok(self.append(state, screen(request, vec![*player, tag]), result_type))
+            }
+            ("LeftStick" | "RightStick" | "LeftTrigger" | "RightTrigger", [player]) => {
+                let axes: &[i128] = match name {
+                    "LeftStick" => &[0, 1],
+                    "RightStick" => &[2, 3],
+                    "LeftTrigger" => &[4],
+                    _ => &[5],
+                };
+                let mut lanes = Vec::new();
+                for axis in axes {
+                    let axis = self.constant(state, Constant::Integer(*axis), uint32.clone());
+                    lanes.push(self.append(
+                        state,
+                        screen(ScreenRequest::GamepadAxis, vec![*player, axis]),
+                        IrType::Float32,
+                    ));
+                }
+                if lanes.len() == 1 {
+                    return Ok(lanes[0]);
+                }
+                Ok(self.append(state, Operation::MakeVector { lanes }, result_type))
+            }
+            ("Vibrate", [player, low, high]) => Ok(self.append(
+                state,
+                screen(ScreenRequest::GamepadVibrate, vec![*player, *low, *high]),
+                result_type,
+            )),
+            _ => unsupported(expression.span, format!("`Gamepad.{name}`")),
+        }
     }
 }

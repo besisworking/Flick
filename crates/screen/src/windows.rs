@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 
+use crate::gamepads::{self, GamepadState};
 use crate::{Input, ScreenError, linear_to_srgb_table, to_bgra, with_input};
 
 type Handle = *mut c_void;
@@ -129,6 +130,8 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
+    fn LoadLibraryA(name: *const std::ffi::c_char) -> Handle;
+    fn GetProcAddress(module: Handle, name: *const std::ffi::c_char) -> *const c_void;
 }
 
 #[link(name = "gdi32")]
@@ -582,4 +585,142 @@ fn hid_code(virtual_key: u32, scan_code: u32, extended: bool) -> Option<u8> {
         _ => return None,
     };
     u8::try_from(code).ok()
+}
+
+// ----- Геймпады: XInput -----
+
+/// `XINPUT_STATE`: номер пакета и состояние геймпада.
+#[repr(C)]
+#[derive(Default)]
+struct XinputState {
+    packet: u32,
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    left_x: i16,
+    left_y: i16,
+    right_x: i16,
+    right_y: i16,
+}
+
+/// `XINPUT_VIBRATION`: скорости моторов 0…65535.
+#[repr(C)]
+struct XinputVibration {
+    low: u16,
+    high: u16,
+}
+
+type GetState = unsafe extern "system" fn(u32, *mut XinputState) -> u32;
+type SetState = unsafe extern "system" fn(u32, *const XinputVibration) -> u32;
+
+/// Функции XInput (`None` — XInput в системе нет: геймпадов нет).
+fn xinput() -> Option<(GetState, SetState)> {
+    static FUNCTIONS: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    let (get, set) = (*FUNCTIONS.get_or_init(|| {
+        for name in [c"xinput1_4.dll", c"xinput9_1_0.dll", c"xinput1_3.dll"] {
+            // SAFETY: имена кончаются нулём; библиотека не выгружается до конца процесса.
+            unsafe {
+                let library = LoadLibraryA(name.as_ptr());
+                if library.is_null() {
+                    continue;
+                }
+                let get = GetProcAddress(library, c"XInputGetState".as_ptr());
+                let set = GetProcAddress(library, c"XInputSetState".as_ptr());
+                if !get.is_null() && !set.is_null() {
+                    return Some((get as usize, set as usize));
+                }
+            }
+        }
+        None
+    }))?;
+    // SAFETY: адреса — функций XInput с этими подписями (документация Windows).
+    unsafe {
+        Some((
+            std::mem::transmute::<usize, GetState>(get),
+            std::mem::transmute::<usize, SetState>(set),
+        ))
+    }
+}
+
+/// Биты кнопок XInput по порядку `gamepads::BUTTONS`: A, B, X, Y, плечи, Back, Start, стики,
+/// крестовина.
+const XINPUT_BUTTONS: [u16; 14] = [
+    0x1000, 0x2000, 0x4000, 0x8000, 0x0100, 0x0200, 0x0020, 0x0010, 0x0040, 0x0080, 0x0001, 0x0002,
+    0x0004, 0x0008,
+];
+
+/// Мёртвые зоны стиков и порог курков — рекомендованные XInput.
+const LEFT_DEAD_ZONE: f32 = 7849.0;
+const RIGHT_DEAD_ZONE: f32 = 8689.0;
+const TRIGGER_THRESHOLD: u8 = 30;
+
+/// Опрос геймпадов. Пустое гнездо опрашивается не чаще раза в секунду: у XInput опрос
+/// неподключённого геймпада дорог (до миллисекунды).
+pub(crate) fn poll_gamepads() -> [GamepadState; gamepads::PLAYERS] {
+    static LAST_PROBE: std::sync::Mutex<[Option<std::time::Instant>; gamepads::PLAYERS]> =
+        std::sync::Mutex::new([None; gamepads::PLAYERS]);
+    static CONNECTED: std::sync::Mutex<[bool; gamepads::PLAYERS]> =
+        std::sync::Mutex::new([false; gamepads::PLAYERS]);
+    let mut result = [GamepadState::default(); gamepads::PLAYERS];
+    let Some((get_state, _)) = xinput() else {
+        return result;
+    };
+    let mut probes = LAST_PROBE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut connected = CONNECTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    for player in 0..gamepads::PLAYERS {
+        let due = probes[player]
+            .is_none_or(|last| now.duration_since(last) >= std::time::Duration::from_secs(1));
+        if !connected[player] && !due {
+            continue;
+        }
+        let mut state = XinputState::default();
+        // SAFETY: номер гнезда 0…3, состояние — значение этой функции.
+        let status = unsafe { get_state(player as u32, &mut state) };
+        connected[player] = status == 0;
+        if !connected[player] {
+            probes[player] = Some(now);
+            continue;
+        }
+        let mut buttons = 0u16;
+        for (index, bit) in XINPUT_BUTTONS.iter().enumerate() {
+            if state.buttons & bit != 0 {
+                buttons |= 1 << index;
+            }
+        }
+        let (left_x, left_y) = gamepads::stick(state.left_x, state.left_y, LEFT_DEAD_ZONE);
+        let (right_x, right_y) = gamepads::stick(state.right_x, state.right_y, RIGHT_DEAD_ZONE);
+        result[player] = GamepadState {
+            connected: true,
+            buttons,
+            axes: [
+                left_x,
+                left_y,
+                right_x,
+                right_y,
+                gamepads::trigger(state.left_trigger, TRIGGER_THRESHOLD),
+                gamepads::trigger(state.right_trigger, TRIGGER_THRESHOLD),
+            ],
+        };
+    }
+    result
+}
+
+/// Вибрация геймпада игрока (моторы 0…1).
+pub(crate) fn set_vibration(player: usize, low: f32, high: f32) {
+    let Some((_, set_state)) = xinput() else {
+        return;
+    };
+    let vibration = XinputVibration {
+        low: (low * 65535.0) as u16,
+        high: (high * 65535.0) as u16,
+    };
+    // SAFETY: номер гнезда 0…3, вибрация — значение этой функции.
+    unsafe {
+        set_state(player as u32, &vibration);
+    }
 }

@@ -699,6 +699,26 @@ may_block function int32 Main()
 `FLICK_SCREEN_FRAMES=N` закрывает экран после N кадров. `flick test` всегда без окон, у каждой
 проверки свой экран. В Clutch OS кадр уходит прямо в видеовыход.
 
+## Геймпады: `Gamepad`
+
+До четырёх игроков (`player` — 0…3). Состояние читается раз в кадр (в `Screen.Show`), поэтому
+геймпады работают, пока открыт экран, и весь кадр видит одно и то же состояние.
+
+| Вызов | Что даёт |
+|---|---|
+| `Gamepad.IsConnected(player)` | `boolean` |
+| `Gamepad.IsButtonDown(player, button)` | `boolean`: кнопка нажата сейчас |
+| `Gamepad.WasButtonPressed(player, button)` | `boolean`: нажата с прошлого кадра |
+| `Gamepad.LeftStick(player)`, `Gamepad.RightStick(player)` | `vector2_float32`: от −1 до 1, `x` — вправо, `y` — вниз (как у экрана и мыши); круглая мёртвая зона — внутри 0, дальше от 0 до 1 по длине |
+| `Gamepad.LeftTrigger(player)`, `Gamepad.RightTrigger(player)` | `float32`: 0…1 (с порогом от дребезга) |
+| `Gamepad.Vibrate(player, low, high)` | вибрация: низкий (сильный) и высокий (лёгкий) моторы, 0…1; держится, пока её не сменят |
+
+`GamepadButton`: `A`, `B`, `X`, `Y`, `LeftShoulder`, `RightShoulder`, `Back`, `Start`, `LeftStick`,
+`RightStick` (нажатие стика), `Up`, `Down`, `Left`, `Right` (крестовина). Всё можно звать в
+`realtime`-коде. Ввод идёт только активному окну: пока игра в фоне, геймпады молчат и не
+вибрируют. Сейчас в Windows — XInput (геймпады Xbox и совместимые; пустое гнездо опрашивается
+раз в секунду — опрос неподключённого дорог); в Clutch OS — свой драйвер USB.
+
 ## Вывод звука: `AudioOutput`
 
 Вывод звука — один на программу, встроен в язык (как `Screen`). Звук — стерео, отсчёты
