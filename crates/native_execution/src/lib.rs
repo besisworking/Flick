@@ -656,6 +656,9 @@ extern "C" fn flick_runtime_screen_show(
         // (регион выравнивает элементы); срез живёт только во время вызова.
         unsafe { std::slice::from_raw_parts(address as *const u32, count as usize) }
     };
+    if let Some(shown) = gpu_runtime::present_frame(address, width, height, srgb != 0) {
+        return screen_status(shown);
+    }
     screen_status(screen::show(texels, width, height, srgb != 0))
 }
 
@@ -672,6 +675,7 @@ extern "C" fn flick_runtime_screen_mouse(vertical: i8) -> f32 {
 }
 
 extern "C" fn flick_runtime_screen_close() {
+    gpu_runtime::forget_presenter();
     screen::close();
 }
 

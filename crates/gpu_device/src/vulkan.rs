@@ -920,4 +920,194 @@ vulkan_functions! {
     CmdCopyBufferToImage: fn(Handle, NonDispatchable, NonDispatchable, u32, u32, *const BufferImageCopy);
     CmdCopyImageToBuffer: fn(Handle, NonDispatchable, u32, NonDispatchable, u32, *const BufferImageCopy);
     CmdPipelineBarrier: fn(Handle, u32, u32, u32, u32, *const MemoryBarrier, u32, *const c_void, u32, *const ImageMemoryBarrier);
+    CmdBlitImage: fn(Handle, NonDispatchable, u32, NonDispatchable, u32, u32, *const ImageBlit, u32);
+    ResetFences: fn(Handle, u32, *const NonDispatchable) -> VkResult;
+    CreateSemaphore: fn(Handle, *const SemaphoreCreateInfo, *const c_void, *mut NonDispatchable) -> VkResult;
+    DestroySemaphore: fn(Handle, NonDispatchable, *const c_void);
+}
+
+// ----- Вывод на экран (`VK_KHR_surface`, `VK_KHR_win32_surface`, `VK_KHR_swapchain`) -----
+
+pub const STRUCTURE_SEMAPHORE_CREATE_INFO: u32 = 9;
+pub const STRUCTURE_SWAPCHAIN_CREATE_INFO: u32 = 1_000_001_000;
+pub const STRUCTURE_PRESENT_INFO: u32 = 1_000_001_001;
+pub const STRUCTURE_WIN32_SURFACE_CREATE_INFO: u32 = 1_000_009_000;
+
+pub const LAYOUT_PRESENT_SOURCE: u32 = 1_000_001_002;
+pub const PRESENT_MODE_FIFO: u32 = 2;
+pub const COMPOSITE_ALPHA_OPAQUE: u32 = 0x1;
+pub const COLOR_SPACE_SRGB_NONLINEAR: u32 = 0;
+pub const FORMAT_B8G8R8A8_SRGB: u32 = 50;
+pub const PIPELINE_STAGE_BOTTOM_OF_PIPE: u32 = 0x2000;
+pub const COMMAND_POOL_RESET_COMMAND_BUFFER: u32 = 0x2;
+pub const ERROR_OUT_OF_DATE: VkResult = -1_000_001_004;
+pub const SUBOPTIMAL: VkResult = 1_000_001_003;
+
+#[repr(C)]
+pub struct SemaphoreCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+}
+
+#[repr(C)]
+pub struct ImageBlit {
+    pub srcSubresource: ImageSubresourceLayers,
+    pub srcOffsets: [[i32; 3]; 2],
+    pub dstSubresource: ImageSubresourceLayers,
+    pub dstOffsets: [[i32; 3]; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Extent2D {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SurfaceCapabilities {
+    pub minImageCount: u32,
+    pub maxImageCount: u32,
+    pub currentExtent: Extent2D,
+    pub minImageExtent: Extent2D,
+    pub maxImageExtent: Extent2D,
+    pub maxImageArrayLayers: u32,
+    pub supportedTransforms: u32,
+    pub currentTransform: u32,
+    pub supportedCompositeAlpha: u32,
+    pub supportedUsageFlags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SurfaceFormat {
+    pub format: u32,
+    pub colorSpace: u32,
+}
+
+#[repr(C)]
+pub struct Win32SurfaceCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub hinstance: *mut c_void,
+    pub hwnd: *mut c_void,
+}
+
+#[repr(C)]
+pub struct SwapchainCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: u32,
+    pub surface: NonDispatchable,
+    pub minImageCount: u32,
+    pub imageFormat: u32,
+    pub imageColorSpace: u32,
+    pub imageExtent: Extent2D,
+    pub imageArrayLayers: u32,
+    pub imageUsage: u32,
+    pub imageSharingMode: u32,
+    pub queueFamilyIndexCount: u32,
+    pub pQueueFamilyIndices: *const u32,
+    pub preTransform: u32,
+    pub compositeAlpha: u32,
+    pub presentMode: u32,
+    pub clipped: u32,
+    pub oldSwapchain: NonDispatchable,
+}
+
+#[repr(C)]
+pub struct PresentInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub waitSemaphoreCount: u32,
+    pub pWaitSemaphores: *const NonDispatchable,
+    pub swapchainCount: u32,
+    pub pSwapchains: *const NonDispatchable,
+    pub pImageIndices: *const u32,
+    pub pResults: *mut VkResult,
+}
+
+/// Функции вывода на экран. Их может не быть (нет расширений) — тогда их нет вовсе.
+pub struct PresentFunctions {
+    pub CreateWin32SurfaceKHR: unsafe extern "system" fn(
+        Handle,
+        *const Win32SurfaceCreateInfo,
+        *const c_void,
+        *mut NonDispatchable,
+    ) -> VkResult,
+    pub DestroySurfaceKHR: unsafe extern "system" fn(Handle, NonDispatchable, *const c_void),
+    pub GetPhysicalDeviceSurfaceSupportKHR:
+        unsafe extern "system" fn(Handle, u32, NonDispatchable, *mut u32) -> VkResult,
+    pub GetPhysicalDeviceSurfaceCapabilitiesKHR:
+        unsafe extern "system" fn(Handle, NonDispatchable, *mut SurfaceCapabilities) -> VkResult,
+    pub GetPhysicalDeviceSurfaceFormatsKHR: unsafe extern "system" fn(
+        Handle,
+        NonDispatchable,
+        *mut u32,
+        *mut SurfaceFormat,
+    ) -> VkResult,
+    pub CreateSwapchainKHR: unsafe extern "system" fn(
+        Handle,
+        *const SwapchainCreateInfo,
+        *const c_void,
+        *mut NonDispatchable,
+    ) -> VkResult,
+    pub DestroySwapchainKHR: unsafe extern "system" fn(Handle, NonDispatchable, *const c_void),
+    pub GetSwapchainImagesKHR: unsafe extern "system" fn(
+        Handle,
+        NonDispatchable,
+        *mut u32,
+        *mut NonDispatchable,
+    ) -> VkResult,
+    pub AcquireNextImageKHR: unsafe extern "system" fn(
+        Handle,
+        NonDispatchable,
+        u64,
+        NonDispatchable,
+        NonDispatchable,
+        *mut u32,
+    ) -> VkResult,
+    pub QueuePresentKHR: unsafe extern "system" fn(Handle, *const PresentInfo) -> VkResult,
+}
+
+impl PresentFunctions {
+    /// Берёт функции вывода у драйвера; ошибка — какой-то нет.
+    ///
+    /// # Safety
+    /// `get` должна быть настоящей `vkGetInstanceProcAddr`, `instance` — живым.
+    // Тип каждой функции — тип её поля в структуре.
+    #[allow(clippy::missing_transmute_annotations)]
+    pub unsafe fn load(
+        get: GetInstanceProcAddr,
+        instance: Handle,
+    ) -> Result<PresentFunctions, String> {
+        macro_rules! take {
+            ($name:literal) => {{
+                // SAFETY: имя кончается нулём; драйвер отдаёт адрес функции с этой подписью.
+                let address = unsafe { get(instance, concat!($name, "\0").as_ptr().cast()) };
+                if address.is_null() {
+                    return Err(format!("the Vulkan driver has no `{}`", $name));
+                }
+                // SAFETY: подпись — из спецификации Vulkan; размер указателя тот же.
+                unsafe { std::mem::transmute::<*const c_void, _>(address) }
+            }};
+        }
+        Ok(PresentFunctions {
+            CreateWin32SurfaceKHR: take!("vkCreateWin32SurfaceKHR"),
+            DestroySurfaceKHR: take!("vkDestroySurfaceKHR"),
+            GetPhysicalDeviceSurfaceSupportKHR: take!("vkGetPhysicalDeviceSurfaceSupportKHR"),
+            GetPhysicalDeviceSurfaceCapabilitiesKHR: take!(
+                "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
+            ),
+            GetPhysicalDeviceSurfaceFormatsKHR: take!("vkGetPhysicalDeviceSurfaceFormatsKHR"),
+            CreateSwapchainKHR: take!("vkCreateSwapchainKHR"),
+            DestroySwapchainKHR: take!("vkDestroySwapchainKHR"),
+            GetSwapchainImagesKHR: take!("vkGetSwapchainImagesKHR"),
+            AcquireNextImageKHR: take!("vkAcquireNextImageKHR"),
+            QueuePresentKHR: take!("vkQueuePresentKHR"),
+        })
+    }
 }

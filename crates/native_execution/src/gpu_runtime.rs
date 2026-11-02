@@ -15,7 +15,9 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use gpu_code::GpuProgram;
 use gpu_code::simulator::{Dispatch, GpuTrap, ImageSize};
-use gpu_device::{Blending, DrawCall, Faces, GpuDevice, SharedBinding, SharedDrawing, SharedSpan};
+use gpu_device::{
+    Blending, DrawCall, Faces, GpuDevice, Presenter, SharedBinding, SharedDrawing, SharedSpan,
+};
 use intermediate_representation::{DataLayout, IrType, Module};
 use machine_code::RuntimeTrap;
 
@@ -33,6 +35,18 @@ pub struct GpuRunner {
     /// Где поля у структур текстуры и буфера глубины.
     texture_fields: Option<ImageFields>,
     depth_fields: Option<ImageFields>,
+    /// Вывод кадров `Screen.Show` прямо видеокартой — в окно с этим `HWND`.
+    presenter: Option<(usize, Presenter)>,
+    /// Вывод видеокартой не удался: кадры показывает окно (одна строка об этом).
+    present_failed: bool,
+}
+
+impl Drop for GpuRunner {
+    fn drop(&mut self) {
+        if let Some((_, presenter)) = self.presenter.take() {
+            self.device.destroy_presenter(presenter);
+        }
+    }
 }
 
 /// Смещения полей `GpuTexture` / `GpuDepthBuffer`: ширина, высота, массив точек.
@@ -362,6 +376,8 @@ impl GpuRunner {
             shaders,
             texture_fields,
             depth_fields,
+            presenter: None,
+            present_failed: false,
         })
     }
 
@@ -842,6 +858,74 @@ fn runner() -> &'static Mutex<Option<GpuRunner>> {
 /// Подключает видеокарту к машинному коду программы: дальше `Gpu.Run` выполняется на ней.
 pub fn attach_gpu(gpu: GpuRunner) {
     *runner().lock().unwrap_or_else(PoisonError::into_inner) = Some(gpu);
+}
+
+/// `Screen.Show` видеокартой: точки текстуры (`address`, `width × height` чисел) уже в её
+/// общей памяти, поэтому кадр копируется и растягивается на ней и уходит в окно с
+/// вертикальной синхронизацией. `None` — так показать нельзя (нет окна или видеокарты, точки
+/// не в общей памяти, вывод не удался): показывает окно. `FLICK_SCREEN_OUTPUT=window` —
+/// всегда окно (для сравнения).
+pub(crate) fn present_frame(
+    address: u64,
+    width: u32,
+    height: u32,
+    srgb: bool,
+) -> Option<Result<(), screen::ScreenError>> {
+    if std::env::var("FLICK_SCREEN_OUTPUT").is_ok_and(|value| value == "window") {
+        return None;
+    }
+    let (module, window) = screen::window_handles()?;
+    let mut guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
+    let gpu = guard
+        .as_mut()
+        .filter(|gpu| !gpu.failed && !gpu.present_failed && gpu.device.can_present())?;
+    let length = width as usize * height as usize * 4;
+    let span = shared_span_of(address as *const u8, length)?;
+    if gpu
+        .presenter
+        .as_ref()
+        .is_some_and(|(owner, _)| *owner != window)
+        && let Some((_, old)) = gpu.presenter.take()
+    {
+        gpu.device.destroy_presenter(old);
+    }
+    if gpu.presenter.is_none() {
+        match gpu.device.create_presenter(module, window) {
+            Ok(presenter) => gpu.presenter = Some((window, presenter)),
+            Err(error) => {
+                gpu.present_failed = true;
+                eprintln!(
+                    "screen: the video card cannot show frames ({error}); the window shows them"
+                );
+                return None;
+            }
+        }
+    }
+    let window_size = screen::client_size().unwrap_or((width, height));
+    let (_, presenter) = gpu.presenter.as_mut()?;
+    if let Err(error) = gpu
+        .device
+        .present(presenter, span, width, height, srgb, window_size)
+    {
+        if let Some((_, presenter)) = gpu.presenter.take() {
+            gpu.device.destroy_presenter(presenter);
+        }
+        gpu.present_failed = true;
+        eprintln!("screen: the video card stopped showing frames ({error}); the window shows them");
+        return None;
+    }
+    drop(guard);
+    Some(screen::frame_shown_elsewhere(width, height))
+}
+
+/// Экран закрывается: вывод видеокартой — до окна.
+pub(crate) fn forget_presenter() {
+    let mut guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(gpu) = guard.as_mut()
+        && let Some((_, presenter)) = gpu.presenter.take()
+    {
+        gpu.device.destroy_presenter(presenter);
+    }
 }
 
 /// Отключает видеокарту: ядра снова идут на процессоре.

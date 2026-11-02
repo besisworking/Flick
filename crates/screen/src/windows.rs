@@ -154,6 +154,8 @@ const MIDDLE_UP: u32 = 0x0208;
 #[derive(Clone)]
 pub(crate) struct Window {
     handle: usize,
+    /// `HINSTANCE` программы — нужен Vulkan для поверхности окна.
+    module: usize,
     thread: std::thread::ThreadId,
 }
 
@@ -211,6 +213,7 @@ impl Window {
             }
             let window = Window {
                 handle: handle as usize,
+                module: instance as usize,
                 thread: std::thread::current().id(),
             };
             window.pump_messages();
@@ -220,6 +223,11 @@ impl Window {
 
     fn handle(&self) -> Handle {
         self.handle as Handle
+    }
+
+    /// `HINSTANCE` и `HWND` числами — для вывода через Vulkan.
+    pub(crate) fn handles(&self) -> (usize, usize) {
+        (self.module, self.handle)
     }
 
     /// Рисует кадр на всё окно и ждёт обновления экрана.

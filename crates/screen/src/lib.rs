@@ -279,7 +279,7 @@ fn open_window(_width: u32, _height: u32, _title: &str) -> Result<Backend, Scree
 pub fn show(texels: &[u32], width: u32, height: u32, srgb: bool) -> Result<(), ScreenError> {
     let count = width as usize * height as usize;
     let pixels = texels.get(..count).filter(|_| count > 0);
-    let window = with_screen(|screen| -> Result<Option<Window>, ScreenError> {
+    let window = with_screen(|screen| -> Result<Option<Surface>, ScreenError> {
         let Some(screen) = screen.as_mut() else {
             return Err(ScreenError::NotOpen);
         };
@@ -316,16 +316,61 @@ pub fn show(texels: &[u32], width: u32, height: u32, srgb: bool) -> Result<(), S
         window.pump_messages();
     }
     #[cfg(not(any(windows, flick_check_windows)))]
-    let _: Option<Window> = window;
+    let _: Option<Surface> = window;
     Ok(())
 }
 
 #[cfg(any(windows, flick_check_windows))]
-type Window = windows::Window;
+type Surface = windows::Window;
 
 /// Без окон показывать некуда: окна не бывает.
 #[cfg(not(any(windows, flick_check_windows)))]
-enum Window {}
+enum Surface {}
+
+/// `HINSTANCE` и `HWND` окна экрана этого потока (`None` — экран без окна или закрыт): через
+/// них видеокарта выводит кадр сама (`frame_shown_elsewhere`).
+pub fn window_handles() -> Option<(usize, usize)> {
+    with_screen(|screen| match &screen.as_ref()?.backend {
+        #[cfg(any(windows, flick_check_windows))]
+        Backend::Window(window) => Some(window.handles()),
+        Backend::Headless { .. } => None,
+    })
+}
+
+/// Размер внутренней части окна (точек).
+pub fn client_size() -> Option<(u32, u32)> {
+    with_screen(|screen| match &screen.as_ref()?.backend {
+        #[cfg(any(windows, flick_check_windows))]
+        Backend::Window(window) => Some((window.client_size(false)?, window.client_size(true)?)),
+        Backend::Headless { .. } => None,
+    })
+}
+
+/// Кадр `width × height` показан мимо экрана (видеокартой прямо в окно): учёт кадра, как у
+/// `show`, и сообщения окна.
+pub fn frame_shown_elsewhere(width: u32, height: u32) -> Result<(), ScreenError> {
+    let window = with_screen(|screen| -> Result<Option<Surface>, ScreenError> {
+        let Some(screen) = screen.as_mut() else {
+            return Err(ScreenError::NotOpen);
+        };
+        screen.frame_width = width;
+        screen.frame_height = height;
+        screen.frames_shown += 1;
+        with_input(|input| input.pressed = [0; 4]);
+        match &screen.backend {
+            Backend::Headless { .. } => Ok(None),
+            #[cfg(any(windows, flick_check_windows))]
+            Backend::Window(window) => Ok(Some(window.clone())),
+        }
+    })?;
+    #[cfg(any(windows, flick_check_windows))]
+    if let Some(window) = window {
+        window.pump_messages();
+    }
+    #[cfg(not(any(windows, flick_check_windows)))]
+    let _: Option<Surface> = window;
+    Ok(())
+}
 
 /// Открыт ли экран и не попросил ли пользователь его закрыть.
 pub fn is_open() -> bool {

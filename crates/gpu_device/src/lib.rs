@@ -9,6 +9,7 @@
 
 mod drawing;
 mod library;
+mod present;
 mod textures;
 pub mod vulkan;
 
@@ -20,6 +21,8 @@ use gpu_code::simulator::{Dispatch, GpuTrap};
 use gpu_code::{GpuProgram, KernelInterface};
 
 use vulkan::{Functions, Handle, NonDispatchable, structure};
+
+pub use present::{PresentOutcome, Presenter};
 
 /// Открытая видеокарта: экземпляр Vulkan, устройство и очередь вычислений.
 pub struct GpuDevice {
@@ -41,6 +44,10 @@ pub struct GpuDevice {
     next_shared: std::sync::atomic::AtomicU64,
     /// Собранные конвейеры ядер и рисования.
     pipelines: std::sync::Mutex<std::collections::HashMap<PipelineKey, CachedPipeline>>,
+    /// Выбранная видеокарта (для вывода на экран).
+    physical: Handle,
+    /// Функции вывода на экран: `None` — драйвер не умеет выводить в окно (нет расширений).
+    present_functions: Option<vulkan::PresentFunctions>,
 }
 
 /// Готовый конвейер: собирать его заново на каждый запуск дорого (драйвер компилирует
@@ -158,24 +165,41 @@ impl GpuDevice {
             engineVersion: 1,
             apiVersion: vulkan::API_VERSION_1_1,
         };
-        let instance_info = vulkan::InstanceCreateInfo {
-            sType: structure::INSTANCE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            pApplicationInfo: &application,
-            enabledLayerCount: 0,
-            ppEnabledLayerNames: std::ptr::null(),
-            enabledExtensionCount: 0,
-            ppEnabledExtensionNames: std::ptr::null(),
-        };
+        // Вывод в окно Windows — расширения экземпляра; если драйвер их не знает, экземпляр
+        // создаётся без них (вычисления и рисование в текстуры работают и так).
+        let surface_extensions = [c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()];
         let mut instance: Handle = std::ptr::null_mut();
-        // SAFETY: структуры заполнены по спецификации, указатели живут до конца вызова.
-        check(
-            unsafe { create_instance(&instance_info, std::ptr::null(), &mut instance) },
-            "vkCreateInstance",
-        )?;
+        let mut has_surfaces = false;
+        for with_surfaces in [cfg!(windows), false] {
+            let instance_info = vulkan::InstanceCreateInfo {
+                sType: structure::INSTANCE_CREATE_INFO,
+                pNext: std::ptr::null(),
+                flags: 0,
+                pApplicationInfo: &application,
+                enabledLayerCount: 0,
+                ppEnabledLayerNames: std::ptr::null(),
+                enabledExtensionCount: if with_surfaces { 2 } else { 0 },
+                ppEnabledExtensionNames: surface_extensions.as_ptr(),
+            };
+            // SAFETY: структуры заполнены по спецификации, указатели живут до конца вызова.
+            let result =
+                unsafe { create_instance(&instance_info, std::ptr::null(), &mut instance) };
+            if result == vulkan::SUCCESS {
+                has_surfaces = with_surfaces;
+                break;
+            }
+            if !with_surfaces {
+                check(result, "vkCreateInstance")?;
+            }
+        }
         // SAFETY: функция и живой экземпляр — от того же драйвера.
         let functions = unsafe { Functions::load(get_instance_proc_address, instance) }?;
+        let present_functions = if has_surfaces {
+            // SAFETY: то же; расширения включены в этом экземпляре.
+            unsafe { vulkan::PresentFunctions::load(get_instance_proc_address, instance) }.ok()
+        } else {
+            None
+        };
         let mut opened = GpuDevice {
             functions,
             instance,
@@ -194,6 +218,8 @@ impl GpuDevice {
             shared: std::sync::Mutex::new(std::collections::HashMap::new()),
             next_shared: std::sync::atomic::AtomicU64::new(1),
             pipelines: std::sync::Mutex::new(std::collections::HashMap::new()),
+            physical: std::ptr::null_mut(),
+            present_functions,
         };
         opened.choose_device()?;
         Ok(opened)
@@ -334,8 +360,18 @@ impl GpuDevice {
         };
         self.keeps_float_rules =
             float_controls[vulkan::SIGNED_ZERO_INF_NAN_PRESERVE_FLOAT32_WORD] != 0;
-        let extension_names = [float_controls_name.as_ptr()];
-        let extension_count = u32::from(has_float_controls);
+        // Цепочка кадров для окна — расширение устройства; без него вывод идёт через окно.
+        let swapchain_name = c"VK_KHR_swapchain";
+        let has_swapchain = self.present_functions.is_some()
+            && device_has_extension(functions, physical, swapchain_name)?;
+        let mut extension_names = Vec::new();
+        if has_float_controls {
+            extension_names.push(float_controls_name.as_ptr());
+        }
+        if has_swapchain {
+            extension_names.push(swapchain_name.as_ptr());
+        }
+        let extension_count = extension_names.len() as u32;
         let priority = 1.0f32;
         let queue_info = vulkan::DeviceQueueCreateInfo {
             sType: structure::DEVICE_QUEUE_CREATE_INFO,
@@ -365,6 +401,10 @@ impl GpuDevice {
         )?;
         unsafe { (functions.GetDeviceQueue)(self.device, family, 0, &mut self.queue) };
         self.queue_family = family;
+        self.physical = physical;
+        if !has_swapchain {
+            self.present_functions = None;
+        }
         Ok(())
     }
 
