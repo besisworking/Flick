@@ -1,9 +1,17 @@
 module game
 
-// Окно, клавиатура и мышь: шар летит стрелками или WASD, щелчок мыши переносит цель,
-// пробел — рывок, Escape — выход. Картинку рисует ядро (на видеокарте, если она есть).
+import standard.audio.Mixer
+import standard.audio.Sound
+import standard.math.Exponential
+import standard.math.Pi
+import standard.math.Sine
+
+// Окно, клавиатура, мышь и звук: шар летит стрелками или WASD, щелчок мыши переносит цель,
+// пробел — рывок со звуком (слева или справа — где шар), Escape — выход. Картинку рисует
+// ядро (на видеокарте, если она есть); в фоне звук заглушён.
 //   flick run examples/screen
-// Без окна (проверка): FLICK_SCREEN=headless FLICK_SCREEN_FRAMES=120 flick run examples/screen
+// Без окна и звуковой карты (проверка):
+//   FLICK_SCREEN=headless FLICK_SCREEN_FRAMES=120 FLICK_AUDIO=silent flick run examples/screen
 
 constant uint32 Width = 640
 constant uint32 Height = 360
@@ -63,6 +71,30 @@ function vector2_float32 KeyDirection()
     return direction
 }
 
+/// Частота звука.
+constant uint32 SampleRate = 48000
+
+/// «Бум» рывка: тон, падающий со 220 до 70 Гц, и быстрое затухание — 0,25 секунды.
+function Result<Sound, MemoryError> Boom(shared Region sounds)
+{
+    let count = index.From(SampleRate / 4)
+    float32 silence = 0.0
+    var samples = try sounds.NewArray(count, silence)
+    mutable float32 phase = 0.0
+    for (let i in 0..count)
+    {
+        let progress = float32.NearestFrom(i) / float32.NearestFrom(count)
+        let frequency = 70.0 + 150.0 * (1.0 - progress) * (1.0 - progress)
+        phase = phase + 2.0 * Pi * frequency / float32.NearestFrom(SampleRate)
+        if (phase > 2.0 * Pi)
+        {
+            phase = phase - 2.0 * Pi
+        }
+        samples[i] = Sine(phase) * Exponential(-6.0 * progress)
+    }
+    return ok(Sound{sampleRate: SampleRate, channels: 1, samples: samples})
+}
+
 may_block function int32 Main()
 {
     match (Screen.Open(1280, 720, "Flick — шар"))
@@ -80,6 +112,48 @@ may_block function int32 Main()
         Ok(texture) => texture
         Error(_) => { return 3 }
     }
+    // Без звуковой карты игра идёт без звука.
+    let hasSound = AudioOutput.Open(SampleRate).IsOk()
+    region sounds capacity 4 * 1024 * 1024
+    {
+        let boom = match (Boom(sounds))
+        {
+            Ok(made) => made
+            Error(_) => { return 4 }
+        }
+        var mixer = match (Mixer.Create(sounds, 8, SampleRate))
+        {
+            Ok(made) => made
+            Error(_) => { return 5 }
+        }
+        float32 silence = 0.0
+        var mixed = match (sounds.NewArray(index.From(SampleRate) * 2, silence))
+        {
+            Ok(made) => made
+            Error(_) => { return 6 }
+        }
+        let started = Clock.Nanoseconds()
+        let frames = Play(frame, mixer, mixed, boom, hasSound)
+        let seconds = float32.NearestFrom(Clock.Nanoseconds() - started) / 1000000000.0
+        Screen.Close()
+        AudioOutput.Close()
+        Console.Print("кадров: ")
+        Console.PrintLine(frames)
+        Console.Print("кадров в секунду: ")
+        Console.PrintLine(float32.NearestFrom(frames) / seconds)
+    }
+    return 0
+}
+
+/// Игра: кадр за кадром, пока окно открыто. Ответ — сколько кадров показано.
+may_block function uint64 Play(
+    exclusive GpuTexture frame,
+    exclusive Mixer mixer,
+    exclusive Array<float32> mixed,
+    Sound boom,
+    boolean hasSound
+)
+{
     var ball = vector2_float32{x: 320.0, y: 180.0}
     var velocity = vector2_float32.Filled(0.0)
     var target = ball
@@ -110,26 +184,29 @@ may_block function int32 Main()
         if (Screen.WasKeyPressed(Key.Space))
         {
             velocity = velocity.Scaled(3.0)
+            // Слева или справа — там, где шар.
+            let pan = ball.x / float32.NearestFrom(Width) * 2.0 - 1.0
+            let _ = mixer.Play(boom, volume: 0.8, pan: pan, speed: 1.0, looping: false)
         }
         ball = ball + velocity.Scaled(elapsed)
-        let time = float32.NearestFrom(now - started) / 1000000000.0
-        match (Gpu.Run(Paint, Width, Height, frame, ball, target, time))
+        // Звук — столько, сколько нужно до запаса; в фоне — тишина, но звуки идут дальше.
+        if (hasSound)
         {
-            Ok(_) => {}
-            Error(_) => { return 4 }
+            mixer.SetMuted(Screen.IsInBackground())
+            let wanted = AudioOutput.FramesWanted().Minimum(mixed.count / 2)
+            mixer.Mix(mixed[0..wanted * 2])
+            let _ = AudioOutput.Write(mixed[0..wanted * 2])
         }
-        match (Screen.Show(frame))
+        let time = float32.NearestFrom(now - started) / 1000000000.0
+        if (Gpu.Run(Paint, Width, Height, frame, ball, target, time).IsError())
         {
-            Ok(_) => {}
-            Error(_) => { return 5 }
+            break
+        }
+        if (Screen.Show(frame).IsError())
+        {
+            break
         }
         frames = frames + 1
     }
-    Screen.Close()
-    let seconds = float32.NearestFrom(Clock.Nanoseconds() - started) / 1000000000.0
-    Console.Print("кадров: ")
-    Console.PrintLine(frames)
-    Console.Print("кадров в секунду: ")
-    Console.PrintLine(float32.NearestFrom(frames) / seconds)
-    return 0
+    return frames
 }

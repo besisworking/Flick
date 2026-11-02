@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 intermediate_representation = { path = "../intermediate_representation" }
 screen = { path = "../screen" }
+audio_output = { path = "../audio_output" }
 
 [lints]
 workspace = true

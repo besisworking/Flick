@@ -11,6 +11,7 @@ machine_code = { path = "../machine_code" }
 gpu_code = { path = "../gpu_code" }
 gpu_device = { path = "../gpu_device" }
 screen = { path = "../screen" }
+audio_output = { path = "../audio_output" }
 cranelift-codegen = "0.135"
 cranelift-module = "0.135"
 cranelift-jit = "0.135"

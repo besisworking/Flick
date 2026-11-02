@@ -19,6 +19,7 @@ members = [
     "crates/gpu_code",
     "crates/gpu_device",
     "crates/screen",
+    "crates/audio_output",
     "crates/native_execution",
     "crates/standard_library",
     "crates/program_checking",

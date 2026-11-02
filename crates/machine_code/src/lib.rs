@@ -81,6 +81,16 @@ pub const SCREEN_QUERY_NAME: &str = "flick_runtime_screen_query";
 pub const SCREEN_MOUSE_NAME: &str = "flick_runtime_screen_mouse";
 pub const SCREEN_CLOSE_NAME: &str = "flick_runtime_screen_close";
 
+/// Вывод звука (`AudioOutput`). `open(частота u32) -> i8` (состояние — как у экрана: 1 —
+/// удалось, 0 — выводить некуда, 2 — уже открыт, 4 — система отказала),
+/// `frames_wanted() -> u64`, `write(адрес отсчётов, число отсчётов) -> u64` (моментов взято),
+/// `is_open() -> i8`, `close()`.
+pub const AUDIO_OPEN_NAME: &str = "flick_runtime_audio_open";
+pub const AUDIO_FRAMES_WANTED_NAME: &str = "flick_runtime_audio_frames_wanted";
+pub const AUDIO_WRITE_NAME: &str = "flick_runtime_audio_write";
+pub const AUDIO_IS_OPEN_NAME: &str = "flick_runtime_audio_is_open";
+pub const AUDIO_CLOSE_NAME: &str = "flick_runtime_audio_close";
+
 /// Функции среды выполнения для `Processor`: счётчик тактов (`u64`) и пауза в цикле
 /// ожидания. В ядре Clutch OS это будут команды `rdtsc` и `pause` прямо в коде.
 pub const READ_TIMESTAMP_COUNTER_NAME: &str = "flick_runtime_read_timestamp_counter";

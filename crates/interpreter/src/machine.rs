@@ -8,8 +8,8 @@ use intermediate_representation::arithmetic::{
 };
 use intermediate_representation::text_format;
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, BlockId, Comparison, Constant, ConversionMode, DataLayout,
-    EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation,
+    ArithmeticMode, AudioRequest, BinaryOperator, BlockId, Comparison, Constant, ConversionMode,
+    DataLayout, EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation,
     ScreenRequest, Terminator, TrapCode, UnaryOperator, ValueId,
 };
 
@@ -1073,6 +1073,11 @@ impl<'module> Machine<'module> {
                 arguments,
                 result,
             } => self.screen(*request, arguments, *result, values),
+            Operation::Audio {
+                request,
+                arguments,
+                result,
+            } => self.audio(*request, arguments, *result, values),
             // Интерпретатор — эталон на процессоре: ядро всегда выполняется циклами.
             Operation::GpuRun { .. } | Operation::GpuDraw { .. } => Ok(Value::Boolean(false)),
             Operation::ClockSleep { microseconds } => {
@@ -1575,6 +1580,58 @@ impl<'module> Machine<'module> {
 
     /// `Error(reason)` с раскладкой `result`: `reason` — вариант без данных перечисления
     /// ошибок (`MemoryError`, `TextError`).
+    /// Вывод звука — настоящий (звуковая карта или вывод без неё), как экран.
+    fn audio(
+        &mut self,
+        request: AudioRequest,
+        arguments: &[ValueId],
+        result: Option<EnumId>,
+        values: &[Option<Value>],
+    ) -> Result<Value, Trap> {
+        match (request, arguments) {
+            (AudioRequest::Open, [rate]) => {
+                let Value::Integer(rate) = get(values, *rate)? else {
+                    return Err(Trap::MalformedProgram(
+                        "the rate is not a number".to_string(),
+                    ));
+                };
+                let result = result.ok_or_else(|| {
+                    Trap::MalformedProgram("`audio open` gives a `Result`".to_string())
+                })?;
+                match audio_output::open(rate as u32) {
+                    Ok(()) => Ok(Value::Variant {
+                        tag: self.variant_index(result, "Ok")?,
+                        payload: Vec::new(),
+                    }),
+                    Err(error) => self.error_variant(result, audio_error_name(error)),
+                }
+            }
+            (AudioRequest::FramesWanted, []) => {
+                Ok(Value::Integer(audio_output::frames_wanted() as i128))
+            }
+            (AudioRequest::Write, [samples]) => {
+                let samples = self
+                    .array_elements(&get(values, *samples)?)?
+                    .iter()
+                    .map(|sample| match sample {
+                        Value::Float(sample) => Ok(*sample as f32),
+                        other => Err(Trap::MalformedProgram(format!("{other} is not a sample"))),
+                    })
+                    .collect::<Result<Vec<f32>, Trap>>()?;
+                Ok(Value::Integer(audio_output::write(&samples) as i128))
+            }
+            (AudioRequest::IsOpen, []) => Ok(Value::Boolean(audio_output::is_open())),
+            (AudioRequest::Close, []) => {
+                audio_output::close();
+                Ok(Value::Unit)
+            }
+            _ => Err(Trap::MalformedProgram(format!(
+                "`audio {}` with wrong values",
+                request.name()
+            ))),
+        }
+    }
+
     /// Экран и ввод — настоящие (окно или экран без окна), как файлы и часы.
     fn screen(
         &mut self,
@@ -1919,6 +1976,16 @@ fn text_value(value: &Value) -> Result<Rc<str>, Trap> {
     match value {
         Value::Text(text) => Ok(text.clone()),
         other => Err(Trap::MalformedProgram(format!("{other} is not a text"))),
+    }
+}
+
+/// Вариант `AudioError`.
+fn audio_error_name(error: audio_output::AudioError) -> &'static str {
+    match error {
+        audio_output::AudioError::Unavailable => "Unavailable",
+        audio_output::AudioError::AlreadyOpen => "AlreadyOpen",
+        audio_output::AudioError::NotOpen => "NotOpen",
+        audio_output::AudioError::Failed => "Failed",
     }
 }
 

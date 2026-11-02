@@ -1,6 +1,8 @@
-//! Экран и ввод (`Screen`): одна команда IR `screen` на вызов.
+//! Экран и ввод (`Screen`) и вывод звука (`AudioOutput`): одна команда IR на вызов.
 
-use intermediate_representation::{IntegerType, IrType, Operation, ScreenRequest, ValueId};
+use intermediate_representation::{
+    AudioRequest, IntegerType, IrType, Operation, ScreenRequest, ValueId,
+};
 use syntax_tree::{Argument, Expression};
 
 use crate::lowerer::{FunctionState, Lowerer, LoweringResult, unsupported};
@@ -74,6 +76,43 @@ impl Lowerer<'_> {
         Ok(self.append(
             state,
             Operation::Screen {
+                request,
+                arguments: values,
+                result,
+            },
+            result_type,
+        ))
+    }
+
+    /// `AudioOutput.Open(sampleRate)`, `FramesWanted()`, `Write(samples)`, `IsOpen()`,
+    /// `Close()`.
+    pub(crate) fn lower_audio_output_method(
+        &mut self,
+        state: &mut FunctionState,
+        name: &str,
+        arguments: &[Argument],
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let request = match name {
+            "Open" => AudioRequest::Open,
+            "FramesWanted" => AudioRequest::FramesWanted,
+            "Write" => AudioRequest::Write,
+            "IsOpen" => AudioRequest::IsOpen,
+            "Close" => AudioRequest::Close,
+            _ => return unsupported(expression.span, format!("`AudioOutput.{name}`")),
+        };
+        let mut values = Vec::new();
+        for argument in arguments {
+            values.push(self.lower_expression(state, &argument.value)?);
+        }
+        let result = match &result_type {
+            IrType::Enum(layout) => Some(*layout),
+            _ => None,
+        };
+        Ok(self.append(
+            state,
+            Operation::Audio {
                 request,
                 arguments: values,
                 result,

@@ -27,9 +27,10 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 27] = [
+pub(crate) const LIBRARY_TYPES: [&str; 28] = [
     "Console",
     "Screen",
+    "AudioOutput",
     "Gpu",
     "GpuArray",
     "GpuTexture",
@@ -222,6 +223,16 @@ pub(crate) const SCREEN_METHODS: [&str; 9] = [
     "MouseY",
     "Close",
 ];
+
+/// Вывод звука (`AudioOutput`): один на программу. `Open(sampleRate)`, `FramesWanted()` —
+/// сколько моментов нужно сейчас, `Write(samples)` — стерео-отсчёты, `IsOpen()`, `Close()`.
+pub(crate) const AUDIO_OUTPUT_METHODS: [&str; 5] =
+    ["Open", "FramesWanted", "Write", "IsOpen", "Close"];
+
+/// Ошибки вывода звука: выводить некуда, уже открыт, не открыт, система отказала.
+pub(crate) const AUDIO_ERROR_TYPE: &str = "AudioError";
+pub(crate) const AUDIO_ERROR_VARIANTS: [&str; 4] =
+    ["Unavailable", "AlreadyOpen", "NotOpen", "Failed"];
 
 /// Ошибки экрана: показать негде, уже открыт, не открыт, система отказала.
 pub(crate) const SCREEN_ERROR_TYPE: &str = "ScreenError";

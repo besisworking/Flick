@@ -19,16 +19,17 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::default_libcall_names;
 use intermediate_representation::{FunctionId, IrType, Module, text_format};
 use machine_code::{
-    CLOCK_NANOSECONDS_NAME, CLOCK_SLEEP_NAME, CodeGenerationError, DMA_ALLOCATE_NAME,
-    DMA_RELEASE_NAME, FILE_DELETE_NAME, FILE_EXISTS_NAME, FILE_READ_NAME, FILE_WRITE_NAME,
-    FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, KEEP_VALUE_NAME, PAUSE_PROCESSOR_NAME,
-    PORT_READ_NAME, PORT_WRITE_NAME, PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME,
-    PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME, PROCESSOR_FEATURES_NAME,
-    READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME,
-    RUN_PARALLEL_NAME, RuntimeTrap, SCREEN_CLOSE_NAME, SCREEN_MOUSE_NAME, SCREEN_OPEN_NAME,
-    SCREEN_QUERY_NAME, SCREEN_SHOW_NAME, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME,
-    TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME,
-    TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
+    AUDIO_CLOSE_NAME, AUDIO_FRAMES_WANTED_NAME, AUDIO_IS_OPEN_NAME, AUDIO_OPEN_NAME,
+    AUDIO_WRITE_NAME, CLOCK_NANOSECONDS_NAME, CLOCK_SLEEP_NAME, CodeGenerationError,
+    DMA_ALLOCATE_NAME, DMA_RELEASE_NAME, FILE_DELETE_NAME, FILE_EXISTS_NAME, FILE_READ_NAME,
+    FILE_WRITE_NAME, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, KEEP_VALUE_NAME,
+    PAUSE_PROCESSOR_NAME, PORT_READ_NAME, PORT_WRITE_NAME, PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME,
+    PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME,
+    PROCESSOR_FEATURES_NAME, READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME,
+    REGION_PARTITION_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap, SCREEN_CLOSE_NAME,
+    SCREEN_MOUSE_NAME, SCREEN_OPEN_NAME, SCREEN_QUERY_NAME, SCREEN_SHOW_NAME,
+    TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME,
+    TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
     define_entry_trampoline, reachable_functions,
 };
 
@@ -620,6 +621,41 @@ extern "C" fn flick_runtime_clock_sleep(microseconds: u64) {
     std::thread::sleep(std::time::Duration::from_micros(microseconds));
 }
 
+/// Вывод звука для машинного кода (`AUDIO_OPEN_NAME`): состояние — как у экрана.
+extern "C" fn flick_runtime_audio_open(sample_rate: u32) -> i8 {
+    match audio_output::open(sample_rate) {
+        Ok(()) => 1,
+        Err(audio_output::AudioError::Unavailable) => 0,
+        Err(audio_output::AudioError::AlreadyOpen) => 2,
+        Err(audio_output::AudioError::NotOpen) => 3,
+        Err(audio_output::AudioError::Failed) => 4,
+    }
+}
+
+extern "C" fn flick_runtime_audio_frames_wanted() -> u64 {
+    audio_output::frames_wanted() as u64
+}
+
+#[allow(unsafe_code)]
+extern "C" fn flick_runtime_audio_write(address: u64, count: u64) -> u64 {
+    let samples: &[f32] = if count == 0 {
+        &[]
+    } else {
+        // SAFETY: ручка массива `float32` указывает на `count` живых чисел; срез живёт
+        // только во время вызова.
+        unsafe { std::slice::from_raw_parts(address as *const f32, count as usize) }
+    };
+    audio_output::write(samples) as u64
+}
+
+extern "C" fn flick_runtime_audio_is_open() -> i8 {
+    i8::from(audio_output::is_open())
+}
+
+extern "C" fn flick_runtime_audio_close() {
+    audio_output::close();
+}
+
 /// Состояние экрана для машинного кода (`SCREEN_OPEN_NAME`): 1 — удалось, иначе — ошибка.
 fn screen_status(outcome: Result<(), screen::ScreenError>) -> i8 {
     match outcome {
@@ -1127,6 +1163,14 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     builder.symbol(SCREEN_QUERY_NAME, flick_runtime_screen_query as *const u8);
     builder.symbol(SCREEN_MOUSE_NAME, flick_runtime_screen_mouse as *const u8);
     builder.symbol(SCREEN_CLOSE_NAME, flick_runtime_screen_close as *const u8);
+    builder.symbol(AUDIO_OPEN_NAME, flick_runtime_audio_open as *const u8);
+    builder.symbol(
+        AUDIO_FRAMES_WANTED_NAME,
+        flick_runtime_audio_frames_wanted as *const u8,
+    );
+    builder.symbol(AUDIO_WRITE_NAME, flick_runtime_audio_write as *const u8);
+    builder.symbol(AUDIO_IS_OPEN_NAME, flick_runtime_audio_is_open as *const u8);
+    builder.symbol(AUDIO_CLOSE_NAME, flick_runtime_audio_close as *const u8);
     builder.symbol(
         REGION_PARTITION_NAME,
         flick_runtime_region_partition as *const u8,

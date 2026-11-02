@@ -1068,3 +1068,67 @@ fn a_screen_without_a_window_shows_frames_and_closes() {
     }
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+#[test]
+fn sound_without_a_sound_card_is_written_to_a_file() {
+    let folder: PathBuf =
+        std::env::temp_dir().join(format!("flick-run-audio-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("временная папка создаётся");
+    let source = [
+        "module game",
+        "",
+        "may_block function int32 Main()",
+        "{",
+        "    if (AudioOutput.Open(48000).IsError())",
+        "    {",
+        "        return 1",
+        "    }",
+        "    match (AudioOutput.Open(48000))",
+        "    {",
+        "        Error(AlreadyOpen) => {}",
+        "        _ => { return 2 }",
+        "    }",
+        "    region frame capacity 100000",
+        "    {",
+        "        float32 half = 0.5",
+        "        let samples = match (frame.NewArray(2000, half))",
+        "        {",
+        "            Ok(made) => made",
+        "            Error(_) => { return 3 }",
+        "        }",
+        "        let wanted = AudioOutput.FramesWanted()",
+        "        if (wanted < 2000 || wanted > 2400)",
+        "        {",
+        "            return 4",
+        "        }",
+        "        Console.PrintLine(AudioOutput.Write(samples))",
+        "    }",
+        "    AudioOutput.Close()",
+        "    Console.PrintLine(AudioOutput.IsOpen())",
+        "    return 0",
+        "}",
+    ];
+    std::fs::write(folder.join("main.flick"), source.join("\n")).expect("файл пишется");
+    for options in [&[][..], &["--interpreter"][..]] {
+        let capture = folder.join("sound.wav");
+        let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+            .arg("run")
+            .args(options)
+            .arg(&folder)
+            .env("FLICK_AUDIO", "silent")
+            .env("FLICK_AUDIO_CAPTURE", &capture)
+            .output()
+            .expect("flick запускается");
+        assert_eq!(
+            standard_output(&output),
+            "1000\nfalse",
+            "{options:?}: {}",
+            standard_error(&output)
+        );
+        let wave = std::fs::read(&capture).expect("звук записан");
+        assert_eq!(wave.len(), 44 + 2000 * 2);
+        assert_eq!(i16::from_le_bytes([wave[44], wave[45]]), 16384);
+        let _ = std::fs::remove_file(&capture);
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}

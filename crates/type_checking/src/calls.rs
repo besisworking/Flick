@@ -876,6 +876,9 @@ impl Checker<'_> {
         if Some(owner) == self.library.screen {
             return self.screen_method_signature(method);
         }
+        if Some(owner) == self.library.audio_output {
+            return self.audio_output_method_signature(method);
+        }
         if Some(owner) == self.library.option || Some(owner) == self.library.result {
             return self.option_method_signature(method, owner);
         }
@@ -1271,6 +1274,50 @@ impl Checker<'_> {
                 "Delete" => (vec![path()], file_result(Type::void())?),
                 _ => return None,
             }
+        };
+        Some(Signature {
+            inferred_parameters: Vec::new(),
+            explicit_parameters: Vec::new(),
+            receiver: None,
+            parameters,
+            return_type,
+        })
+    }
+
+    /// Вывод звука: `AudioOutput.Open(sampleRate)`, `FramesWanted()`, `Write(samples)`,
+    /// `IsOpen()`, `Close()`.
+    fn audio_output_method_signature(&self, method: SymbolId) -> Option<Signature> {
+        let (parameters, return_type) = match self.symbol_name(method) {
+            "Open" => (
+                vec![FieldInfo::new(
+                    Some("sampleRate".to_string()),
+                    Type::Primitive(Primitive::UInt32),
+                )],
+                Type::Named {
+                    symbol: self.library.result?,
+                    arguments: vec![
+                        Type::void(),
+                        Type::Named {
+                            symbol: self.library.audio_error?,
+                            arguments: Vec::new(),
+                        },
+                    ],
+                },
+            ),
+            "FramesWanted" => (Vec::new(), Type::index()),
+            "Write" => (
+                vec![FieldInfo::new(
+                    Some("samples".to_string()),
+                    Type::Named {
+                        symbol: self.library.array?,
+                        arguments: vec![Type::Primitive(Primitive::Float32)],
+                    },
+                )],
+                Type::index(),
+            ),
+            "IsOpen" => (Vec::new(), Type::boolean()),
+            "Close" => (Vec::new(), Type::void()),
+            _ => return None,
         };
         Some(Signature {
             inferred_parameters: Vec::new(),

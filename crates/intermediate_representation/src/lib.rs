@@ -621,6 +621,34 @@ pub enum ConversionMode {
     Nearest,
 }
 
+/// Что просят у вывода звука (`Operation::Audio`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioRequest {
+    /// `[sampleRate: u32]` → `Result<unit, AudioError>`.
+    Open,
+    /// `[]` → `index`: сколько моментов нужно сейчас.
+    FramesWanted,
+    /// `[samples: Array<f32>]` → `index`: сколько моментов взято.
+    Write,
+    /// `[]` → `bool`.
+    IsOpen,
+    /// `[]` → `unit`.
+    Close,
+}
+
+impl AudioRequest {
+    /// Имя для печати IR.
+    pub fn name(self) -> &'static str {
+        match self {
+            AudioRequest::Open => "open",
+            AudioRequest::FramesWanted => "frames_wanted",
+            AudioRequest::Write => "write",
+            AudioRequest::IsOpen => "is_open",
+            AudioRequest::Close => "close",
+        }
+    }
+}
+
 /// Что спрашивают у экрана (`Operation::Screen`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenRequest {
@@ -826,6 +854,13 @@ pub enum Operation {
     /// `Result<unit, ScreenError>` у `Open` и `Show`.
     Screen {
         request: ScreenRequest,
+        arguments: Vec<ValueId>,
+        result: Option<EnumId>,
+    },
+    /// Вывод звука (`AudioOutput`), см. `AudioRequest`. `result` — раскладка
+    /// `Result<unit, AudioError>` у `Open`.
+    Audio {
+        request: AudioRequest,
         arguments: Vec<ValueId>,
         result: Option<EnumId>,
     },
@@ -1210,7 +1245,7 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::FileExists { path } | Operation::FileDelete { path, .. } => visit(path),
         Operation::ClockNanoseconds => {}
         Operation::ClockSleep { microseconds } => visit(microseconds),
-        Operation::Screen { arguments, .. } => {
+        Operation::Screen { arguments, .. } | Operation::Audio { arguments, .. } => {
             for value in arguments.iter_mut() {
                 visit(value);
             }

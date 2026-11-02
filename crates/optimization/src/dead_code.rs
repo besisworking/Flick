@@ -124,6 +124,7 @@ pub(crate) fn is_removable(operation: &Operation, value_types: &[IrType]) -> boo
         | Operation::ClockNanoseconds
         | Operation::ClockSleep { .. }
         | Operation::Screen { .. }
+        | Operation::Audio { .. }
         | Operation::GpuRun { .. }
         | Operation::GpuDraw { .. }
         | Operation::PortWrite { .. }

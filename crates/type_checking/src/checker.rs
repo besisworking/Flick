@@ -147,6 +147,8 @@ pub(crate) struct LibraryTypes {
     pub(crate) screen: Option<SymbolId>,
     pub(crate) screen_error: Option<SymbolId>,
     pub(crate) key: Option<SymbolId>,
+    pub(crate) audio_output: Option<SymbolId>,
+    pub(crate) audio_error: Option<SymbolId>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -395,6 +397,14 @@ impl<'a> Checker<'a> {
                     self.library.key = Some(symbol_id);
                     0
                 }
+                "AudioOutput" => {
+                    self.library.audio_output = Some(symbol_id);
+                    0
+                }
+                "AudioError" => {
+                    self.library.audio_error = Some(symbol_id);
+                    0
+                }
                 // Массив в памяти видеокарты — ресурс: освобождается сам, когда кончается
                 // владелец.
                 "GpuArray" => {
@@ -609,6 +619,7 @@ impl<'a> Checker<'a> {
             self.library.gpu_error,
             self.library.screen_error,
             self.library.key,
+            self.library.audio_error,
         ]
         .into_iter()
         .flatten()

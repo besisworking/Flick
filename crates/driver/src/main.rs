@@ -982,6 +982,7 @@ fn interpret_tests(
                             .map_err(|trap| (trap, place(&machine)));
                         // Экран проверки закрывается с ней: следующая откроет свой.
                         screen::close();
+                        audio_output::close();
                         let output = machine.output().to_string();
                         *results[position]
                             .lock()
@@ -1014,6 +1015,7 @@ fn run_tests(
     use_interpreter_only: bool,
 ) -> ExitCode {
     screen::use_only_headless_screens();
+    audio_output::use_only_silent_outputs();
     let mut report = String::new();
     let mut failed = 0;
     // Машинный код — одним процессом (разбор и перевод программы — один раз на все), и
@@ -1238,6 +1240,7 @@ fn parse_native_records(
 fn run_native_tests(module: &Module, names: &[String]) -> ExitCode {
     use std::io::Write as _;
     screen::use_only_headless_screens();
+    audio_output::use_only_silent_outputs();
     let mut stdout = std::io::stdout();
     for name in names {
         let _ = writeln!(stdout, "{NATIVE_TEST_MARK}start {name}");
@@ -1261,6 +1264,7 @@ fn run_native_tests(module: &Module, names: &[String]) -> ExitCode {
             }
         };
         screen::close();
+        audio_output::close();
         let _ = stdout.write_all(record.as_bytes());
         let _ = stdout.flush();
     }

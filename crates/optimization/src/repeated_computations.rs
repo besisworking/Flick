@@ -141,6 +141,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::ClockNanoseconds
         | Operation::ClockSleep { .. }
         | Operation::Screen { .. }
+        | Operation::Audio { .. }
         | Operation::GpuRun { .. }
         | Operation::GpuDraw { .. }
         | Operation::PortWrite { .. }

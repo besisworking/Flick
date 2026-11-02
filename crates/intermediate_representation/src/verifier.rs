@@ -767,6 +767,43 @@ impl FunctionVerifier<'_> {
                 self.expect_type(*path, &IrType::Text, "the path");
                 self.expect_result(&result_type, &IrType::Enum(*result));
             }
+            Operation::Audio {
+                request,
+                arguments,
+                result,
+            } => {
+                use crate::AudioRequest;
+                let (expected, returned) = match (request, result) {
+                    (AudioRequest::Open, Some(result)) => {
+                        (vec![IrType::integer(32, false)], IrType::Enum(*result))
+                    }
+                    (AudioRequest::Open, None) => {
+                        self.error("`audio open` gives a `Result`".to_string());
+                        return;
+                    }
+                    (AudioRequest::FramesWanted, _) => {
+                        (Vec::new(), IrType::Integer(crate::IntegerType::INDEX))
+                    }
+                    (AudioRequest::Write, _) => (
+                        vec![IrType::Array(Box::new(IrType::Float32))],
+                        IrType::Integer(crate::IntegerType::INDEX),
+                    ),
+                    (AudioRequest::IsOpen, _) => (Vec::new(), IrType::Boolean),
+                    (AudioRequest::Close, _) => (Vec::new(), IrType::Unit),
+                };
+                if arguments.len() != expected.len() {
+                    self.error(format!(
+                        "`audio {}` takes {} values",
+                        request.name(),
+                        expected.len()
+                    ));
+                    return;
+                }
+                for (argument, wanted) in arguments.iter().zip(&expected) {
+                    self.expect_type(*argument, wanted, "the audio value");
+                }
+                self.expect_result(&result_type, &returned);
+            }
             Operation::Screen {
                 request,
                 arguments,

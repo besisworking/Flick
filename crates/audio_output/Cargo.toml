@@ -1,0 +1,12 @@
+[package]
+name = "audio_output"
+version.workspace = true
+edition.workspace = true
+
+# Вывод звука (`AudioOutput`): WASAPI в Windows (COM, ole32) или вывод без звуковой карты
+# (звук — в файл WAV). Модуль, где разрешён `unsafe`: с WASAPI говорят только через COM.
+[dependencies]
+
+[lints.rust]
+unsafe_code = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(flick_check_windows)'] }

@@ -107,6 +107,7 @@ fn may_write_memory(operation: &Operation) -> bool {
             | Operation::ClockNanoseconds
             | Operation::ClockSleep { .. }
             | Operation::Screen { .. }
+            | Operation::Audio { .. }
             | Operation::GpuRun { .. }
             | Operation::GpuDraw { .. }
             | Operation::PortWrite { .. }

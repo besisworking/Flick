@@ -12,8 +12,8 @@ use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module as CodeModule};
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, BlockId, Comparison, Constant, ConversionMode, DataLayout,
-    EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation,
+    ArithmeticMode, AudioRequest, BinaryOperator, BlockId, Comparison, Constant, ConversionMode,
+    DataLayout, EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation,
     ScreenRequest, Terminator, TrapCode as IrTrapCode, UnaryOperator, ValueId,
 };
 
@@ -49,6 +49,8 @@ struct ExternalFunctions {
     system_functions: Option<[FuncRef; 6]>,
     /// Экран: открыть, показать, вопрос о вводе, мышь, закрыть (`SCREEN_OPEN_NAME`…).
     screen_functions: Option<[FuncRef; 5]>,
+    /// Вывод звука: открыть, сколько нужно, отдать, открыт ли, закрыть (`AUDIO_OPEN_NAME`…).
+    audio_functions: Option<[FuncRef; 5]>,
     /// `Benchmark.Keep`: пустая функция среды выполнения, которой отдаётся значение.
     keep_value: Option<FuncRef>,
     /// `Gpu.Run` и `Gpu.Draw` на видеокарте (`GPU_RUN_NAME`, `GPU_DRAW_NAME`).
@@ -524,6 +526,41 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let audio_functions = if uses(|operation| matches!(operation, Operation::Audio { .. })) {
+        let pointer = target.target_config().pointer_type();
+        let signatures: [(&str, Vec<types::Type>, Option<types::Type>); 5] = [
+            (crate::AUDIO_OPEN_NAME, vec![types::I32], Some(types::I8)),
+            (
+                crate::AUDIO_FRAMES_WANTED_NAME,
+                Vec::new(),
+                Some(types::I64),
+            ),
+            (
+                crate::AUDIO_WRITE_NAME,
+                vec![pointer, types::I64],
+                Some(types::I64),
+            ),
+            (crate::AUDIO_IS_OPEN_NAME, Vec::new(), Some(types::I8)),
+            (crate::AUDIO_CLOSE_NAME, Vec::new(), None),
+        ];
+        let mut references = Vec::new();
+        for (name, parameters, returned) in signatures {
+            let mut signature = target.make_signature();
+            for parameter in parameters {
+                signature.params.push(AbiParam::new(parameter));
+            }
+            if let Some(returned) = returned {
+                signature.returns.push(AbiParam::new(returned));
+            }
+            let id = target
+                .declare_function(name, Linkage::Import, &signature)
+                .map_err(|error| error.to_string())?;
+            references.push(target.declare_func_in_func(id, &mut context.func));
+        }
+        references.try_into().ok()
+    } else {
+        None
+    };
     let gpu_run = if uses(|operation| matches!(operation, Operation::GpuRun { .. })) {
         let pointer = target.target_config().pointer_type();
         let mut signature = target.make_signature();
@@ -676,6 +713,7 @@ fn declare_external_functions<M: CodeModule>(
         port_write,
         system_functions,
         screen_functions,
+        audio_functions,
         timestamp_counter_frequency,
         processor_features,
         pause_processor,
@@ -1404,6 +1442,11 @@ impl Translator<'_, '_> {
                 arguments,
                 result,
             } => self.translate_screen(*request, arguments, *result)?,
+            Operation::Audio {
+                request,
+                arguments,
+                result,
+            } => self.translate_audio(*request, arguments, *result)?,
             Operation::ClockNanoseconds => {
                 let [.., nanoseconds, _] = self.system_functions()?;
                 let call = self.builder.ins().call(nanoseconds, &[]);
@@ -2305,6 +2348,46 @@ impl Translator<'_, '_> {
             .ok_or_else(|| "the file and clock functions are not declared".to_string())
     }
 
+    /// Вывод звука: вызов функции среды выполнения (`AUDIO_OPEN_NAME`…).
+    fn translate_audio(
+        &mut self,
+        request: AudioRequest,
+        arguments: &[ValueId],
+        result: Option<EnumId>,
+    ) -> TranslationResult<Option<Value>> {
+        let [open, frames_wanted, write, is_open, close] = self
+            .external
+            .audio_functions
+            .ok_or("the audio functions are not declared")?;
+        match (request, arguments) {
+            (AudioRequest::Open, [rate]) => {
+                let rate = self.value(*rate)?;
+                let call = self.builder.ins().call(open, &[rate]);
+                let status = self.builder.inst_results(call)[0];
+                let result = result.ok_or("`audio open` gives a `Result`")?;
+                Ok(Some(self.service_result(result, "AudioError", status)?))
+            }
+            (AudioRequest::FramesWanted, []) => {
+                let call = self.builder.ins().call(frames_wanted, &[]);
+                Ok(Some(self.builder.inst_results(call)[0]))
+            }
+            (AudioRequest::Write, [samples]) => {
+                let (address, count) = self.array_parts_of(*samples)?;
+                let call = self.builder.ins().call(write, &[address, count]);
+                Ok(Some(self.builder.inst_results(call)[0]))
+            }
+            (AudioRequest::IsOpen, []) => {
+                let call = self.builder.ins().call(is_open, &[]);
+                Ok(Some(self.builder.inst_results(call)[0]))
+            }
+            (AudioRequest::Close, []) => {
+                self.builder.ins().call(close, &[]);
+                Ok(None)
+            }
+            _ => Err(format!("`audio {}` with wrong values", request.name())),
+        }
+    }
+
     /// Экран и ввод: вызов функции среды выполнения (`SCREEN_OPEN_NAME`…).
     fn translate_screen(
         &mut self,
@@ -2374,18 +2457,23 @@ impl Translator<'_, '_> {
             }
         };
         let result = result.ok_or("`screen` open and show give a `Result`")?;
-        Ok(Some(self.screen_result(result, status)?))
+        Ok(Some(self.service_result(result, "ScreenError", status)?))
     }
 
     /// `Result<unit, ScreenError>` по состоянию: 1 — `Ok`, 0 — `Unavailable`, 2 — `AlreadyOpen`,
     /// 3 — `NotOpen`, иначе — `Failed`.
-    fn screen_result(&mut self, result: EnumId, status: Value) -> TranslationResult<Value> {
+    fn service_result(
+        &mut self,
+        result: EnumId,
+        error_name: &str,
+        status: Value,
+    ) -> TranslationResult<Value> {
         let ok_index = self.variant_index(result, "Ok")?;
         let error_index = self.variant_index(result, "Error")?;
         let IrType::Enum(screen_error) =
             self.module.enums[result.0].variants[error_index].payload[0]
         else {
-            return Err("`ScreenError` is missing".to_string());
+            return Err(format!("`{error_name}` is missing"));
         };
         let failed_index = self.variant_index(screen_error, "Failed")?;
         let failed = self.make_variant(screen_error, failed_index, &[]);
