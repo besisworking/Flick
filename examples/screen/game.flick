@@ -160,6 +160,9 @@ may_block function uint64 Play(
     let started = Clock.Nanoseconds()
     mutable uint64 previous = started
     mutable uint64 frames = 0
+    // Частота кадров — раз в секунду в консоль (в фоне — ровно 100).
+    mutable uint64 secondStarted = started
+    mutable uint64 framesThisSecond = 0
     while (Screen.IsOpen())
     {
         if (Screen.WasKeyPressed(Key.Escape))
@@ -207,6 +210,19 @@ may_block function uint64 Play(
             break
         }
         frames = frames + 1
+        framesThisSecond = framesThisSecond + 1
+        if (now - secondStarted >= 1000000000)
+        {
+            Console.Print("кадров за секунду: ")
+            Console.Print(framesThisSecond)
+            if (Screen.IsInBackground())
+            {
+                Console.Print(" (фон)")
+            }
+            Console.PrintLine()
+            secondStarted = now
+            framesThisSecond = 0
+        }
     }
     return frames
 }
