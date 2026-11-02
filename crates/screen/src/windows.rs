@@ -52,8 +52,18 @@ struct RawInputDevice {
     target: Handle,
 }
 
+/// `MONITORINFO`: весь монитор и его рабочая область (без панели задач).
 #[repr(C)]
 #[derive(Default)]
+struct MonitorInformation {
+    size: u32,
+    monitor: Rectangle,
+    work: Rectangle,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
 struct Rectangle {
     left: i32,
     top: i32,
@@ -113,6 +123,20 @@ unsafe extern "system" {
     fn SetProcessDPIAware() -> i32;
     fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
     fn IsIconic(window: Handle) -> i32;
+    fn GetWindowLongPtrW(window: Handle, index: i32) -> isize;
+    fn SetWindowLongPtrW(window: Handle, index: i32, value: isize) -> isize;
+    fn GetWindowRect(window: Handle, rectangle: *mut Rectangle) -> i32;
+    fn SetWindowPos(
+        window: Handle,
+        after: Handle,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> i32;
+    fn MonitorFromWindow(window: Handle, flags: u32) -> Handle;
+    fn GetMonitorInfoW(monitor: Handle, information: *mut MonitorInformation) -> i32;
     fn ClipCursor(rectangle: *const Rectangle) -> i32;
     fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
     fn SetCursor(cursor: Handle) -> Handle;
@@ -152,6 +176,7 @@ unsafe extern "system" {
         operation: u32,
     ) -> i32;
     fn SetStretchBltMode(context: Handle, mode: i32) -> i32;
+    fn PatBlt(context: Handle, x: i32, y: i32, width: i32, height: i32, operation: u32) -> i32;
 }
 
 #[link(name = "dwmapi")]
@@ -175,6 +200,7 @@ const SYSTEM_KEY_DOWN: u32 = 0x0104;
 const SYSTEM_KEY_UP: u32 = 0x0105;
 const MOUSE_MOVE: u32 = 0x0200;
 const MOUSE_WHEEL: u32 = 0x020A;
+const SYSTEM_CHARACTER: u32 = 0x0106; // WM_SYSCHAR
 const RAW_INPUT: u32 = 0x00FF; // WM_INPUT
 const SET_CURSOR: u32 = 0x0020;
 /// Курсор над внутренней частью окна (`HTCLIENT`).
@@ -364,12 +390,29 @@ impl Window {
                 return Err(ScreenError::Failed);
             }
             SetStretchBltMode(context, 3); // COLORONCOLOR: быстро, без сглаживания
+            // Кадр — с прежними пропорциями посередине, по краям — чёрные полосы.
+            let area_width = (client.right - client.left).max(0);
+            let area_height = (client.bottom - client.top).max(0);
+            let (left, top, frame_width, frame_height) =
+                crate::fit(width, height, area_width as u32, area_height as u32);
+            let (frame_width, frame_height) = (frame_width as i32, frame_height as i32);
+            const BLACK: u32 = 0x0000_0042; // BLACKNESS
+            if top > 0 {
+                PatBlt(context, 0, 0, area_width, top, BLACK);
+                let bottom = top + frame_height;
+                PatBlt(context, 0, bottom, area_width, area_height - bottom, BLACK);
+            }
+            if left > 0 {
+                PatBlt(context, 0, 0, left, area_height, BLACK);
+                let right = left + frame_width;
+                PatBlt(context, right, 0, area_width - right, area_height, BLACK);
+            }
             StretchDIBits(
                 context,
-                0,
-                0,
-                client.right - client.left,
-                client.bottom - client.top,
+                left,
+                top,
+                frame_width,
+                frame_height,
                 0,
                 0,
                 width as i32,
@@ -449,8 +492,19 @@ unsafe extern "system" fn window_procedure(
             if matches!(message, KEY_DOWN | KEY_UP) {
                 return 0;
             }
-            // Системные клавиши (Alt, F10) — дальше системе: Alt+F4 закрывает окно.
+            // Alt+Enter — окно ↔ весь экран (выбор пользователя, игра этого не знает).
+            let alt_held = (long >> 29) & 1 != 0;
+            let repeated = (long >> 30) & 1 != 0;
+            if message == SYSTEM_KEY_DOWN && word == 0x0D && alt_held {
+                if !repeated {
+                    toggle_full_screen(window);
+                }
+                return 0;
+            }
+            // Прочие системные клавиши (Alt, F10) — дальше системе: Alt+F4 закрывает окно.
         }
+        // Символ Alt+Enter — без звука ошибки системы.
+        SYSTEM_CHARACTER if word == 0x0D => return 0,
         MOUSE_WHEEL => {
             let delta = ((word >> 16) & 0xFFFF) as u16 as i16;
             with_input(|input| input.turn_wheel(f32::from(delta) / 120.0));
@@ -493,6 +547,60 @@ unsafe extern "system" fn window_procedure(
     }
     // SAFETY: прочие сообщения обрабатывает система, как у любого окна.
     unsafe { DefWindowProcW(window, message, word, long) }
+}
+
+std::thread_local! {
+    /// Окно до перехода на весь экран: стиль и место (чтобы вернуть как было).
+    static WINDOWED: std::cell::Cell<Option<(isize, Rectangle)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Окно ↔ весь экран: окно без рамки ровно на весь монитор, на котором оно стоит. Кадр
+/// видеокарты пересобирается под новый размер сам (размер окна сменился).
+fn toggle_full_screen(window: Handle) {
+    const STYLE: i32 = -16; // GWL_STYLE
+    const POPUP: isize = 0x8000_0000u32 as i32 as isize; // WS_POPUP
+    const SHOW_FRAME_CHANGE: u32 = 0x0020 | 0x0200 | 0x0004; // FRAMECHANGED | NOOWNERZORDER | NOZORDER
+    // SAFETY: окно этого потока; структуры — значения этой функции.
+    unsafe {
+        match WINDOWED.with(std::cell::Cell::take) {
+            Some((style, place)) => {
+                SetWindowLongPtrW(window, STYLE, style);
+                SetWindowPos(
+                    window,
+                    std::ptr::null_mut(),
+                    place.left,
+                    place.top,
+                    place.right - place.left,
+                    place.bottom - place.top,
+                    SHOW_FRAME_CHANGE,
+                );
+            }
+            None => {
+                let mut information = MonitorInformation {
+                    size: std::mem::size_of::<MonitorInformation>() as u32,
+                    ..MonitorInformation::default()
+                };
+                if GetMonitorInfoW(MonitorFromWindow(window, 2), &mut information) == 0 {
+                    return;
+                }
+                let style = GetWindowLongPtrW(window, STYLE);
+                let mut place = Rectangle::default();
+                GetWindowRect(window, &mut place);
+                WINDOWED.with(|saved| saved.set(Some((style, place))));
+                SetWindowLongPtrW(window, STYLE, POPUP | VISIBLE as isize);
+                let monitor = information.monitor;
+                SetWindowPos(
+                    window,
+                    std::ptr::null_mut(),
+                    monitor.left,
+                    monitor.top,
+                    monitor.right - monitor.left,
+                    monitor.bottom - monitor.top,
+                    SHOW_FRAME_CHANGE,
+                );
+            }
+        }
+    }
 }
 
 /// Движение мыши из сообщения `WM_INPUT` (`None` — не мышь или положение, а не движение).

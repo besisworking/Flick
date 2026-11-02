@@ -679,21 +679,50 @@ pub fn mouse(vertical: bool) -> f32 {
         let Some(screen) = screen.as_ref() else {
             return 0.0;
         };
-        let (window_size, frame_size, position) = if vertical {
-            (screen.height, screen.frame_height, mouse_y)
-        } else {
-            (screen.width, screen.frame_width, mouse_x)
-        };
-        let window_size = match &screen.backend {
+        let area = match &screen.backend {
             #[cfg(any(windows, flick_check_windows))]
-            Backend::Window(window) => window.client_size(vertical).unwrap_or(window_size),
-            Backend::Headless { .. } => window_size,
+            Backend::Window(window) => window
+                .client_size(false)
+                .zip(window.client_size(true))
+                .unwrap_or((screen.width, screen.height)),
+            Backend::Headless { .. } => (screen.width, screen.height),
         };
-        if window_size == 0 {
+        // Кадр вписан в окно с полосами по краям: мышь — в точках кадра.
+        let (left, top, width, height) =
+            fit(screen.frame_width, screen.frame_height, area.0, area.1);
+        if width == 0 || height == 0 {
             return 0.0;
         }
-        position * frame_size as f32 / window_size as f32
+        if vertical {
+            (mouse_y - top as f32) * screen.frame_height as f32 / height as f32
+        } else {
+            (mouse_x - left as f32) * screen.frame_width as f32 / width as f32
+        }
     })
+}
+
+/// Где кадр `frame_width × frame_height` в области `area_width × area_height`: целиком, с
+/// сохранением пропорций, посередине (по краям — полосы). Ответ — левый край, верх, ширина,
+/// высота.
+pub fn fit(
+    frame_width: u32,
+    frame_height: u32,
+    area_width: u32,
+    area_height: u32,
+) -> (i32, i32, u32, u32) {
+    if frame_width == 0 || frame_height == 0 {
+        return (0, 0, area_width, area_height);
+    }
+    let scale = (f64::from(area_width) / f64::from(frame_width))
+        .min(f64::from(area_height) / f64::from(frame_height));
+    let width = ((f64::from(frame_width) * scale).round() as u32).min(area_width);
+    let height = ((f64::from(frame_height) * scale).round() as u32).min(area_height);
+    (
+        ((area_width - width) / 2) as i32,
+        ((area_height - height) / 2) as i32,
+        width,
+        height,
+    )
 }
 
 /// Закрывает экран (окно исчезает). Закрыть закрытый — ничего не делает.
@@ -885,6 +914,16 @@ mod tests {
         assert_eq!(with_input(|input| input.gamepads.applied[2]), (0.0, 0.0));
         assert!(!gamepad_connected(9));
         close();
+    }
+
+    #[test]
+    fn frames_keep_their_proportions_inside_the_window() {
+        // 16:9 в 16:9 — во всю область.
+        assert_eq!(fit(640, 360, 1280, 720), (0, 0, 1280, 720));
+        // 16:9 на мониторе 16:10 — полосы сверху и снизу.
+        assert_eq!(fit(640, 360, 1920, 1200), (0, 60, 1920, 1080));
+        // 4:3 на 16:9 — полосы слева и справа.
+        assert_eq!(fit(800, 600, 1920, 1080), (240, 0, 1440, 1080));
     }
 
     #[test]

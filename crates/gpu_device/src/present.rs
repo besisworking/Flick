@@ -502,6 +502,13 @@ impl GpuDevice {
         let buffer = self
             .shared_buffer(source.memory)
             .ok_or("the frame is not in the video card's memory")?;
+        // Окно сменило размер (Alt+Enter, растянули): не все драйверы говорят об этом сами.
+        if window_size.0 != 0
+            && window_size.1 != 0
+            && (window_size.0, window_size.1) != (presenter.extent.width, presenter.extent.height)
+        {
+            presenter.stale = true;
+        }
         if presenter.stale && !self.build_swapchain(presenter, window_size)? {
             return Ok(PresentOutcome::Skipped);
         }
@@ -562,6 +569,13 @@ impl GpuDevice {
                 depth: 1,
             },
         };
+        // Кадр — с прежними пропорциями посередине, по краям — чёрные полосы.
+        let place = fit(
+            width,
+            height,
+            presenter.extent.width,
+            presenter.extent.height,
+        );
         let blit = vulkan::ImageBlit {
             srcSubresource: color,
             srcOffsets: [[0, 0, 0], [width as i32, height as i32, 1]],
@@ -572,12 +586,8 @@ impl GpuDevice {
                 layerCount: 1,
             },
             dstOffsets: [
-                [0, 0, 0],
-                [
-                    presenter.extent.width as i32,
-                    presenter.extent.height as i32,
-                    1,
-                ],
+                [place.0, place.1, 0],
+                [place.0 + place.2 as i32, place.1 + place.3 as i32, 1],
             ],
         };
         // SAFETY: буфер команд начат; картинки и буфер живы до конца кадра.
@@ -620,6 +630,33 @@ impl GpuDevice {
                 (0, vulkan::ACCESS_TRANSFER_WRITE),
                 // Стадия, на которой ждёт семафор получения картинки: раскладка меняется
                 // только после того, как экран отдал картинку.
+                vulkan::PIPELINE_STAGE_TRANSFER,
+            );
+            let black = [0.0f32, 0.0, 0.0, 1.0];
+            let whole = vulkan::ImageSubresourceRange {
+                aspectMask: vulkan::ASPECT_COLOR,
+                baseMipLevel: 0,
+                levelCount: 1,
+                baseArrayLayer: 0,
+                layerCount: 1,
+            };
+            (functions.CmdClearColorImage)(
+                command_buffer,
+                target,
+                vulkan::LAYOUT_TRANSFER_DESTINATION,
+                &black,
+                1,
+                &whole,
+            );
+            // Очистка и копирование пишут одну картинку: копирование — после очистки.
+            self.layout_barrier(
+                command_buffer,
+                target,
+                (
+                    vulkan::LAYOUT_TRANSFER_DESTINATION,
+                    vulkan::LAYOUT_TRANSFER_DESTINATION,
+                ),
+                (vulkan::ACCESS_TRANSFER_WRITE, vulkan::ACCESS_TRANSFER_WRITE),
                 vulkan::PIPELINE_STAGE_TRANSFER,
             );
             (functions.CmdBlitImage)(
@@ -785,4 +822,27 @@ impl GpuDevice {
             }
         }
     }
+}
+
+/// Где кадр в картинке окна: целиком, с прежними пропорциями, посередине (так же считает
+/// экран для мыши — `screen::fit`). Левый край, верх, ширина, высота.
+fn fit(
+    frame_width: u32,
+    frame_height: u32,
+    area_width: u32,
+    area_height: u32,
+) -> (i32, i32, u32, u32) {
+    if frame_width == 0 || frame_height == 0 {
+        return (0, 0, area_width, area_height);
+    }
+    let scale = (f64::from(area_width) / f64::from(frame_width))
+        .min(f64::from(area_height) / f64::from(frame_height));
+    let width = ((f64::from(frame_width) * scale).round() as u32).min(area_width);
+    let height = ((f64::from(frame_height) * scale).round() as u32).min(area_height);
+    (
+        ((area_width - width) / 2) as i32,
+        ((area_height - height) / 2) as i32,
+        width,
+        height,
+    )
 }

@@ -921,6 +921,7 @@ vulkan_functions! {
     CmdCopyImageToBuffer: fn(Handle, NonDispatchable, u32, NonDispatchable, u32, *const BufferImageCopy);
     CmdPipelineBarrier: fn(Handle, u32, u32, u32, u32, *const MemoryBarrier, u32, *const c_void, u32, *const ImageMemoryBarrier);
     CmdBlitImage: fn(Handle, NonDispatchable, u32, NonDispatchable, u32, u32, *const ImageBlit, u32);
+    CmdClearColorImage: fn(Handle, NonDispatchable, u32, *const [f32; 4], u32, *const ImageSubresourceRange);
     ResetFences: fn(Handle, u32, *const NonDispatchable) -> VkResult;
     CreateSemaphore: fn(Handle, *const SemaphoreCreateInfo, *const c_void, *mut NonDispatchable) -> VkResult;
     DestroySemaphore: fn(Handle, NonDispatchable, *const c_void);
