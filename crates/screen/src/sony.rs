@@ -55,7 +55,10 @@ fn layout(model: Model, report: &[u8]) -> Option<Layout> {
         buttons: offset + 4,
     };
     let found = match (model, id) {
-        (Model::DualSense, 0x01) if report.len() >= 64 => full(1),
+        // Полный отчёт 0x01 бывает только по USB — ровно 64 байта. По Bluetooth 0x01 —
+        // «простой» отчёт (до запроса калибровки), и Windows дополняет его нулями до длины
+        // самого длинного отчёта (78): длина «не меньше 64» его не отличает.
+        (Model::DualSense, 0x01) if report.len() == 64 => full(1),
         (Model::DualSense, 0x31) => full(2),
         (Model::DualSense, 0x01) => simple(1),
         (Model::DualShock4, 0x01) => simple(1),
@@ -248,6 +251,25 @@ mod tests {
         assert!(state.axes[4] > 0.7);
         // Чужой отчёт (например, ответ на запрос) — не про кнопки.
         assert!(parse(Model::DualSense, &[0x05, 1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn a_padded_simple_bluetooth_report_is_not_taken_for_a_full_one() {
+        // Простой отчёт DualSense по Bluetooth, дополненный Windows нулями до 78 байтов:
+        // стики, кнопки (крест), плечи, PS, курки (левый нажат до конца).
+        let mut report = vec![0u8; 78];
+        report[0] = 0x01;
+        report[1..5].copy_from_slice(&[128, 128, 128, 128]);
+        report[5] = 0x20 | 8;
+        report[8] = 255;
+        let state = parse(Model::DualSense, &report).unwrap();
+        assert_eq!(state.buttons, 1, "только крест (A)");
+        assert_eq!((state.axes[4], state.axes[5]), (1.0, 0.0));
+        // Нажатый курок без креста — не кнопка A (это и была ошибка: байт курка читался
+        // как байт кнопок полного отчёта).
+        report[5] = 8;
+        let state = parse(Model::DualSense, &report).unwrap();
+        assert_eq!(state.buttons, 0);
     }
 
     #[test]

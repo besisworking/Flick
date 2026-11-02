@@ -300,12 +300,24 @@ fn open(path: Vec<u16>, model: Model) {
     };
     // DualSense по Bluetooth присылает полные отчёты только после запроса калибровки
     // (отчёт свойств 0x05); по USB запрос безвреден.
+    // Буфер запроса должен быть не короче самого длинного отчёта свойств устройства, а он
+    // у USB и Bluetooth разный, поэтому длины пробуются по очереди. Если запрос не удастся,
+    // простой отчёт тоже разбирается верно — в нём есть всё нужное игре.
     if model == Model::DualSense {
-        let mut calibration = [0u8; 41];
-        calibration[0] = 0x05;
-        // SAFETY: буфер на 41 байт, как у отчёта 0x05.
-        unsafe {
-            HidD_GetFeature(reader as Handle, calibration.as_mut_ptr().cast(), 41);
+        for length in [41usize, 64, 78, 128] {
+            let mut calibration = vec![0u8; length];
+            calibration[0] = 0x05;
+            // SAFETY: буфер на `length` байт, столько и сказано.
+            let received = unsafe {
+                HidD_GetFeature(
+                    reader as Handle,
+                    calibration.as_mut_ptr().cast(),
+                    length as u32,
+                )
+            } != 0;
+            if received {
+                break;
+            }
         }
     }
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -344,7 +356,9 @@ fn read_reports(pad: Arc<Pad>, model: Model, reader: usize, writer: usize) {
             break;
         }
         let report = &buffer[..read as usize];
-        bluetooth |= matches!(report[0], 0x31 | 0x11) || (report[0] == 0x01 && report.len() < 64);
+        // По USB отчёты ровно 64 байта; по Bluetooth — другой длины (Windows дополняет короткие
+        // до самого длинного, 78) или с номерами 0x31 / 0x11.
+        bluetooth |= matches!(report[0], 0x31 | 0x11) || report.len() != 64;
         if let Some(state) = sony::parse(model, report) {
             *lock(&pad.state) = state;
             pad.connected.store(true, Ordering::Relaxed);
