@@ -73,8 +73,9 @@ pub const CLOCK_SLEEP_NAME: &str = "flick_runtime_clock_sleep";
 /// 2 — уже открыт, 3 — не открыт, 4 — система отказала.
 /// `open(ширина u32, высота u32, адрес заголовка, длина) -> i8`,
 /// `show(адрес точек, число точек, ширина, высота, sRGB ли: i8) -> i8`,
-/// `query(вопрос: 0 — открыт ли, 1 — нажата ли, 2 — нажималась ли, 3 — в фоне ли; клавиша u32) -> i8`,
-/// `mouse(по вертикали ли: i8) -> f32`, `close()`.
+/// `query(вопрос: 0 — открыт ли, 1 — нажата ли, 2 — нажималась ли, 3 — в фоне ли, 4 — захват
+/// мыши (клавиша — 1 или 0); клавиша u32) -> i8`,
+/// `mouse(вопрос: 0 — x, 1 — y, 2 — колесо, 3 — движение x, 4 — движение y) -> f32`, `close()`.
 pub const SCREEN_OPEN_NAME: &str = "flick_runtime_screen_open";
 pub const SCREEN_SHOW_NAME: &str = "flick_runtime_screen_show";
 pub const SCREEN_QUERY_NAME: &str = "flick_runtime_screen_query";

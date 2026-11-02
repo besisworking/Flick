@@ -2445,11 +2445,31 @@ impl Translator<'_, '_> {
                 let call = self.builder.ins().call(query, &[question, key]);
                 return Ok(Some(self.builder.inst_results(call)[0]));
             }
-            ScreenRequest::MouseX | ScreenRequest::MouseY => {
-                let vertical = i64::from(request == ScreenRequest::MouseY);
-                let vertical = self.builder.ins().iconst(types::I8, vertical);
-                let call = self.builder.ins().call(mouse, &[vertical]);
+            ScreenRequest::MouseX
+            | ScreenRequest::MouseY
+            | ScreenRequest::MouseWheel
+            | ScreenRequest::MouseMovementX
+            | ScreenRequest::MouseMovementY => {
+                let question = match request {
+                    ScreenRequest::MouseX => 0,
+                    ScreenRequest::MouseY => 1,
+                    ScreenRequest::MouseWheel => 2,
+                    ScreenRequest::MouseMovementX => 3,
+                    _ => 4,
+                };
+                let question = self.builder.ins().iconst(types::I8, question);
+                let call = self.builder.ins().call(mouse, &[question]);
                 return Ok(Some(self.builder.inst_results(call)[0]));
+            }
+            ScreenRequest::CaptureMouse => {
+                let [captured] = arguments else {
+                    return Err("`screen capture_mouse` takes one value".to_string());
+                };
+                let captured = self.value(*captured)?;
+                let captured = self.builder.ins().uextend(types::I32, captured);
+                let question = self.builder.ins().iconst(types::I32, 4);
+                self.builder.ins().call(query, &[question, captured]);
+                return Ok(None);
             }
             ScreenRequest::Close => {
                 self.builder.ins().call(close, &[]);

@@ -1678,6 +1678,17 @@ impl<'module> Machine<'module> {
                 let vertical = request == ScreenRequest::MouseY;
                 return Ok(Value::Float(f64::from(screen::mouse(vertical))));
             }
+            (ScreenRequest::MouseWheel, []) => {
+                return Ok(Value::Float(f64::from(screen::mouse_wheel())));
+            }
+            (ScreenRequest::MouseMovementX | ScreenRequest::MouseMovementY, []) => {
+                let vertical = request == ScreenRequest::MouseMovementY;
+                return Ok(Value::Float(f64::from(screen::mouse_movement(vertical))));
+            }
+            (ScreenRequest::CaptureMouse, [captured]) => {
+                screen::capture_mouse(matches!(get(values, *captured)?, Value::Boolean(true)));
+                return Ok(Value::Unit);
+            }
             (ScreenRequest::Close, []) => {
                 screen::close();
                 return Ok(Value::Unit);

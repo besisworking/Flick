@@ -668,6 +668,14 @@ pub enum ScreenRequest {
     MouseX,
     /// `[]` → `f32`.
     MouseY,
+    /// `[]` → `f32`: щелчки колеса с прошлого кадра.
+    MouseWheel,
+    /// `[]` → `f32`: движение мыши с прошлого кадра (единицы мыши).
+    MouseMovementX,
+    /// `[]` → `f32`.
+    MouseMovementY,
+    /// `[captured: bool]` → `unit`.
+    CaptureMouse,
     /// `[]` → `unit`.
     Close,
 }
@@ -684,6 +692,10 @@ impl ScreenRequest {
             ScreenRequest::WasKeyPressed => "was_key_pressed",
             ScreenRequest::MouseX => "mouse_x",
             ScreenRequest::MouseY => "mouse_y",
+            ScreenRequest::MouseWheel => "mouse_wheel",
+            ScreenRequest::MouseMovementX => "mouse_movement_x",
+            ScreenRequest::MouseMovementY => "mouse_movement_y",
+            ScreenRequest::CaptureMouse => "capture_mouse",
             ScreenRequest::Close => "close",
         }
     }

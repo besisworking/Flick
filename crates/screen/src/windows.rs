@@ -37,6 +37,22 @@ struct Message {
 
 #[repr(C)]
 #[derive(Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+/// `RAWINPUTDEVICE`: какие устройства присылают «сырой» ввод окну.
+#[repr(C)]
+struct RawInputDevice {
+    usage_page: u16,
+    usage: u16,
+    flags: u32,
+    target: Handle,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct Rectangle {
     left: i32,
     top: i32,
@@ -96,6 +112,17 @@ unsafe extern "system" {
     fn SetProcessDPIAware() -> i32;
     fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
     fn IsIconic(window: Handle) -> i32;
+    fn ClipCursor(rectangle: *const Rectangle) -> i32;
+    fn ClientToScreen(window: Handle, point: *mut Point) -> i32;
+    fn SetCursor(cursor: Handle) -> Handle;
+    fn RegisterRawInputDevices(devices: *const RawInputDevice, count: u32, size: u32) -> i32;
+    fn GetRawInputData(
+        input: Handle,
+        command: u32,
+        data: *mut c_void,
+        size: *mut u32,
+        header_size: u32,
+    ) -> u32;
     fn GetForegroundWindow() -> Handle;
 }
 
@@ -144,6 +171,16 @@ const KEY_UP: u32 = 0x0101;
 const SYSTEM_KEY_DOWN: u32 = 0x0104;
 const SYSTEM_KEY_UP: u32 = 0x0105;
 const MOUSE_MOVE: u32 = 0x0200;
+const MOUSE_WHEEL: u32 = 0x020A;
+const RAW_INPUT: u32 = 0x00FF; // WM_INPUT
+const SET_CURSOR: u32 = 0x0020;
+/// Курсор над внутренней частью окна (`HTCLIENT`).
+const CLIENT_AREA: isize = 1;
+/// `RID_INPUT` и размер `RAWINPUTHEADER` (64 бита).
+const RAW_INPUT_DATA: u32 = 0x1000_0003;
+const RAW_INPUT_HEADER_SIZE: u32 = 24;
+const RAW_TYPE_MOUSE: u32 = 0;
+const MOUSE_MOVE_ABSOLUTE: u16 = 0x1;
 const LEFT_DOWN: u32 = 0x0201;
 const LEFT_UP: u32 = 0x0202;
 const RIGHT_DOWN: u32 = 0x0204;
@@ -218,6 +255,15 @@ impl Window {
                 module: instance as usize,
                 thread: std::thread::current().id(),
             };
+            // «Сырое» движение мыши (страница 1, устройство 2): без ускорения системы и без
+            // упора в край экрана — для камеры.
+            let mouse = RawInputDevice {
+                usage_page: 1,
+                usage: 2,
+                flags: 0,
+                target: handle,
+            };
+            RegisterRawInputDevices(&mouse, 1, std::mem::size_of::<RawInputDevice>() as u32);
             window.pump_messages();
             Ok(window)
         }
@@ -232,6 +278,36 @@ impl Window {
     pub(crate) fn is_in_background(&self) -> bool {
         // SAFETY: только вопросы о состоянии окон.
         unsafe { IsIconic(self.handle()) != 0 || GetForegroundWindow() != self.handle() }
+    }
+
+    /// Захват мыши: курсор не уходит из внутренней части окна (`true`) или свободен.
+    pub(crate) fn confine_cursor(&self, confined: bool) {
+        // SAFETY: окно живо; прямоугольник и точки — значения этой функции.
+        unsafe {
+            if !confined {
+                ClipCursor(std::ptr::null());
+                return;
+            }
+            let mut client = Rectangle::default();
+            GetClientRect(self.handle(), &mut client);
+            let mut top_left = Point {
+                x: client.left,
+                y: client.top,
+            };
+            let mut bottom_right = Point {
+                x: client.right,
+                y: client.bottom,
+            };
+            ClientToScreen(self.handle(), &mut top_left);
+            ClientToScreen(self.handle(), &mut bottom_right);
+            let screen_area = Rectangle {
+                left: top_left.x,
+                top: top_left.y,
+                right: bottom_right.x,
+                bottom: bottom_right.y,
+            };
+            ClipCursor(&screen_area);
+        }
     }
 
     /// `HINSTANCE` и `HWND` числами — для вывода через Vulkan.
@@ -335,6 +411,7 @@ impl Window {
     }
 
     pub(crate) fn destroy(self) {
+        self.confine_cursor(false);
         if std::thread::current().id() == self.thread {
             // SAFETY: окно создано этим потоком и больше не используется.
             unsafe {
@@ -371,6 +448,26 @@ unsafe extern "system" fn window_procedure(
             }
             // Системные клавиши (Alt, F10) — дальше системе: Alt+F4 закрывает окно.
         }
+        MOUSE_WHEEL => {
+            let delta = ((word >> 16) & 0xFFFF) as u16 as i16;
+            with_input(|input| input.turn_wheel(f32::from(delta) / 120.0));
+            return 0;
+        }
+        RAW_INPUT => {
+            if let Some((x, y)) = raw_mouse_movement(long) {
+                with_input(|input| input.add_movement(x, y));
+            }
+            // Дальше — системе: она освобождает данные сообщения.
+        }
+        SET_CURSOR => {
+            if long & 0xFFFF == CLIENT_AREA && with_input(|input| input.is_capturing()) {
+                // SAFETY: пустой курсор — курсор скрыт, пока он над окном.
+                unsafe {
+                    SetCursor(std::ptr::null_mut());
+                }
+                return 1;
+            }
+        }
         MOUSE_MOVE => {
             let x = (long & 0xFFFF) as i16;
             let y = ((long >> 16) & 0xFFFF) as i16;
@@ -393,6 +490,39 @@ unsafe extern "system" fn window_procedure(
     }
     // SAFETY: прочие сообщения обрабатывает система, как у любого окна.
     unsafe { DefWindowProcW(window, message, word, long) }
+}
+
+/// Движение мыши из сообщения `WM_INPUT` (`None` — не мышь или положение, а не движение).
+fn raw_mouse_movement(long: isize) -> Option<(f32, f32)> {
+    // `RAWINPUT` мыши: заголовок 24 байта, затем `RAWMOUSE`: флаги (2 байта, выравнивание до
+    // 4), кнопки (4), «сырые» кнопки (4), движение X (4) и Y (4), дополнительное (4).
+    let mut data = [0u8; 64];
+    let mut size = data.len() as u32;
+    // SAFETY: буфер на `size` байт; Windows пишет не больше и сообщает, сколько.
+    let written = unsafe {
+        GetRawInputData(
+            long as Handle,
+            RAW_INPUT_DATA,
+            data.as_mut_ptr().cast(),
+            &mut size,
+            RAW_INPUT_HEADER_SIZE,
+        )
+    };
+    if written == u32::MAX || written < 48 {
+        return None;
+    }
+    let read_u32 =
+        |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+    if read_u32(0) != RAW_TYPE_MOUSE {
+        return None;
+    }
+    let flags = u16::from_le_bytes([data[24], data[25]]);
+    if flags & MOUSE_MOVE_ABSOLUTE != 0 {
+        return None;
+    }
+    let x = read_u32(36) as i32;
+    let y = read_u32(40) as i32;
+    Some((x as f32, y as f32))
 }
 
 /// Код USB HID клавиши по виртуальному коду Windows. Буквы и цифры — по месту клавиши

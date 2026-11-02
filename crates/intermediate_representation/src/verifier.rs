@@ -822,6 +822,7 @@ impl FunctionVerifier<'_> {
                     ScreenRequest::IsKeyDown | ScreenRequest::WasKeyPressed => {
                         vec![IrType::Integer(crate::IntegerType::TAG)]
                     }
+                    ScreenRequest::CaptureMouse => vec![IrType::Boolean],
                     _ => Vec::new(),
                 };
                 if arguments.len() != expected.len() {
@@ -850,8 +851,15 @@ impl FunctionVerifier<'_> {
                         | ScreenRequest::WasKeyPressed,
                         _,
                     ) => IrType::Boolean,
-                    (ScreenRequest::MouseX | ScreenRequest::MouseY, _) => IrType::Float32,
-                    (ScreenRequest::Close, _) => IrType::Unit,
+                    (
+                        ScreenRequest::MouseX
+                        | ScreenRequest::MouseY
+                        | ScreenRequest::MouseWheel
+                        | ScreenRequest::MouseMovementX
+                        | ScreenRequest::MouseMovementY,
+                        _,
+                    ) => IrType::Float32,
+                    (ScreenRequest::Close | ScreenRequest::CaptureMouse, _) => IrType::Unit,
                 };
                 self.expect_result(&result_type, &returned);
             }

@@ -703,12 +703,22 @@ extern "C" fn flick_runtime_screen_query(question: u32, key: u32) -> i8 {
         0 => screen::is_open(),
         1 => screen::is_key_down(key),
         2 => screen::was_key_pressed(key),
-        _ => screen::is_in_background(),
+        3 => screen::is_in_background(),
+        _ => {
+            screen::capture_mouse(key != 0);
+            false
+        }
     })
 }
 
-extern "C" fn flick_runtime_screen_mouse(vertical: i8) -> f32 {
-    screen::mouse(vertical != 0)
+extern "C" fn flick_runtime_screen_mouse(question: i8) -> f32 {
+    match question {
+        0 => screen::mouse(false),
+        1 => screen::mouse(true),
+        2 => screen::mouse_wheel(),
+        3 => screen::mouse_movement(false),
+        _ => screen::mouse_movement(true),
+    }
 }
 
 extern "C" fn flick_runtime_screen_close() {

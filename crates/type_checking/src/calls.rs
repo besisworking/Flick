@@ -1381,7 +1381,16 @@ impl Checker<'_> {
             ),
             "IsOpen" | "IsInBackground" => (Vec::new(), Type::boolean()),
             "IsKeyDown" | "WasKeyPressed" => (vec![key()?], Type::boolean()),
-            "MouseX" | "MouseY" => (Vec::new(), Type::Primitive(Primitive::Float32)),
+            "MouseX" | "MouseY" | "MouseWheel" | "MouseMovementX" | "MouseMovementY" => {
+                (Vec::new(), Type::Primitive(Primitive::Float32))
+            }
+            "CaptureMouse" => (
+                vec![FieldInfo::new(
+                    Some("captured".to_string()),
+                    Type::boolean(),
+                )],
+                Type::void(),
+            ),
             "Close" => (Vec::new(), Type::void()),
             _ => return None,
         };

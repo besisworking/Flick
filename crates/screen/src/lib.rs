@@ -140,6 +140,15 @@ pub(crate) struct Input {
     close_requested: bool,
     /// Игра в фоне: окно свёрнуто или впереди другое окно. Узнаётся раз в кадр.
     background: bool,
+    /// Колесо мыши с прошлого кадра: щелчки колеса (вверх — больше нуля).
+    wheel: f32,
+    /// Движение мыши с прошлого кадра в единицах мыши (без ускорения системы).
+    movement_x: f32,
+    movement_y: f32,
+    /// Игра просит захват мыши: курсор скрыт и не уходит из окна (камера).
+    capture_wanted: bool,
+    /// Захват действует сейчас (игра впереди): окно прячет курсор.
+    capture_active: bool,
 }
 
 impl Input {
@@ -150,6 +159,11 @@ impl Input {
         mouse_y: 0.0,
         close_requested: false,
         background: false,
+        wheel: 0.0,
+        movement_x: 0.0,
+        movement_y: 0.0,
+        capture_wanted: false,
+        capture_active: false,
     };
 
     pub(crate) fn set_key(&mut self, code: u8, is_down: bool) {
@@ -167,6 +181,28 @@ impl Input {
     #[cfg_attr(not(any(windows, flick_check_windows)), allow(dead_code))]
     pub(crate) fn release_all(&mut self) {
         self.down = [0; 4];
+    }
+
+    pub(crate) fn turn_wheel(&mut self, notches: f32) {
+        self.wheel += notches;
+    }
+
+    pub(crate) fn add_movement(&mut self, x: f32, y: f32) {
+        self.movement_x += x;
+        self.movement_y += y;
+    }
+
+    #[cfg_attr(not(any(windows, flick_check_windows)), allow(dead_code))]
+    pub(crate) fn is_capturing(&self) -> bool {
+        self.capture_active
+    }
+
+    /// Начало нового кадра: «с прошлого кадра» — заново.
+    fn start_frame(&mut self) {
+        self.pressed = [0; 4];
+        self.wheel = 0.0;
+        self.movement_x = 0.0;
+        self.movement_y = 0.0;
     }
 
     pub(crate) fn move_mouse(&mut self, x: f32, y: f32) {
@@ -311,7 +347,7 @@ pub fn show(texels: &[u32], width: u32, height: u32, srgb: bool) -> Result<(), S
         screen.frame_width = width;
         screen.frame_height = height;
         screen.frames_shown += 1;
-        with_input(|input| input.pressed = [0; 4]);
+        with_input(Input::start_frame);
         match &screen.backend {
             Backend::Headless {
                 capture,
@@ -384,7 +420,7 @@ pub fn frame_shown_elsewhere(width: u32, height: u32) -> Result<(), ScreenError>
         screen.frame_width = width;
         screen.frame_height = height;
         screen.frames_shown += 1;
-        with_input(|input| input.pressed = [0; 4]);
+        with_input(Input::start_frame);
         match &screen.backend {
             Backend::Headless { .. } => Ok(None),
             #[cfg(any(windows, flick_check_windows))]
@@ -421,7 +457,22 @@ fn finish_frame() {
             Backend::Window(window) => window.is_in_background(),
             Backend::Headless { .. } => with_input(|input| input.background),
         };
-        with_input(|input| input.background = background);
+        // Захват мыши действует, пока игра впереди; в фоне курсор свободен.
+        let (capture, was_capturing) = with_input(|input| {
+            let was_capturing = input.capture_active;
+            input.background = background;
+            input.capture_active = input.capture_wanted && !background;
+            (input.capture_active, was_capturing)
+        });
+        // Курсор держится в окне каждый кадр (окно могли сдвинуть); отпускается один раз —
+        // чужие захваты других программ не трогаются.
+        match &screen.backend {
+            #[cfg(any(windows, flick_check_windows))]
+            Backend::Window(window) if capture || was_capturing => window.confine_cursor(capture),
+            _ => {
+                let _ = (capture, was_capturing);
+            }
+        }
         let rate = background_frame_rate();
         if !background || rate == 0 {
             screen.background_deadline = None;
@@ -452,6 +503,36 @@ fn wait_until(deadline: Instant) {
     while Instant::now() < deadline {
         std::thread::yield_now();
     }
+}
+
+/// Щелчки колеса мыши с прошлого кадра (вверх — больше нуля; бывают и доли щелчка).
+pub fn mouse_wheel() -> f32 {
+    with_input(|input| input.wheel)
+}
+
+/// Движение мыши с прошлого кадра в единицах мыши (без ускорения системы; не упирается в край
+/// экрана): `vertical` — вниз, иначе вправо.
+pub fn mouse_movement(vertical: bool) -> f32 {
+    with_input(|input| {
+        if vertical {
+            input.movement_y
+        } else {
+            input.movement_x
+        }
+    })
+}
+
+/// Захват мыши: курсор скрыт и не уходит из окна, пока игра впереди (с конца этого кадра).
+pub fn capture_mouse(wanted: bool) {
+    with_input(|input| input.capture_wanted = wanted);
+}
+
+/// Колесо и движение для проверок экрана без окна.
+pub fn simulate_mouse_wheel_and_movement(notches: f32, x: f32, y: f32) {
+    with_input(|input| {
+        input.turn_wheel(notches);
+        input.add_movement(x, y);
+    });
 }
 
 /// В фоне ли игра: окно свёрнуто или впереди другое окно (на прошлом кадре).
@@ -635,6 +716,32 @@ mod tests {
             elapsed >= Duration::from_millis(99) && elapsed < Duration::from_millis(200),
             "{elapsed:?}"
         );
+        close();
+    }
+
+    #[test]
+    fn wheel_and_movement_add_up_until_the_next_frame() {
+        if !headless_wanted() {
+            return;
+        }
+        close();
+        open(2, 2, "test").unwrap();
+        simulate_mouse_wheel_and_movement(1.0, 3.0, -2.0);
+        simulate_mouse_wheel_and_movement(0.5, 4.0, 1.0);
+        assert_eq!(mouse_wheel(), 1.5);
+        assert_eq!((mouse_movement(false), mouse_movement(true)), (7.0, -1.0));
+        capture_mouse(true);
+        show(&[0; 4], 2, 2, true).unwrap();
+        assert_eq!(mouse_wheel(), 0.0);
+        assert_eq!(mouse_movement(false), 0.0);
+        assert!(with_input(|input| input.is_capturing()));
+        // В фоне захват снимается, а желание игры остаётся.
+        simulate_background(true);
+        show(&[0; 4], 2, 2, true).unwrap();
+        assert!(!with_input(|input| input.is_capturing()));
+        simulate_background(false);
+        show(&[0; 4], 2, 2, true).unwrap();
+        assert!(with_input(|input| input.is_capturing()));
         close();
     }
 
