@@ -808,6 +808,7 @@ impl FunctionVerifier<'_> {
                     }
                     (
                         ScreenRequest::IsOpen
+                        | ScreenRequest::IsInBackground
                         | ScreenRequest::IsKeyDown
                         | ScreenRequest::WasKeyPressed,
                         _,

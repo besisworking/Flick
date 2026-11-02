@@ -666,7 +666,8 @@ extern "C" fn flick_runtime_screen_query(question: u32, key: u32) -> i8 {
     i8::from(match question {
         0 => screen::is_open(),
         1 => screen::is_key_down(key),
-        _ => screen::was_key_pressed(key),
+        2 => screen::was_key_pressed(key),
+        _ => screen::is_in_background(),
     })
 }
 

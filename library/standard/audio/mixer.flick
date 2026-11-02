@@ -30,6 +30,10 @@ public struct Mixer
     /// Поколение каждого места: нечётное — голос звучит, чётное — место свободно.
     Array<uint32> generations
     uint32 outputRate
+    /// Общая громкость всего вывода (1 — как есть).
+    float32 masterVolume
+    /// Заглушён: голоса идут дальше (время игры не стоит), но вывод — тишина.
+    boolean muted
 }
 
 constant Array<float32> NoSamples = []
@@ -58,7 +62,13 @@ extend Mixer
         let voices = try frame.NewArray(voiceCount, silent)
         uint32 free = 0
         let generations = try frame.NewArray(voiceCount, free)
-        return ok(Mixer{voices: voices, generations: generations, outputRate: outputRate})
+        return ok(Mixer{
+            voices: voices,
+            generations: generations,
+            outputRate: outputRate,
+            masterVolume: 1.0,
+            muted: false
+        })
     }
 
     public realtime function uint32 OutputRate(this)
@@ -158,6 +168,30 @@ extend Mixer
         }
     }
 
+    /// Общая громкость всего вывода (не меньше 0; 1 — как записано).
+    public realtime function void SetMasterVolume(exclusive this, float32 volume)
+    {
+        this.masterVolume = volume.Maximum(0.0)
+    }
+
+    public realtime function float32 MasterVolume(this)
+    {
+        return this.masterVolume
+    }
+
+    /// Заглушить или вернуть звук. Заглушённый микшер ведёт голоса дальше — звуки не
+    /// начинаются заново, когда звук вернут, — но выводит тишину. Так делается настройка
+    /// игры «без звука в фоне»: `mixer.SetMuted(muteInBackground && Screen.IsInBackground())`.
+    public realtime function void SetMuted(exclusive this, boolean muted)
+    {
+        this.muted = muted
+    }
+
+    public realtime function boolean IsMuted(this)
+    {
+        return this.muted
+    }
+
     /// Новая скорость звучащего голоса.
     public realtime function void SetSpeed(exclusive this, VoiceHandle handle, float32 speed)
     {
@@ -196,9 +230,14 @@ extend Mixer
                 this.voices[slot] = voice
             }
         }
+        mutable float32 gain = this.masterVolume
+        if (this.muted)
+        {
+            gain = 0.0
+        }
         for (let place in 0..output.count)
         {
-            output[place] = output[place].Maximum(-1.0).Minimum(1.0)
+            output[place] = (output[place] * gain).Maximum(-1.0).Minimum(1.0)
         }
     }
 }

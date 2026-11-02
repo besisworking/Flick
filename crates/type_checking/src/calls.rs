@@ -1332,7 +1332,7 @@ impl Checker<'_> {
                 )],
                 screen_result()?,
             ),
-            "IsOpen" => (Vec::new(), Type::boolean()),
+            "IsOpen" | "IsInBackground" => (Vec::new(), Type::boolean()),
             "IsKeyDown" | "WasKeyPressed" => (vec![key()?], Type::boolean()),
             "MouseX" | "MouseY" => (Vec::new(), Type::Primitive(Primitive::Float32)),
             "Close" => (Vec::new(), Type::void()),

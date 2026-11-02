@@ -2344,11 +2344,15 @@ impl Translator<'_, '_> {
                     .call(show, &[address, count, width, height, srgb]);
                 self.builder.inst_results(call)[0]
             }
-            ScreenRequest::IsOpen | ScreenRequest::IsKeyDown | ScreenRequest::WasKeyPressed => {
+            ScreenRequest::IsOpen
+            | ScreenRequest::IsInBackground
+            | ScreenRequest::IsKeyDown
+            | ScreenRequest::WasKeyPressed => {
                 let question = match request {
                     ScreenRequest::IsOpen => 0,
                     ScreenRequest::IsKeyDown => 1,
-                    _ => 2,
+                    ScreenRequest::WasKeyPressed => 2,
+                    _ => 3,
                 };
                 let question = self.builder.ins().iconst(types::I32, question);
                 let key = match arguments {

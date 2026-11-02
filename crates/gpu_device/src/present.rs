@@ -46,7 +46,8 @@ unsafe impl Send for Presenter {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentOutcome {
     Shown,
-    /// Окно свёрнуто (размер 0): показывать некуда.
+    /// Окно свёрнуто (размер 0): показывать некуда. Темп кадров свёрнутой игры держит экран
+    /// (`screen`, предел фоновых кадров).
     Skipped,
 }
 
@@ -502,8 +503,6 @@ impl GpuDevice {
             .shared_buffer(source.memory)
             .ok_or("the frame is not in the video card's memory")?;
         if presenter.stale && !self.build_swapchain(presenter, window_size)? {
-            // Окно свёрнуто: кадр не нужен, а без ожидания экрана цикл игры занял бы ядро.
-            std::thread::sleep(std::time::Duration::from_millis(10));
             return Ok(PresentOutcome::Skipped);
         }
         let source_image = self.source_image(presenter, width, height, srgb)?;

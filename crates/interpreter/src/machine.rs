@@ -1606,6 +1606,9 @@ impl<'module> Machine<'module> {
                 screen::show(&pixels, width, height, srgb)
             }
             (ScreenRequest::IsOpen, []) => return Ok(Value::Boolean(screen::is_open())),
+            (ScreenRequest::IsInBackground, []) => {
+                return Ok(Value::Boolean(screen::is_in_background()));
+            }
             (ScreenRequest::IsKeyDown, [key]) => {
                 let key = number(get(values, *key)?)? as u32;
                 return Ok(Value::Boolean(screen::is_key_down(key)));

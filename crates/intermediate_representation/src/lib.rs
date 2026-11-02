@@ -630,6 +630,8 @@ pub enum ScreenRequest {
     Show,
     /// `[]` → `bool`.
     IsOpen,
+    /// `[]` → `bool`: окно свёрнуто или активно другое окно на том же мониторе.
+    IsInBackground,
     /// `[key]` (тег варианта `Key`) → `bool`.
     IsKeyDown,
     /// `[key]` → `bool`: нажималась ли с прошлого кадра.
@@ -649,6 +651,7 @@ impl ScreenRequest {
             ScreenRequest::Open => "open",
             ScreenRequest::Show => "show",
             ScreenRequest::IsOpen => "is_open",
+            ScreenRequest::IsInBackground => "is_in_background",
             ScreenRequest::IsKeyDown => "is_key_down",
             ScreenRequest::WasKeyPressed => "was_key_pressed",
             ScreenRequest::MouseX => "mouse_x",

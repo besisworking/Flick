@@ -13,6 +13,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[cfg(any(windows, flick_check_windows))]
 mod windows;
@@ -137,6 +138,8 @@ pub(crate) struct Input {
     mouse_y: f32,
     /// Пользователь попросил закрыть окно.
     close_requested: bool,
+    /// Игра в фоне: окно свёрнуто или впереди другое окно. Узнаётся раз в кадр.
+    background: bool,
 }
 
 impl Input {
@@ -146,6 +149,7 @@ impl Input {
         mouse_x: 0.0,
         mouse_y: 0.0,
         close_requested: false,
+        background: false,
     };
 
     pub(crate) fn set_key(&mut self, code: u8, is_down: bool) {
@@ -188,6 +192,8 @@ struct Screen {
     frame_width: u32,
     frame_height: u32,
     frames_shown: u64,
+    /// Когда показать следующий кадр, пока игра в фоне (предел фоновых кадров).
+    background_deadline: Option<Instant>,
     backend: Backend,
 }
 
@@ -256,6 +262,7 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<(), ScreenError> {
             frame_width: width,
             frame_height: height,
             frames_shown: 0,
+            background_deadline: None,
             backend,
         })
     });
@@ -317,6 +324,7 @@ pub fn show(texels: &[u32], width: u32, height: u32, srgb: bool) -> Result<(), S
     }
     #[cfg(not(any(windows, flick_check_windows)))]
     let _: Option<Surface> = window;
+    finish_frame();
     Ok(())
 }
 
@@ -369,7 +377,71 @@ pub fn frame_shown_elsewhere(width: u32, height: u32) -> Result<(), ScreenError>
     }
     #[cfg(not(any(windows, flick_check_windows)))]
     let _: Option<Surface> = window;
+    finish_frame();
     Ok(())
+}
+
+/// Предел кадров в секунду, пока игра в фоне: 100, если не задано иное
+/// (`FLICK_SCREEN_BACKGROUND_RATE`, 0 — без предела). В Clutch OS — настройка системы и игры.
+fn background_frame_rate() -> u32 {
+    std::env::var("FLICK_SCREEN_BACKGROUND_RATE")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(100)
+}
+
+/// Конец кадра: узнаёт, в фоне ли игра, и, если в фоне, ждёт до срока следующего кадра —
+/// ровно `background_frame_rate()` кадров в секунду (срок идёт от прошлого срока, а не от
+/// конца ожидания, поэтому погрешности не копятся).
+fn finish_frame() {
+    let deadline = with_screen(|screen| {
+        let screen = screen.as_mut()?;
+        let background = match &screen.backend {
+            #[cfg(any(windows, flick_check_windows))]
+            Backend::Window(window) => window.is_in_background(),
+            Backend::Headless { .. } => with_input(|input| input.background),
+        };
+        with_input(|input| input.background = background);
+        let rate = background_frame_rate();
+        if !background || rate == 0 {
+            screen.background_deadline = None;
+            return None;
+        }
+        let period = Duration::from_secs(1) / rate;
+        let now = Instant::now();
+        let next = match screen.background_deadline {
+            // Опоздали больше чем на кадр — отсчёт заново, без череды кадров вдогонку.
+            Some(previous) if previous + period > now => previous + period,
+            Some(_) | None => now + period,
+        };
+        screen.background_deadline = Some(next);
+        Some(next)
+    });
+    if let Some(deadline) = deadline {
+        wait_until(deadline);
+    }
+}
+
+/// Ждёт до `deadline`: сон до последней миллисекунды, затем короткие уступки ядра — так
+/// срок держится точно, а процессор почти не занят.
+fn wait_until(deadline: Instant) {
+    let now = Instant::now();
+    if deadline > now + Duration::from_millis(2) {
+        std::thread::sleep(deadline - now - Duration::from_millis(1));
+    }
+    while Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+}
+
+/// В фоне ли игра: окно свёрнуто или впереди другое окно (на прошлом кадре).
+pub fn is_in_background() -> bool {
+    with_input(|input| input.background)
+}
+
+/// Фон для проверок экрана без окна.
+pub fn simulate_background(background: bool) {
+    with_input(|input| input.background = background);
 }
 
 /// Открыт ли экран и не попросил ли пользователь его закрыть.
@@ -518,6 +590,32 @@ mod tests {
         assert_eq!(show(&[0; 3], 4, 2, true), Err(ScreenError::Failed));
         close();
         assert!(!is_open());
+    }
+
+    #[test]
+    fn frames_in_the_background_are_limited_to_a_hundred_per_second() {
+        if !headless_wanted() {
+            return;
+        }
+        close();
+        open(2, 2, "test").unwrap();
+        let pixels = [0u32; 4];
+        show(&pixels, 2, 2, true).unwrap();
+        assert!(!is_in_background());
+        simulate_background(true);
+        show(&pixels, 2, 2, true).unwrap();
+        let started = Instant::now();
+        for _ in 0..10 {
+            show(&pixels, 2, 2, true).unwrap();
+        }
+        let elapsed = started.elapsed();
+        // Headless-экран сам не знает про фон — фон задан проверкой и держится.
+        assert!(is_in_background());
+        assert!(
+            elapsed >= Duration::from_millis(99) && elapsed < Duration::from_millis(200),
+            "{elapsed:?}"
+        );
+        close();
     }
 
     #[test]

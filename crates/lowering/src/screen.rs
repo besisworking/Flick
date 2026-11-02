@@ -20,6 +20,7 @@ impl Lowerer<'_> {
             "Open" => ScreenRequest::Open,
             "Show" => ScreenRequest::Show,
             "IsOpen" => ScreenRequest::IsOpen,
+            "IsInBackground" => ScreenRequest::IsInBackground,
             "IsKeyDown" => ScreenRequest::IsKeyDown,
             "WasKeyPressed" => ScreenRequest::WasKeyPressed,
             "MouseX" => ScreenRequest::MouseX,

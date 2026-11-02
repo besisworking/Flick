@@ -273,3 +273,47 @@ test SamplesBecomeSixteenBitIntegers
         }
     }
 }
+
+constant Array<float32> EightSteps = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+constant Array<float32> QuarterLoud = [0.25, 0.25]
+constant Array<float32> Nothing2 = [0.0, 0.0]
+constant Array<float32> HalfLoud2 = [0.5, 0.5]
+
+test MutedMixersKeepTimeAndMasterVolumeScales
+{
+    region frame capacity 4096
+    {
+        match (NewBench(frame, 2))
+        {
+            Ok(created) =>
+            {
+                var bench = created
+                let handle = bench.mixer.Play(
+                    MonoSound(EightSteps, 48000),
+                    volume: 1.0,
+                    pan: 0.0,
+                    speed: 1.0,
+                    looping: false
+                )
+                Test.Expect(handle.IsSome())
+                bench.mixer.SetMasterVolume(0.5)
+                bench.mixer.Mix(bench.output)
+                Test.Expect(SameChannel(bench.output, 0, QuarterLoud))
+                // Заглушён: тишина, но звук идёт дальше.
+                bench.mixer.SetMuted(true)
+                Test.Expect(bench.mixer.IsMuted())
+                bench.mixer.Mix(bench.output)
+                Test.Expect(SameChannel(bench.output, 1, Nothing2))
+                bench.mixer.SetMuted(false)
+                bench.mixer.SetMasterVolume(1.0)
+                bench.mixer.Mix(bench.output)
+                Test.Expect(SameChannel(bench.output, 0, HalfLoud2))
+                // Шесть моментов из восьми прошли — после ещё одного куска звук кончится.
+                bench.mixer.Mix(bench.output)
+                bench.mixer.Mix(bench.output)
+                Test.ExpectEqual(bench.mixer.PlayingCount(), 0)
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

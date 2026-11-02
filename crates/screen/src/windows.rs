@@ -95,6 +95,8 @@ unsafe extern "system" {
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
     fn SetProcessDPIAware() -> i32;
     fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
+    fn IsIconic(window: Handle) -> i32;
+    fn GetForegroundWindow() -> Handle;
 }
 
 #[link(name = "kernel32")]
@@ -225,6 +227,13 @@ impl Window {
         self.handle as Handle
     }
 
+    /// Игра в фоне: окно свёрнуто или пользователь работает с другим окном (ввод идёт туда) —
+    /// на любом мониторе. Активно ровно одно окно: то, с которым работают сейчас.
+    pub(crate) fn is_in_background(&self) -> bool {
+        // SAFETY: только вопросы о состоянии окон.
+        unsafe { IsIconic(self.handle()) != 0 || GetForegroundWindow() != self.handle() }
+    }
+
     /// `HINSTANCE` и `HWND` числами — для вывода через Vulkan.
     pub(crate) fn handles(&self) -> (usize, usize) {
         (self.module, self.handle)
@@ -240,6 +249,11 @@ impl Window {
     ) -> Result<(), ScreenError> {
         if std::thread::current().id() != self.thread {
             return Err(ScreenError::Failed);
+        }
+        // Свёрнутое окно не видно: рисовать незачем (темп держит предел фоновых кадров).
+        // SAFETY: только вопрос о состоянии окна.
+        if unsafe { IsIconic(self.handle()) } != 0 {
+            return Ok(());
         }
         let table = (!srgb).then(linear_to_srgb_table);
         let converted: Vec<u32> = pixels
