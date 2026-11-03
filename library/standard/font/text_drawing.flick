@@ -1,0 +1,144 @@
+module standard.font
+
+// Текст поверх кадра на видеокарте: каждый глиф — два треугольника с картинкой из атласа
+// (`GlyphAtlas` → `GpuTexture` через `ToRgba`), смешивание по прозрачности. Так рисуют текст
+// игры: счёт, чат, меню — одним вызовом `Gpu.Draw` на весь текст кадра.
+//
+//   let next = AddTextCorners(corners, 0, font, atlas, placed, "Счёт: 10", origin, white)
+//   FinishTextCorners(corners, next)
+//   try Gpu.Draw(PlaceTextCorner, ShadeText, corners, frame, frameSize, atlasTexture)
+
+/// Угол глифа: место в точках кадра (x — вправо, y — вниз), точка атласа (0…1) и цвет.
+public struct TextCorner
+{
+    public vector2_float32 place
+    public vector2_float32 atlasPoint
+    public vector4_float32 color
+}
+
+/// Что получает пиксельный шейдер текста.
+public struct TextPixel
+{
+    public vector4_float32 position
+    public vector2_float32 atlasPoint
+    public vector4_float32 color
+}
+
+/// Вершинный шейдер текста: точки кадра `frameSize` → пространство отсечения (−1 по `y` —
+/// верх кадра).
+public vertex function TextPixel PlaceTextCorner(TextCorner corner, vector2_float32 frameSize)
+{
+    return TextPixel{
+        position: vector4_float32{
+            x: corner.place.x / frameSize.x * 2.0 - 1.0,
+            y: corner.place.y / frameSize.y * 2.0 - 1.0,
+            z: 0.0,
+            w: 1.0
+        },
+        atlasPoint: corner.atlasPoint,
+        color: corner.color
+    }
+}
+
+/// Пиксельный шейдер текста: покрытие глифа из атласа — прозрачность цвета.
+public fragment(blend: alpha) function vector4_float32 ShadeText(
+    TextPixel pixel,
+    shared GpuTexture atlas
+)
+{
+    let coverage = atlas.SampleNearestClamped(pixel.atlasPoint).w
+    return vector4_float32{
+        x: pixel.color.x,
+        y: pixel.color.y,
+        z: pixel.color.z,
+        w: pixel.color.w * coverage
+    }
+}
+
+/// Кладёт углы глифов `text` в `corners` с места `start` (шесть на глиф) и отвечает, где
+/// продолжать. `origin` — начало линии первой строки в точках кадра (`\n` — новая строка),
+/// `placed` — запас для раскладки (не меньше числа символов). Глифы, которых нет в атласе
+/// (`atlas.AddText` их не добавлял), и пробелы пропускаются; что не помещается в `corners`
+/// — тоже.
+public function uint32 AddTextCorners(
+    exclusive GpuArray<TextCorner> corners,
+    uint32 start,
+    Font font,
+    GlyphAtlas atlas,
+    exclusive Array<PlacedGlyph> placed,
+    Text text,
+    vector2_float32 origin,
+    vector4_float32 color
+)
+{
+    let count = font.PlaceText(text, atlas.Scale(), placed)
+    let atlasWidth = float32.NearestFrom(atlas.Width())
+    let atlasHeight = float32.NearestFrom(atlas.Height())
+    mutable uint32 next = start
+    for (let number in 0..count)
+    {
+        let glyph = placed[number]
+        match (atlas.Find(glyph.glyph))
+        {
+            Some(place) =>
+            {
+                if (place.width > 0 && place.height > 0 && next + 6 <= corners.Count())
+                {
+                    // Картинка глифа: левый край — перо + `left`, верх — линия − `top`.
+                    let left = origin.x + glyph.x + float32.NearestFrom(place.left)
+                    let top = origin.y + glyph.y - float32.NearestFrom(place.top)
+                    let right = left + float32.NearestFrom(place.width)
+                    let bottom = top + float32.NearestFrom(place.height)
+                    let atlasLeft = float32.NearestFrom(place.x) / atlasWidth
+                    let atlasTop = float32.NearestFrom(place.y) / atlasHeight
+                    let atlasRight = float32.NearestFrom(place.x + place.width) / atlasWidth
+                    let atlasBottom = float32.NearestFrom(place.y + place.height) / atlasHeight
+                    let topLeft = TextCorner{
+                        place: vector2_float32{x: left, y: top},
+                        atlasPoint: vector2_float32{x: atlasLeft, y: atlasTop},
+                        color: color
+                    }
+                    let topRight = TextCorner{
+                        place: vector2_float32{x: right, y: top},
+                        atlasPoint: vector2_float32{x: atlasRight, y: atlasTop},
+                        color: color
+                    }
+                    let bottomLeft = TextCorner{
+                        place: vector2_float32{x: left, y: bottom},
+                        atlasPoint: vector2_float32{x: atlasLeft, y: atlasBottom},
+                        color: color
+                    }
+                    let bottomRight = TextCorner{
+                        place: vector2_float32{x: right, y: bottom},
+                        atlasPoint: vector2_float32{x: atlasRight, y: atlasBottom},
+                        color: color
+                    }
+                    corners.Write(next, topLeft)
+                    corners.Write(next + 1, topRight)
+                    corners.Write(next + 2, bottomLeft)
+                    corners.Write(next + 3, topRight)
+                    corners.Write(next + 4, bottomRight)
+                    corners.Write(next + 5, bottomLeft)
+                    next = next + 6
+                }
+            }
+            None => {}
+        }
+    }
+    return next
+}
+
+/// Углы с места `end` до конца — пустые (треугольники нулевой площади не рисуются): так
+/// один массив углов служит текстам разной длины.
+public realtime function void FinishTextCorners(exclusive GpuArray<TextCorner> corners, uint32 end)
+{
+    let nothing = TextCorner{
+        place: vector2_float32.Filled(0.0),
+        atlasPoint: vector2_float32.Filled(0.0),
+        color: vector4_float32.Filled(0.0)
+    }
+    for (let place in end..corners.Count())
+    {
+        corners.Write(place, nothing)
+    }
+}

@@ -1,0 +1,138 @@
+module game
+
+import standard.font.AddTextCorners
+import standard.font.FinishTextCorners
+import standard.font.Font
+import standard.font.GlyphAtlas
+import standard.font.PlaceTextCorner
+import standard.font.PlacedGlyph
+import standard.font.ShadeText
+import standard.font.TextCorner
+import standard.text.TextBuilder
+
+// Текст поверх кадра: частота кадров в углу и строка чата. Шрифт — системный (Windows:
+// Segoe UI или Arial; Linux: DejaVu Sans); нет шрифта — игра идёт без текста.
+
+/// Буквы, которые кладутся в атлас сразу; остальные (из чата) — когда встретятся.
+constant Text Alphabet = "0123456789 abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.,:;!?-+=/()_>абвгдеёжзийклмнопрстуфхцчшщъыьэюяАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"
+
+/// Цвета текста.
+constant vector4_float32 HudColor = vector4_float32{x: 1.0, y: 0.95, z: 0.7, w: 1.0}
+constant vector4_float32 ChatColor = vector4_float32{x: 0.7, y: 1.0, z: 0.8, w: 1.0}
+
+/// Байты системного шрифта в регионе `fonts`.
+may_block function Option<Array<uint8>> SystemFont(shared Region fonts)
+{
+    match (fonts.ReadFile("C:\\Windows\\Fonts\\segoeui.ttf"))
+    {
+        Ok(bytes) => { return Option.Some(bytes) }
+        Error(_) => {}
+    }
+    match (fonts.ReadFile("C:\\Windows\\Fonts\\arial.ttf"))
+    {
+        Ok(bytes) => { return Option.Some(bytes) }
+        Error(_) => {}
+    }
+    match (fonts.ReadFile("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"))
+    {
+        Ok(bytes) => { return Option.Some(bytes) }
+        Error(_) => {}
+    }
+    return Option.None
+}
+
+/// Перекладывает атлас в его текстуру (после новых глифов).
+function void UploadAtlas(
+    GlyphAtlas atlas,
+    exclusive Array<uint8> pixels,
+    exclusive GpuTexture texture
+)
+{
+    if (atlas.ToRgba(pixels))
+    {
+        let _ = texture.WritePixels(pixels)
+    }
+}
+
+/// Рисует текст кадра поверх `frame`: частоту кадров и, пока идёт набор, строку чата.
+/// Глифы чата, которых ещё нет в атласе, добавляются, и текстура атласа обновляется.
+may_block function void DrawHud(
+    exclusive GpuTexture frame,
+    exclusive GpuArray<TextCorner> corners,
+    exclusive GpuTexture atlasTexture,
+    exclusive GlyphAtlas atlas,
+    exclusive Array<uint8> atlasPixels,
+    exclusive Array<PlacedGlyph> placed,
+    Font font,
+    shared Region scratch,
+    uint64 framesPerSecond,
+    boolean typing,
+    TextBuilder message
+)
+{
+    region lines capacity 4096 in scratch
+    {
+        var line = match (TextBuilder.Create(lines, 256))
+        {
+            Ok(made) => made
+            Error(_) => return
+        }
+        let _ = line.Append("кадров/с: ")
+        let _ = line.AppendUnsigned(framesPerSecond)
+        let rate = match (line.ToText(lines))
+        {
+            Ok(text) => text
+            Error(_) => return
+        }
+        mutable uint32 next = AddTextCorners(
+            corners,
+            0,
+            font,
+            atlas,
+            placed,
+            rate,
+            vector2_float32{x: 8.0, y: 20.0},
+            HudColor
+        )
+        if (typing)
+        {
+            line.Clear()
+            let _ = line.Append("> ")
+            match (message.ToText(lines))
+            {
+                Ok(typed) =>
+                {
+                    let _ = line.Append(typed)
+                }
+                Error(_) => {}
+            }
+            let _ = line.Append("_")
+            match (line.ToText(lines))
+            {
+                Ok(chat) =>
+                {
+                    let before = atlas.Count()
+                    let _ = atlas.AddText(font, chat)
+                    if (atlas.Count() != before)
+                    {
+                        UploadAtlas(atlas, atlasPixels, atlasTexture)
+                    }
+                    next = AddTextCorners(
+                        corners,
+                        next,
+                        font,
+                        atlas,
+                        placed,
+                        chat,
+                        vector2_float32{x: 8.0, y: float32.NearestFrom(Height) - 10.0},
+                        ChatColor
+                    )
+                }
+                Error(_) => {}
+            }
+        }
+        FinishTextCorners(corners, next)
+    }
+    let size = vector2_float32{x: float32.NearestFrom(Width), y: float32.NearestFrom(Height)}
+    let _ = Gpu.Draw(PlaceTextCorner, ShadeText, corners, frame, size, atlasTexture)
+}

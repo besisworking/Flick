@@ -5,6 +5,10 @@ import standard.audio.Sound
 import standard.math.Exponential
 import standard.math.Pi
 import standard.math.Sine
+import standard.font.Font
+import standard.font.GlyphAtlas
+import standard.font.PlacedGlyph
+import standard.font.TextCorner
 import standard.text.TextBuilder
 
 // Окно, клавиатура, мышь и звук: шар летит стрелками или WASD, щелчок мыши переносит цель,
@@ -175,7 +179,7 @@ may_block function int32 Main()
     }
     // Без звуковой карты игра идёт без звука.
     let hasSound = AudioOutput.Open(SampleRate).IsOk()
-    region sounds capacity 4 * 1024 * 1024
+    region sounds capacity 8 * 1024 * 1024
     {
         let boom = match (Boom(sounds))
         {
@@ -198,11 +202,97 @@ may_block function int32 Main()
             Ok(made) => made
             Error(_) => { return 7 }
         }
+        // Текст поверх кадра: атлас глифов 512×512 и его текстура, углы на 96 глифов.
+        var atlasTexture = match (Gpu.NewTexture(512, 512, vector4_float32.Filled(0.0)))
+        {
+            Ok(texture) => texture
+            Error(_) => { return 8 }
+        }
+        uint8 clear = 0
+        var atlasPixels = match (sounds.NewArray(512 * 512 * 4, clear))
+        {
+            Ok(made) => made
+            Error(_) => { return 9 }
+        }
+        let noCorner = TextCorner{
+            place: vector2_float32.Filled(0.0),
+            atlasPoint: vector2_float32.Filled(0.0),
+            color: vector4_float32.Filled(0.0)
+        }
+        var corners = match (Gpu.NewArray(96 * 6, noCorner))
+        {
+            Ok(made) => made
+            Error(_) => { return 10 }
+        }
+        var placed = match (sounds.NewArray(
+            96,
+            PlacedGlyph{glyph: 0, character: 0, x: 0.0, y: 0.0}
+        ))
+        {
+            Ok(made) => made
+            Error(_) => { return 11 }
+        }
         let started = Clock.Nanoseconds()
         mutable uint64 frames = 0
-        region chat capacity 64 * 1024
+        region fonts capacity 32 * 1024 * 1024
         {
-            frames = Play(frame, mixer, mixed, boom, hasSound, message, chat)
+            mutable Option<Font> font = Option.None
+            match (SystemFont(fonts))
+            {
+                Some(bytes) =>
+                {
+                    match (Font.Parse(bytes))
+                    {
+                        Ok(parsed) => { font = Option.Some(parsed) }
+                        Error(_) => {}
+                    }
+                }
+                None => {}
+            }
+            var atlas = match (GlyphAtlas.Create(sounds, 512, 512, 512, 1.0))
+            {
+                Ok(made) => made
+                Error(_) => { return 12 }
+            }
+            match (font)
+            {
+                Some(found) =>
+                {
+                    // 18 точек на «эм» кадра 640×360 — после растяжения окна около 36.
+                    atlas = match (GlyphAtlas.Create(
+                        sounds,
+                        512,
+                        512,
+                        512,
+                        found.ScaleForPixelsPerEm(18.0)
+                    ))
+                    {
+                        Ok(made) => made
+                        Error(_) => { return 12 }
+                    }
+                    let _ = atlas.AddText(found, Alphabet)
+                    UploadAtlas(atlas, atlasPixels, atlasTexture)
+                }
+                None => Console.PrintLine("шрифт не найден: текст — только в консоли")
+            }
+            region chat capacity 64 * 1024
+            {
+                frames = Play(
+                    frame,
+                    mixer,
+                    mixed,
+                    boom,
+                    hasSound,
+                    message,
+                    chat,
+                    font,
+                    corners,
+                    atlasTexture,
+                    atlas,
+                    atlasPixels,
+                    placed
+                )
+            }
         }
         let seconds = float32.NearestFrom(Clock.Nanoseconds() - started) / 1000000000.0
         Screen.Close()
@@ -223,7 +313,13 @@ may_block function uint64 Play(
     Sound boom,
     boolean hasSound,
     exclusive TextBuilder message,
-    shared Region chat
+    shared Region chat,
+    Option<Font> font,
+    exclusive GpuArray<TextCorner> corners,
+    exclusive GpuTexture atlasTexture,
+    exclusive GlyphAtlas atlas,
+    exclusive Array<uint8> atlasPixels,
+    exclusive Array<PlacedGlyph> placed
 )
 {
     var ball = vector2_float32{x: 320.0, y: 180.0}
@@ -239,6 +335,7 @@ may_block function uint64 Play(
     // Частота кадров — раз в секунду в консоль (в фоне — ровно 100).
     mutable uint64 secondStarted = started
     mutable uint64 framesThisSecond = 0
+    mutable uint64 framesLastSecond = 0
     mutable boolean typing = false
     while (Screen.IsOpen())
     {
@@ -316,6 +413,23 @@ may_block function uint64 Play(
         {
             break
         }
+        match (font)
+        {
+            Some(found) => DrawHud(
+                frame,
+                corners,
+                atlasTexture,
+                atlas,
+                atlasPixels,
+                placed,
+                found,
+                chat,
+                framesLastSecond,
+                typing,
+                message
+            )
+            None => {}
+        }
         if (Screen.Show(frame).IsError())
         {
             break
@@ -332,6 +446,7 @@ may_block function uint64 Play(
             }
             Console.PrintLine()
             secondStarted = now
+            framesLastSecond = framesThisSecond
             framesThisSecond = 0
         }
     }

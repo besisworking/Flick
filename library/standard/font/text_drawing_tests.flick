@@ -1,0 +1,102 @@
+module standard.font
+
+/// Текст рисуется поверх кадра: точки первого глифа — то же покрытие, что в атласе, вне
+/// текста кадр не тронут.
+test TextIsDrawnFromTheAtlasOverTheFrame
+{
+    let font = match (Font.Parse(TestFont))
+    {
+        Ok(font) => font
+        Error(_) => return
+    }
+    region frame capacity 65536
+    {
+        var atlas = match (GlyphAtlas.Create(frame, 64, 64, 16, font.ScaleForPixelsPerEm(20.0)))
+        {
+            Ok(atlas) => atlas
+            Error(_) => return
+        }
+        Test.Expect(atlas.AddText(font, "AO"))
+        uint8 clear = 0
+        var pixels = match (frame.NewArray(64 * 64 * 4, clear))
+        {
+            Ok(pixels) => pixels
+            Error(_) => return
+        }
+        Test.Expect(atlas.ToRgba(pixels))
+        var atlasTexture = match (Gpu.NewTexture(64, 64, vector4_float32.Filled(0.0)))
+        {
+            Ok(texture) => texture
+            Error(_) => return
+        }
+        Test.Expect(atlasTexture.WritePixels(pixels))
+        let nothing = TextCorner{
+            place: vector2_float32.Filled(0.0),
+            atlasPoint: vector2_float32.Filled(0.0),
+            color: vector4_float32.Filled(0.0)
+        }
+        var corners = match (Gpu.NewArray(18, nothing))
+        {
+            Ok(corners) => corners
+            Error(_) => return
+        }
+        var placed = match (frame.NewArray(8, PlacedGlyph{glyph: 0, character: 0, x: 0.0, y: 0.0}))
+        {
+            Ok(placed) => placed
+            Error(_) => return
+        }
+        let origin = vector2_float32{x: 4.0, y: 24.0}
+        let white = vector4_float32.Filled(1.0)
+        // «O» — на следующей строке: рамки соседних букв в строке перекрываются.
+        let next = AddTextCorners(corners, 0, font, atlas, placed, "A\nO", origin, white)
+        Test.ExpectEqual(next, 12)
+        FinishTextCorners(corners, next)
+        var picture = match (Gpu.NewTexture(
+            48,
+            32,
+            vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 1.0}
+        ))
+        {
+            Ok(texture) => texture
+            Error(_) => return
+        }
+        let size = vector2_float32{x: 48.0, y: 32.0}
+        match (Gpu.Draw(PlaceTextCorner, ShadeText, corners, picture, size, atlasTexture))
+        {
+            Ok(_) => {}
+            Error(_) => return
+        }
+        // Первый глиф: точка кадра — покрытие атласа под ней (белое по чёрному).
+        let first = match (atlas.Find(font.GlyphOf(65)))
+        {
+            Some(place) => place
+            None => return
+        }
+        let left = uint32.TryFrom(4 + first.left).Or(0)
+        let top = uint32.TryFrom(24 - first.top).Or(0)
+        mutable boolean same = true
+        mutable uint32 lit = 0
+        for (let row in 0..first.height)
+        {
+            for (let column in 0..first.width)
+            {
+                let coverage = pixels[index.From(((first.y + row) * 64 + first.x + column) * 4 + 3)]
+                let shown = picture.Read(left + column, top + row).x
+                let expected = float32.NearestFrom(coverage) / 255.0
+                if ((shown - expected).Absolute() > 0.005)
+                {
+                    same = false
+                }
+                if (coverage > 0)
+                {
+                    lit = lit + 1
+                }
+            }
+        }
+        Test.Expect(same)
+        Test.Expect(lit > 20)
+        // Правее текста и выше строки — чёрное.
+        Test.Expect(picture.Read(46, 2).x == 0.0)
+        Test.Expect(picture.Read(46, 30).x == 0.0)
+    }
+}

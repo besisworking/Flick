@@ -118,6 +118,10 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/font/atlas.flick"),
     },
     LibraryFile {
+        name: "<standard>/font/text_drawing.flick",
+        text: include_str!("../../../library/standard/font/text_drawing.flick"),
+    },
+    LibraryFile {
         name: "<standard>/random/random_numbers.flick",
         text: include_str!("../../../library/standard/random/random_numbers.flick"),
     },
