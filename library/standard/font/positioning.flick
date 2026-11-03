@@ -39,6 +39,7 @@ realtime function Option<int32> PositioningKerning(
     let featureCount = index.From(Read16(bytes, table, features)).Minimum(LongestList)
     let lookupCount = index.From(Read16(bytes, table, lookups))
     mutable boolean hasKerning = false
+    mutable index firstFeature = 0
     mutable index kerningFeatures = 0
     mutable index budget = MostSubtables
     for (let number in 0..featureCount)
@@ -46,9 +47,19 @@ realtime function Option<int32> PositioningKerning(
         let record = features + 2 + number * 6
         if (Read32(bytes, table, record) == KerningTable && kerningFeatures < MostKerningFeatures)
         {
-            hasKerning = true
             kerningFeatures = kerningFeatures + 1
             let feature = features + index.From(Read16(bytes, table, record + 4))
+            // Возможности `kern` разных письменностей обычно ведут к тем же поискам: такую
+            // пару первая уже не нашла — повторять незачем.
+            if (hasKerning && SameLookups(bytes, table, firstFeature, feature))
+            {
+                continue
+            }
+            if (!hasKerning)
+            {
+                firstFeature = feature
+            }
+            hasKerning = true
             let indexCount = index.From(Read16(bytes, table, feature + 2)).Minimum(LongestList)
             mutable boolean matched = false
             mutable int32 total = 0
@@ -85,6 +96,33 @@ realtime function Option<int32> PositioningKerning(
         return Option.Some(0)
     }
     return Option.None
+}
+
+/// Одинаковы ли списки поисков двух возможностей.
+realtime function boolean SameLookups(
+    Array<uint8> bytes,
+    TableSpan table,
+    index first,
+    index second
+)
+{
+    let count = Read16(bytes, table, first + 2)
+    if (Read16(bytes, table, second + 2) != count)
+    {
+        return false
+    }
+    for (let position in 0..index.From(count).Minimum(LongestList))
+    {
+        if (Read16(
+            bytes,
+            table,
+            first + 4 + position * 2
+        ) != Read16(bytes, table, second + 4 + position * 2))
+        {
+            return false
+        }
+    }
+    return true
 }
 
 /// Пара в поиске: первая из `subtableCount` подтаблиц, которая применяется к первому глифу.

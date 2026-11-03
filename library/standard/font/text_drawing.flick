@@ -98,7 +98,7 @@ function uint32 WriteTextCorners(
 )
 {
     let end = limit.Minimum(corners.Count())
-    let count = font.PlaceText(text, atlas.Scale(), placed)
+    let count = atlas.PlaceText(font, text, placed)
     mutable uint32 next = start
     for (let number in 0..count)
     {
@@ -336,7 +336,7 @@ extend TextSlot
         {
             let last = this.placed[kept - 1]
             pen = Pen{
-                x: last.x + float32.FromNearest(font.Advance(last.glyph)) * scale,
+                x: last.x + float32.FromNearest(atlas.AdvanceOf(font, last.glyph)) * scale,
                 y: last.y,
                 previous: last.glyph,
                 hasPrevious: true
@@ -352,7 +352,7 @@ extend TextSlot
                 hasPrevious: false
             }
         }
-        let count = font.PlaceTextFrom(text, same, scale, this.placed, kept, pen)
+        let count = atlas.PlaceTextFrom(font, text, same, this.placed, kept, pen)
         let end = this.End()
         mutable uint32 next = this.start
         if (kept > 0)

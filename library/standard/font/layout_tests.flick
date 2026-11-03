@@ -169,3 +169,80 @@ test AFullAtlasSaysSo
         Test.Expect(short.Count() == 2)
     }
 }
+
+test AtlasLayoutIsTheSameAsFontLayout
+{
+    let font = match (Font.Parse(TestFont))
+    {
+        Ok(font) => font
+        Error(_) => return
+    }
+    let scale = font.ScaleForPixelsPerEm(20.0)
+    let nowhere = GlyphPlaced{glyph: 0, character: 0, x: 0.0, y: 0.0}
+    region frame capacity 65536
+    {
+        var atlas = match (GlyphAtlas.Create(frame, 64, 64, 16, scale))
+        {
+            Ok(atlas) => atlas
+            Error(_) => return
+        }
+        // «S» и «☺» в атлас не попадают: их глифы и кернинг ищутся в шрифте.
+        Test.Expect(atlas.AddText(font, "AOÁ"))
+        Test.Expect(LayoutsAgree(font, atlas, frame, "AOA\nOAÁ"))
+        Test.Expect(LayoutsAgree(font, atlas, frame, "A☺SSOA"))
+        Test.Expect(LayoutsAgree(font, atlas, frame, ""))
+        Test.Expect(Near(atlas.TextWidth(font, "AOA\nSSÁ"), font.TextWidth("AOA\nSSÁ", scale)))
+        Test.Expect(Near(atlas.TextWidth(font, "AOA\nSSÁ"), 35.9))
+        // Глифы в атласе в другом порядке (строки и столбцы таблицы кернинга — иные).
+        var other = match (GlyphAtlas.Create(frame, 64, 64, 16, scale))
+        {
+            Ok(made) => made
+            Error(_) => return
+        }
+        Test.Expect(other.AddText(font, "SAO☺"))
+        Test.Expect(LayoutsAgree(font, other, frame, "SSAOA☺A"))
+        Test.Expect(LayoutsAgree(font, other, frame, "AOÁ\nÁSA"))
+        var places = match (frame.NewArray(4, nowhere))
+        {
+            Ok(array) => array
+            Error(_) => return
+        }
+        // Мест в раскладке меньше, чем символов.
+        Test.Expect(other.PlaceText(font, "AOAO", places) == 4)
+        Test.Expect(other.PlaceText(font, "AOAOA", places) == 4)
+    }
+}
+
+/// Раскладка через атлас совпадает с раскладкой шрифтом до бита.
+function boolean LayoutsAgree(Font font, GlyphAtlas atlas, shared Region frame, Text text)
+{
+    let nowhere = GlyphPlaced{glyph: 0, character: 0, x: 0.0, y: 0.0}
+    var byFont = match (frame.NewArray(16, nowhere))
+    {
+        Ok(array) => array
+        Error(_) => return false
+    }
+    var byAtlas = match (frame.NewArray(16, nowhere))
+    {
+        Ok(array) => array
+        Error(_) => return false
+    }
+    let count = font.PlaceText(text, atlas.Scale(), byFont)
+    if (atlas.PlaceText(font, text, byAtlas) != count)
+    {
+        return false
+    }
+    for (let number in 0..count)
+    {
+        let expected = byFont[number]
+        let actual = byAtlas[number]
+        if (actual.glyph != expected.glyph ||
+            actual.character != expected.character ||
+            actual.x.Bits() != expected.x.Bits() ||
+            actual.y.Bits() != expected.y.Bits())
+        {
+            return false
+        }
+    }
+    return atlas.TextWidth(font, text).Bits() == font.TextWidth(text, atlas.Scale()).Bits()
+}

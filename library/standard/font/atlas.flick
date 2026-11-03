@@ -22,10 +22,19 @@ public struct GlyphAtlas
     float32 scale
     /// Покрытие точек атласа (0…255), строками сверху вниз.
     Array<uint8> coverage
-    /// Номер глифа и его место — по порядку добавления.
+    /// Номер глифа, его место и шаг (в единицах шрифта) — по порядку добавления.
     Array<uint32> glyphs
     Array<GlyphAtlasEntry> places
+    Array<uint32> advances
     index count
+    /// Место в атласе по номеру глифа и по символу: поиск без перебора.
+    SlotTable glyphSlots
+    SlotTable characterSlots
+    /// Кернинг пар глифов атласа (единицы шрифта): строка — левый глиф, столбец — правый,
+    /// для первых `kerningSide` мест. Считается, когда глиф добавляется, — раскладка читает
+    /// готовое число вместо поиска в таблицах шрифта.
+    Array<int16> kerning
+    index kerningSide
     /// Полка, на которую кладётся следующий глиф: её верх, высота и занятая ширина.
     uint32 shelfTop
     uint32 shelfHeight
@@ -34,6 +43,16 @@ public struct GlyphAtlas
 
 /// Промежуток между глифами атласа.
 constant uint32 AtlasGap = 1
+
+/// Таблица кернинга атласа — не больше 512 × 512 пар (512 КБ): у глифов дальше кернинг
+/// ищется в шрифте.
+constant index KerningSideLimit = 512
+
+/// В таблице кернинга: «значение не помещается — спросить шрифт».
+constant int16 KerningInFont = -32768
+
+/// Места нет.
+constant index NoSlot = 0xFFFF_FFFF
 
 extend GlyphAtlas
 {
@@ -53,6 +72,12 @@ extend GlyphAtlas
         let glyphs = try frame.NewArray(capacity, noGlyph)
         let empty = GlyphAtlasEntry{x: 0, y: 0, width: 0, height: 0, left: 0, top: 0}
         let places = try frame.NewArray(capacity, empty)
+        let advances = try frame.NewArray(capacity, noGlyph)
+        let glyphSlots = try SlotTable.Create(frame, capacity)
+        let characterSlots = try SlotTable.Create(frame, capacity)
+        let kerningSide = capacity.Minimum(KerningSideLimit)
+        int16 noKerning = 0
+        let kerning = try frame.NewArray(kerningSide * kerningSide, noKerning)
         return ok(GlyphAtlas{
             width: width,
             height: height,
@@ -60,7 +85,12 @@ extend GlyphAtlas
             coverage: coverage,
             glyphs: glyphs,
             places: places,
+            advances: advances,
             count: 0,
+            glyphSlots: glyphSlots,
+            characterSlots: characterSlots,
+            kerning: kerning,
+            kerningSide: kerningSide,
             shelfTop: 0,
             shelfHeight: 0,
             shelfFilled: 0
@@ -97,14 +127,12 @@ extend GlyphAtlas
     /// Место глифа в атласе, если он там есть.
     public realtime function Option<GlyphAtlasEntry> Find(this, uint32 glyph)
     {
-        for (let number in 0..this.count)
+        let slot = this.glyphSlots.Find(glyph)
+        if (slot == NoSlot)
         {
-            if (this.glyphs[number] == glyph)
-            {
-                return Option.Some(this.places[number])
-            }
+            return Option.None
         }
-        return Option.None
+        return Option.Some(this.places[slot])
     }
 
     /// Рисует глиф шрифта и кладёт его в атлас (если его там ещё нет). `None` — места нет
@@ -154,9 +182,30 @@ extend GlyphAtlas
             }
             this.shelfFilled = this.shelfFilled + bitmap.width + AtlasGap
             this.shelfHeight = this.shelfHeight.Maximum(bitmap.height)
-            this.glyphs[this.count] = glyph
-            this.places[this.count] = place
-            this.count = this.count + 1
+            let slot = this.count
+            this.glyphs[slot] = glyph
+            this.places[slot] = place
+            this.advances[slot] = font.Advance(glyph)
+            let _ = this.glyphSlots.Remember(glyph, slot)
+            // Кернинг нового глифа со всеми прежними (и с собой) — в обе стороны.
+            let side = this.kerningSide
+            if (slot < side)
+            {
+                for (let other in 0..slot)
+                {
+                    let otherGlyph = this.glyphs[other]
+                    this.kerning[other * side + slot] = KerningToKeep(font.Kerning(
+                        otherGlyph,
+                        glyph
+                    ))
+                    this.kerning[slot * side + other] = KerningToKeep(font.Kerning(
+                        glyph,
+                        otherGlyph
+                    ))
+                }
+                this.kerning[slot * side + slot] = KerningToKeep(font.Kerning(glyph, glyph))
+            }
+            this.count = slot + 1
             return Option.Some(place)
         }
     }
@@ -168,9 +217,18 @@ extend GlyphAtlas
         mutable boolean all = true
         for (let character in text.Characters())
         {
-            if (character != LineFeed && this.Add(font, font.GlyphOf(character)).IsNone())
+            if (character != LineFeed)
             {
-                all = false
+                let glyph = font.GlyphOf(character)
+                if (this.Add(font, glyph).IsNone())
+                {
+                    all = false
+                }
+                else
+                {
+                    // Символ → место: раскладка не ищет глиф в таблицах шрифта.
+                    let _ = this.characterSlots.Remember(character, this.glyphSlots.Find(glyph))
+                }
             }
         }
         return all
@@ -193,4 +251,99 @@ extend GlyphAtlas
         }
         return true
     }
+}
+
+/// Кернинг для таблицы атласа: `int16`; не помещается — `KerningInFont` (спросить шрифт).
+realtime function int16 KerningToKeep(int32 value)
+{
+    if (value <= -32768 || value > 32767)
+    {
+        return KerningInFont
+    }
+    return int16.FromWrapping(value)
+}
+
+/// Таблица «ключ → место» с открытой адресацией: ключ хранится плюс один (0 — пусто),
+/// размер — степень двойки, не меньше двух запасов. Заполняется не больше чем наполовину —
+/// поиск остаётся коротким.
+struct SlotTable
+{
+    Array<uint32> keys
+    Array<uint32> slots
+    index count
+}
+
+extend SlotTable
+{
+    function Result<SlotTable, MemoryError> Create(shared Region frame, index capacity)
+    {
+        mutable index size = 4
+        while (size < capacity * 2) maximum_iterations 64
+        {
+            size = size * 2
+        }
+        uint32 empty = 0
+        let keys = try frame.NewArray(size, empty)
+        let slots = try frame.NewArray(size, empty)
+        return ok(SlotTable{keys: keys, slots: slots, count: 0})
+    }
+
+    /// Место ключа или `NoSlot`.
+    realtime function index Find(this, uint32 key)
+    {
+        let stored = key.AddWrapping(1)
+        let mask = this.keys.count - 1
+        mutable index at = SlotTablePlace(key, mask)
+        for (let _ in 0..this.keys.count)
+        {
+            let found = this.keys[at]
+            if (found == stored)
+            {
+                return index.From(this.slots[at])
+            }
+            if (found == 0)
+            {
+                return NoSlot
+            }
+            at = (at + 1) & mask
+        }
+        return NoSlot
+    }
+
+    /// Запоминает место ключа (если ключа ещё нет). `false` — таблица наполовину полна или
+    /// место — `NoSlot`.
+    realtime function boolean Remember(exclusive this, uint32 key, index slot)
+    {
+        let stored = key.AddWrapping(1)
+        if (stored == 0 || slot == NoSlot || (this.count + 1) * 2 > this.keys.count)
+        {
+            return false
+        }
+        let mask = this.keys.count - 1
+        mutable index at = SlotTablePlace(key, mask)
+        for (let _ in 0..this.keys.count)
+        {
+            let found = this.keys[at]
+            if (found == stored)
+            {
+                return true
+            }
+            if (found == 0)
+            {
+                this.keys[at] = stored
+                this.slots[at] = uint32.FromWrapping(slot)
+                this.count = this.count + 1
+                return true
+            }
+            at = (at + 1) & mask
+        }
+        return false
+    }
+}
+
+/// Начало поиска ключа: перемешанные биты (умножение Фибоначчи) по маске размера.
+realtime function index SlotTablePlace(uint32 key, index mask)
+{
+    let mixed = key.MultiplyWrapping(0x9E37_79B1)
+    return index.From(mixed ^ (mixed >> 16)) & mask
 }

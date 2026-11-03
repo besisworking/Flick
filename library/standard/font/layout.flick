@@ -129,3 +129,187 @@ extend Font
         return widest.Maximum(x)
     }
 }
+
+/// Глиф символа для раскладки через атлас: номер, место в атласе (`NoSlot` — его там нет)
+/// и шаг в единицах шрифта.
+struct GlyphLookup
+{
+    uint32 glyph
+    index slot
+    uint32 advance
+}
+
+extend GlyphAtlas
+{
+    /// Как `Font.PlaceText` с масштабом атласа, и места те же, но глифы, шаги и кернинг
+    /// берутся из таблиц атласа, а не ищутся в таблицах шрифта: примерно в 20 раз быстрее
+    /// для символов, которые атлас уже знает (`AddText`); остальные ищутся в шрифте. `font` —
+    /// тот, чьи глифы в атласе.
+    public realtime function index PlaceText(
+        this,
+        Font font,
+        Text text,
+        exclusive Array<GlyphPlaced> placed
+    )
+    {
+        return this.PlaceTextFrom(font, text, 0, placed, 0, PenAtStart)
+    }
+
+    /// Как `Font.PlaceTextFrom`, через таблицы атласа.
+    realtime function index PlaceTextFrom(
+        this,
+        Font font,
+        Text text,
+        index fromByte,
+        exclusive Array<GlyphPlaced> placed,
+        index count,
+        Pen pen
+    )
+    {
+        let scale = this.scale
+        let lineStep = float32.FromNearest(font.LineStep()) * scale
+        mutable float32 x = pen.x
+        mutable float32 y = pen.y
+        mutable uint32 previous = pen.previous
+        mutable index previousSlot = NoSlot
+        if (pen.hasPrevious)
+        {
+            previousSlot = this.glyphSlots.Find(pen.previous)
+        }
+        mutable boolean hasPrevious = pen.hasPrevious
+        mutable index placedCount = count
+        for (let character in text.Part(fromByte, text.byteCount).Characters())
+        {
+            if (character == LineFeed)
+            {
+                x = 0.0
+                y = y + lineStep
+                hasPrevious = false
+            }
+            else
+            {
+                let found = this.Look(font, character)
+                if (hasPrevious)
+                {
+                    let kerning = this.PairKerning(
+                        font,
+                        previous,
+                        previousSlot,
+                        found.glyph,
+                        found.slot
+                    )
+                    x = x + float32.FromNearest(kerning) * scale
+                }
+                if (placedCount < placed.count)
+                {
+                    placed[placedCount] = GlyphPlaced{
+                        glyph: found.glyph,
+                        character: character,
+                        x: x,
+                        y: y
+                    }
+                    placedCount = placedCount + 1
+                }
+                x = x + float32.FromNearest(found.advance) * scale
+                previous = found.glyph
+                previousSlot = found.slot
+                hasPrevious = true
+            }
+        }
+        return placedCount
+    }
+
+    /// Как `Font.TextWidth` с масштабом атласа, через таблицы атласа.
+    public realtime function float32 TextWidth(this, Font font, Text text)
+    {
+        let scale = this.scale
+        mutable float32 widest = 0.0
+        mutable float32 x = 0.0
+        mutable uint32 previous = 0
+        mutable index previousSlot = NoSlot
+        mutable boolean hasPrevious = false
+        for (let character in text.Characters())
+        {
+            if (character == LineFeed)
+            {
+                widest = widest.Maximum(x)
+                x = 0.0
+                hasPrevious = false
+            }
+            else
+            {
+                let found = this.Look(font, character)
+                if (hasPrevious)
+                {
+                    let kerning = this.PairKerning(
+                        font,
+                        previous,
+                        previousSlot,
+                        found.glyph,
+                        found.slot
+                    )
+                    x = x + float32.FromNearest(kerning) * scale
+                }
+                x = x + float32.FromNearest(found.advance) * scale
+                previous = found.glyph
+                previousSlot = found.slot
+                hasPrevious = true
+            }
+        }
+        return widest.Maximum(x)
+    }
+
+    /// Шаг глифа в единицах шрифта: из атласа или, если глифа там нет, из шрифта.
+    realtime function uint32 AdvanceOf(this, Font font, uint32 glyph)
+    {
+        let slot = this.glyphSlots.Find(glyph)
+        if (slot == NoSlot)
+        {
+            return font.Advance(glyph)
+        }
+        return this.advances[slot]
+    }
+
+    /// Глиф символа: по таблице символов атласа, по номеру глифа — или из шрифта.
+    realtime function GlyphLookup Look(this, Font font, uint32 character)
+    {
+        let known = this.characterSlots.Find(character)
+        if (known != NoSlot)
+        {
+            return GlyphLookup{
+                glyph: this.glyphs[known],
+                slot: known,
+                advance: this.advances[known]
+            }
+        }
+        let glyph = font.GlyphOf(character)
+        let slot = this.glyphSlots.Find(glyph)
+        if (slot == NoSlot)
+        {
+            return GlyphLookup{glyph: glyph, slot: NoSlot, advance: font.Advance(glyph)}
+        }
+        return GlyphLookup{glyph: glyph, slot: slot, advance: this.advances[slot]}
+    }
+
+    /// Кернинг пары: из таблицы атласа, если оба глифа в ней, иначе из шрифта.
+    realtime function int32 PairKerning(
+        this,
+        Font font,
+        uint32 left,
+        index leftSlot,
+        uint32 right,
+        index rightSlot
+    )
+    {
+        let side = this.kerningSide
+        if (leftSlot < side && rightSlot < side)
+        {
+            let kept = this.kerning[leftSlot * side + rightSlot]
+            if (kept != KerningInFont)
+            {
+                return int32.From(kept)
+            }
+        }
+        return font.Kerning(left, right)
+    }
+}
