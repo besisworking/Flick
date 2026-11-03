@@ -51,9 +51,9 @@ kernel(4, 2) function void Codes(GpuThread thread, exclusive GpuArray<uint32> co
 }
 
 /// Неделимые счётчики.
-kernel(64) function void Count(GpuThread thread, shared GpuArray<uint32> values, shared GpuAtomicArray<uint32> histogram)
+kernel(64) function void Count(GpuThread thread, shared GpuArray<uint32> values, shared GpuArrayAtomic<uint32> histogram)
 {
-    histogram.WrappingAdd(values[thread.index] % 8, 1)
+    histogram.AddWrapping(values[thread.index] % 8, 1)
 }
 
 /// Итог группы — у потока 0 группы.
@@ -76,8 +76,8 @@ kernel(8, 8) function void Paint(GpuThread thread, exclusive GpuTexture image)
 {
     // Ровно ступени 16·x / 255: без ничьих при округлении к 1/255 (их видеокарта вправе
     // округлить иначе, чем процессор).
-    let red = float32.NearestFrom(thread.x * 16) / 255.0
-    let green = float32.NearestFrom(thread.y * 16) / 255.0
+    let red = float32.FromNearest(thread.x * 16) / 255.0
+    let green = float32.FromNearest(thread.y * 16) / 255.0
     image.Write(thread.x, thread.y, vector4_float32{x: red, y: green, z: 0.2, w: 1.0})
 }
 
@@ -110,7 +110,7 @@ may_block function Result<uint32, GpuError> Compute()
     var numbers = try Gpu.NewArray(100, 0.0)
     for (let i in 0..hundred)
     {
-        numbers.Write(i, float32.NearestFrom(i) * 0.25 - 3.0)
+        numbers.Write(i, float32.FromNearest(i) * 0.25 - 3.0)
     }
     try Gpu.Run(Scale, 100, numbers, 1.5, vector2_float32{x: 0.75, y: 0.125}, true)
     for (let i in 0..hundred)
@@ -124,7 +124,7 @@ may_block function Result<uint32, GpuError> Compute()
     var particles = try Gpu.NewArray(40, first)
     for (let i in 0..forty)
     {
-        let step = float32.NearestFrom(i)
+        let step = float32.FromNearest(i)
         particles.Write(i, Particle{place: vector3_float32{x: step, y: 1.0 - step, z: step * 0.5}, mass: 1.0 + step, tag: i})
     }
     try Gpu.Run(Blow, 40, particles, Wind{force: vector3_float32{x: 2.0, y: -1.0, z: 0.5}, time: 0.5})
@@ -153,7 +153,7 @@ may_block function Result<uint32, GpuError> Compute()
     {
         values.Write(i, i * 7 % 101)
     }
-    let histogram = try Gpu.NewAtomicArray(8, zero)
+    let histogram = try Gpu.NewArrayAtomic(8, zero)
     try Gpu.Run(Count, 200, values, histogram)
     for (let bucket in 0..eight)
     {
@@ -189,9 +189,9 @@ may_block function Result<uint32, GpuError> Compute()
 
     // Дробные текстуры (HDR): значения вне 0…1 — как есть; рисование во всю цель со
     // сложением цветов — без обрезки.
-    var light = try Gpu.NewFloatTexture(4, 4, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0})
+    var light = try Gpu.NewTextureFloat(4, 4, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0})
     try Gpu.Run(Bright, 4, 4, light)
-    var glow = try Gpu.NewFloatTexture(4, 4, vector4_float32{x: 0.5, y: -2.0, z: 100.0, w: 1.0})
+    var glow = try Gpu.NewTextureFloat(4, 4, vector4_float32{x: 0.5, y: -2.0, z: 100.0, w: 1.0})
     var cover = try Gpu.NewArray(3, Corner{place: vector4_float32{x: -1.0, y: -1.0, z: 0.5, w: 1.0}, tint: vector4_float32{x: 3.0, y: 0.25, z: -1.5, w: 8.0}})
     cover.Write(1, Corner{place: vector4_float32{x: 3.0, y: -1.0, z: 0.5, w: 1.0}, tint: vector4_float32{x: 3.0, y: 0.25, z: -1.5, w: 8.0}})
     cover.Write(2, Corner{place: vector4_float32{x: -1.0, y: 3.0, z: 0.5, w: 1.0}, tint: vector4_float32{x: 3.0, y: 0.25, z: -1.5, w: 8.0}})
@@ -239,19 +239,19 @@ task void CountOnProcessor(exclusive Array<uint64> sums)
 {
     for (let place in 0..sums.count)
     {
-        sums[place] = uint64.From(uint32.WrappingFrom(place)) * 3
+        sums[place] = uint64.From(uint32.FromWrapping(place)) * 3
     }
 }
 
-kernel(4, 4) function void Bright(GpuThread thread, exclusive GpuFloatTexture light)
+kernel(4, 4) function void Bright(GpuThread thread, exclusive GpuTextureFloat light)
 {
-    let x = float32.NearestFrom(thread.x)
-    let y = float32.NearestFrom(thread.y)
+    let x = float32.FromNearest(thread.x)
+    let y = float32.FromNearest(thread.y)
     light.Write(thread.x, thread.y, vector4_float32{x: x * 2.5, y: y - 1.5, z: x * y * 10.0, w: 2.0})
 }
 
 /// Цвет вершин плюс точка дробной текстуры под пикселем — поверх прежнего цвета.
-fragment(blend: add) function vector4_float32 Shine(Painted pixel, shared GpuFloatTexture light)
+fragment(blend: add) function vector4_float32 Shine(Painted pixel, shared GpuTextureFloat light)
 {
     // Центр пикселя — центр точки текстуры того же размера: сглаживание берёт её одну.
     let point = vector2_float32{x: pixel.position.x / 4.0, y: pixel.position.y / 4.0}
@@ -353,7 +353,7 @@ function Corner At(float32 x, float32 y, float32 z, float32 w, vector4_float32 t
 
 function uint32 Byte(float32 value)
 {
-    return match (uint32.TryFrom(value * 255.0 + 0.5))
+    return match (uint32.FromChecked(value * 255.0 + 0.5))
     {
         Some(number) => number
         None => 0
@@ -370,7 +370,7 @@ may_block function Result<uint32, GpuError> Scene()
     let green = vector4_float32{x: 0.0, y: 1.0, z: 0.0, w: 1.0}
     let blue = vector4_float32{x: 0.0, y: 0.0, z: 1.0, w: 1.0}
     // Цель sRGB: смешивание — в линейной яркости, запись кодирует.
-    var frame = try Gpu.NewSrgbTexture(width, height, vector4_float32{x: 0.2, y: 0.4, z: 0.6, w: 0.8})
+    var frame = try Gpu.NewTextureSrgb(width, height, vector4_float32{x: 0.2, y: 0.4, z: 0.6, w: 0.8})
     var depth = try Gpu.NewDepthBuffer(width, height)
     var near = try Gpu.NewArray(3, At(-1.0, -1.0, 0.25, 1.0, red))
     near.Write(1, At(0.9, -0.8, 0.75, 3.0, green))
@@ -384,13 +384,13 @@ may_block function Result<uint32, GpuError> Scene()
     glass.Write(1, At(0.8, -0.2, 0.1, 1.0, vector4_float32{x: 0.0, y: 1.0, z: 1.0, w: 0.3}))
     glass.Write(2, At(0.1, 0.9, 0.1, 1.0, vector4_float32{x: 1.0, y: 0.0, z: 1.0, w: 0.9}))
     try Gpu.Draw(Pass, Glass, glass, frame, 0.0, 0.8)
-    var picture = try Gpu.NewSrgbTexture(4, 4, red)
+    var picture = try Gpu.NewTextureSrgb(4, 4, red)
     uint32 side = 4
     for (let y in 0..side)
     {
         for (let x in 0..side)
         {
-            let level = float32.NearestFrom((x + y * side) * 16) / 255.0
+            let level = float32.FromNearest((x + y * side) * 16) / 255.0
             picture.Write(x, y, vector4_float32{x: level, y: 1.0 - level, z: 0.2, w: 1.0})
         }
     }
@@ -419,7 +419,7 @@ may_block function Result<uint32, GpuError> Scene()
     try Gpu.DrawInstances(Stamp, Fill, shape, stamps, frame, 0.4)
     // Пол в перспективе с клетчатой текстурой sRGB и уровнями детализации: уровень —
     // по сжатию (`tiles.Sample(pixel.surface)`), к горизонту — всё мельче.
-    var tiles = try Gpu.NewSrgbTexture(32, 32, red)
+    var tiles = try Gpu.NewTextureSrgb(32, 32, red)
     uint32 tileSide = 32
     for (let y in 0..tileSide)
     {

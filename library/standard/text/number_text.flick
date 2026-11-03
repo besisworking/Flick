@@ -21,7 +21,7 @@ extend TextBuilder
     public function boolean AppendFloat64(exclusive this, float64 value)
     {
         let bits = value.Bits()
-        let biased = int32.WrappingFrom((bits >> 52) & 0x7FF)
+        let biased = int32.FromWrapping((bits >> 52) & 0x7FF)
         let fraction = bits & 0xFFFFFFFFFFFFF
         let isNegative = bits >> 63 != 0
         if (biased == 0x7FF)
@@ -48,7 +48,7 @@ extend TextBuilder
     public function boolean AppendFloat32(exclusive this, float32 value)
     {
         let bits = value.Bits()
-        let biased = int32.WrappingFrom((bits >> 23) & 0xFF)
+        let biased = int32.FromWrapping((bits >> 23) & 0xFF)
         let fraction = uint64.From(bits & 0x7FFFFF)
         let isNegative = bits >> 31 != 0
         if (biased == 0xFF)
@@ -107,10 +107,10 @@ extend TextBuilder
     {
         let count = number.count
         let point = number.exponent
-        let signedCount = int32.WrappingFrom(count)
+        let signedCount = int32.FromWrapping(count)
         let usesExponent = point > 21 || point <= -6
         let shownExponent = point - 1
-        let exponentSize = uint64.WrappingFrom(shownExponent.Absolute())
+        let exponentSize = uint64.FromWrapping(shownExponent.Absolute())
         mutable index width = count
         if (usesExponent)
         {
@@ -123,7 +123,7 @@ extend TextBuilder
         }
         else if (point >= signedCount)
         {
-            width = index.WrappingFrom(point)
+            width = index.FromWrapping(point)
         }
         else if (point > 0)
         {
@@ -131,7 +131,7 @@ extend TextBuilder
         }
         else
         {
-            width = width + 2 + index.WrappingFrom(-point)
+            width = width + 2 + index.FromWrapping(-point)
         }
         if (isNegative)
         {
@@ -161,7 +161,7 @@ extend TextBuilder
         if (point >= signedCount)
         {
             this.PutDigits(number.digits, count, count)
-            for (let _ in count..index.WrappingFrom(point))
+            for (let _ in count..index.FromWrapping(point))
             {
                 this.buffer[this.count] = 48
                 this.count = this.count + 1
@@ -170,13 +170,13 @@ extend TextBuilder
         }
         if (point > 0)
         {
-            this.PutDigits(number.digits, count, index.WrappingFrom(point))
+            this.PutDigits(number.digits, count, index.FromWrapping(point))
             return true
         }
         this.buffer[this.count] = 48
         this.buffer[this.count + 1] = 46
         this.count = this.count + 2
-        for (let _ in 0..index.WrappingFrom(-point))
+        for (let _ in 0..index.FromWrapping(-point))
         {
             this.buffer[this.count] = 48
             this.count = this.count + 1
@@ -205,7 +205,7 @@ extend TextBuilder
                 this.buffer[position] = 46
             }
             position = position - 1
-            this.buffer[position] = 48 + uint8.WrappingFrom(remaining % 10)
+            this.buffer[position] = 48 + uint8.FromWrapping(remaining % 10)
             remaining = remaining / 10
         }
         this.count = end
@@ -249,12 +249,12 @@ function DecimalDigits ShortestDigits(uint64 mantissa, int32 exponent, boolean n
         // Сколько частей нужно: двоичный сдвиг и множитель 10ⁿ (меньше 4 битов на десятку)
         // с запасом — обычные числа считаются шестью частями, а не сорока.
         let shift = exponent - 2
-        let topBit = 63 - int32.WrappingFrom(mantissa.LeadingZeros()) + exponent
-        mutable int32 power = int32.WrappingFrom(
-            int64.TryFrom((float64.From(topBit) * 0.30102999566398114 - 0.0000000001).Ceiling()).Or(0)
+        let topBit = 63 - int32.FromWrapping(mantissa.CountLeadingZeros()) + exponent
+        mutable int32 power = int32.FromWrapping(
+            int64.FromChecked((float64.From(topBit) * 0.30102999566398114 - 0.0000000001).Ceiling()).Or(0)
         )
         let bits = 72 + shift.Absolute() + 4 * power.Absolute()
-        let limbs = (index.WrappingFrom(bits) / 32 + 1).Minimum(BigLimbs)
+        let limbs = (index.FromWrapping(bits) / 32 + 1).Minimum(BigLimbs)
         // Число — r/s, расстояния до границ — m⁺/s и m⁻/s; всё умножено на 4, чтобы
         // половины и четверти шага были целыми.
         var value = match (scratch.NewArray(BigLimbs, zero))
@@ -292,13 +292,13 @@ function DecimalDigits ShortestDigits(uint64 mantissa, int32 exponent, boolean n
         BigSet(limbs, scale, 1)
         if (shift >= 0)
         {
-            BigShiftLeft(limbs, value, index.WrappingFrom(shift))
-            BigShiftLeft(limbs, above, index.WrappingFrom(shift))
-            BigShiftLeft(limbs, below, index.WrappingFrom(shift))
+            BigShiftLeft(limbs, value, index.FromWrapping(shift))
+            BigShiftLeft(limbs, above, index.FromWrapping(shift))
+            BigShiftLeft(limbs, below, index.FromWrapping(shift))
         }
         else
         {
-            BigShiftLeft(limbs, scale, index.WrappingFrom(-shift))
+            BigShiftLeft(limbs, scale, index.FromWrapping(-shift))
         }
         // Показатель (`power`, оценён выше по двоичному снизу): 10ᵏ ≥ верхней границы.
         if (power >= 0)
@@ -375,14 +375,14 @@ realtime function void BigSet(index limbs, exclusive Array<uint32> target, uint6
     {
         target[limb] = 0
     }
-    target[0] = uint32.WrappingFrom(value)
-    target[1] = uint32.WrappingFrom(value >> 32)
+    target[0] = uint32.FromWrapping(value)
+    target[1] = uint32.FromWrapping(value >> 32)
 }
 
 realtime function void BigShiftLeft(index limbs, exclusive Array<uint32> target, index bits)
 {
     let limbShift = bits / 32
-    let bitShift = uint32.WrappingFrom(bits % 32)
+    let bitShift = uint32.FromWrapping(bits % 32)
     for (let step in 0..limbs)
     {
         let limb = limbs - 1 - step
@@ -406,7 +406,7 @@ realtime function void BigMultiplySmall(index limbs, exclusive Array<uint32> tar
     for (let limb in 0..limbs)
     {
         let product = uint64.From(target[limb]) * uint64.From(factor) + carry
-        target[limb] = uint32.WrappingFrom(product)
+        target[limb] = uint32.FromWrapping(product)
         carry = product >> 32
     }
 }
@@ -461,7 +461,7 @@ realtime function void BigAdd(
     for (let limb in 0..limbs)
     {
         let total = uint64.From(left[limb]) + uint64.From(right[limb]) + carry
-        target[limb] = uint32.WrappingFrom(total)
+        target[limb] = uint32.FromWrapping(total)
         carry = total >> 32
     }
 }
@@ -480,12 +480,12 @@ realtime function void BigSubtract(
         let have = uint64.From(target[limb])
         if (have >= taken)
         {
-            target[limb] = uint32.WrappingFrom(have - taken)
+            target[limb] = uint32.FromWrapping(have - taken)
             borrow = 0
         }
         else
         {
-            target[limb] = uint32.WrappingFrom(have + 0x100000000 - taken)
+            target[limb] = uint32.FromWrapping(have + 0x100000000 - taken)
             borrow = 1
         }
     }

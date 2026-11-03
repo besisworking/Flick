@@ -296,7 +296,7 @@ test MutedMixersKeepTimeAndMasterVolumeScales
                     looping: false
                 )
                 Test.Expect(handle.IsSome())
-                bench.mixer.SetMasterVolume(0.5)
+                bench.mixer.SetVolumeMaster(0.5)
                 bench.mixer.Mix(bench.output)
                 Test.Expect(SameChannel(bench.output, 0, QuarterLoud))
                 // Заглушён: тишина, но звук идёт дальше.
@@ -305,7 +305,7 @@ test MutedMixersKeepTimeAndMasterVolumeScales
                 bench.mixer.Mix(bench.output)
                 Test.Expect(SameChannel(bench.output, 1, Nothing2))
                 bench.mixer.SetMuted(false)
-                bench.mixer.SetMasterVolume(1.0)
+                bench.mixer.SetVolumeMaster(1.0)
                 bench.mixer.Mix(bench.output)
                 Test.Expect(SameChannel(bench.output, 0, HalfLoud2))
                 // Шесть моментов из восьми прошли — после ещё одного куска звук кончится.

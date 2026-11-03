@@ -67,7 +67,7 @@ realtime function Option<int32> PositioningKerning(
                         Some(value) =>
                         {
                             matched = true
-                            total = total.WrappingAdd(value)
+                            total = total.AddWrapping(value)
                         }
                         None => {}
                     }
@@ -200,7 +200,7 @@ realtime function int32 AdvanceIn(Array<uint8> bytes, TableSpan table, index rec
         return 0
     }
     let before = index.From(format & 3).CountOnes() * 2
-    let value = int32.WrappingFrom(Read16(bytes, table, record + before))
+    let value = int32.FromWrapping(Read16(bytes, table, record + before))
     if (value >= 32768)
     {
         return value - 65536

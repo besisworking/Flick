@@ -110,7 +110,7 @@ fn realtime_code_calls_only_realtime_code() {
             "realtime function int32 Frame(int32 value)",
             "{",
             "    let wide = int64.From(value)",
-            "    return Fast() + Slow() + value.WrappingAdd(1)",
+            "    return Fast() + Slow() + value.AddWrapping(1)",
             "}",
         ]),
         vec![
@@ -709,20 +709,20 @@ fn shaders_run_gpu_code_only() {
 fn gpu_atomic_arrays_stay_in_the_kernel() {
     assert_eq!(
         short(messages_of(&[
-            "realtime function void Helper(GpuAtomicArray<uint32> counts)",
+            "realtime function void Helper(GpuArrayAtomic<uint32> counts)",
             "{",
             "}",
             "",
-            "kernel(64) function void Count(GpuThread thread, shared GpuAtomicArray<uint32> counts)",
+            "kernel(64) function void Count(GpuThread thread, shared GpuArrayAtomic<uint32> counts)",
             "{",
-            "    counts.WrappingAdd(0, 1)",
+            "    counts.AddWrapping(0, 1)",
             "    let total = counts.Count()",
             "    Helper(counts)",
             "}",
         ])),
         vec![
-            "error: `Helper` runs on the GPU (kernel `Count` calls it), so it cannot take a `GpuAtomicArray`",
-            "error: kernel `Count` uses `counts` only through its atomic operations: `counts.WrappingAdd(i, 1)`",
+            "error: `Helper` runs on the GPU (kernel `Count` calls it), so it cannot take a `GpuArrayAtomic`",
+            "error: kernel `Count` uses `counts` only through its atomic operations: `counts.AddWrapping(i, 1)`",
         ]
     );
 }
@@ -799,7 +799,7 @@ fn textures_follow_the_own_point_rule() {
             "",
             "kernel(8, 8) function void Good(GpuThread thread, shared GpuTexture source, exclusive GpuTexture target)",
             "{",
-            "    let size = vector2_float32{x: float32.NearestFrom(source.Width()), y: 1.0}",
+            "    let size = vector2_float32{x: float32.FromNearest(source.Width()), y: 1.0}",
             "    let mixed = source.Sample(size) + source.Read(0, thread.y) + target.Read(thread.x, thread.y)",
             "    target.Write(thread.x, thread.y, mixed)",
             "}",

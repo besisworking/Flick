@@ -79,7 +79,7 @@ public realtime compile_time function float32 Noise2(vector2_float32 point)
 
 /// Фрактальный шум: `octaves` слоёв, каждый вдвое мельче и вдвое слабее предыдущего —
 /// крупные холмы с мелкими неровностями. Ответ — от −1 до 1 (сумма делится на сумму весов).
-public realtime compile_time function float32 FractalNoise3(vector3_float32 point, uint32 octaves)
+public realtime compile_time function float32 NoiseFractal3(vector3_float32 point, uint32 octaves)
 {
     mutable float32 total = 0.0
     mutable float32 weight = 1.0
@@ -99,21 +99,21 @@ public realtime compile_time function float32 FractalNoise3(vector3_float32 poin
     return total / weights
 }
 
-/// `FractalNoise3` на плоскости.
-public realtime compile_time function float32 FractalNoise2(vector2_float32 point, uint32 octaves)
+/// `NoiseFractal3` на плоскости.
+public realtime compile_time function float32 NoiseFractal2(vector2_float32 point, uint32 octaves)
 {
-    return FractalNoise3(vector3_float32{x: point.x, y: point.y, z: 0.0}, octaves)
+    return NoiseFractal3(vector3_float32{x: point.x, y: point.y, z: 0.0}, octaves)
 }
 
 /// Номер клетки решётки по модулю 256 (отрицательные — тоже по модулю).
 realtime compile_time function index LatticeOf(float32 floor)
 {
-    let whole = match (int64.TryFrom(floor))
+    let whole = match (int64.FromChecked(floor))
     {
         Some(value) => value
         None => 0
     }
-    return index.WrappingFrom(whole) & 255
+    return index.FromWrapping(whole) & 255
 }
 
 realtime compile_time function index NoiseHash(index value)

@@ -35,9 +35,9 @@ pub(crate) const LIBRARY_TYPES: [&str; 29] = [
     "Gpu",
     "GpuArray",
     "GpuTexture",
-    "GpuFloatTexture",
+    "GpuTextureFloat",
     "GpuDepthBuffer",
-    "GpuAtomicArray",
+    "GpuArrayAtomic",
     "GroupValues",
     "GpuThread",
     "File",
@@ -96,7 +96,7 @@ pub(crate) const REGION_METHODS: [&str; 11] = [
     "NewArray",
     "NewColumns",
     "ReadFile",
-    "ReadTextFile",
+    "ReadFileText",
     "NewPartition",
     "NewDynamic",
     "Concatenate",
@@ -126,17 +126,17 @@ pub(crate) const FILE_ERROR_VARIANTS: [&str; 5] = [
 
 /// Файлы целиком: `File.Write(path, bytes)`, `File.WriteText(path, text)`,
 /// `File.Exists(path)`, `File.Delete(path)`; чтение — методы региона `frame.ReadFile(path)`
-/// и `frame.ReadTextFile(path)` (новые данные — в регионе).
+/// и `frame.ReadFileText(path)` (новые данные — в регионе).
 pub(crate) const FILE_METHODS: [&str; 4] = ["Write", "WriteText", "Exists", "Delete"];
 
 /// Видеокарта (`gpu-v1.md`): `Gpu.NewArray(count, initial)` — массив в её памяти,
 /// `Gpu.Run(ядро, потоков, аргументы...)` — запуск ядра.
 pub(crate) const GPU_METHODS: [&str; 11] = [
     "NewArray",
-    "NewAtomicArray",
+    "NewArrayAtomic",
     "NewTexture",
-    "NewSrgbTexture",
-    "NewFloatTexture",
+    "NewTextureSrgb",
+    "NewTextureFloat",
     "NewDepthBuffer",
     "Run",
     "Draw",
@@ -195,9 +195,9 @@ pub(crate) const GPU_ATOMIC_ARRAY_METHODS: [&str; 10] = [
     "Load",
     "Store",
     "Exchange",
-    "CompareExchange",
-    "WrappingAdd",
-    "WrappingSubtract",
+    "ExchangeIfEqual",
+    "AddWrapping",
+    "SubtractWrapping",
     "Minimum",
     "Maximum",
     "Count",
@@ -246,10 +246,10 @@ pub(crate) const GAMEPAD_METHODS: [&str; 8] = [
     "IsConnected",
     "IsButtonDown",
     "WasButtonPressed",
-    "LeftStick",
-    "RightStick",
-    "LeftTrigger",
-    "RightTrigger",
+    "StickLeft",
+    "StickRight",
+    "TriggerLeft",
+    "TriggerRight",
     "Vibrate",
 ];
 
@@ -260,12 +260,12 @@ pub(crate) const GAMEPAD_BUTTON_VARIANTS: [&str; 14] = [
     "B",
     "X",
     "Y",
-    "LeftShoulder",
-    "RightShoulder",
+    "ShoulderLeft",
+    "ShoulderRight",
     "Back",
     "Start",
-    "LeftStick",
-    "RightStick",
+    "StickLeft",
+    "StickRight",
     "Up",
     "Down",
     "Left",
@@ -324,8 +324,8 @@ pub(crate) const KEY_VARIANTS: [&str; 84] = [
     "Space",
     "Minus",
     "Equals",
-    "LeftBracket",
-    "RightBracket",
+    "BracketLeft",
+    "BracketRight",
     "Backslash",
     "Semicolon",
     "Apostrophe",
@@ -355,12 +355,12 @@ pub(crate) const KEY_VARIANTS: [&str; 84] = [
     "Left",
     "Down",
     "Up",
-    "LeftControl",
-    "LeftShift",
-    "LeftAlt",
-    "RightControl",
-    "RightShift",
-    "RightAlt",
+    "ControlLeft",
+    "ShiftLeft",
+    "AltLeft",
+    "ControlRight",
+    "ShiftRight",
+    "AltRight",
     "MouseLeft",
     "MouseRight",
     "MouseMiddle",
@@ -377,15 +377,15 @@ pub(crate) const ATOMIC_METHODS: [&str; 12] = [
     "Load",
     "Store",
     "Exchange",
-    "CompareExchange",
-    "WrappingAdd",
-    "WrappingSubtract",
+    "ExchangeIfEqual",
+    "AddWrapping",
+    "SubtractWrapping",
     "LoadAcquire",
     "StoreRelease",
     "LoadRelaxed",
     "StoreRelaxed",
-    "WrappingAddRelaxed",
-    "WrappingSubtractRelaxed",
+    "AddWrappingRelaxed",
+    "SubtractWrappingRelaxed",
 ];
 
 /// Встроенные функции процессора: `Processor.ReadTimestampCounter()` — счётчик тактов,
@@ -425,13 +425,18 @@ pub(crate) const HARDWARE_PERMISSIONS: [&str; 7] = [
     "raw_memory_access",
 ];
 
-/// Числовые примитивы: у каждого есть преобразования `From` (без потерь) и `TryFrom` (с проверкой).
+/// Числовые примитивы: у каждого есть преобразования `From` (без потерь) и `FromChecked` (с проверкой).
 pub(crate) const NUMERIC_TYPES: [&str; 11] = [
     "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "index", "float32",
     "float64",
 ];
-pub(crate) const CONVERSION_METHODS: [&str; 5] =
-    ["From", "TryFrom", "Parse", "WrappingFrom", "NearestFrom"];
+pub(crate) const CONVERSION_METHODS: [&str; 5] = [
+    "From",
+    "FromChecked",
+    "Parse",
+    "FromWrapping",
+    "FromNearest",
+];
 
 /// Целые примитивы: у каждого есть явные варианты арифметики при переполнении.
 pub(crate) const INTEGER_TYPES: [&str; 9] = [
@@ -439,19 +444,19 @@ pub(crate) const INTEGER_TYPES: [&str; 9] = [
 ];
 pub(crate) const INTEGER_METHODS: [&str; 14] = [
     "CountOnes",
-    "LeadingZeros",
-    "TrailingZeros",
+    "CountLeadingZeros",
+    "CountTrailingZeros",
     "Minimum",
     "Maximum",
     "Absolute",
-    "WrappingAdd",
-    "WrappingSubtract",
-    "WrappingMultiply",
-    "SaturatingAdd",
-    "SaturatingSubtract",
-    "CheckedAdd",
-    "CheckedSubtract",
-    "CheckedMultiply",
+    "AddWrapping",
+    "SubtractWrapping",
+    "MultiplyWrapping",
+    "AddSaturating",
+    "SubtractSaturating",
+    "AddChecked",
+    "SubtractChecked",
+    "MultiplyChecked",
 ];
 
 /// Дробные примитивы и их математические функции (`value.SquareRoot()`, `a.Minimum(b)`).

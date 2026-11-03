@@ -132,7 +132,7 @@ struct VorbisSetup
 /// Сколько битов нужно для числа (`ilog` спецификации): 0 → 0, 1 → 1, 7 → 3.
 realtime function uint32 BitLength(uint32 value)
 {
-    return 32 - value.LeadingZeros()
+    return 32 - value.CountLeadingZeros()
 }
 
 /// Читатель битов пакета номер `packet`.
@@ -163,7 +163,7 @@ realtime function boolean HeaderOfKind(exclusive VorbisBits bits, uint32 kind)
     let word = [0x76, 0x6F, 0x72, 0x62, 0x69, 0x73]
     for (let letter in word)
     {
-        if (bits.Read(8) != uint32.WrappingFrom(letter))
+        if (bits.Read(8) != uint32.FromWrapping(letter))
         {
             return false
         }
@@ -278,7 +278,7 @@ function Result<VorbisSetup, AudioError> ReadVorbisHeaders(shared Region work, O
         }
         for (let book in residues[residue].books)
         {
-            if (book >= 0 && books[index.WrappingFrom(book)].values.count == 0)
+            if (book >= 0 && books[index.FromWrapping(book)].values.count == 0)
             {
                 return error(AudioError.Damaged)
             }
@@ -513,7 +513,7 @@ function Result<Codebook, AudioError> ReadCodebook(shared Region work, exclusive
         {
             if (!sparse || bits.Flag())
             {
-                lengths[entry] = uint8.WrappingFrom(bits.Read(5) + 1)
+                lengths[entry] = uint8.FromWrapping(bits.Read(5) + 1)
             }
         }
     }
@@ -530,7 +530,7 @@ function Result<Codebook, AudioError> ReadCodebook(shared Region work, exclusive
             }
             for (let entry in current..current + number)
             {
-                lengths[index.From(entry)] = uint8.WrappingFrom(length)
+                lengths[index.From(entry)] = uint8.FromWrapping(length)
             }
             current = current + number
             length = length + 1
@@ -585,9 +585,9 @@ function Result<Codebook, AudioError> ReadCodebook(shared Region work, exclusive
                 if (lookup == 1)
                 {
                     offset = index.From(uint64.From(entry) / divisor % lookupValues)
-                    divisor = divisor.CheckedMultiply(lookupValues).Or(0xFFFFFFFFFFFFFFFF)
+                    divisor = divisor.MultiplyChecked(lookupValues).Or(0xFFFFFFFFFFFFFFFF)
                 }
-                let value = float32.NearestFrom(multiplicands[offset]) * delta + minimum + last
+                let value = float32.FromNearest(multiplicands[offset]) * delta + minimum + last
                 if (sequence)
                 {
                     last = value
@@ -669,7 +669,7 @@ function Result<Array<int32>, AudioError> BuildCodeTree(shared Region work, Arra
                 {
                     return error(AudioError.Damaged)
                 }
-                tree[slot] = -int32.WrappingFrom(entry) - 1
+                tree[slot] = -int32.FromWrapping(entry) - 1
             }
             else
             {
@@ -683,10 +683,10 @@ function Result<Array<int32>, AudioError> BuildCodeTree(shared Region work, Arra
                     {
                         return error(AudioError.Damaged)
                     }
-                    tree[slot] = int32.WrappingFrom(nodes)
+                    tree[slot] = int32.FromWrapping(nodes)
                     nodes = nodes + 1
                 }
-                node = index.WrappingFrom(tree[slot])
+                node = index.FromWrapping(tree[slot])
             }
         }
     }
@@ -717,7 +717,7 @@ realtime function int32 DecodeEntry(exclusive VorbisBits bits, Codebook book)
         {
             return -1
         }
-        node = index.WrappingFrom(next)
+        node = index.FromWrapping(next)
     }
     return -1
 }
@@ -728,13 +728,13 @@ realtime function float32 UnpackVorbisFloat(uint32 bits)
     let mantissa = float64.From(bits & 0x1FFFFF)
     let exponent = int64.From((bits & 0x7FE00000) >> 21) - 788
     // 2^порядок — прямо битами `float64` (порядок от −788 до 235 — обычное число).
-    let power = float64.FromBits(uint64.WrappingFrom(exponent + 1023) << 52)
+    let power = float64.FromBits(uint64.FromWrapping(exponent + 1023) << 52)
     mutable float64 value = mantissa * power
     if ((bits & 0x80000000) != 0)
     {
         value = -value
     }
-    return float32.NearestFrom(value)
+    return float32.FromNearest(value)
 }
 
 /// Значений по одной оси решётки (`lookup1_values`): наибольшее `r`, у которого
@@ -797,8 +797,8 @@ function Result<Floor1, AudioError> ReadFloor1(
         }
         for (let subclass in 0..index.From(one << classSubclasses[group]))
         {
-            let book = int32.WrappingFrom(bits.Read(8)) - 1
-            if (book >= int32.WrappingFrom(bookCount))
+            let book = int32.FromWrapping(bits.Read(8)) - 1
+            if (book >= int32.FromWrapping(bookCount))
             {
                 return error(AudioError.Damaged)
             }
@@ -837,7 +837,7 @@ function Result<Floor1, AudioError> ReadFloor1(
             order[position] = order[position - 1]
             position = position - 1
         }
-        order[position] = uint32.WrappingFrom(place)
+        order[position] = uint32.FromWrapping(place)
     }
     for (let place in 1..valueCount)
     {
@@ -857,11 +857,11 @@ function Result<Floor1, AudioError> ReadFloor1(
             let x = xList[other]
             if (x < xList[point] && x > xList[index.From(low)])
             {
-                low = uint32.WrappingFrom(other)
+                low = uint32.FromWrapping(other)
             }
             if (x > xList[point] && x < xList[index.From(high)])
             {
-                high = uint32.WrappingFrom(other)
+                high = uint32.FromWrapping(other)
             }
         }
         lowNeighbor[point] = low
@@ -875,7 +875,7 @@ function Result<Floor1, AudioError> ReadFloor1(
         classMasterbook: classMasterbook,
         subclassBooks: subclassBooks,
         multiplier: multiplier,
-        valueCount: uint32.WrappingFrom(valueCount),
+        valueCount: uint32.FromWrapping(valueCount),
         xList: xList,
         order: order,
         lowNeighbor: lowNeighbor,
@@ -920,14 +920,14 @@ function Result<Residue, AudioError> ReadResidue(
     {
         for (let pass in 0..8)
         {
-            if (((cascade[group] >> uint32.WrappingFrom(pass)) & 1) != 0)
+            if (((cascade[group] >> uint32.FromWrapping(pass)) & 1) != 0)
             {
                 let book = bits.Read(8)
                 if (book >= bookCount)
                 {
                     return error(AudioError.Damaged)
                 }
-                residueBooks[group * 8 + index.WrappingFrom(pass)] = int32.WrappingFrom(book)
+                residueBooks[group * 8 + index.FromWrapping(pass)] = int32.FromWrapping(book)
             }
         }
     }

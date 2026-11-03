@@ -157,7 +157,7 @@ extend Font
             metricCount: metricCount,
             longOffsets: longOffsets,
             characterMap: subtable.start,
-            characterMapFormat: uint32.WrappingFrom(subtable.length),
+            characterMapFormat: uint32.FromWrapping(subtable.length),
             offsets: offsets.start,
             offsetsEnd: offsets.start + offsets.length,
             glyphs: glyphs.start,
@@ -201,7 +201,7 @@ extend Font
     /// Масштаб «точек на единицу шрифта»: эм — `pixels` точек (`font-size` в CSS).
     public realtime function float32 ScaleForPixelsPerEm(this, float32 pixels)
     {
-        return pixels / float32.NearestFrom(this.unitsPerEm)
+        return pixels / float32.FromNearest(this.unitsPerEm)
     }
 
     /// Масштаб, при котором от верха до низа строки (`Ascent − Descent`) — `pixels` точек.
@@ -212,7 +212,7 @@ extend Font
         {
             return this.ScaleForPixelsPerEm(pixels)
         }
-        return pixels / float32.NearestFrom(height)
+        return pixels / float32.FromNearest(height)
     }
 
     /// Номер глифа символа Unicode; 0 — в шрифте его нет (глиф `.notdef`).
@@ -515,7 +515,7 @@ realtime function uint32 GlyphInFormat12(Array<uint8> bytes, index table, uint32
         return 0
     }
     // Испорченная группа может дать номер за пределами шрифта: его отвергнет `GlyphData`.
-    return Unsigned32(bytes, group + 8).WrappingAdd(character - start)
+    return Unsigned32(bytes, group + 8).AddWrapping(character - start)
 }
 
 /// Таблица целиком в файле.
@@ -538,7 +538,7 @@ realtime function uint32 Unsigned16(Array<uint8> bytes, index start)
 
 realtime function int32 Signed16(Array<uint8> bytes, index start)
 {
-    let value = int32.WrappingFrom(Unsigned16(bytes, start))
+    let value = int32.FromWrapping(Unsigned16(bytes, start))
     if (value >= 32768)
     {
         return value - 65536

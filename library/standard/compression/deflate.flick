@@ -40,7 +40,7 @@ extend BitWriter
         this.bitCount = this.bitCount + count
         while (this.bitCount >= 8)
         {
-            this.bytes[this.written] = uint8.WrappingFrom(this.pending)
+            this.bytes[this.written] = uint8.FromWrapping(this.pending)
             this.written = this.written + 1
             this.pending = this.pending >> 8
             this.bitCount = this.bitCount - 8
@@ -263,7 +263,7 @@ function void InsertPosition(exclusive Deflater deflater, index position)
     }
     let hash = HashAt(deflater.input, position)
     deflater.previous[position & (WindowSize - 1)] = deflater.head[hash]
-    deflater.head[hash] = uint32.WrappingFrom(position + 1)
+    deflater.head[hash] = uint32.FromWrapping(position + 1)
 }
 
 /// Самый длинный повтор для места `position` среди прежних мест с тем же началом.
@@ -297,7 +297,7 @@ function Match FindMatch(Deflater deflater, index position, index chainLimit)
                     input.ReadLittleEndian64(position + length)
                 if (difference != 0)
                 {
-                    length = length + index.From(difference.TrailingZeros() / 8)
+                    length = length + index.From(difference.CountTrailingZeros() / 8)
                     break
                 }
                 length = length + 8
@@ -341,8 +341,8 @@ function void AddLiteral(exclusive Deflater deflater, uint8 byte)
 function void AddMatch(exclusive Deflater deflater, Match found)
 {
     let token = deflater.tokenCount
-    deflater.tokenLengths[token] = uint16.WrappingFrom(found.length)
-    deflater.tokenValues[token] = uint16.WrappingFrom(found.distance)
+    deflater.tokenLengths[token] = uint16.FromWrapping(found.length)
+    deflater.tokenValues[token] = uint16.FromWrapping(found.distance)
     deflater.tokenCount = token + 1
     let symbol = index.From(LengthSymbol(found.length))
     deflater.literalFrequencies[symbol] = deflater.literalFrequencies[symbol] + 1
@@ -358,7 +358,7 @@ function uint32 LengthSymbol(index length)
     {
         slot = slot - 1
     }
-    return 257 + uint32.WrappingFrom(slot)
+    return 257 + uint32.FromWrapping(slot)
 }
 
 /// Код 0…29 расстояния.
@@ -369,7 +369,7 @@ function uint32 DistanceCode(index distance)
     {
         code = code - 1
     }
-    return uint32.WrappingFrom(code)
+    return uint32.FromWrapping(code)
 }
 
 /// Записывает накопленный блок — самым коротким способом из трёх: своими кодами,
@@ -460,9 +460,9 @@ function void FlushBlock(exclusive Deflater deflater, index blockEnd, boolean is
         BuildCodes(deflater.literalLengths, deflater.literalCodes, deflater.nextCode)
         BuildCodes(deflater.distanceLengths, deflater.distanceCodes, deflater.nextCode)
         BuildCodes(deflater.codeLengthLengths, deflater.codeLengthCodes, deflater.nextCode)
-        deflater.writer.Put(uint32.WrappingFrom(literalCount - 257), 5)
-        deflater.writer.Put(uint32.WrappingFrom(distanceCount - 1), 5)
-        deflater.writer.Put(uint32.WrappingFrom(orderCount - 4), 4)
+        deflater.writer.Put(uint32.FromWrapping(literalCount - 257), 5)
+        deflater.writer.Put(uint32.FromWrapping(distanceCount - 1), 5)
+        deflater.writer.Put(uint32.FromWrapping(orderCount - 4), 4)
         for (let place in 0..orderCount)
         {
             let symbol = index.From(CodeLengthOrder[place])
@@ -579,7 +579,7 @@ function index PrepareCodeLengths(
 function index AddRun(exclusive Deflater deflater, index runs, uint8 symbol, index extra)
 {
     deflater.runSymbols[runs] = symbol
-    deflater.runExtras[runs] = uint8.WrappingFrom(extra)
+    deflater.runExtras[runs] = uint8.FromWrapping(extra)
     let slot = index.From(symbol)
     deflater.codeLengthFrequencies[slot] = deflater.codeLengthFrequencies[slot] + 1
     return runs + 1
@@ -676,7 +676,7 @@ function void WriteTokens(exclusive Deflater deflater)
         if (lengthExtra > 0)
         {
             deflater.writer.Put(
-                uint32.WrappingFrom(length) - uint32.From(LengthBase[slot]),
+                uint32.FromWrapping(length) - uint32.From(LengthBase[slot]),
                 lengthExtra
             )
         }
@@ -689,7 +689,7 @@ function void WriteTokens(exclusive Deflater deflater)
         if (distanceExtra > 0)
         {
             deflater.writer.Put(
-                uint32.WrappingFrom(distance) - uint32.From(DistanceBase[code]),
+                uint32.FromWrapping(distance) - uint32.From(DistanceBase[code]),
                 distanceExtra
             )
         }
@@ -719,7 +719,7 @@ function void WriteStored(exclusive Deflater deflater, index blockEnd, boolean i
         }
         deflater.writer.Put(header, 3)
         deflater.writer.AlignToByte()
-        let size32 = uint32.WrappingFrom(size)
+        let size32 = uint32.FromWrapping(size)
         deflater.writer.Put(size32, 16)
         deflater.writer.Put(~size32 & 0xFFFF, 16)
         for (let place in start..start + size)
@@ -785,8 +785,8 @@ function void BuildLengths(
         alive[second] = 0
         weights[nodeCount] = weights[first] + weights[second]
         alive[nodeCount] = 1
-        parents[first] = uint16.WrappingFrom(nodeCount)
-        parents[second] = uint16.WrappingFrom(nodeCount)
+        parents[first] = uint16.FromWrapping(nodeCount)
+        parents[second] = uint16.FromWrapping(nodeCount)
         nodeCount = nodeCount + 1
     }
     let root = nodeCount - 1
@@ -802,7 +802,7 @@ function void BuildLengths(
                 node = index.From(parents[node])
                 depth = depth + 1
             }
-            lengths[symbol] = uint8.WrappingFrom(depth.Minimum(limit))
+            lengths[symbol] = uint8.FromWrapping(depth.Minimum(limit))
         }
     }
     LimitLengths(lengths, limit)
@@ -838,14 +838,14 @@ function void LimitLengths(exclusive Array<uint8> lengths, uint32 limit)
     }
     while (sum > target)
     {
-        let symbol = LongestBelow(lengths, uint8.WrappingFrom(limit))
+        let symbol = LongestBelow(lengths, uint8.FromWrapping(limit))
         let length = uint32.From(lengths[symbol])
         lengths[symbol] = lengths[symbol] + 1
         sum = sum - (uint64.From(1) << (limit - length - 1))
     }
     while (sum < target)
     {
-        let symbol = LongestBelow(lengths, uint8.WrappingFrom(limit + 1))
+        let symbol = LongestBelow(lengths, uint8.FromWrapping(limit + 1))
         let length = uint32.From(lengths[symbol])
         lengths[symbol] = lengths[symbol] - 1
         sum = sum + (uint64.From(1) << (limit - length))
@@ -892,7 +892,7 @@ function void BuildCodes(
     {
         code = (code + shorter) << 1
         shorter = uint32.From(nextCode[slot])
-        nextCode[slot] = uint16.WrappingFrom(code)
+        nextCode[slot] = uint16.FromWrapping(code)
     }
     for (let symbol in 0..lengths.count)
     {
@@ -908,7 +908,7 @@ function void BuildCodes(
             {
                 reversed = reversed << 1 | (assigned >> bitNumber & 1)
             }
-            codes[symbol] = uint16.WrappingFrom(reversed)
+            codes[symbol] = uint16.FromWrapping(reversed)
         }
     }
 }

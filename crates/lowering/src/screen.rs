@@ -192,11 +192,11 @@ impl Lowerer<'_> {
                 };
                 Ok(self.append(state, screen(request, vec![*player, tag]), result_type))
             }
-            ("LeftStick" | "RightStick" | "LeftTrigger" | "RightTrigger", [player]) => {
+            ("StickLeft" | "StickRight" | "TriggerLeft" | "TriggerRight", [player]) => {
                 let axes: &[i128] = match name {
-                    "LeftStick" => &[0, 1],
-                    "RightStick" => &[2, 3],
-                    "LeftTrigger" => &[4],
+                    "StickLeft" => &[0, 1],
+                    "StickRight" => &[2, 3],
+                    "TriggerLeft" => &[4],
                     _ => &[5],
                 };
                 let mut lanes = Vec::new();

@@ -470,7 +470,7 @@ impl Checker<'_> {
         }
     }
 
-    /// `counter.WrappingAdd(1)`, `counts.WrappingAdd(i, 1)`: прежнее значение атомарной
+    /// `counter.AddWrapping(1)`, `counts.AddWrapping(i, 1)`: прежнее значение атомарной
     /// ячейки часто не нужно.
     fn is_atomic_update(&self, expression: &Expression) -> bool {
         let location = self.location(expression.span);

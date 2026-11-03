@@ -105,10 +105,10 @@ extend Font
             highestY = bounds[3]
         }
         let edges = match (
-            int32.TryFrom(lowestX.Floor()),
-            int32.TryFrom(highestX.Ceiling()),
-            int32.TryFrom(lowestY.Floor()),
-            int32.TryFrom(highestY.Ceiling())
+            int32.FromChecked(lowestX.Floor()),
+            int32.FromChecked(highestX.Ceiling()),
+            int32.FromChecked(lowestY.Floor()),
+            int32.FromChecked(highestY.Ceiling())
         )
         {
             (Some(left), Some(right), Some(top), Some(bottom)) =>
@@ -121,8 +121,8 @@ extend Font
         {
             return ok(empty)
         }
-        let width = uint32.WrappingFrom(edges.right - left)
-        let height = uint32.WrappingFrom(edges.bottom - top)
+        let width = uint32.FromWrapping(edges.right - left)
+        let height = uint32.FromWrapping(edges.bottom - top)
         if (width > LargestGlyphSide || height > LargestGlyphSide)
         {
             return error(FontError.Damaged)
@@ -148,8 +148,8 @@ extend Font
                 d: -scale,
                 dx: 0.0,
                 dy: 0.0,
-                originX: -float32.NearestFrom(left),
-                originY: -float32.NearestFrom(top)
+                originX: -float32.FromNearest(left),
+                originY: -float32.FromNearest(top)
             }
             match (DrawGlyph(this, glyph, placement, area, width, height, 0))
             {
@@ -162,7 +162,7 @@ extend Font
             {
                 sum = sum + area[place]
                 let amount = sum.Absolute().Minimum(1.0)
-                coverage[place] = uint8.TryFrom(amount * 255.0 + 0.5).Or(255)
+                coverage[place] = uint8.FromChecked(amount * 255.0 + 0.5).Or(255)
             }
         }
         return ok(GlyphBitmap{
@@ -206,7 +206,7 @@ function Result<boolean, FontError> DrawGlyph(
         return DrawSimpleGlyph(
             font.bytes,
             data,
-            index.From(uint32.WrappingFrom(contours)),
+            index.From(uint32.FromWrapping(contours)),
             placement,
             area,
             width,
@@ -248,8 +248,8 @@ function Result<boolean, FontError> DrawCompositeGlyph(
             {
                 return error(FontError.Damaged)
             }
-            offsetX = float32.NearestFrom(Signed16(bytes, position))
-            offsetY = float32.NearestFrom(Signed16(bytes, position + 2))
+            offsetX = float32.FromNearest(Signed16(bytes, position))
+            offsetY = float32.FromNearest(Signed16(bytes, position + 2))
             position = position + 4
         }
         else
@@ -258,8 +258,8 @@ function Result<boolean, FontError> DrawCompositeGlyph(
             {
                 return error(FontError.Damaged)
             }
-            offsetX = float32.NearestFrom(Signed8(bytes, position))
-            offsetY = float32.NearestFrom(Signed8(bytes, position + 1))
+            offsetX = float32.FromNearest(Signed8(bytes, position))
+            offsetY = float32.FromNearest(Signed8(bytes, position + 1))
             position = position + 2
         }
         // Привязка части по номерам точек (а не сдвигом) — редкость; не поддержана.
@@ -423,11 +423,11 @@ function Result<boolean, FontError> DrawSimpleGlyph(
                     position = position + 1
                     if (flag & sameBit != 0)
                     {
-                        value = value.WrappingAdd(step)
+                        value = value.AddWrapping(step)
                     }
                     else
                     {
-                        value = value.WrappingSubtract(step)
+                        value = value.SubtractWrapping(step)
                     }
                 }
                 else if (flag & sameBit == 0)
@@ -436,10 +436,10 @@ function Result<boolean, FontError> DrawSimpleGlyph(
                     {
                         return error(FontError.Damaged)
                     }
-                    value = value.WrappingAdd(Signed16(bytes, position))
+                    value = value.AddWrapping(Signed16(bytes, position))
                     position = position + 2
                 }
-                let coordinate = float32.NearestFrom(value)
+                let coordinate = float32.FromNearest(value)
                 if (axis == 0)
                 {
                     xs[point] = coordinate
@@ -612,13 +612,13 @@ realtime function void DrawCurve(
         DrawLine(x0, y0, x2, y2, area, width, height)
         return
     }
-    let steps = uint32.TryFrom((deviation * 8.0).SquareRoot().Ceiling()).Or(255).Minimum(255).Maximum(1)
-    let stepSize = 1.0 / float32.NearestFrom(steps)
+    let steps = uint32.FromChecked((deviation * 8.0).SquareRoot().Ceiling()).Or(255).Minimum(255).Maximum(1)
+    let stepSize = 1.0 / float32.FromNearest(steps)
     mutable float32 previousX = x0
     mutable float32 previousY = y0
     for (let step in 1..steps)
     {
-        let t = float32.NearestFrom(step) * stepSize
+        let t = float32.FromNearest(step) * stepSize
         let ax = x0 + (x1 - x0) * t
         let ay = y0 + (y1 - y0) * t
         let bx = x1 + (x2 - x1) * t
@@ -649,8 +649,8 @@ realtime function void DrawLine(
     {
         return
     }
-    let right = float32.NearestFrom(width)
-    let bottom = float32.NearestFrom(height)
+    let right = float32.FromNearest(width)
+    let bottom = float32.FromNearest(height)
     // Сверху вниз; направление — знак вклада.
     mutable float32 direction = 1.0
     mutable float32 topX = fromX.Maximum(0.0).Minimum(right)
@@ -671,12 +671,12 @@ realtime function void DrawLine(
     {
         x = x - topY * slope
     }
-    let firstRow = uint32.TryFrom(topY.Maximum(0.0).Floor()).Or(0)
-    let endRow = uint32.TryFrom(bottomY.Minimum(bottom).Ceiling()).Or(0).Minimum(height)
+    let firstRow = uint32.FromChecked(topY.Maximum(0.0).Floor()).Or(0)
+    let endRow = uint32.FromChecked(bottomY.Minimum(bottom).Ceiling()).Or(0).Minimum(height)
     let columns = index.From(width)
     for (let row in firstRow..endRow)
     {
-        let rowTop = float32.NearestFrom(row)
+        let rowTop = float32.FromNearest(row)
         let lineStart = index.From(row) * columns
         let dy = (rowTop + 1.0).Minimum(bottomY) - rowTop.Maximum(topY)
         let nextX = (x + slope * dy).Maximum(0.0).Minimum(right)
@@ -684,9 +684,9 @@ realtime function void DrawLine(
         let lowX = x.Minimum(nextX)
         let highX = x.Maximum(nextX)
         let lowFloor = lowX.Floor()
-        let lowColumn = index.From(uint32.TryFrom(lowFloor).Or(0))
+        let lowColumn = index.From(uint32.FromChecked(lowFloor).Or(0))
         let highCeiling = highX.Ceiling()
-        let highColumn = index.From(uint32.TryFrom(highCeiling).Or(0))
+        let highColumn = index.From(uint32.FromChecked(highCeiling).Or(0))
         if (highColumn <= lowColumn + 1)
         {
             // Отрезок в строке не выходит из одной точки.
@@ -717,7 +717,7 @@ realtime function void DrawLine(
                     area[lineStart + column] = area[lineStart + column] + amount * inverse
                 }
                 let beforeLast = secondArea +
-                    float32.NearestFrom(highColumn - lowColumn - 3) * inverse
+                    float32.FromNearest(highColumn - lowColumn - 3) * inverse
                 area[lineStart + highColumn - 1] = area[lineStart + highColumn - 1] +
                     amount * (1.0 - beforeLast - highArea)
             }
@@ -730,7 +730,7 @@ realtime function void DrawLine(
 /// Число 2.14 (знак и 1 бит целой части, 14 бит дробной) — множители составных глифов.
 realtime function float32 Fixed2Dot14(Array<uint8> bytes, index start)
 {
-    return float32.NearestFrom(Signed16(bytes, start)) / 16384.0
+    return float32.FromNearest(Signed16(bytes, start)) / 16384.0
 }
 
 realtime function int32 Signed8(Array<uint8> bytes, index start)

@@ -1825,7 +1825,7 @@ impl<'module> Machine<'module> {
                 ))),
             };
         }
-        // Для `TryFrom` результат — `Option`, а нужный числовой тип — его значение `Some`.
+        // Для `FromChecked` результат — `Option`, а нужный числовой тип — его значение `Some`.
         let numeric_target = match mode {
             ConversionMode::Exact
             | ConversionMode::Wrapping

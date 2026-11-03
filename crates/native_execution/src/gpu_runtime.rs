@@ -87,14 +87,14 @@ struct KernelPlan {
 
 /// Аргумент ядра после `GpuThread`.
 enum ParameterPlan {
-    /// `GpuArray<T>` / `GpuAtomicArray<T>`: где в структуре массив и размер элемента.
+    /// `GpuArray<T>` / `GpuArrayAtomic<T>`: где в структуре массив и размер элемента.
     Array {
         binding: usize,
         items_offset: u64,
         element_size: u64,
         is_written: bool,
     },
-    /// `GpuTexture` (или дробная `GpuFloatTexture`, `is_float`): где ширина, высота и точки.
+    /// `GpuTexture` (или дробная `GpuTextureFloat`, `is_float`): где ширина, высота и точки.
     Texture {
         binding: usize,
         width_offset: u64,
@@ -145,7 +145,7 @@ impl GpuRunner {
                 })
         };
         // У дробной текстуры поля лежат там же, где у обычной.
-        let texture_fields = image_fields("GpuTexture").or_else(|| image_fields("GpuFloatTexture"));
+        let texture_fields = image_fields("GpuTexture").or_else(|| image_fields("GpuTextureFloat"));
         let depth_fields = image_fields("GpuDepthBuffer");
         let mut shaders = HashMap::new();
         for interface in &program.shaders {
@@ -201,7 +201,7 @@ impl GpuRunner {
                     _ => None,
                 };
                 let name = structure.map(|id| module.structs[id.0].name.as_str());
-                if matches!(name, Some("GpuTexture" | "GpuFloatTexture" | "GpuArray")) {
+                if matches!(name, Some("GpuTexture" | "GpuTextureFloat" | "GpuArray")) {
                     let Some(binding) = resources.next() else {
                         return Err(format!(
                             "shader `{}`: more textures and arrays than the video card expects",
@@ -236,10 +236,10 @@ impl GpuRunner {
                         height_offset: fields.height,
                         texels_offset: fields.points,
                         is_written: false,
-                        is_float: name == Some("GpuFloatTexture"),
+                        is_float: name == Some("GpuTextureFloat"),
                         sampling,
                         levels_offset: fields.levels,
-                        srgb_offset: if name == Some("GpuFloatTexture") {
+                        srgb_offset: if name == Some("GpuTextureFloat") {
                             None
                         } else {
                             fields.srgb
@@ -302,7 +302,7 @@ impl GpuRunner {
                 };
                 let name = structure.map(|id| module.structs[id.0].name.as_str());
                 match (name, structure) {
-                    (Some("GpuArray" | "GpuAtomicArray"), Some(id)) => {
+                    (Some("GpuArray" | "GpuArrayAtomic"), Some(id)) => {
                         let IrType::Array(element) = &module.structs[id.0].fields[1].1 else {
                             return Err("`GpuArray` without its items".to_string());
                         };
@@ -319,7 +319,7 @@ impl GpuRunner {
                         });
                         binding += 1;
                     }
-                    (Some(texture_name @ ("GpuTexture" | "GpuFloatTexture")), Some(id)) => {
+                    (Some(texture_name @ ("GpuTexture" | "GpuTextureFloat")), Some(id)) => {
                         let offsets = &layout.structs[id.0].field_offsets;
                         let found = interface
                             .textures
@@ -331,7 +331,7 @@ impl GpuRunner {
                             height_offset: offsets[2],
                             texels_offset: offsets[3],
                             is_written: found.is_some_and(|texture| texture.is_written),
-                            is_float: texture_name == "GpuFloatTexture",
+                            is_float: texture_name == "GpuTextureFloat",
                             sampling: found.map(|texture| texture.sampling).unwrap_or_default(),
                             levels_offset: offsets.get(4).copied(),
                             srgb_offset: if texture_name == "GpuTexture" {

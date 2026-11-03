@@ -13,8 +13,8 @@ kernel(8, 8) function void Escape(
     uint32 limit
 )
 {
-    let cx = float32.NearestFrom(thread.x) * step - 2.0
-    let cy = float32.NearestFrom(thread.y) * step - 1.5
+    let cx = float32.FromNearest(thread.x) * step - 2.0
+    let cy = float32.FromNearest(thread.y) * step - 1.5
     mutable float32 x = 0.0
     mutable float32 y = 0.0
     mutable uint32 count = 0
@@ -44,7 +44,7 @@ may_block function Result<uint64, GpuError> Picture(uint32 size)
 {
     uint32 zero = 0
     var counts = try Gpu.NewArray(size * size, zero)
-    let step = 3.0 / float32.NearestFrom(size)
+    let step = 3.0 / float32.FromNearest(size)
     try Gpu.Run(Escape, size, size, counts, step, 256)
     mutable uint64 total = 0
     for (let i in 0..size * size)

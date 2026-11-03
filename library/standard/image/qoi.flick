@@ -101,17 +101,17 @@ public function Result<Image, ImageError> DecodeQoi(shared Region frame, shared 
         {
             // Цвет из таблицы недавних.
             let packed = seen[index.From(low)]
-            red = uint8.WrappingFrom(packed)
-            green = uint8.WrappingFrom(packed >> 8)
-            blue = uint8.WrappingFrom(packed >> 16)
-            alpha = uint8.WrappingFrom(packed >> 24)
+            red = uint8.FromWrapping(packed)
+            green = uint8.FromWrapping(packed >> 8)
+            blue = uint8.FromWrapping(packed >> 16)
+            alpha = uint8.FromWrapping(packed >> 24)
         }
         else if (first >> 6 == 1)
         {
             // Малые разности каналов: −2…1, по кругу 256.
-            red = red.WrappingAdd((first >> 4) & 3).WrappingSubtract(2)
-            green = green.WrappingAdd((first >> 2) & 3).WrappingSubtract(2)
-            blue = blue.WrappingAdd(first & 3).WrappingSubtract(2)
+            red = red.AddWrapping((first >> 4) & 3).SubtractWrapping(2)
+            green = green.AddWrapping((first >> 2) & 3).SubtractWrapping(2)
+            blue = blue.AddWrapping(first & 3).SubtractWrapping(2)
         }
         else if (first >> 6 == 2)
         {
@@ -122,9 +122,9 @@ public function Result<Image, ImageError> DecodeQoi(shared Region frame, shared 
             }
             let second = bytes[position]
             position = position + 1
-            green = green.WrappingAdd(low).WrappingSubtract(32)
-            red = red.WrappingAdd(low).WrappingSubtract(40).WrappingAdd(second >> 4)
-            blue = blue.WrappingAdd(low).WrappingSubtract(40).WrappingAdd(second & 15)
+            green = green.AddWrapping(low).SubtractWrapping(32)
+            red = red.AddWrapping(low).SubtractWrapping(40).AddWrapping(second >> 4)
+            blue = blue.AddWrapping(low).SubtractWrapping(40).AddWrapping(second & 15)
         }
         else
         {

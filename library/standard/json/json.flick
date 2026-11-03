@@ -160,7 +160,7 @@ extend JsonDocument
             {
                 let parent = index.From(nodes[node].parent)
                 let slot = index.From(nodes[parent].firstSlot + filled[parent])
-                slots[slot] = uint32.WrappingFrom(node)
+                slots[slot] = uint32.FromWrapping(node)
                 filled[parent] = filled[parent] + 1
             }
         }
@@ -225,7 +225,7 @@ extend JsonValue
         {
             return Option.None
         }
-        return int64.TryFrom(node.number)
+        return int64.FromChecked(node.number)
     }
 
     /// Сколько элементов (у массива) или пар (у объекта); у остальных — 0.
@@ -375,7 +375,7 @@ function Result<index, JsonError> Scan(
                 justOpened = false
                 let parent = match (depth)
                 {
-                    0 => uint32.WrappingFrom(count)
+                    0 => uint32.FromWrapping(count)
                     _ => stack[depth * 2 - 2]
                 }
                 let start = position
@@ -398,8 +398,8 @@ function Result<index, JsonError> Scan(
                         false => JsonKind.Array
                     }
                     AddNode(nodes, fill, count, kind, parent, start, start + 1, false, 0.0)
-                    stack[depth * 2] = uint32.WrappingFrom(count)
-                    stack[depth * 2 + 1] = uint32.WrappingFrom(start)
+                    stack[depth * 2] = uint32.FromWrapping(count)
+                    stack[depth * 2 + 1] = uint32.FromWrapping(start)
                     depth = depth + 1
                     count = count + 1
                     position = SkipSpace(bytes, position + 1)
@@ -528,7 +528,7 @@ function Result<index, JsonError> Scan(
         {
             if (fill)
             {
-                nodes[open].end = uint32.WrappingFrom(position + 1)
+                nodes[open].end = uint32.FromWrapping(position + 1)
             }
             depth = depth - 1
             position = SkipSpace(bytes, position + 1)
@@ -563,8 +563,8 @@ realtime function void AddNode(
         parent: parent,
         count: 0,
         firstSlot: 0,
-        start: uint32.WrappingFrom(start),
-        end: uint32.WrappingFrom(end),
+        start: uint32.FromWrapping(start),
+        end: uint32.FromWrapping(end),
         escaped: escaped,
         number: value
     }
@@ -879,26 +879,26 @@ realtime function index PutUtf8(exclusive Array<uint8> target, index at, uint32 
 {
     if (code < 0x80)
     {
-        target[at] = uint8.WrappingFrom(code)
+        target[at] = uint8.FromWrapping(code)
         return 1
     }
     if (code < 0x800)
     {
-        target[at] = uint8.WrappingFrom(0xC0 | (code >> 6))
-        target[at + 1] = uint8.WrappingFrom(0x80 | (code & 0x3F))
+        target[at] = uint8.FromWrapping(0xC0 | (code >> 6))
+        target[at + 1] = uint8.FromWrapping(0x80 | (code & 0x3F))
         return 2
     }
     if (code < 0x10000)
     {
-        target[at] = uint8.WrappingFrom(0xE0 | (code >> 12))
-        target[at + 1] = uint8.WrappingFrom(0x80 | ((code >> 6) & 0x3F))
-        target[at + 2] = uint8.WrappingFrom(0x80 | (code & 0x3F))
+        target[at] = uint8.FromWrapping(0xE0 | (code >> 12))
+        target[at + 1] = uint8.FromWrapping(0x80 | ((code >> 6) & 0x3F))
+        target[at + 2] = uint8.FromWrapping(0x80 | (code & 0x3F))
         return 3
     }
-    target[at] = uint8.WrappingFrom(0xF0 | (code >> 18))
-    target[at + 1] = uint8.WrappingFrom(0x80 | ((code >> 12) & 0x3F))
-    target[at + 2] = uint8.WrappingFrom(0x80 | ((code >> 6) & 0x3F))
-    target[at + 3] = uint8.WrappingFrom(0x80 | (code & 0x3F))
+    target[at] = uint8.FromWrapping(0xF0 | (code >> 18))
+    target[at + 1] = uint8.FromWrapping(0x80 | ((code >> 12) & 0x3F))
+    target[at + 2] = uint8.FromWrapping(0x80 | ((code >> 6) & 0x3F))
+    target[at + 3] = uint8.FromWrapping(0x80 | (code & 0x3F))
     return 4
 }
 

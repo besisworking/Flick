@@ -23,7 +23,7 @@ test SineSquaredPlusCosineSquaredIsOne
 {
     for (let step in 0..64)
     {
-        let angle = float32.NearestFrom(step) * 0.1 - 3.2
+        let angle = float32.FromNearest(step) * 0.1 - 3.2
         let sine = Sine(angle)
         let cosine = Cosine(angle)
         Test.Expect(Near(sine * sine + cosine * cosine, 1.0))
@@ -150,7 +150,7 @@ test InverseTrigonometryMatchesKnownAngles
     // Туда и обратно на всём круге.
     for (let step in 0..60)
     {
-        let angle = float32.NearestFrom(step) * 0.1 - 3.0
+        let angle = float32.FromNearest(step) * 0.1 - 3.0
         Test.Expect(Near(ArcTangent2(Sine(angle), Cosine(angle)), angle))
     }
 }
@@ -244,7 +244,7 @@ test ExponentialAndLogarithmMatchKnownValues
     Test.Expect(notNumber != notNumber)
     for (let step in 0..40)
     {
-        let x = float32.NearestFrom(step) * 0.7 - 13.0
+        let x = float32.FromNearest(step) * 0.7 - 13.0
         Test.Expect(NearRelative(Logarithm(Exponential(x)), x, 0.000001))
     }
     Test.ExpectEqual(Power(2.0, 10.0), 1024.0)
@@ -268,7 +268,7 @@ test CurvesKeepTheirEnds
     Test.ExpectEqual(SmoothStep(2.0, 4.0, 1.0), 0.0)
     Test.ExpectEqual(SmoothStep(2.0, 4.0, 3.0), 0.5)
     Test.ExpectEqual(SmoothStep(2.0, 4.0, 5.0), 1.0)
-    Test.ExpectEqual(SmootherStep(0.0, 1.0, 0.5), 0.5)
+    Test.ExpectEqual(SmoothStepSmoother(0.0, 1.0, 0.5), 0.5)
     Test.ExpectEqual(Remap(5.0, 0.0, 10.0, 100.0, 200.0), 150.0)
     for (let t in [0.0, 1.0])
     {
@@ -347,12 +347,12 @@ test NoiseMatchesPerlinAndIsSmooth
     ))
     for (let step in 0..200)
     {
-        let x = float32.NearestFrom(step) * 0.173 - 11.0
+        let x = float32.FromNearest(step) * 0.173 - 11.0
         let here = Noise2(vector2_float32{x: x, y: x * 0.5})
         let next = Noise2(vector2_float32{x: x + 0.001, y: x * 0.5})
         Test.Expect(here >= -1.0 && here <= 1.0)
         Test.Expect((here - next).Absolute() < 0.01)
-        let layered = FractalNoise2(vector2_float32{x: x, y: x * 0.5}, 4)
+        let layered = NoiseFractal2(vector2_float32{x: x, y: x * 0.5}, 4)
         Test.Expect(layered >= -1.0 && layered <= 1.0)
     }
 }

@@ -2,7 +2,7 @@ module standard.math
 
 /// Где `value` между `from` и `to`: 0 — у `from`, 1 — у `to` (обратное к `Interpolate`).
 /// При `from == to` — 0.
-public realtime compile_time function float32 InverseInterpolate(
+public realtime compile_time function float32 InterpolateInverse(
     float32 from,
     float32 to,
     float32 value
@@ -24,25 +24,25 @@ public realtime compile_time function float32 Remap(
     float32 toHigh
 )
 {
-    return toLow + (toHigh - toLow) * InverseInterpolate(fromLow, fromHigh, value)
+    return toLow + (toHigh - toLow) * InterpolateInverse(fromLow, fromHigh, value)
 }
 
 /// Плавная ступенька: 0 до `low`, 1 после `high`, между ними — `3t² − 2t³` (скорость в
 /// начале и в конце — ноль).
 public realtime compile_time function float32 SmoothStep(float32 low, float32 high, float32 value)
 {
-    let t = Clamp(InverseInterpolate(low, high, value), 0.0, 1.0)
+    let t = Clamp(InterpolateInverse(low, high, value), 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
 }
 
 /// Ещё плавнее (`6t⁵ − 15t⁴ + 10t³`): и ускорение на краях — ноль.
-public realtime compile_time function float32 SmootherStep(
+public realtime compile_time function float32 SmoothStepSmoother(
     float32 low,
     float32 high,
     float32 value
 )
 {
-    let t = Clamp(InverseInterpolate(low, high, value), 0.0, 1.0)
+    let t = Clamp(InterpolateInverse(low, high, value), 0.0, 1.0)
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 

@@ -1493,8 +1493,8 @@ function boolean SurvivesEncoding(shared Region frame, Image image)
         Error(_) => return false
     }
     // Подпись и размеры в IHDR.
-    if (file[0] != 137 || file[1] != 80 || file[19] != uint8.WrappingFrom(image.width) ||
-        file[23] != uint8.WrappingFrom(image.height) || file[24] != 8 || file[25] != 6)
+    if (file[0] != 137 || file[1] != 80 || file[19] != uint8.FromWrapping(image.width) ||
+        file[23] != uint8.FromWrapping(image.height) || file[24] != 8 || file[25] != 6)
     {
         return false
     }
@@ -1526,10 +1526,10 @@ test PngPicturesSurviveEncoding
                     for (let column in 0..24)
                     {
                         let place = (row * 24 + column) * 4
-                        pixels[place] = uint8.WrappingFrom(column * 10)
-                        pixels[place + 1] = uint8.WrappingFrom(row * 16)
-                        pixels[place + 2] = uint8.WrappingFrom(row * column)
-                        pixels[place + 3] = uint8.WrappingFrom(255 - row)
+                        pixels[place] = uint8.FromWrapping(column * 10)
+                        pixels[place + 1] = uint8.FromWrapping(row * 16)
+                        pixels[place + 2] = uint8.FromWrapping(row * column)
+                        pixels[place + 3] = uint8.FromWrapping(255 - row)
                     }
                 }
                 Test.Expect(SurvivesEncoding(frame, Image{width: 24, height: 16, pixels: pixels}))

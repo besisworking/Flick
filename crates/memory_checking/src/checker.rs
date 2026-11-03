@@ -1223,7 +1223,7 @@ impl<'a> FunctionChecker<'a> {
             && self.program.symbol(target).location.is_none()
             && matches!(
                 self.name_of(target),
-                "Concatenate" | "TextOf" | "TextFromBytes" | "ReadFile" | "ReadTextFile"
+                "Concatenate" | "TextOf" | "TextFromBytes" | "ReadFile" | "ReadFileText"
             )
         {
             for argument in arguments {

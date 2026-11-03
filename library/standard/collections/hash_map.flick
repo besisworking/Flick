@@ -52,7 +52,7 @@ extend HashMap<K, V>
     realtime function Option<index> Find(this, K key)
     {
         let mask = this.states.count - 1
-        mutable index slot = index.WrappingFrom(Hash.Of(key)) & mask
+        mutable index slot = index.FromWrapping(Hash.Of(key)) & mask
         for (let _ in 0..this.states.count)
         {
             let state = this.states[slot]
@@ -103,7 +103,7 @@ extend HashMap<K, V>
             return false
         }
         let mask = this.states.count - 1
-        mutable index slot = index.WrappingFrom(Hash.Of(key)) & mask
+        mutable index slot = index.FromWrapping(Hash.Of(key)) & mask
         // Место есть всегда: занято не больше половины.
         for (let _ in 0..this.states.count)
         {

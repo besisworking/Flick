@@ -682,7 +682,7 @@ impl<'a> EffectChecker<'a> {
                 && (owner.name == "File"
                     || (owner.name == "Clock" && symbol.name == "Sleep")
                     || (owner.name == "Region"
-                        && matches!(symbol.name.as_str(), "ReadFile" | "ReadTextFile")))
+                        && matches!(symbol.name.as_str(), "ReadFile" | "ReadFileText")))
             {
                 return EffectSet {
                     may_block: true,
@@ -720,9 +720,9 @@ impl<'a> EffectChecker<'a> {
                 && matches!(
                     owner.name.as_str(),
                     "GpuArray"
-                        | "GpuAtomicArray"
+                        | "GpuArrayAtomic"
                         | "GpuTexture"
-                        | "GpuFloatTexture"
+                        | "GpuTextureFloat"
                         | "GpuDepthBuffer"
                 )
                 && symbol.name == "Release"
@@ -1011,7 +1011,7 @@ impl<'a> EffectChecker<'a> {
                     symbol.name
                 ),
                 Some(
-                    "use the plain operation (`Load`, `Store`, `WrappingAdd`), or add `hardware_permissions { concurrency_primitives }`"
+                    "use the plain operation (`Load`, `Store`, `AddWrapping`), or add `hardware_permissions { concurrency_primitives }`"
                         .to_string(),
                 ),
             );

@@ -127,38 +127,38 @@ may_block function Result<float32, GpuError> Brighten()
 - `Gpu` — служба, как `File`: в Clutch OS игра владеет видеокартой одна, поэтому выбирать
   устройство не нужно. Несколько видеокарт — следующая версия.
 
-## Счётчики: `GpuAtomicArray<T>` (реализовано)
+## Счётчики: `GpuArrayAtomic<T>` (реализовано)
 
 Гистограмма, подсчёт, наименьшее и наибольшее, выдача мест в общем списке — задачи, где
 многие потоки меняют одни и те же элементы. Для них — отдельный тип: массив, каждая
 операция с элементом которого **неделима**.
 
 ```flick
-kernel(64) function void Histogram(GpuThread thread, shared GpuArray<uint32> values, shared GpuAtomicArray<uint32> buckets)
+kernel(64) function void Histogram(GpuThread thread, shared GpuArray<uint32> values, shared GpuArrayAtomic<uint32> buckets)
 {
-    buckets.WrappingAdd(values[thread.index] % 16, 1)
+    buckets.AddWrapping(values[thread.index] % 16, 1)
 }
 
-let buckets = try Gpu.NewAtomicArray(16, uint32.From(0))
+let buckets = try Gpu.NewArrayAtomic(16, uint32.From(0))
 try Gpu.Run(Histogram, values.Count(), values, buckets)
 let first = buckets.Load(0)
 ```
 
 - `T` — `int32` или `uint32` (неделимые операции видеокарты — над 32-битными целыми).
 - Операции — как у `Atomic<T>` на процессоре, с номером элемента впереди: `Load(i)`,
-  `Store(i, value)`, `Exchange(i, value)`, `CompareExchange(i, expected, desired)`,
-  `WrappingAdd(i, value)`, `WrappingSubtract(i, value)`, `Minimum(i, value)`,
+  `Store(i, value)`, `Exchange(i, value)`, `ExchangeIfEqual(i, expected, desired)`,
+  `AddWrapping(i, value)`, `SubtractWrapping(i, value)`, `Minimum(i, value)`,
   `Maximum(i, value)` — все, кроме `Load` и `Store`, возвращают прежнее значение (его можно
   не использовать). Плюс `Count()` и `Release()`; на процессоре — те же операции.
 - Индексировать (`buckets[i]`) нельзя: элемент меняется только операциями. В ядре массив —
   `shared` (его делят все потоки), его нельзя передать дальше в функцию.
 - **Гонок нет:** каждая операция неделима, а обычные данные потоки друг другу по-прежнему
   не показывают. Но порядок операций разных потоков непредсказуем: итог
-  `WrappingAdd`, `Minimum`, `Maximum` от порядка не зависит, а прежние значения и итог
-  `Exchange`/`CompareExchange` — зависят (так выдаются места: кто первый, тот и получил).
+  `AddWrapping`, `Minimum`, `Maximum` от порядка не зависит, а прежние значения и итог
+  `Exchange`/`ExchangeIfEqual` — зависят (так выдаются места: кто первый, тот и получил).
   `Exchange(i, Load(i) + 1)` — две операции, между ними успевают другие потоки; для
-  счёта есть `WrappingAdd`.
-- Один `GpuAtomicArray` можно дать запуску несколько раз: все обращения к нему неделимы.
+  счёта есть `AddWrapping`.
+- Один `GpuArrayAtomic` можно дать запуску несколько раз: все обращения к нему неделимы.
 - SPIR-V: `OpAtomicIAdd`, `OpAtomicUMin`... с областью «устройство» и без ограничений
   порядка памяти (упорядочивать нечего, кроме самой ячейки). Номер за концом массива —
   ловушка, как у `GpuArray`.
@@ -248,7 +248,7 @@ fragment function vector4_float32 Shade(Painted pixel, shared GpuTexture albedo)
 
 | Где | Что можно |
 |---|---|
-| процессор | `Gpu.NewTexture(width, height, color)` (или `Gpu.NewSrgbTexture` — цвета sRGB) → `Result<GpuTexture, GpuError>`; `Read(x, y)`, `Write(x, y, color)`, `Sample(point)`, `Width()`, `Height()`, `Release()` (освобождается и сама); `WritePixels(pixels)` — вся картинка байтами RGBA (`Array<uint8>`, по 4 на точку; `false`, если байтов не столько) — например, из `standard.image` |
+| процессор | `Gpu.NewTexture(width, height, color)` (или `Gpu.NewTextureSrgb` — цвета sRGB) → `Result<GpuTexture, GpuError>`; `Read(x, y)`, `Write(x, y, color)`, `Sample(point)`, `Width()`, `Height()`, `Release()` (освобождается и сама); `WritePixels(pixels)` — вся картинка байтами RGBA (`Array<uint8>`, по 4 на точку; `false`, если байтов не столько) — например, из `standard.image` |
 | ядро, `shared GpuTexture` | `Read(x, y)` — любая точка, `Sample(point)`, `Width()`, `Height()` |
 | ядро, `exclusive GpuTexture` | `Write(thread.x, thread.y, color)` и `Read(thread.x, thread.y)` — только своя точка (номера записаны именно так), `Width()`, `Height()` |
 | шейдеры | только `shared`: `Read`, `Sample`, `Width`, `Height` |
@@ -264,12 +264,12 @@ fragment function vector4_float32 Shade(Painted pixel, shared GpuTexture albedo)
   примерно на 1/256; `Read` совпадает точно.
 - Один запуск не получает одну текстуру дважды, если хотя бы раз она `exclusive` (то же
   правило, что у массивов). Обычные функции текстур не принимают — только ядро и шейдер.
-- **Дробные текстуры (HDR): `GpuFloatTexture`.** Точка — четыре `float32` (формат
+- **Дробные текстуры (HDR): `GpuTextureFloat`.** Точка — четыре `float32` (формат
   `R32G32B32A32_SFLOAT`, 16 байтов на точку): значения хранятся как есть, без обрезки до
-  0…1 и без ступеней — яркость света, данные для пост-обработки. `Gpu.NewFloatTexture(width,
+  0…1 и без ступеней — яркость света, данные для пост-обработки. `Gpu.NewTextureFloat(width,
   height, color)`, методы те же (`Read`, `Write`, `Sample`, `Width`, `Height`), кроме
   `WritePixels`. Ядро берёт её `shared`/`exclusive`, шейдер — `shared`; она же бывает
-  целью рисования (`Gpu.Draw(…, frame, …)` с `frame` — `GpuFloatTexture`): цвет пикселя
+  целью рисования (`Gpu.Draw(…, frame, …)` с `frame` — `GpuTextureFloat`): цвет пикселя
   пишется без обрезки, смешивание — тоже. В SPIR-V картинка хранения — формата `Rgba32f`.
   Видеокарта сглаживает дробную картинку с весами своей точности (до 1/256), `Read`
   совпадает точно.
@@ -277,7 +277,7 @@ fragment function vector4_float32 Shade(Painted pixel, shared GpuTexture albedo)
   `⌊u · ширина⌋`), `SampleClamped(point)` — сглаженно, за краем — крайняя точка,
   `SampleNearestClamped(point)`. Способ — сэмплер привязки, поэтому одна текстура в ядре или
   шейдере читается одним способом (иначе — ошибка с советом передать её двумя параметрами).
-- **Цвета sRGB: `Gpu.NewSrgbTexture(width, height, color)`.** Тот же тип `GpuTexture`, но
+- **Цвета sRGB: `Gpu.NewTextureSrgb(width, height, color)`.** Тот же тип `GpuTexture`, но
   ступени хранятся в гамме sRGB — как в PNG и на экране: тёмным тонам достаётся больше
   ступеней. Всё, что видит программа, — линейная яркость: `Read` и `Sample…` раскодируют
   (сглаживание — уже в линейной яркости), `Write` и заливка кодируют, `WritePixels` кладёт
@@ -319,7 +319,7 @@ fragment function vector4_float32 Shade(Painted pixel, shared GpuTexture albedo)
   соседей: у него скорость изменения — 0.
 - Картинка из файла — тремя вызовами: `frame.ReadFile(path)`, `DecodePng` /
   `DecodeQoi` (`standard.image`) и `texture.WritePixels(image.pixels)` у текстуры
-  `Gpu.NewSrgbTexture(image.width, image.height, …)` (байты PNG — уже sRGB); затем, для
+  `Gpu.NewTextureSrgb(image.width, image.height, …)` (байты PNG — уже sRGB); затем, для
   3D, `try texture.BuildMipmaps()`. Короче — `standard.image.TextureFromImage(image, mipmaps)`: то же
   одним вызовом.
 - Кадр на экран — `Screen.Show(texture)` (`standard-library-v1.md`, «Экран и ввод»).
@@ -628,10 +628,10 @@ Vulkan — тогда `GpuDevice::open` честно отвечает, чего 
 | 5м | текстуры в вершинных шейдерах на видеокарте | готово, проверено на RTX 5060 |
 | 5н | массивы `GpuArray` в шейдерах (чтение) | готово, проверено на RTX 5060 |
 | 5о | рисование копиями: `vertex(instance: …)`, `Gpu.DrawInstances` | готово, проверено на RTX 5060 |
-| 5п | дробные текстуры `GpuFloatTexture` (HDR): ядра, шейдеры, цель рисования | готово, проверено на RTX 5060 |
+| 5п | дробные текстуры `GpuTextureFloat` (HDR): ядра, шейдеры, цель рисования | готово, проверено на RTX 5060 |
 | 5р | способы чтения: `SampleNearest`, `SampleClamped`, `SampleNearestClamped` (сэмплер привязки) | готово, проверено на RTX 5060 |
-| 5с | цвета sRGB: `Gpu.NewSrgbTexture` — чтение, сглаживание, запись, ядра, цель рисования | готово, проверено на RTX 5060 |
+| 5с | цвета sRGB: `Gpu.NewTextureSrgb` — чтение, сглаживание, запись, ядра, цель рисования | готово, проверено на RTX 5060 |
 | 5т | уровни детализации: `BuildMipmaps`, `Levels`, `Sample…Level`, уровень по сжатию в пиксельных шейдерах | готово, проверено на RTX 5060 |
-| 6 | атомарные операции: `GpuAtomicArray<T>` | готово |
+| 6 | атомарные операции: `GpuArrayAtomic<T>` | готово |
 | 6а | общая память группы и барьеры: `thread.ShareWithGroup` | готово |
 | 6б | запись итога группы одним потоком (`array[thread.groupIndex]` у потока 0 группы) | готово |

@@ -22,7 +22,7 @@ const UINT32: IrType = IrType::Integer(IntegerType {
 });
 
 impl Lowerer<'_> {
-    /// Раскладка `GpuArray<T>` (`GpuAtomicArray<T>`, если `atomic`): регион памяти массива
+    /// Раскладка `GpuArray<T>` (`GpuArrayAtomic<T>`, если `atomic`): регион памяти массива
     /// и сам массив. Имя структуры говорит генератору SPIR-V, что это за массив.
     pub(crate) fn gpu_array_layout(&mut self, element: IrType, atomic: bool) -> StructId {
         if let Some((_, _, id)) = self
@@ -34,7 +34,7 @@ impl Lowerer<'_> {
         }
         let id = StructId(self.module.structs.len());
         self.module.structs.push(StructLayout {
-            name: if atomic { "GpuAtomicArray" } else { "GpuArray" }.to_string(),
+            name: if atomic { "GpuArrayAtomic" } else { "GpuArray" }.to_string(),
             fields: vec![
                 ("region".to_string(), IrType::Region),
                 (
@@ -129,10 +129,10 @@ impl Lowerer<'_> {
             ("Gpu", "NewArray") => {
                 self.lower_gpu_new_array(state, arguments, expression, result_type, false)
             }
-            ("Gpu", "NewAtomicArray") => {
+            ("Gpu", "NewArrayAtomic") => {
                 self.lower_gpu_new_array(state, arguments, expression, result_type, true)
             }
-            ("GpuAtomicArray" | "GroupValues", "Count" | "Release") => self.lower_gpu_method(
+            ("GpuArrayAtomic" | "GroupValues", "Count" | "Release") => self.lower_gpu_method(
                 state,
                 "GpuArray",
                 name,
@@ -141,7 +141,7 @@ impl Lowerer<'_> {
                 expression,
                 result_type,
             ),
-            ("GpuAtomicArray", _) => self.lower_gpu_atomic_method(
+            ("GpuArrayAtomic", _) => self.lower_gpu_atomic_method(
                 state,
                 name,
                 callee,
@@ -171,13 +171,13 @@ impl Lowerer<'_> {
             ("Gpu", "NewTexture") => {
                 self.lower_gpu_new_texture(state, arguments, expression, result_type, false, false)
             }
-            ("Gpu", "NewSrgbTexture") => {
+            ("Gpu", "NewTextureSrgb") => {
                 self.lower_gpu_new_texture(state, arguments, expression, result_type, false, true)
             }
-            ("Gpu", "NewFloatTexture") => {
+            ("Gpu", "NewTextureFloat") => {
                 self.lower_gpu_new_texture(state, arguments, expression, result_type, true, false)
             }
-            ("GpuTexture" | "GpuFloatTexture", _) => self.lower_gpu_texture_method(
+            ("GpuTexture" | "GpuTextureFloat", _) => self.lower_gpu_texture_method(
                 state,
                 name,
                 callee,
@@ -258,7 +258,7 @@ impl Lowerer<'_> {
         }
     }
 
-    /// `counts.WrappingAdd(i, 1)`, `counts.Load(i)`, `counts.CompareExchange(i, 0, 1)`:
+    /// `counts.AddWrapping(i, 1)`, `counts.Load(i)`, `counts.ExchangeIfEqual(i, 0, 1)`:
     /// неделимая операция с элементом (с проверкой границ). Внутри ядра другие массивы
     /// потоки друг другу не показывают, поэтому порядок памяти не важен: генератор SPIR-V
     /// вправе дать самый слабый.
@@ -273,14 +273,14 @@ impl Lowerer<'_> {
     ) -> LoweringResult<ValueId> {
         use intermediate_representation::{AtomicOperation, MemoryOrdering};
         let ExpressionKind::Member { object, .. } = &callee.kind else {
-            return unsupported(callee.span, "a `GpuAtomicArray` method without a value");
+            return unsupported(callee.span, "a `GpuArrayAtomic` method without a value");
         };
         let gpu_array = self.lower_expression(state, object)?;
         let IrType::Struct(layout) = state.builder.value_type(gpu_array).clone() else {
-            return unsupported(callee.span, "a `GpuAtomicArray` that is not a struct");
+            return unsupported(callee.span, "a `GpuArrayAtomic` that is not a struct");
         };
         let IrType::Array(element) = self.module.structs[layout.0].fields[1].1.clone() else {
-            return unsupported(callee.span, "a `GpuAtomicArray` without items");
+            return unsupported(callee.span, "a `GpuArrayAtomic` without items");
         };
         let element = *element;
         let mut values = Vec::new();
@@ -299,13 +299,13 @@ impl Lowerer<'_> {
                 value: *value,
                 ordering,
             },
-            ("Exchange" | "WrappingAdd" | "WrappingSubtract" | "Minimum" | "Maximum", [value]) => {
+            ("Exchange" | "AddWrapping" | "SubtractWrapping" | "Minimum" | "Maximum", [value]) => {
                 Operation::AtomicUpdate {
                     pointer,
                     operation: match name {
                         "Exchange" => AtomicOperation::Exchange,
-                        "WrappingAdd" => AtomicOperation::WrappingAdd,
-                        "WrappingSubtract" => AtomicOperation::WrappingSubtract,
+                        "AddWrapping" => AtomicOperation::WrappingAdd,
+                        "SubtractWrapping" => AtomicOperation::WrappingSubtract,
                         "Minimum" => AtomicOperation::Minimum,
                         _ => AtomicOperation::Maximum,
                     },
@@ -313,12 +313,12 @@ impl Lowerer<'_> {
                     ordering,
                 }
             }
-            ("CompareExchange", [expected, desired]) => Operation::AtomicCompareExchange {
+            ("ExchangeIfEqual", [expected, desired]) => Operation::AtomicCompareExchange {
                 pointer,
                 expected: *expected,
                 desired: *desired,
             },
-            _ => return unsupported(expression.span, format!("`GpuAtomicArray.{name}`")),
+            _ => return unsupported(expression.span, format!("`GpuArrayAtomic.{name}`")),
         };
         Ok(self.append(state, operation, result_type))
     }

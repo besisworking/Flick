@@ -29,19 +29,19 @@ extend RandomNumbers
         value = value ^ (value << 25)
         value = value ^ (value >> 27)
         this.state = value
-        return value.WrappingMultiply(0x2545F4914F6CDD1D)
+        return value.MultiplyWrapping(0x2545F4914F6CDD1D)
     }
 
     /// Следующее 32-битное число (старшие биты — у xorshift64* они лучше младших).
     public realtime compile_time function uint32 NextUInt32(exclusive this)
     {
-        return uint32.WrappingFrom(this.NextUInt64() >> 32)
+        return uint32.FromWrapping(this.NextUInt64() >> 32)
     }
 
     /// Дробное в `0.0 ≤ x < 1.0`, все 2²⁴ значения равновероятны.
     public realtime compile_time function float32 NextFloat32(exclusive this)
     {
-        return float32.NearestFrom(this.NextUInt64() >> 40) * 0.000000059604645
+        return float32.FromNearest(this.NextUInt64() >> 40) * 0.000000059604645
     }
 
     /// Целое в `0 ≤ x < limit` без перекоса: значения из неполного последнего круга
@@ -50,7 +50,7 @@ extend RandomNumbers
     {
         // Числа от `threshold` до максимума делятся на `limit` поровну.
         uint64 zero = 0
-        let threshold = zero.WrappingSubtract(limit) % limit
+        let threshold = zero.SubtractWrapping(limit) % limit
         mutable uint64 value = this.NextUInt64()
         // Каждая попытка неудачна с вероятностью меньше 1/2: 64 подряд — практически никогда.
         mutable index attempts = 0

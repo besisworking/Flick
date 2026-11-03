@@ -1537,7 +1537,7 @@ impl Lowerer<'_> {
         )
     }
 
-    /// `counter.Load()`, `counter.WrappingAdd(1)`, `flag.CompareExchange(false, true)`.
+    /// `counter.Load()`, `counter.AddWrapping(1)`, `flag.ExchangeIfEqual(false, true)`.
     fn lower_atomic_method(
         &mut self,
         state: &mut FunctionState,
@@ -1575,17 +1575,17 @@ impl Lowerer<'_> {
                 value: *value,
                 ordering,
             },
-            ("Exchange" | "WrappingAdd" | "WrappingSubtract", [value]) => Operation::AtomicUpdate {
+            ("Exchange" | "AddWrapping" | "SubtractWrapping", [value]) => Operation::AtomicUpdate {
                 pointer,
                 operation: match base {
                     "Exchange" => AtomicOperation::Exchange,
-                    "WrappingAdd" => AtomicOperation::WrappingAdd,
+                    "AddWrapping" => AtomicOperation::WrappingAdd,
                     _ => AtomicOperation::WrappingSubtract,
                 },
                 value: *value,
                 ordering,
             },
-            ("CompareExchange", [expected, desired]) => Operation::AtomicCompareExchange {
+            ("ExchangeIfEqual", [expected, desired]) => Operation::AtomicCompareExchange {
                 pointer,
                 expected: *expected,
                 desired: *desired,
@@ -1689,7 +1689,7 @@ impl Lowerer<'_> {
         Ok(())
     }
 
-    /// `int64.From(x)`, `int8.TryFrom(x)`, `count.WrappingAdd(1)` и другие встроенные методы.
+    /// `int64.From(x)`, `int8.FromChecked(x)`, `count.AddWrapping(1)` и другие встроенные методы.
     fn lower_builtin_method(
         &mut self,
         state: &mut FunctionState,
@@ -1713,10 +1713,10 @@ impl Lowerer<'_> {
                 self.program.symbol(owner).name.as_str(),
                 "Gpu"
                     | "GpuArray"
-                    | "GpuAtomicArray"
+                    | "GpuArrayAtomic"
                     | "GroupValues"
                     | "GpuTexture"
-                    | "GpuFloatTexture"
+                    | "GpuTextureFloat"
                     | "GpuDepthBuffer"
             )
         {
@@ -1858,7 +1858,7 @@ impl Lowerer<'_> {
                 result_type,
             ));
         }
-        if name == "ReadFile" || name == "ReadTextFile" {
+        if name == "ReadFile" || name == "ReadFileText" {
             let (ExpressionKind::Member { object, .. }, [path]) = (&callee.kind, arguments) else {
                 return unsupported(callee.span, "reading a file without a region or a path");
             };
@@ -1872,7 +1872,7 @@ impl Lowerer<'_> {
                 Operation::FileRead {
                     region,
                     path,
-                    as_text: name == "ReadTextFile",
+                    as_text: name == "ReadFileText",
                     result,
                 },
                 result_type,
@@ -2109,7 +2109,7 @@ impl Lowerer<'_> {
         }
         if matches!(
             name.as_str(),
-            "From" | "TryFrom" | "Filled" | "WrappingFrom" | "NearestFrom" | "FromBits"
+            "From" | "FromChecked" | "Filled" | "FromWrapping" | "FromNearest" | "FromBits"
         ) {
             // Методы, вызванные через тип: `int64.From(x)`, `vector3_float32.Filled(0.0)`.
             let Some(argument) = arguments.first() else {
@@ -2121,11 +2121,11 @@ impl Lowerer<'_> {
                     value: argument,
                     mode: ConversionMode::Exact,
                 },
-                ("WrappingFrom", _) => Operation::Convert {
+                ("FromWrapping", _) => Operation::Convert {
                     value: argument,
                     mode: ConversionMode::Wrapping,
                 },
-                ("NearestFrom", _) => Operation::Convert {
+                ("FromNearest", _) => Operation::Convert {
                     value: argument,
                     mode: ConversionMode::Nearest,
                 },
@@ -2133,7 +2133,7 @@ impl Lowerer<'_> {
                     value: argument,
                     mode: ConversionMode::Bits,
                 },
-                ("TryFrom", IrType::Enum(layout)) => Operation::Convert {
+                ("FromChecked", IrType::Enum(layout)) => Operation::Convert {
                     value: argument,
                     mode: ConversionMode::Checked(*layout),
                 },
@@ -2199,8 +2199,8 @@ impl Lowerer<'_> {
             "Maximum" => Some(MathFunction::Maximum),
             "Dot" => Some(MathFunction::Dot),
             "CountOnes" => Some(MathFunction::CountOnes),
-            "LeadingZeros" => Some(MathFunction::LeadingZeros),
-            "TrailingZeros" => Some(MathFunction::TrailingZeros),
+            "CountLeadingZeros" => Some(MathFunction::LeadingZeros),
+            "CountTrailingZeros" => Some(MathFunction::TrailingZeros),
             _ => None,
         };
         if let Some(function) = math {
@@ -2263,18 +2263,18 @@ impl Lowerer<'_> {
             return unsupported(expression.span, format!("`{name}` without a value"));
         };
         let (operator, mode) = match name.as_str() {
-            "WrappingAdd" => (BinaryOperator::Add, ArithmeticMode::Wrapping),
-            "WrappingSubtract" => (BinaryOperator::Subtract, ArithmeticMode::Wrapping),
-            "WrappingMultiply" => (BinaryOperator::Multiply, ArithmeticMode::Wrapping),
-            "SaturatingAdd" => (BinaryOperator::Add, ArithmeticMode::Saturating),
-            "SaturatingSubtract" => (BinaryOperator::Subtract, ArithmeticMode::Saturating),
-            "CheckedAdd" | "CheckedSubtract" | "CheckedMultiply" => {
+            "AddWrapping" => (BinaryOperator::Add, ArithmeticMode::Wrapping),
+            "SubtractWrapping" => (BinaryOperator::Subtract, ArithmeticMode::Wrapping),
+            "MultiplyWrapping" => (BinaryOperator::Multiply, ArithmeticMode::Wrapping),
+            "AddSaturating" => (BinaryOperator::Add, ArithmeticMode::Saturating),
+            "SubtractSaturating" => (BinaryOperator::Subtract, ArithmeticMode::Saturating),
+            "AddChecked" | "SubtractChecked" | "MultiplyChecked" => {
                 let IrType::Enum(layout) = result_type else {
                     return unsupported(expression.span, "a checked operation without an `Option`");
                 };
                 let operator = match name.as_str() {
-                    "CheckedAdd" => BinaryOperator::Add,
-                    "CheckedSubtract" => BinaryOperator::Subtract,
+                    "AddChecked" => BinaryOperator::Add,
+                    "SubtractChecked" => BinaryOperator::Subtract,
                     _ => BinaryOperator::Multiply,
                 };
                 (operator, ArithmeticMode::Optional(layout))

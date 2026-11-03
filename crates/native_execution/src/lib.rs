@@ -566,7 +566,7 @@ fn file_path(address: u64, count: u64) -> &'static str {
     std::str::from_utf8(text_bytes(address, count)).unwrap_or("")
 }
 
-/// `frame.ReadFile(path)` / `frame.ReadTextFile(path)`: байты файла в регион. Массив
+/// `frame.ReadFile(path)` / `frame.ReadFileText(path)`: байты файла в регион. Массив
 /// байтов и текст устроены одинаково (`[адрес, число]`, выравнивание 1).
 extern "C" fn flick_runtime_file_read(
     header: *mut u64,

@@ -152,7 +152,7 @@ public function Result<VorbisStream, AudioError> OpenOggVorbis(
     {
         return error(AudioError.Damaged)
     }
-    let frameCount = index.WrappingFrom(packets.lastGranule)
+    let frameCount = index.FromWrapping(packets.lastGranule)
     if (frameCount > 0x40000000)
     {
         return error(AudioError.Unsupported)
@@ -374,10 +374,10 @@ function Result<VorbisState, AudioError> NewVorbisState(shared Region work, Vorb
 function Result<Array<float32>, AudioError> BuildSlope(shared Region work, index length)
 {
     var slope = try NewArrayIn(work, length, float32.From(0.0))
-    let size = float32.NearestFrom(length)
+    let size = float32.FromNearest(length)
     for (let point in 0..length)
     {
-        let inner = Sine((float32.NearestFrom(point) + 0.5) / size * HalfPi)
+        let inner = Sine((float32.FromNearest(point) + 0.5) / size * HalfPi)
         slope[point] = Sine(HalfPi * inner * inner)
     }
     return ok(slope)
@@ -395,11 +395,11 @@ function Result<ImdctTables, AudioError> BuildImdct(shared Region work, index si
     var rootCos = try NewArrayIn(work, quarter / 2, zero)
     var rootSin = try NewArrayIn(work, quarter / 2, zero)
     var reversed = try NewArrayIn(work, quarter, uint32.From(0))
-    let length = float32.NearestFrom(size)
-    let points = float32.NearestFrom(quarter)
+    let length = float32.FromNearest(size)
+    let points = float32.FromNearest(quarter)
     for (let point in 0..quarter)
     {
-        let number = float32.NearestFrom(point)
+        let number = float32.FromNearest(point)
         let before = Pi * (4.0 * number + 1.0) / (2.0 * length)
         beforeCos[point] = Cosine(before)
         beforeSin[point] = Sine(before)
@@ -409,12 +409,12 @@ function Result<ImdctTables, AudioError> BuildImdct(shared Region work, index si
     }
     for (let point in 0..quarter / 2)
     {
-        let root = 2.0 * Pi * float32.NearestFrom(point) / points
+        let root = 2.0 * Pi * float32.FromNearest(point) / points
         rootCos[point] = Cosine(root)
         rootSin[point] = Sine(root)
     }
     // Перестановка «обратный порядок битов» для БПФ.
-    let bitCount = 63 - uint64.From(quarter).LeadingZeros()
+    let bitCount = 63 - uint64.From(quarter).CountLeadingZeros()
     for (let point in 0..quarter)
     {
         mutable uint64 value = uint64.From(point)
@@ -424,7 +424,7 @@ function Result<ImdctTables, AudioError> BuildImdct(shared Region work, index si
             mirrored = (mirrored << 1) | (value & 1)
             value = value >> 1
         }
-        reversed[point] = uint32.WrappingFrom(mirrored)
+        reversed[point] = uint32.FromWrapping(mirrored)
     }
     return ok(ImdctTables{
         size: size,
@@ -452,7 +452,7 @@ extend VorbisState
         {
             return 0
         }
-        let modeNumber = index.From(bits.Read(BitLength(uint32.WrappingFrom(setup.modes.count) - 1)))
+        let modeNumber = index.From(bits.Read(BitLength(uint32.FromWrapping(setup.modes.count) - 1)))
         if (bits.exhausted || modeNumber >= setup.modes.count)
         {
             return 0
@@ -496,7 +496,7 @@ extend VorbisState
         for (let submap in 0..index.From(mapping.submaps))
         {
             let residue = setup.residues[index.From(mapping.submapResidue[submap])]
-            this.DecodeResidue(bits, setup, residue, mapping, uint32.WrappingFrom(submap), half)
+            this.DecodeResidue(bits, setup, residue, mapping, uint32.FromWrapping(submap), half)
         }
         // Обратная связь пар — в обратном порядке шагов.
         for (let back in 0..index.From(mapping.couplingSteps))
@@ -580,11 +580,11 @@ extend VorbisState
             return false
         }
         let ranges = [256, 128, 86, 64]
-        let range = uint32.WrappingFrom(ranges[index.From(floor.multiplier) - 1])
+        let range = uint32.FromWrapping(ranges[index.From(floor.multiplier) - 1])
         let rangeBits = BitLength(range - 1)
         let base = channel * 65
-        this.floorY[base] = int32.WrappingFrom(bits.Read(rangeBits))
-        this.floorY[base + 1] = int32.WrappingFrom(bits.Read(rangeBits))
+        this.floorY[base] = int32.FromWrapping(bits.Read(rangeBits))
+        this.floorY[base + 1] = int32.FromWrapping(bits.Read(rangeBits))
         mutable index offset = 2
         uint32 one = 1
         for (let partition in 0..index.From(floor.partitions))
@@ -604,7 +604,7 @@ extend VorbisState
                 {
                     return false
                 }
-                value = uint32.WrappingFrom(master)
+                value = uint32.FromWrapping(master)
             }
             for (let lane in 0..dimensions)
             {
@@ -613,7 +613,7 @@ extend VorbisState
                 mutable int32 height = 0
                 if (book >= 0)
                 {
-                    height = DecodeEntry(bits, setup.books[index.WrappingFrom(book)])
+                    height = DecodeEntry(bits, setup.books[index.FromWrapping(book)])
                     if (height < 0)
                     {
                         return false
@@ -643,11 +643,11 @@ extend VorbisState
             let low = index.From(floor.lowNeighbor[point])
             let high = index.From(floor.highNeighbor[point])
             let predicted = RenderPoint(
-                int32.WrappingFrom(floor.xList[low]),
+                int32.FromWrapping(floor.xList[low]),
                 this.finalY[low],
-                int32.WrappingFrom(floor.xList[high]),
+                int32.FromWrapping(floor.xList[high]),
                 this.finalY[high],
-                int32.WrappingFrom(floor.xList[point])
+                int32.FromWrapping(floor.xList[point])
             )
             let value = this.floorY[base + point]
             let highRoom = range - predicted
@@ -685,8 +685,8 @@ extend VorbisState
             }
         }
         // Ломаная: точки по возрастанию `x`.
-        let multiplier = int32.WrappingFrom(floor.multiplier)
-        let end = int32.WrappingFrom(half)
+        let multiplier = int32.FromWrapping(floor.multiplier)
+        let end = int32.FromWrapping(half)
         mutable int32 lowX = 0
         mutable int32 lowY = this.finalY[0] * multiplier
         mutable int32 highX = 0
@@ -697,7 +697,7 @@ extend VorbisState
             if (this.stepFlags[point])
             {
                 highY = this.finalY[point] * multiplier
-                highX = int32.WrappingFrom(floor.xList[point])
+                highX = int32.FromWrapping(floor.xList[point])
                 this.RenderLine(lowX, lowY, highX, highY, end)
                 lowX = highX
                 lowY = highY
@@ -752,8 +752,8 @@ extend VorbisState
             }
             if (x >= 0 && x < end)
             {
-                let level = index.WrappingFrom(y.Maximum(0).Minimum(255))
-                this.curve[index.WrappingFrom(x)] = FloorDecibels[level]
+                let level = index.FromWrapping(y.Maximum(0).Minimum(255))
+                this.curve[index.FromWrapping(x)] = FloorDecibels[level]
             }
             x = x + 1
         }
@@ -859,7 +859,7 @@ extend VorbisState
                         {
                             return
                         }
-                        mutable uint32 rest = uint32.WrappingFrom(classword)
+                        mutable uint32 rest = uint32.FromWrapping(classword)
                         for (let back in 0..classwords)
                         {
                             let place = classwords - 1 - back
@@ -887,7 +887,7 @@ extend VorbisState
                         {
                             continue
                         }
-                        let book = setup.books[index.WrappingFrom(bookNumber)]
+                        let book = setup.books[index.FromWrapping(bookNumber)]
                         let offset = begin + partition * partitionSize
                         mutable index base = 0
                         if (!interleaved)
@@ -953,7 +953,7 @@ extend VorbisState
                 {
                     return false
                 }
-                let values = index.WrappingFrom(entry) * dimensions
+                let values = index.FromWrapping(entry) * dimensions
                 for (let lane in 0..dimensions)
                 {
                     this.AddResidue(
@@ -973,7 +973,7 @@ extend VorbisState
             {
                 return false
             }
-            let values = index.WrappingFrom(entry) * dimensions
+            let values = index.FromWrapping(entry) * dimensions
             for (let lane in 0..dimensions)
             {
                 if (place < size)

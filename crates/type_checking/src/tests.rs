@@ -1164,31 +1164,31 @@ fn numbers_are_converted_explicitly() {
         &[
             "let wide = int64.From(count)",
             "let narrow = int32.From(large)",
-            "let maybe = int8.TryFrom(large)",
+            "let maybe = int8.FromChecked(large)",
             "let precise = float64.From(ratio)",
             "let fraction = float32.From(small)",
             "let inexact = float32.From(count)",
             "let literal = float32.From(5)",
             "let wrong = int32.From(true)",
-            "let wrapped = count.WrappingAdd(1)",
-            "let checked = small.CheckedAdd(small)",
-            "let noFloat = ratio.WrappingAdd(1.0)",
+            "let wrapped = count.AddWrapping(1)",
+            "let checked = small.AddChecked(small)",
+            "let noFloat = ratio.AddWrapping(1.0)",
         ],
     );
     analysis.assert_type("int64.From(count)", "int64");
-    analysis.assert_type("int8.TryFrom(large)", "Option<int8>");
+    analysis.assert_type("int8.FromChecked(large)", "Option<int8>");
     analysis.assert_type("float32.From(5)", "float32");
-    analysis.assert_type("count.WrappingAdd(1)", "int32");
-    analysis.assert_type("small.CheckedAdd(small)", "Option<uint8>");
+    analysis.assert_type("count.AddWrapping(1)", "int32");
+    analysis.assert_type("small.AddChecked(small)", "Option<uint8>");
     assert_eq!(
         analysis.messages_with_help(),
         vec![
             "error: `int32.From` cannot take `int64`: not every `int64` value fits in `int32` \
-             (help: use `int32.TryFrom(value)`, which gives `Option<int32>`)",
+             (help: use `int32.FromChecked(value)`, which gives `Option<int32>`)",
             "error: `float32.From` cannot take `int32`: not every `int32` value fits in `float32` \
-             (help: use `float32.TryFrom(value)`, which gives `Option<float32>`)",
+             (help: use `float32.FromChecked(value)`, which gives `Option<float32>`)",
             "error: `int32.From` converts numbers, found `boolean`",
-            "error: `float32` has no method `WrappingAdd`",
+            "error: `float32` has no method `AddWrapping`",
         ]
     );
 }
@@ -2089,10 +2089,10 @@ fn atomic_cells_hold_integers_and_flags() {
     let analysis = analyze_one(&[
         "function void Test(shared Region frame, Atomic<uint64> counter, Atomic<boolean> flag)",
         "{",
-        "    uint64 before = counter.WrappingAdd(1)",
-        "    counter.WrappingSubtract(2)",
+        "    uint64 before = counter.AddWrapping(1)",
+        "    counter.SubtractWrapping(2)",
         "    boolean was = flag.Exchange(true)",
-        "    let wrong = flag.WrappingAdd(true)",
+        "    let wrong = flag.AddWrapping(true)",
         "    let made = frame.NewAtomic(0)",
         "    let real = frame.NewAtomic(1.5)",
         "}",
@@ -2100,7 +2100,7 @@ fn atomic_cells_hold_integers_and_flags() {
     assert_eq!(
         analysis.messages(),
         vec![
-            "error: `WrappingAdd` needs an integer `Atomic`, not `Atomic<boolean>`",
+            "error: `AddWrapping` needs an integer `Atomic`, not `Atomic<boolean>`",
             "error: `Atomic` holds an integer or `boolean`, not `float32`",
         ]
     );
@@ -2111,18 +2111,18 @@ fn wrapping_and_nearest_conversions_take_suitable_types() {
     let analysis = analyze_one(&[
         "function void Test(int64 big, float64 real, index count)",
         "{",
-        "    uint8 low = uint8.WrappingFrom(big)",
-        "    float32 position = float32.NearestFrom(count)",
-        "    float32 narrowed = float32.NearestFrom(real)",
-        "    let wrong = uint8.WrappingFrom(real)",
-        "    let notFloat = int32.NearestFrom(real)",
+        "    uint8 low = uint8.FromWrapping(big)",
+        "    float32 position = float32.FromNearest(count)",
+        "    float32 narrowed = float32.FromNearest(real)",
+        "    let wrong = uint8.FromWrapping(real)",
+        "    let notFloat = int32.FromNearest(real)",
         "}",
     ]);
     assert_eq!(
         analysis.messages(),
         vec![
-            "error: `uint8.WrappingFrom` converts an integer to an integer",
-            "error: `int32.NearestFrom` makes a `float32` or `float64`",
+            "error: `uint8.FromWrapping` converts an integer to an integer",
+            "error: `int32.FromNearest` makes a `float32` or `float64`",
         ]
     );
 }
@@ -2499,14 +2499,14 @@ fn distinct_numbers_have_the_methods_of_their_base() {
         "distinct type Meters = float32",
         "function void Use(Nanoseconds start, Meters distance)",
         "{",
-        "    let later = start.WrappingAdd(Nanoseconds{10})",
-        "    let checked = start.CheckedAdd(Nanoseconds{1})",
+        "    let later = start.AddWrapping(Nanoseconds{10})",
+        "    let checked = start.AddChecked(Nanoseconds{1})",
         "    let size = distance.Absolute()",
-        "    let wrong = start.WrappingAdd(uint64.From(10))",
+        "    let wrong = start.AddWrapping(uint64.From(10))",
         "}",
     ]);
-    analysis.assert_type("start.WrappingAdd(Nanoseconds{10})", "Nanoseconds");
-    analysis.assert_type("start.CheckedAdd(Nanoseconds{1})", "Option<Nanoseconds>");
+    analysis.assert_type("start.AddWrapping(Nanoseconds{10})", "Nanoseconds");
+    analysis.assert_type("start.AddChecked(Nanoseconds{1})", "Option<Nanoseconds>");
     analysis.assert_type("distance.Absolute()", "Meters");
     assert_eq!(
         analysis.messages(),
@@ -2860,16 +2860,16 @@ fn shaders_are_declared_by_rules() {
 fn gpu_atomic_arrays_follow_rules() {
     assert_eq!(
         analyze_one(&[
-            "kernel(64) function void Count(GpuThread thread, shared GpuAtomicArray<uint32> counts, exclusive GpuAtomicArray<int32> wrong, GpuAtomicArray<float32> floats)",
+            "kernel(64) function void Count(GpuThread thread, shared GpuArrayAtomic<uint32> counts, exclusive GpuArrayAtomic<int32> wrong, GpuArrayAtomic<float32> floats)",
             "{",
-            "    counts.WrappingAdd(thread.index % 4, 1)",
+            "    counts.AddWrapping(thread.index % 4, 1)",
             "    let direct = counts[0]",
             "}",
             "",
             "may_block function Result<void, GpuError> Start()",
             "{",
-            "    let counts = try Gpu.NewAtomicArray(4, uint32.From(0))",
-            "    let floats = try Gpu.NewAtomicArray(4, 1.5)",
+            "    let counts = try Gpu.NewArrayAtomic(4, uint32.From(0))",
+            "    let floats = try Gpu.NewArrayAtomic(4, 1.5)",
             "    counts.Store(0, 5)",
             "    let five = counts.Load(0)",
             "    return ok()",
@@ -2877,10 +2877,10 @@ fn gpu_atomic_arrays_follow_rules() {
         ])
         .messages(),
         vec![
-            "error: kernel parameter `wrong` is a `GpuAtomicArray`, so it is `shared`",
-            "error: `GpuAtomicArray` holds `int32` or `uint32`, not `float32`",
-            "error: elements of a `GpuAtomicArray` change only through its atomic operations",
-            "error: `GpuAtomicArray` holds `int32` or `uint32`, not `float32`",
+            "error: kernel parameter `wrong` is a `GpuArrayAtomic`, so it is `shared`",
+            "error: `GpuArrayAtomic` holds `int32` or `uint32`, not `float32`",
+            "error: elements of a `GpuArrayAtomic` change only through its atomic operations",
+            "error: `GpuArrayAtomic` holds `int32` or `uint32`, not `float32`",
         ]
     );
 }
@@ -3149,7 +3149,7 @@ fn several_values_are_matched_together() {
         "        (Jump, true, Some(count)) => count",
         "        (Jump, _, _) => 1",
         "        (Fire, false, None) => 2",
-        "        (Other(code), _, _) => int32.WrappingFrom(code)",
+        "        (Other(code), _, _) => int32.FromWrapping(code)",
         "        (_, _, _) => 3",
         "    }",
         "    let missing = match (key, flag)",
@@ -3367,7 +3367,7 @@ fn columns_store_the_fields_of_a_struct() {
             "    }",
             "    let part = bodies[0..2]",
             "    let unknown = bodies.speed",
-            "    return ok(body.mass + bodies.mass[3] + float32.NearestFrom(total))",
+            "    return ok(body.mass + bodies.mass[3] + float32.FromNearest(total))",
             "}",
         ])
         .messages(),

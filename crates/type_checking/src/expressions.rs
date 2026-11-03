@@ -95,9 +95,9 @@ impl Checker<'_> {
                     self.check_expression_against(index, &Type::Primitive(Primitive::UInt32));
                     self.error(
                         expression.span,
-                        "elements of a `GpuAtomicArray` change only through its atomic operations"
+                        "elements of a `GpuArrayAtomic` change only through its atomic operations"
                             .to_string(),
-                        Some("`counts.Load(i)`, `counts.WrappingAdd(i, 1)`".to_string()),
+                        Some("`counts.Load(i)`, `counts.AddWrapping(i, 1)`".to_string()),
                     );
                     return Type::Error;
                 }

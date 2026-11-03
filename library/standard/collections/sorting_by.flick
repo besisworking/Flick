@@ -4,7 +4,7 @@ module standard.collections
 /// порядок: для равных — `false`). Для структур, которые не `Comparable`: частицы по
 /// глубине, вызовы рисования по материалу. Пирамидальная сортировка, как `Sort`: O(n log n),
 /// без рекурсии и памяти — `realtime`. Порядок равных может поменяться (сохраняет его
-/// `SortStableBy`).
+/// `SortByStable`).
 public realtime function void SortBy<T>(
     exclusive Array<T> values,
     realtime function boolean(T, T) isBefore
@@ -146,7 +146,7 @@ realtime function void SiftDownByKey<T>(
 /// порядке — вызовы рисования одной глубины не «мигают» от кадра к кадру. Слияние снизу
 /// вверх: O(n log n), без рекурсии — `realtime`; нужна рабочая память `scratch` не короче
 /// `values` (её содержимое после — любое).
-public realtime function void SortStableBy<T>(
+public realtime function void SortByStable<T>(
     exclusive Array<T> values,
     exclusive Array<T> scratch,
     realtime function boolean(T, T) isBefore

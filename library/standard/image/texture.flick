@@ -5,7 +5,7 @@ module standard.image
 public function Result<GpuTexture, GpuError> TextureFromImage(Image image, boolean mipmaps)
 {
     let clear = vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0}
-    var texture = try Gpu.NewSrgbTexture(image.width, image.height, clear)
+    var texture = try Gpu.NewTextureSrgb(image.width, image.height, clear)
     // Точек у картинки ровно ширина × высота: запись всегда удаётся.
     let _ = texture.WritePixels(image.pixels)
     if (mipmaps)

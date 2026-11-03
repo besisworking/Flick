@@ -211,7 +211,7 @@ mod tests {
             .collect();
         assert_eq!(
             pressed,
-            ["A", "Y", "LeftShoulder", "Start", "Down", "Right"]
+            ["A", "Y", "ShoulderLeft", "Start", "Down", "Right"]
         );
         assert_eq!(state.axes[4], 0.0);
         assert_eq!(state.axes[5], 1.0);

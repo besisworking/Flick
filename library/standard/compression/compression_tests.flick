@@ -603,7 +603,7 @@ function uint64 Mix(Array<uint8> bytes)
     mutable uint64 total = 0
     for (let byte in bytes)
     {
-        total = total.WrappingMultiply(31).WrappingAdd(uint64.From(byte))
+        total = total.MultiplyWrapping(31).AddWrapping(uint64.From(byte))
     }
     return total
 }
@@ -798,8 +798,8 @@ test DeflatedDataInflatesBack
                 mutable uint32 seed = 12345
                 for (let place in 0..noise.count)
                 {
-                    seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
-                    noise[place] = uint8.WrappingFrom(seed >> 24)
+                    seed = seed.MultiplyWrapping(1664525).AddWrapping(1013904223)
+                    noise[place] = uint8.FromWrapping(seed >> 24)
                 }
                 let packed = RoundTrip(frame, noise)
                 Test.Expect(packed > 66000 && packed < 66100)
@@ -817,7 +817,7 @@ test DeflatedDataInflatesBack
                 mutable index place = 0
                 while (place < words.count)
                 {
-                    seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
+                    seed = seed.MultiplyWrapping(1664525).AddWrapping(1013904223)
                     let start = index.From(seed >> 29) * 5
                     for (let offset in 0..5)
                     {

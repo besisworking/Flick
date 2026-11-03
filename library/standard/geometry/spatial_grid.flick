@@ -110,7 +110,7 @@ extend SpatialGrid
                     let entry = this.entryCount
                     this.entryObjects[entry] = object
                     this.entryNext[entry] = this.bucketHeads[bucket]
-                    this.bucketHeads[bucket] = uint32.WrappingFrom(entry + 1)
+                    this.bucketHeads[bucket] = uint32.FromWrapping(entry + 1)
                     this.entryCount = entry + 1
                 }
             }
@@ -188,9 +188,9 @@ extend SpatialGrid
     /// Корзина ячейки: координаты, перемешанные большими простыми числами.
     realtime function index BucketOf(this, int32 x, int32 y, int32 z)
     {
-        let mixed = uint32.WrappingFrom(x).WrappingMultiply(73856093) ^
-            uint32.WrappingFrom(y).WrappingMultiply(19349663) ^
-            uint32.WrappingFrom(z).WrappingMultiply(83492791)
+        let mixed = uint32.FromWrapping(x).MultiplyWrapping(73856093) ^
+            uint32.FromWrapping(y).MultiplyWrapping(19349663) ^
+            uint32.FromWrapping(z).MultiplyWrapping(83492791)
         return index.From(mixed) & (this.bucketHeads.count - 1)
     }
 }
@@ -205,7 +205,7 @@ struct Cell
 
 realtime function int32 CellCoordinate(float32 scaled)
 {
-    return match (int32.TryFrom(scaled.Floor()))
+    return match (int32.FromChecked(scaled.Floor()))
     {
         Some(value) => value.Minimum(1000000000).Maximum(-1000000000)
         None => match (scaled > 0.0)
@@ -222,10 +222,10 @@ realtime function index CellCount(Cell low, Cell high)
     let width = int64.From(high.x) - int64.From(low.x) + 1
     let depth = int64.From(high.y) - int64.From(low.y) + 1
     let length = int64.From(high.z) - int64.From(low.z) + 1
-    let limit = int64.TryFrom(MaximumCellsPerObject).Or(64)
+    let limit = int64.FromChecked(MaximumCellsPerObject).Or(64)
     if (width > limit || depth > limit || length > limit || width * depth * length > limit)
     {
         return MaximumCellsPerObject + 1
     }
-    return index.TryFrom(width * depth * length).Or(MaximumCellsPerObject + 1)
+    return index.FromChecked(width * depth * length).Or(MaximumCellsPerObject + 1)
 }

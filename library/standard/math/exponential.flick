@@ -40,7 +40,7 @@ public realtime compile_time function float32 Exponential(float32 power)
 realtime compile_time function float32 ExactPowerOfTwo(float32 whole)
 {
     // `whole + 127` — целое от 1 до 254: преобразование всегда удаётся.
-    let biased = match (uint32.TryFrom(whole + 127.0))
+    let biased = match (uint32.FromChecked(whole + 127.0))
     {
         Some(value) => value
         None => 1
@@ -74,7 +74,7 @@ public realtime compile_time function float32 Logarithm(float32 value)
         extra = -23.0
     }
     let bits = x.Bits()
-    mutable float32 exponent = float32.NearestFrom(bits >> 23) - 127.0 + extra
+    mutable float32 exponent = float32.FromNearest(bits >> 23) - 127.0 + extra
     // Мантисса m ∈ [1, 2) → [√½, √2): ряд сходится быстро с обеих сторон от 1.
     mutable float32 mantissa = float32.FromBits(bits & 0x007FFFFF | 0x3F800000)
     if (mantissa > 1.41421356)

@@ -117,7 +117,7 @@ fragment function vector4_float32 Fill(Painted pixel)
 /// Слой (целое — от первой вершины), глубина и место точки.
 fragment function vector4_float32 Describe(Painted pixel, float32 scale)
 {
-    return vector4_float32{x: float32.NearestFrom(pixel.layer) / 10.0, y: pixel.position.z, z: pixel.position.x * scale, w: pixel.position.y * scale}
+    return vector4_float32{x: float32.FromNearest(pixel.layer) / 10.0, y: pixel.position.z, z: pixel.position.x * scale, w: pixel.position.y * scale}
 }
 
 fragment(blend: alpha) function vector4_float32 Glass(Painted pixel)
@@ -146,7 +146,7 @@ fragment function vector4_float32 Textured(Painted pixel, shared GpuTexture pict
 
 function uint32 Byte(float32 value)
 {
-    return match (uint32.TryFrom(value * 255.0 + 0.5))
+    return match (uint32.FromChecked(value * 255.0 + 0.5))
     {
         Some(number) => number
         None => 0
@@ -155,7 +155,7 @@ function uint32 Byte(float32 value)
 
 function uint32 Millionths(float32 value)
 {
-    return match (uint32.TryFrom(value * 1000000.0 + 0.5))
+    return match (uint32.FromChecked(value * 1000000.0 + 0.5))
     {
         Some(number) => number
         None => 0

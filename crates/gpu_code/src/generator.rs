@@ -817,7 +817,7 @@ impl<'m> Generator<'m> {
             }
             if let Some(element) = self.gpu_array_element(pointee) {
                 let is_atomic = matches!(pointee, IrType::Struct(id)
-                    if module.structs[id.0].name == "GpuAtomicArray");
+                    if module.structs[id.0].name == "GpuArrayAtomic");
                 let is_written = is_pointer || is_atomic;
                 let binding = next_binding;
                 next_binding += 1;
@@ -1700,14 +1700,14 @@ impl<'m> Generator<'m> {
         Ok((variable, stride))
     }
 
-    /// Структура IR `GpuTexture` или `GpuFloatTexture` (`{ region, width, height, texels }`).
+    /// Структура IR `GpuTexture` или `GpuTextureFloat` (`{ region, width, height, texels }`).
     fn is_texture(&self, value_type: &IrType) -> bool {
         matches!(value_type, IrType::Struct(id)
-            if matches!(self.module.structs[id.0].name.as_str(), "GpuTexture" | "GpuFloatTexture"))
+            if matches!(self.module.structs[id.0].name.as_str(), "GpuTexture" | "GpuTextureFloat"))
     }
 
     fn is_float_texture(&self, value_type: &IrType) -> bool {
-        matches!(value_type, IrType::Struct(id) if self.module.structs[id.0].name == "GpuFloatTexture")
+        matches!(value_type, IrType::Struct(id) if self.module.structs[id.0].name == "GpuTextureFloat")
     }
 
     /// Переменная текстуры в привязке `binding` набора 0: картинка хранения (`exclusive`)
@@ -2064,7 +2064,7 @@ impl<'m> Generator<'m> {
             return None;
         };
         let layout = &self.module.structs[id.0];
-        if layout.name != "GpuArray" && layout.name != "GpuAtomicArray" {
+        if layout.name != "GpuArray" && layout.name != "GpuArrayAtomic" {
             return None;
         }
         match layout.fields.get(1) {
@@ -2386,7 +2386,7 @@ impl<'m> Generator<'m> {
         }
     }
 
-    /// Неделимая операция с элементом `GpuAtomicArray`. Область — всё устройство, порядок
+    /// Неделимая операция с элементом `GpuArrayAtomic`. Область — всё устройство, порядок
     /// памяти — самый слабый: другие данные потоки ядра друг другу не показывают (свой
     /// элемент `exclusive`-массива, `shared` — только чтение), так что упорядочивать
     /// нечего, кроме самой ячейки.
@@ -2844,7 +2844,7 @@ impl<'m> Generator<'m> {
                 } = self.value(state, *pointer)?
                 else {
                     return Err(format!(
-                        "`{name}`: atomic operations on the GPU work on `GpuAtomicArray` elements"
+                        "`{name}`: atomic operations on the GPU work on `GpuArrayAtomic` elements"
                     ));
                 };
                 self.emit_atomic(state, operation, pointer_id, &result_type)
@@ -3297,7 +3297,7 @@ impl<'m> Generator<'m> {
             ArithmeticMode::Optional(layout) => {
                 // `Option`: `None` при выходе за тип, иначе `Some(ответ)`.
                 let IrType::Enum(option) = result_type else {
-                    return Err("`CheckedAdd` without an `Option`".to_string());
+                    return Err("`AddChecked` without an `Option`".to_string());
                 };
                 let _ = layout;
                 self.make_option(state, *option, overflow, wrapped)?

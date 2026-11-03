@@ -202,7 +202,7 @@ impl<'a> Resolver<'a> {
             (["GpuArray"].as_slice(), GPU_ARRAY_METHODS.as_slice()),
             (["GpuTexture"].as_slice(), GPU_TEXTURE_METHODS.as_slice()),
             (
-                ["GpuFloatTexture"].as_slice(),
+                ["GpuTextureFloat"].as_slice(),
                 GPU_FLOAT_TEXTURE_METHODS.as_slice(),
             ),
             (
@@ -210,7 +210,7 @@ impl<'a> Resolver<'a> {
                 GPU_DEPTH_BUFFER_METHODS.as_slice(),
             ),
             (
-                ["GpuAtomicArray"].as_slice(),
+                ["GpuArrayAtomic"].as_slice(),
                 GPU_ATOMIC_ARRAY_METHODS.as_slice(),
             ),
             (["GpuThread"].as_slice(), GPU_THREAD_METHODS.as_slice()),

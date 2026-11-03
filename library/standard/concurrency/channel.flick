@@ -106,16 +106,16 @@ extend ChannelSender<T>
     public realtime function boolean Send(exclusive this, T value)
     {
         let capacity = this.slots.count
-        if (this.ownWritten.WrappingSubtract(this.seenRead) == capacity)
+        if (this.ownWritten.SubtractWrapping(this.seenRead) == capacity)
         {
             this.seenRead = this.read.LoadAcquire()
-            if (this.ownWritten.WrappingSubtract(this.seenRead) == capacity)
+            if (this.ownWritten.SubtractWrapping(this.seenRead) == capacity)
             {
                 return false
             }
         }
         this.slots[this.ownWritten & (capacity - 1)] = value
-        this.ownWritten = this.ownWritten.WrappingAdd(1)
+        this.ownWritten = this.ownWritten.AddWrapping(1)
         // Сначала значение, потом счётчик: получатель, увидевший счётчик, увидит и значение.
         this.written.StoreRelease(this.ownWritten)
         return true
@@ -141,7 +141,7 @@ extend ChannelReceiver<T>
             }
         }
         let value = this.slots[this.ownRead & (this.slots.count - 1)]
-        this.ownRead = this.ownRead.WrappingAdd(1)
+        this.ownRead = this.ownRead.AddWrapping(1)
         // Место свободно для отправителя только после того, как значение прочитано.
         this.read.StoreRelease(this.ownRead)
         return Option.Some(value)

@@ -29,11 +29,11 @@ kernel(8, 8) function void Soften(
     exclusive GpuTexture target
 )
 {
-    let width = float32.NearestFrom(source.Width())
-    let height = float32.NearestFrom(source.Height())
+    let width = float32.FromNearest(source.Width())
+    let height = float32.FromNearest(source.Height())
     let point = vector2_float32{
-        x: (float32.NearestFrom(thread.x) + 1.0) / width,
-        y: (float32.NearestFrom(thread.y) + 1.0) / height
+        x: (float32.FromNearest(thread.x) + 1.0) / width,
+        y: (float32.FromNearest(thread.y) + 1.0) / height
     }
     target.Write(thread.x, thread.y, source.Sample(point))
 }

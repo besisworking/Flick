@@ -369,7 +369,7 @@ impl<'a> Checker<'a> {
                     self.error(
                         parameter.span,
                         format!(
-                            "kernel parameter `{}` is a `GpuAtomicArray`, so it is `shared`",
+                            "kernel parameter `{}` is a `GpuArrayAtomic`, so it is `shared`",
                             parameter.name.text
                         ),
                         Some(
@@ -385,7 +385,7 @@ impl<'a> Checker<'a> {
                     )
                 {
                     let message = format!(
-                        "`GpuAtomicArray` holds `int32` or `uint32`, not `{}`",
+                        "`GpuArrayAtomic` holds `int32` or `uint32`, not `{}`",
                         self.describe(&element)
                     );
                     self.error(

@@ -95,22 +95,22 @@ extend TextBuilder
         let start = this.count
         if (width == 1)
         {
-            this.buffer[start] = uint8.WrappingFrom(character)
+            this.buffer[start] = uint8.FromWrapping(character)
         }
         else if (width == 2)
         {
-            this.buffer[start] = uint8.WrappingFrom(0xC0 | (character >> 6))
+            this.buffer[start] = uint8.FromWrapping(0xC0 | (character >> 6))
             this.buffer[start + 1] = ContinuationByte(character, 0)
         }
         else if (width == 3)
         {
-            this.buffer[start] = uint8.WrappingFrom(0xE0 | (character >> 12))
+            this.buffer[start] = uint8.FromWrapping(0xE0 | (character >> 12))
             this.buffer[start + 1] = ContinuationByte(character, 6)
             this.buffer[start + 2] = ContinuationByte(character, 0)
         }
         else
         {
-            this.buffer[start] = uint8.WrappingFrom(0xF0 | (character >> 18))
+            this.buffer[start] = uint8.FromWrapping(0xF0 | (character >> 18))
             this.buffer[start + 1] = ContinuationByte(character, 12)
             this.buffer[start + 2] = ContinuationByte(character, 6)
             this.buffer[start + 3] = ContinuationByte(character, 0)
@@ -125,10 +125,10 @@ extend TextBuilder
     {
         // Модуль числа в `uint64`: у `-9223372036854775808` нет пары среди `int64`.
         uint64 zero = 0
-        mutable uint64 magnitude = uint64.WrappingFrom(value)
+        mutable uint64 magnitude = uint64.FromWrapping(value)
         if (value < 0)
         {
-            magnitude = zero.WrappingSubtract(magnitude)
+            magnitude = zero.SubtractWrapping(magnitude)
         }
         return this.AppendDigits(magnitude, value < 0)
     }
@@ -177,17 +177,17 @@ extend TextBuilder
         {
             return false
         }
-        let whole = match (int64.TryFrom(rounded))
+        let whole = match (int64.FromChecked(rounded))
         {
             Some(number) => number
             None => 0
         }
         let isNegative = whole < 0
-        mutable uint64 magnitude = uint64.WrappingFrom(whole)
+        mutable uint64 magnitude = uint64.FromWrapping(whole)
         if (isNegative)
         {
             uint64 zero = 0
-            magnitude = zero.WrappingSubtract(magnitude)
+            magnitude = zero.SubtractWrapping(magnitude)
         }
         let integerPart = magnitude / divisor
         mutable index integerDigits = 1
@@ -223,7 +223,7 @@ extend TextBuilder
             for (let _ in 0..digits)
             {
                 position = position - 1
-                this.buffer[position] = 48 + uint8.WrappingFrom(fraction % 10)
+                this.buffer[position] = 48 + uint8.FromWrapping(fraction % 10)
                 fraction = fraction / 10
             }
             this.count = this.count + 1 + index.From(digits)
@@ -259,7 +259,7 @@ extend TextBuilder
         for (let _ in 0..digitCount)
         {
             position = position - 1
-            this.buffer[position] = 48 + uint8.WrappingFrom(remaining % 10)
+            this.buffer[position] = 48 + uint8.FromWrapping(remaining % 10)
             remaining = remaining / 10
         }
         this.count = this.count + width
@@ -294,5 +294,5 @@ public realtime function index CharacterByteCount(uint32 character)
 /// Байт продолжения UTF-8: шесть битов кода, начиная с бита `shift`, и метка `10`.
 realtime function uint8 ContinuationByte(uint32 character, uint32 shift)
 {
-    return uint8.WrappingFrom(0x80 | ((character >> shift) & 0x3F))
+    return uint8.FromWrapping(0x80 | ((character >> shift) & 0x3F))
 }

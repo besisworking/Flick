@@ -51,7 +51,7 @@ pub struct DrawCall<'a> {
     /// (`shared.target`).
     pub target: &'a mut [u8],
     pub float_target: bool,
-    /// Цель sRGB (`Gpu.NewSrgbTexture`): видеокарта смешивает в линейной яркости и кодирует
+    /// Цель sRGB (`Gpu.NewTextureSrgb`): видеокарта смешивает в линейной яркости и кодирует
     /// цвет при записи.
     pub srgb_target: bool,
     /// Буфер глубины (`Gpu.DrawWithDepth`): по числу на точку; меняется на месте. Пусто, если

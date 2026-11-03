@@ -108,7 +108,7 @@ function engine.math.SumOfSquares(v0: i64) -> i64
 | `add`, `subtract`, `multiply`, `divide`, `remainder` | арифметика; режим ниже |
 | `bitwise_and/or/xor`, `shift_left/right` | битовые операции; у сдвига величина может быть любого целого типа |
 | `equal`, `not_equal`, `less`, ... | сравнения, результат `bool` |
-| `convert v` / `try_convert v` | `T.From(x)` / `T.TryFrom(x)` (второе даёт `Option`) |
+| `convert v` / `try_convert v` | `T.From(x)` / `T.FromChecked(x)` (второе даёт `Option`) |
 | `bits_convert v` | `float32.FromBits(raw)`, `value.Bits()`: те же биты, другой тип той же ширины |
 | `make S {…}`, `field v.N` | создать структуру, прочитать поле значения |
 | `variant V(…)`, `tag v`, `variant_field v.V.N` | создать вариант, узнать номер, достать данные |
@@ -144,9 +144,9 @@ function engine.math.SumOfSquares(v0: i64) -> i64
 | Режим | Запись в IR | Откуда | При переполнении |
 |---|---|---|---|
 | проверяемый | `add` | `a + b` | `trap` |
-| с переносом | `add.wrapping` | `a.WrappingAdd(b)` | по модулю 2ⁿ |
-| с насыщением | `add.saturating` | `a.SaturatingAdd(b)` | минимум или максимум типа |
-| с ответом-`Option` | `add.optional` | `a.CheckedAdd(b)` | `None` |
+| с переносом | `add.wrapping` | `a.AddWrapping(b)` | по модулю 2ⁿ |
+| с насыщением | `add.saturating` | `a.AddSaturating(b)` | минимум или максимум типа |
+| с ответом-`Option` | `add.optional` | `a.AddChecked(b)` | `None` |
 
 ## 6. Как переводятся конструкции языка
 
@@ -199,7 +199,7 @@ function engine.math.SumOfSquares(v0: i64) -> i64
    тихий выход скрыл бы ошибку. В будущем компилятор сможет убирать проверку, если докажет границу.
 2. **Сдвиги** (`<<`, `>>`) проверяют только величину сдвига; выдвинутые биты теряются, как
    во всех процессорах. `>>` для знаковых чисел — арифметический (сохраняет знак).
-3. **`T.TryFrom(дробное)` отбрасывает дробную часть** (`int32.TryFrom(2.7)` → `Some(2)`);
+3. **`T.FromChecked(дробное)` отбрасывает дробную часть** (`int32.FromChecked(2.7)` → `Some(2)`);
    `None` — только если значение не помещается в тип или это NaN.
 4. **`float32` в интерпретаторе** хранится как `f64`, но каждый результат округляется до
    `f32` — так ответы совпадут с будущим машинным кодом.

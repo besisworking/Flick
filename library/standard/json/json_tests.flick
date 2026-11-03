@@ -476,7 +476,7 @@ test WrittenDocumentsReadBack
             }
             else
             {
-                json.AddInteger(int64.WrappingFrom(bits))
+                json.AddInteger(int64.FromWrapping(bits))
             }
         }
         json.EndArray()
@@ -505,7 +505,7 @@ test WrittenDocumentsReadBack
             }
             else
             {
-                Test.Expect(read == float64.NearestFrom(int64.WrappingFrom(bits)))
+                Test.Expect(read == float64.FromNearest(int64.FromWrapping(bits)))
             }
         }
     }
@@ -535,10 +535,10 @@ test DamagedDocumentsNeverStopTheProgram
                 bytes[position] = source[position]
             }
             // Несколько байтов заменяются на «опасные» для разбора или случайные ASCII.
-            let changes = index.WrappingFrom(random.NextBelow(4)) + 1
+            let changes = index.FromWrapping(random.NextBelow(4)) + 1
             for (let _ in 0..changes)
             {
-                let place = index.WrappingFrom(random.NextBelow(uint64.WrappingFrom(source.count)))
+                let place = index.FromWrapping(random.NextBelow(uint64.FromWrapping(source.count)))
                 let choice = random.NextBelow(12)
                 uint64 replacement = match (choice)
                 {
@@ -554,10 +554,10 @@ test DamagedDocumentsNeverStopTheProgram
                     9 => 48
                     _ => 32 + random.NextBelow(95)
                 }
-                bytes[place] = uint8.WrappingFrom(replacement)
+                bytes[place] = uint8.FromWrapping(replacement)
             }
             // Длина тоже обрезается.
-            let length = source.count - index.WrappingFrom(random.NextBelow(8))
+            let length = source.count - index.FromWrapping(random.NextBelow(8))
             let text = match (frame.TextFromBytes(bytes[0..length]))
             {
                 Ok(text) => text
@@ -579,7 +579,7 @@ test DamagedDocumentsNeverStopTheProgram
                         {
                             let value = JsonValue{
                                 document: document,
-                                node: uint32.WrappingFrom(node)
+                                node: uint32.FromWrapping(node)
                             }
                             for (let item in 0..value.Count())
                             {

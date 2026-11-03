@@ -164,7 +164,7 @@ extend BitSet
         {
             if (candidates != 0)
             {
-                return Option.Some(word * 64 + index.From(candidates.TrailingZeros()))
+                return Option.Some(word * 64 + index.From(candidates.CountTrailingZeros()))
             }
             word = word + 1
             if (word == this.words.count)
@@ -206,7 +206,7 @@ extend BitSetCursor
         {
             return Option.None
         }
-        let lowest = this.remaining.TrailingZeros()
+        let lowest = this.remaining.CountTrailingZeros()
         // Младшая единица снята: x & (x − 1).
         this.remaining = this.remaining & this.remaining - 1
         return Option.Some(this.word * 64 + index.From(lowest))

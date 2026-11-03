@@ -29,7 +29,7 @@ struct GpuWalk {
     arrays: Vec<(SymbolId, bool)>,
     /// Текстуры-параметры ядра или шейдера: символ и пишет ли в неё ядро (`exclusive`).
     textures: Vec<(SymbolId, bool)>,
-    /// Массивы счётчиков (`GpuAtomicArray`): только через их неделимые операции.
+    /// Массивы счётчиков (`GpuArrayAtomic`): только через их неделимые операции.
     atomic_arrays: Vec<SymbolId>,
     /// Больше нуля — внутри `if (thread.localIndex == 0)`: здесь один поток на группу.
     leader_depth: usize,
@@ -127,7 +127,7 @@ impl EffectChecker<'_> {
                 continue;
             }
             if self.is_named_builtin(parameter_type, "GpuTexture")
-                || self.is_named_builtin(parameter_type, "GpuFloatTexture")
+                || self.is_named_builtin(parameter_type, "GpuTextureFloat")
             {
                 if is_root {
                     walk.textures
@@ -143,17 +143,17 @@ impl EffectChecker<'_> {
                 continue;
             }
             if self.is_gpu_array(parameter_type) {
-                if is_kernel && self.is_named_builtin(parameter_type, "GpuAtomicArray") {
+                if is_kernel && self.is_named_builtin(parameter_type, "GpuArrayAtomic") {
                     walk.atomic_arrays.push(symbol);
                 } else if is_kernel {
                     walk.arrays
                         .push((symbol, parameter.passing == Some(PassingMode::Exclusive)));
-                } else if is_root && !self.is_named_builtin(parameter_type, "GpuAtomicArray") {
+                } else if is_root && !self.is_named_builtin(parameter_type, "GpuArrayAtomic") {
                     // Шейдер читает свой массив по любому номеру (писать — нельзя: он `shared`).
                     walk.arrays.push((symbol, false));
                 } else {
-                    let array_word = if self.is_named_builtin(parameter_type, "GpuAtomicArray") {
-                        "GpuAtomicArray"
+                    let array_word = if self.is_named_builtin(parameter_type, "GpuArrayAtomic") {
+                        "GpuArrayAtomic"
                     } else {
                         "GpuArray"
                     };
@@ -343,10 +343,10 @@ impl EffectChecker<'_> {
                         found.push((
                             expression.span,
                             format!(
-                                "kernel `{name}` uses `{}` only through its atomic operations: `{}.WrappingAdd(i, 1)`",
+                                "kernel `{name}` uses `{}` only through its atomic operations: `{}.AddWrapping(i, 1)`",
                                 path_name.text, path_name.text
                             ),
-                            "a `GpuAtomicArray` cannot be copied or passed on inside the GPU code"
+                            "a `GpuArrayAtomic` cannot be copied or passed on inside the GPU code"
                                 .to_string(),
                         ));
                     } else if walk.textures.iter().any(|(texture, _)| *texture == symbol) {
@@ -557,13 +557,13 @@ impl EffectChecker<'_> {
                 owner.location.is_none()
                     && (PRIMITIVE_NAMES.contains(&owner.name.as_str())
                         || (owner.name == "GpuArray" && symbol.name == "Count" && walk.is_root)
-                        || (owner.name == "GpuAtomicArray"
+                        || (owner.name == "GpuArrayAtomic"
                             && symbol.name != "Release"
                             && walk.is_kernel)
                         || (owner.name == "GroupValues" && walk.is_kernel)
                         // Текстура бывает только у ядра или шейдера (иначе уже сказано о
                         // параметре).
-                        || ((owner.name == "GpuTexture" || owner.name == "GpuFloatTexture")
+                        || ((owner.name == "GpuTexture" || owner.name == "GpuTextureFloat")
                             && !matches!(
                                 symbol.name.as_str(),
                                 "Release" | "WritePixels" | "BuildMipmaps" | "Levels"
@@ -687,12 +687,12 @@ impl EffectChecker<'_> {
         }
     }
 
-    /// `GpuArray`, `GpuAtomicArray` или `GpuTexture`: память, общая с процессором.
+    /// `GpuArray`, `GpuArrayAtomic` или `GpuTexture`: память, общая с процессором.
     fn is_gpu_array(&self, value_type: &Type) -> bool {
         self.is_named_builtin(value_type, "GpuArray")
-            || self.is_named_builtin(value_type, "GpuAtomicArray")
+            || self.is_named_builtin(value_type, "GpuArrayAtomic")
             || self.is_named_builtin(value_type, "GpuTexture")
-            || self.is_named_builtin(value_type, "GpuFloatTexture")
+            || self.is_named_builtin(value_type, "GpuTextureFloat")
     }
 
     /// Имя — значения группы (`let values = thread.ShareWithGroup(value)`).

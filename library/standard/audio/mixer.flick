@@ -169,12 +169,12 @@ extend Mixer
     }
 
     /// Общая громкость всего вывода (не меньше 0; 1 — как записано).
-    public realtime function void SetMasterVolume(exclusive this, float32 volume)
+    public realtime function void SetVolumeMaster(exclusive this, float32 volume)
     {
         this.masterVolume = volume.Maximum(0.0)
     }
 
-    public realtime function float32 MasterVolume(this)
+    public realtime function float32 VolumeMaster(this)
     {
         return this.masterVolume
     }
@@ -247,7 +247,7 @@ realtime function uint64 StepOf(uint32 soundRate, uint32 outputRate, float32 spe
 {
     let limited = float64.From(speed.Maximum(0.0).Minimum(FastestSpeed))
     let step = float64.From(soundRate) * limited / float64.From(outputRate) * 4294967296.0
-    return uint64.TryFrom(step.Round()).Or(0)
+    return uint64.FromChecked(step.Round()).Or(0)
 }
 
 /// Громкость левого и правого каналов (в `x` и `y`).
@@ -283,7 +283,7 @@ realtime function boolean MixVoice(exclusive Voice voice, exclusive Array<float3
             voice.position = voice.position % soundLength
         }
         let frame = index.From(voice.position >> 32)
-        let fraction = float32.NearestFrom(voice.position & 0xFFFF_FFFF) / 4294967296.0
+        let fraction = float32.FromNearest(voice.position & 0xFFFF_FFFF) / 4294967296.0
         // Следующий момент для интерполяции: в повторе — начало звука, иначе — тот же.
         mutable index next = frame + 1
         if (next == frameCount)
@@ -322,6 +322,6 @@ public realtime function void ConvertToSigned16(
     for (let place in 0..samples.count)
     {
         let scaled = (samples[place].Maximum(-1.0).Minimum(1.0) * 32767.0).Round()
-        output[place] = int16.TryFrom(scaled).Or(0)
+        output[place] = int16.FromChecked(scaled).Or(0)
     }
 }

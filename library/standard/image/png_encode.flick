@@ -51,7 +51,7 @@ public function Result<Array<uint8>, MemoryError> EncodePng(shared Region frame,
 /// данных. Ответ — место следующего куска.
 function index FinishChunk(exclusive Array<uint8> file, index start, uint32 kind, index size)
 {
-    file.WriteBigEndian32(start, uint32.WrappingFrom(size))
+    file.WriteBigEndian32(start, uint32.FromWrapping(size))
     file.WriteBigEndian32(start + 4, kind)
     let checksum = Crc32(file[start + 4..start + 8 + size])
     file.WriteBigEndian32(start + 8 + size, checksum)
@@ -73,13 +73,13 @@ function void FilterRow(
         mutable uint64 cost = 0
         for (let column in 0..rowBytes)
         {
-            let value = Filtered(pixels, row, column, rowBytes, uint8.WrappingFrom(filter))
+            let value = Filtered(pixels, row, column, rowBytes, uint8.FromWrapping(filter))
             // Байт как число со знаком: маленькие разности — в обе стороны от нуля.
-            cost = cost + uint64.From(value.Minimum(uint8.WrappingFrom(256 - int32.From(value))))
+            cost = cost + uint64.From(value.Minimum(uint8.FromWrapping(256 - int32.From(value))))
         }
         if (filter == 0 || cost < bestCost)
         {
-            bestFilter = uint8.WrappingFrom(filter)
+            bestFilter = uint8.FromWrapping(filter)
             bestCost = cost
         }
     }
@@ -115,9 +115,9 @@ function uint8 Filtered(Array<uint8> pixels, index row, index column, index rowB
     return match (filter)
     {
         0 => current
-        1 => current.WrappingSubtract(left)
-        2 => current.WrappingSubtract(above)
-        3 => current.WrappingSubtract(uint8.WrappingFrom((uint32.From(left) + uint32.From(above)) / 2))
-        _ => current.WrappingSubtract(Paeth(left, above, corner))
+        1 => current.SubtractWrapping(left)
+        2 => current.SubtractWrapping(above)
+        3 => current.SubtractWrapping(uint8.FromWrapping((uint32.From(left) + uint32.From(above)) / 2))
+        _ => current.SubtractWrapping(Paeth(left, above, corner))
     }
 }

@@ -41,7 +41,7 @@ impl Lowerer<'_> {
                 ("texels".to_string(), IrType::Array(Box::new(UINT32))),
                 // Уровней детализации: точки всех уровней — подряд в `texels`.
                 ("levels".to_string(), UINT32),
-                // Цвета sRGB (`Gpu.NewSrgbTexture`): ступени — в гамме sRGB, чтение и
+                // Цвета sRGB (`Gpu.NewTextureSrgb`): ступени — в гамме sRGB, чтение и
                 // сглаживание дают линейную яркость, запись кодирует обратно.
                 ("srgb".to_string(), IrType::Boolean),
             ],
@@ -50,14 +50,14 @@ impl Lowerer<'_> {
         id
     }
 
-    /// Раскладка `GpuFloatTexture`: точки — по четыре `float32` (`vector4_float32`).
+    /// Раскладка `GpuTextureFloat`: точки — по четыре `float32` (`vector4_float32`).
     pub(crate) fn gpu_float_texture_layout(&mut self) -> StructId {
         if let Some(id) = self.gpu_float_texture_layout {
             return id;
         }
         let id = StructId(self.module.structs.len());
         self.module.structs.push(StructLayout {
-            name: "GpuFloatTexture".to_string(),
+            name: "GpuTextureFloat".to_string(),
             fields: vec![
                 ("region".to_string(), IrType::Region),
                 ("width".to_string(), UINT32),
@@ -146,7 +146,7 @@ impl Lowerer<'_> {
         ))
     }
 
-    /// `Gpu.NewTexture(width, height, color)` (и `Gpu.NewFloatTexture`): регион ровно на все
+    /// `Gpu.NewTexture(width, height, color)` (и `Gpu.NewTextureFloat`): регион ровно на все
     /// точки, залитые цветом.
     pub(crate) fn lower_gpu_new_texture(
         &mut self,
@@ -591,7 +591,7 @@ fn checked(operator: BinaryOperator, left: ValueId, right: ValueId) -> Operation
     }
 }
 
-/// `GpuFloatTexture.Read(texture, x, y) → цвет`: точка как есть.
+/// `GpuTextureFloat.Read(texture, x, y) → цвет`: точка как есть.
 fn build_float_read(texture_type: IrType) -> intermediate_representation::Function {
     let mut emit = Emit::new(
         texture_functions::FLOAT_READ,
@@ -1488,7 +1488,7 @@ fn build_write_pixels(texture_type: IrType) -> intermediate_representation::Func
 }
 
 /// `GpuTexture.Write(texture, x, y, color)`: цвет — четырьмя байтами (`pack`) или, у
-/// `GpuFloatTexture`, как есть.
+/// `GpuTextureFloat`, как есть.
 fn build_write(
     texture_type: IrType,
     pack: Option<(FunctionId, FunctionId)>,

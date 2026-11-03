@@ -48,9 +48,9 @@ test TextIsDrawnFromTheAtlasOverTheFrame
         let origin = vector2_float32{x: 4.0, y: 24.0}
         let white = vector4_float32.Filled(1.0)
         // «O» — на следующей строке: рамки соседних букв в строке перекрываются.
-        let next = AddTextCorners(corners, 0, font, atlas, placed, "A\nO", origin, white)
+        let next = ShowText(corners, 0, font, atlas, placed, "A\nO", origin, white)
         Test.ExpectEqual(next, 12)
-        FinishTextCorners(corners, next)
+        HideTextAfter(corners, next)
         var picture = match (Gpu.NewTexture(
             48,
             32,
@@ -61,7 +61,7 @@ test TextIsDrawnFromTheAtlasOverTheFrame
             Error(_) => return
         }
         let size = vector2_float32{x: 48.0, y: 32.0}
-        match (Gpu.Draw(PlaceTextCorner, ShadeText, corners, picture, size, atlasTexture))
+        match (Gpu.Draw(ShadeTextCorner, ShadeTextPixel, corners, picture, size, atlasTexture))
         {
             Ok(_) => {}
             Error(_) => return
@@ -72,8 +72,8 @@ test TextIsDrawnFromTheAtlasOverTheFrame
             Some(place) => place
             None => return
         }
-        let left = uint32.TryFrom(4 + first.left).Or(0)
-        let top = uint32.TryFrom(24 - first.top).Or(0)
+        let left = uint32.FromChecked(4 + first.left).Or(0)
+        let top = uint32.FromChecked(24 - first.top).Or(0)
         mutable boolean same = true
         mutable uint32 lit = 0
         for (let row in 0..first.height)
@@ -82,7 +82,7 @@ test TextIsDrawnFromTheAtlasOverTheFrame
             {
                 let coverage = pixels[index.From(((first.y + row) * 64 + first.x + column) * 4 + 3)]
                 let shown = picture.Read(left + column, top + row).x
-                let expected = float32.NearestFrom(coverage) / 255.0
+                let expected = float32.FromNearest(coverage) / 255.0
                 if ((shown - expected).Absolute() > 0.005)
                 {
                     same = false
@@ -141,14 +141,14 @@ test TextSlotsRelayOnlyWhatChanged
         Test.ExpectEqual(value.End(), 24)
         let at = vector2_float32{x: 4.0, y: 20.0}
         let white = vector4_float32.Filled(1.0)
-        Test.Expect(label.Show(corners, font, atlas, "A", at, white))
+        Test.Expect(label.ShowText(corners, font, atlas, "A", at, white))
         // То же самое — ничего не делается.
-        Test.Expect(!label.Show(corners, font, atlas, "A", at, white))
-        Test.Expect(value.Show(corners, font, atlas, "O", at, white))
-        Test.Expect(!value.Show(corners, font, atlas, "O", at, white))
+        Test.Expect(!label.ShowText(corners, font, atlas, "A", at, white))
+        Test.Expect(value.ShowText(corners, font, atlas, "O", at, white))
+        Test.Expect(!value.ShowText(corners, font, atlas, "O", at, white))
         // Другой текст, место или цвет — перекладывается.
-        Test.Expect(value.Show(corners, font, atlas, "OA", at, white))
-        Test.Expect(value.Show(
+        Test.Expect(value.ShowText(corners, font, atlas, "OA", at, white))
+        Test.Expect(value.ShowText(
             corners,
             font,
             atlas,
@@ -156,7 +156,7 @@ test TextSlotsRelayOnlyWhatChanged
             vector2_float32{x: 5.0, y: 20.0},
             white
         ))
-        Test.Expect(value.Show(
+        Test.Expect(value.ShowText(
             corners,
             font,
             atlas,
@@ -166,16 +166,16 @@ test TextSlotsRelayOnlyWhatChanged
         ))
         // Новые глифы атласа — один раз перекладываются все места.
         Test.Expect(atlas.AddText(font, "S"))
-        Test.Expect(label.Show(corners, font, atlas, "A", at, white))
-        Test.Expect(!label.Show(corners, font, atlas, "A", at, white))
+        Test.Expect(label.ShowText(corners, font, atlas, "A", at, white))
+        Test.Expect(!label.ShowText(corners, font, atlas, "A", at, white))
         // Больше глифов, чем места: лишние не залезают в соседнее место.
-        Test.Expect(label.Show(corners, font, atlas, "AOS", at, white))
+        Test.Expect(label.ShowText(corners, font, atlas, "AOS", at, white))
         Test.Expect(corners.Read(6).color.w == 1.0)
         Test.Expect(corners.Read(12).color.w == 0.5)
         // Спрятанное место — пустые углы; показ после этого снова перекладывает.
-        label.Hide(corners)
+        label.HideText(corners)
         Test.Expect(corners.Read(0).color.w == 0.0)
-        Test.Expect(label.Show(corners, font, atlas, "A", at, white))
+        Test.Expect(label.ShowText(corners, font, atlas, "A", at, white))
     }
 }
 
@@ -212,31 +212,31 @@ test TextSlotsRelayOnlyTheChangedTail
         }
         let at = vector2_float32{x: 2.0, y: 12.0}
         let white = vector4_float32.Filled(1.0)
-        Test.Expect(line.Show(corners, font, atlas, "AOAO", at, white))
+        Test.Expect(line.ShowText(corners, font, atlas, "AOAO", at, white))
         Test.ExpectEqual(line.RelaidGlyphCount(), 4)
         // Последний символ другой — один глиф.
-        Test.Expect(line.Show(corners, font, atlas, "AOAS", at, white))
+        Test.Expect(line.ShowText(corners, font, atlas, "AOAS", at, white))
         Test.ExpectEqual(line.RelaidGlyphCount(), 1)
         // Дописали — только новые.
-        Test.Expect(line.Show(corners, font, atlas, "AOASSA", at, white))
+        Test.Expect(line.ShowText(corners, font, atlas, "AOASSA", at, white))
         Test.ExpectEqual(line.RelaidGlyphCount(), 2)
         // Укоротили — перекладывать нечего, хвост гаснет.
-        Test.Expect(line.Show(corners, font, atlas, "AO", at, white))
+        Test.Expect(line.ShowText(corners, font, atlas, "AO", at, white))
         Test.ExpectEqual(line.RelaidGlyphCount(), 0)
         Test.Expect(corners.Read(12).color.w == 0.0)
         // Углы — те же, что у места, разложенного заново целиком.
-        Test.Expect(line.Show(corners, font, atlas, "AOSA", at, white))
+        Test.Expect(line.ShowText(corners, font, atlas, "AOSA", at, white))
         var fresh = match (TextSlot.Create(frame, 30, 4))
         {
             Ok(slot) => slot
             Error(_) => return
         }
-        Test.Expect(fresh.Show(corners, font, atlas, "AOSA", at, white))
+        Test.Expect(fresh.ShowText(corners, font, atlas, "AOSA", at, white))
         mutable boolean same = true
         for (let corner in 0..24)
         {
-            let tail = corners.Read(uint32.WrappingFrom(corner))
-            let whole = corners.Read(uint32.WrappingFrom(corner) + 30)
+            let tail = corners.Read(uint32.FromWrapping(corner))
+            let whole = corners.Read(uint32.FromWrapping(corner) + 30)
             if (tail.place.x != whole.place.x ||
                 tail.place.y != whole.place.y ||
                 tail.atlasPoint.x != whole.atlasPoint.x)
@@ -246,7 +246,7 @@ test TextSlotsRelayOnlyTheChangedTail
         }
         Test.Expect(same)
         // Другой цвет — всё заново.
-        Test.Expect(line.Show(
+        Test.Expect(line.ShowText(
             corners,
             font,
             atlas,
@@ -296,16 +296,16 @@ test TextSlotsContinueAfterLineBreaks
         }
         let at = vector2_float32{x: 2.0, y: 12.0}
         let white = vector4_float32.Filled(1.0)
-        Test.Expect(line.Show(corners, font, atlas, "AO\nS", at, white))
+        Test.Expect(line.ShowText(corners, font, atlas, "AO\nS", at, white))
         // Изменение после перевода строки: «AO» остаются, «SA» — заново, с начала строки.
-        Test.Expect(line.Show(corners, font, atlas, "AO\n\nSA", at, white))
+        Test.Expect(line.ShowText(corners, font, atlas, "AO\n\nSA", at, white))
         Test.ExpectEqual(line.RelaidGlyphCount(), 2)
-        Test.Expect(fresh.Show(corners, font, atlas, "AO\n\nSA", at, white))
+        Test.Expect(fresh.ShowText(corners, font, atlas, "AO\n\nSA", at, white))
         mutable boolean same = true
         for (let corner in 0..24)
         {
-            let tail = corners.Read(uint32.WrappingFrom(corner))
-            let whole = corners.Read(uint32.WrappingFrom(corner) + 60)
+            let tail = corners.Read(uint32.FromWrapping(corner))
+            let whole = corners.Read(uint32.FromWrapping(corner) + 60)
             if (tail.place.x != whole.place.x || tail.place.y != whole.place.y)
             {
                 same = false

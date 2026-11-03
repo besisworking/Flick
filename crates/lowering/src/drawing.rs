@@ -62,7 +62,7 @@ struct DrawContext {
     /// Настройки пиксельного шейдера: смешивание и стороны.
     blending: Blending,
     faces: Faces,
-    /// Цель — `GpuFloatTexture`: цвет пишется без обрезки до 0…1.
+    /// Цель — `GpuTextureFloat`: цвет пишется без обрезки до 0…1.
     float_target: bool,
 }
 

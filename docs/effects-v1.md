@@ -31,7 +31,7 @@ interrupt_handler touches_hardware function void OnDevice()
 ## 2. Правила
 
 1. **`realtime` вызывает только `realtime`.** Иначе граница времени теряется. Встроенные методы
-   (`int64.From`, `WrappingAdd` и другие) короткие и разрешены везде.
+   (`int64.From`, `AddWrapping` и другие) короткие и разрешены везде.
 2. **В `realtime` циклы ограничены:** `for` по массиву или диапазону, `while` с
    `maximum_iterations`. Бесконечный `loop` и `while` без границы — ошибки.
 3. **В `realtime` нет рекурсии**, даже через другие функции (`Ping` → `Pong` → `Ping`):

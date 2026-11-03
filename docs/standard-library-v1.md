@@ -120,10 +120,10 @@ import standard.math.Clamp
 
 | `SortBy(values, isBefore)` | любой тип по правилу `realtime function boolean(T, T)`: `SortBy(enemies, IsCloser)` |
 | `SortByKey(values, key)` | по числу-ключу `realtime function float32(T)`: `SortByKey(sprites, DepthOf)` — ключ считается заново при каждом сравнении, поэтому дешёвый (поле) |
-| `SortStableBy(values, scratch, isBefore)` | как `SortBy`, но равные остаются в исходном порядке; `scratch` — массив той же длины (обычно из кадрового региона) |
+| `SortByStable(values, scratch, isBefore)` | как `SortBy`, но равные остаются в исходном порядке; `scratch` — массив той же длины (обычно из кадрового региона) |
 
 `Sort`, `SortBy`, `SortByKey` — пирамидальная сортировка: O(n log n) в худшем случае, без
-рекурсии и без памяти — `realtime`. `SortStableBy` — слияние: вставками по 16, затем
+рекурсии и без памяти — `realtime`. `SortByStable` — слияние: вставками по 16, затем
 слияние снизу вверх через `scratch`; тоже O(n log n) и `realtime`. Стабильность нужна,
 когда порядок равных виден: прозрачные спрайты одной глубины не должны мерцать от кадра к кадру.
 
@@ -138,13 +138,13 @@ import standard.math.Clamp
 | `Tangent(radians)`, `ArcTangent(value)`, `ArcTangent2(y, x)`, `ArcSine(value)`, `ArcCosine(value)` | `float32`, погрешность < 10⁻⁶, тоже только сложения, умножения, деления (и корень у `ArcSine`/`ArcCosine`) — одинаково везде; `ArcTangent2` — угол точки от −π до π |
 | `Pi`, `HalfPi`, `TwoPi` | постоянные |
 | `Exponential(x)`, `Logarithm(x)`, `Power(base, exponent)`, `LogarithmOfTwo` | eˣ, ln x, xʸ (`float32`): только сложения, умножения и биты числа — одинаково везде, можно в константах; погрешность eˣ и ln x — меньше единицы последнего знака `float32` (≈10⁻⁷), у `Power` растёт с \|y·ln x\| |
-| `InverseInterpolate(from, to, value)`, `Remap(value, fromLow, fromHigh, toLow, toHigh)` | где значение между концами; перевод из одного отрезка в другой |
-| `SmoothStep(low, high, value)`, `SmootherStep(...)` | плавные ступеньки 0 → 1 (`3t² − 2t³`, `6t⁵ − 15t⁴ + 10t³`) |
+| `InterpolateInverse(from, to, value)`, `Remap(value, fromLow, fromHigh, toLow, toHigh)` | где значение между концами; перевод из одного отрезка в другой |
+| `SmoothStep(low, high, value)`, `SmoothStepSmoother(...)` | плавные ступеньки 0 → 1 (`3t² − 2t³`, `6t⁵ − 15t⁴ + 10t³`) |
 | `Damp(current, target, rate, seconds)`, `DampVector3(...)` | приближение к цели, не зависящее от частоты кадров: за секунду остаётся `e^(−rate)` расстояния (камера, сглаживание ввода) |
 | `MoveTowards(current, target, maximumStep)`, `WrapAngle(radians)` | шаг к цели без перелёта; угол в −π…π |
 | `CatmullRom(a, b, c, d, amount)`, `CubicBezier(start, startHandle, endHandle, end, amount)` | точки кривых `vector3_float32`: сплайн через все точки пути (от `b` к `c`) и кривая Безье |
 | `EaseIn/Out/InOutQuadratic`, `EaseIn/Out/InOutCubic`, `EaseOutBack`, `EaseOutElastic`, `EaseOutBounce` | кривые движения 0 → 1 для интерфейса и анимации |
-| `Noise3(point)`, `Noise2(point)`, `FractalNoise3(point, octaves)`, `FractalNoise2(...)` | градиентный шум Перлина (улучшенный, 2002): плавное поле около −1…1, ноль на целой решётке, период 256; фрактальный — слои вдвое мельче и слабее. Рельеф, облака, огонь, дрожание камеры; совпадает с образцом Перлина до 10⁻⁶ |
+| `Noise3(point)`, `Noise2(point)`, `NoiseFractal3(point, octaves)`, `NoiseFractal2(...)` | градиентный шум Перлина (улучшенный, 2002): плавное поле около −1…1, ноль на целой решётке, период 256; фрактальный — слои вдвое мельче и слабее. Рельеф, облака, огонь, дрожание камеры; совпадает с образцом Перлина до 10⁻⁶ |
 
 `Matrix4` — матрица 4×4 по столбцам (`column0`…`column3` — `vector4_float32`):
 `Identity()`, `Translation(x, y, z)`, `Scaling(x, y, z)`, `RotationAroundX/Y/Z(radians)`,
@@ -209,7 +209,7 @@ for (let model in models.Items())
 grid.Clear()
 for (let place in 0..bodies.count)
 {
-    let _ = grid.Insert(uint32.WrappingFrom(place), bodies[place].box)
+    let _ = grid.Insert(uint32.FromWrapping(place), bodies[place].box)
 }
 found.Clear()
 let _ = grid.Query(player.box, found)
@@ -266,7 +266,7 @@ for (let other in found.Items())
 недавних цветов (256 байт) — в регионе `frame`.
 
 `TextureFromImage(image, mipmaps)` → `Result<GpuTexture, GpuError>` — картинка сразу в
-текстуру sRGB (`Gpu.NewSrgbTexture` + `WritePixels`; байты PNG и QOI — уже sRGB, чтение даёт
+текстуру sRGB (`Gpu.NewTextureSrgb` + `WritePixels`; байты PNG и QOI — уже sRGB, чтение даёт
 линейную яркость); `mipmaps = true` — ещё и уровни детализации (`BuildMipmaps`, для 3D).
 Пример ниже делает то же вручную — с текстурой UNORM, где байты читаются как есть.
 
@@ -362,7 +362,7 @@ ffmpeg совпадают с декодером libvorbis с точностью 
 | `mixer.SetVolume(handle, volume, pan)`, `mixer.SetSpeed(handle, speed)` | менять на ходу |
 | `mixer.Mix(output)` | следующие `output.count / 2` моментов в стерео-буфер; итог ограничен от −1 до 1; доигравшие голоса освобождаются |
 | `mixer.MixOnto(output)` | то же, но голоса добавляются к тому, что уже в `output` (к музыке), и ограничивается всё вместе |
-| `mixer.SetMasterVolume(volume)`, `mixer.MasterVolume()` | общая громкость всего вывода (вместе с музыкой в `MixOnto`) |
+| `mixer.SetVolumeMaster(volume)`, `mixer.VolumeMaster()` | общая громкость всего вывода (вместе с музыкой в `MixOnto`) |
 | `mixer.SetMuted(muted)`, `mixer.IsMuted()` | заглушить: голоса идут дальше (звук не начинается заново, когда его вернут), вывод — тишина; так делается «без звука в фоне» |
 | `ConvertToSigned16(samples, output)` | в 16-битные целые для звуковой карты |
 
@@ -424,10 +424,10 @@ realtime function void SoundFrame(
 | `GlyphAtlas.Create(frame, width, height, capacity, scale)` | атлас глифов одного размера на одной картинке покрытия (полками, с промежутком в точку) |
 | `atlas.Add(font, glyph)`, `AddText(font, text)`, `Find(glyph)` | положить глиф, все глифы текста, найти место (`AtlasGlyph`: прямоугольник и смещение от пера) |
 | `atlas.ToRgba(pixels)` | атлас как RGBA для `GpuTexture.WritePixels`: белый, прозрачность — покрытие |
-| `AddTextCorners(corners, start, font, atlas, placed, text, origin, color)` | текст поверх кадра: углы глифов (`TextCorner`, шесть на глиф — два треугольника с картинкой из атласа) в `GpuArray` с места `start`; `origin` — начало линии первой строки в точках кадра; ответ — где продолжать (несколько текстов — один массив) |
-| `FinishTextCorners(corners, end)` | остаток массива — пустые треугольники: один массив служит текстам разной длины |
-| `TextSlot.Create(frame, start, glyphCapacity)`, `slot.Show(corners, font, atlas, text, origin, color)`, `slot.Hide(corners)`, `slot.End()`, `slot.RelaidGlyphCount()` | место текста в массиве углов: показывает текст и **раскладывает и перекладывает только изменившийся хвост** — глифы до первого отличного символа стоят на прежних местах (место глифа зависит лишь от символов перед ним), раскладка продолжается с пера после них (`Font.PlaceTextFrom`); сменились начало, цвет или атлас — всё заново. Цена — память прошлого показа (около 20 байтов на глиф) и сравнение строки; не нужно — `AddTextCorners` (раскладывает всё заново, без памяти). Проверено: углы хвоста — и после переводов строк — равны углам полной раскладки |
-| `PlaceTextCorner`, `ShadeText` | шейдеры текста для `Gpu.Draw(PlaceTextCorner, ShadeText, corners, frame, frameSize, atlasTexture)`: точки кадра → экран, покрытие атласа — прозрачность цвета (`blend: alpha`) |
+| `ShowText(corners, start, font, atlas, placed, text, origin, color)` | текст поверх кадра: углы глифов (`TextCorner`, шесть на глиф — два треугольника с картинкой из атласа) в `GpuArray` с места `start`; `origin` — начало линии первой строки в точках кадра; ответ — где продолжать (несколько текстов — один массив) |
+| `HideTextAfter(corners, end)` | остаток массива — пустые треугольники: один массив служит текстам разной длины |
+| `TextSlot.Create(frame, start, glyphCapacity)`, `slot.ShowText(corners, font, atlas, text, origin, color)`, `slot.HideText(corners)`, `slot.End()`, `slot.RelaidGlyphCount()` | место текста в массиве углов: показывает текст и **раскладывает и перекладывает только изменившийся хвост** — глифы до первого отличного символа стоят на прежних местах (место глифа зависит лишь от символов перед ним), раскладка продолжается с пера после них (`Font.PlaceTextFrom`); сменились начало, цвет или атлас — всё заново. Цена — память прошлого показа (около 20 байтов на глиф) и сравнение строки; не нужно — `ShowText` (раскладывает всё заново, без памяти). Проверено: углы хвоста — и после переводов строк — равны углам полной раскладки |
+| `ShadeTextCorner`, `ShadeTextPixel` | шейдеры текста для `Gpu.Draw(ShadeTextCorner, ShadeTextPixel, corners, frame, frameSize, atlasTexture)`: точки кадра → экран, покрытие атласа — прозрачность цвета (`blend: alpha`) |
 
 Рамка картинки — по точкам контура (с управляющими), округлённым до 1/64 точки, как у
 FreeType. Проверки — на проверочном шрифте (`tools/font_tests`): картинки глифов совпадают с
@@ -598,7 +598,7 @@ capacity, filler)`, `sender.Send(value)` → `boolean` (`false` — полон),
 | Вызов | Результат |
 |---|---|
 | `frame.ReadFile(path)` | `Result<Array<uint8>, FileError>` — байты файла в регионе `frame` |
-| `frame.ReadTextFile(path)` | `Result<Text, FileError>` — то же с проверкой UTF-8 |
+| `frame.ReadFileText(path)` | `Result<Text, FileError>` — то же с проверкой UTF-8 |
 | `File.Write(path, bytes)` | `Result<void, FileError>` — создаёт или заменяет файл |
 | `File.WriteText(path, text)` | `Result<void, FileError>` |
 | `File.Exists(path)` | `boolean` |
@@ -671,8 +671,8 @@ may_block function int32 Main(Array<Text> arguments)
 
 `Key` — встроенное перечисление: `Key.A`…`Key.Z`, `Key.Digit0`…`Key.Digit9`, `Key.F1`…`Key.F12`,
 `Key.Left`, `Right`, `Up`, `Down`, `Space`, `Enter`, `Escape`, `Tab`, `Backspace`, `Insert`,
-`Delete`, `Home`, `End`, `PageUp`, `PageDown`, `LeftShift`, `RightShift`, `LeftControl`,
-`RightControl`, `LeftAlt`, `RightAlt`, знаки (`Minus`, `Equals`, `LeftBracket`, `RightBracket`,
+`Delete`, `Home`, `End`, `PageUp`, `PageDown`, `ShiftLeft`, `ShiftRight`, `ControlLeft`,
+`ControlRight`, `AltLeft`, `AltRight`, знаки (`Minus`, `Equals`, `BracketLeft`, `BracketRight`,
 `Backslash`, `Semicolon`, `Apostrophe`, `Grave`, `Comma`, `Period`, `Slash`) и кнопки мыши
 `MouseLeft`, `MouseRight`, `MouseMiddle`. Клавиши названы **по месту** на клавиатуре (коды USB
 HID): на русской раскладке клавиша «Ф» — это `Key.A`, поэтому WASD работает при любой
@@ -685,7 +685,7 @@ may_block function int32 Main()
     {
         return 1
     }
-    var frame = match (Gpu.NewSrgbTexture(640, 360, vector4_float32.Filled(0.0)))
+    var frame = match (Gpu.NewTextureSrgb(640, 360, vector4_float32.Filled(0.0)))
     {
         Ok(texture) => texture
         Error(_) => { return 2 }
@@ -710,7 +710,7 @@ may_block function int32 Main()
 монитор): это выбор пользователя, игра его не видит и не меняется — так и задумано для Clutch
 OS (режим выбирает система, `Screen.Open`/`Show` одинаковы).
 
-Цвета: текстура sRGB (`Gpu.NewSrgbTexture`) показывается как есть, обычная — как линейная
+Цвета: текстура sRGB (`Gpu.NewTextureSrgb`) показывается как есть, обычная — как линейная
 яркость (показ кодирует её в sRGB). Пример — `examples/screen` (шар на стрелках, WASD и мыши).
 
 **Как это сделано сейчас.** В Windows — окно user32; клавиши — из сообщений окна. Кадр, если
@@ -738,12 +738,12 @@ OS (режим выбирает система, `Screen.Open`/`Show` одина�
 | `Gamepad.IsConnected(player)` | `boolean` |
 | `Gamepad.IsButtonDown(player, button)` | `boolean`: кнопка нажата сейчас |
 | `Gamepad.WasButtonPressed(player, button)` | `boolean`: нажата с прошлого кадра |
-| `Gamepad.LeftStick(player)`, `Gamepad.RightStick(player)` | `vector2_float32`: от −1 до 1, `x` — вправо, `y` — вниз (как у экрана и мыши); круглая мёртвая зона — внутри 0, дальше от 0 до 1 по длине |
-| `Gamepad.LeftTrigger(player)`, `Gamepad.RightTrigger(player)` | `float32`: 0…1 (с порогом от дребезга) |
+| `Gamepad.StickLeft(player)`, `Gamepad.StickRight(player)` | `vector2_float32`: от −1 до 1, `x` — вправо, `y` — вниз (как у экрана и мыши); круглая мёртвая зона — внутри 0, дальше от 0 до 1 по длине |
+| `Gamepad.TriggerLeft(player)`, `Gamepad.TriggerRight(player)` | `float32`: 0…1 (с порогом от дребезга) |
 | `Gamepad.Vibrate(player, low, high)` | вибрация: низкий (сильный) и высокий (лёгкий) моторы, 0…1; держится, пока её не сменят |
 
-`GamepadButton`: `A`, `B`, `X`, `Y`, `LeftShoulder`, `RightShoulder`, `Back`, `Start`, `LeftStick`,
-`RightStick` (нажатие стика), `Up`, `Down`, `Left`, `Right` (крестовина). Всё можно звать в
+`GamepadButton`: `A`, `B`, `X`, `Y`, `ShoulderLeft`, `ShoulderRight`, `Back`, `Start`, `StickLeft`,
+`StickRight` (нажатие стика), `Up`, `Down`, `Left`, `Right` (крестовина). Всё можно звать в
 `realtime`-коде. Ввод идёт только активному окну: пока игра в фоне, геймпады молчат и не
 вибрируют. Кнопки Sony названы по месту, как у Xbox: крест — `A`, круг — `B`, квадрат — `X`,
 треугольник — `Y`, Create/Share — `Back`, Options — `Start`.

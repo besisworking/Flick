@@ -431,7 +431,7 @@ impl<'a> Checker<'a> {
                     1
                 }
                 // Массив счётчиков видеокарты — тоже ресурс.
-                "GpuAtomicArray" => {
+                "GpuArrayAtomic" => {
                     self.library.gpu_atomic_array = Some(symbol_id);
                     self.resource_types.insert(symbol_id);
                     if let Some(&release) = self
@@ -445,7 +445,7 @@ impl<'a> Checker<'a> {
                     1
                 }
                 // Текстура видеокарты — тоже ресурс.
-                "GpuTexture" | "GpuFloatTexture" => {
+                "GpuTexture" | "GpuTextureFloat" => {
                     if symbol.name == "GpuTexture" {
                         self.library.gpu_texture = Some(symbol_id);
                     } else {
@@ -1041,14 +1041,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// `GpuTexture` или `GpuFloatTexture`.
+    /// `GpuTexture` или `GpuTextureFloat`.
     pub(crate) fn is_gpu_texture(&self, value_type: &Type) -> bool {
         matches!(self.underlying(value_type), Type::Named { symbol, .. }
             if Some(symbol) == self.library.gpu_texture
                 || Some(symbol) == self.library.gpu_float_texture)
     }
 
-    /// Тип элементов `GpuAtomicArray<T>`.
+    /// Тип элементов `GpuArrayAtomic<T>`.
     pub(crate) fn gpu_atomic_array_element(&self, value_type: &Type) -> Option<Type> {
         match self.underlying(value_type) {
             Type::Named { symbol, arguments } if Some(symbol) == self.library.gpu_atomic_array => {

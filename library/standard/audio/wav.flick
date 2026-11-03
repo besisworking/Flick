@@ -35,7 +35,7 @@ extend Sound
     /// Длина в секундах.
     public realtime function float64 Seconds(this)
     {
-        return float64.NearestFrom(this.FrameCount()) / float64.From(this.sampleRate)
+        return float64.FromNearest(this.FrameCount()) / float64.From(this.sampleRate)
     }
 }
 
@@ -118,7 +118,7 @@ function Result<WaveLayout, AudioError> ReadWaveLayout(Array<uint8> bytes)
                 }
                 encoding = uint32.From(bytes.ReadLittleEndian16(start + 24))
             }
-            layout.encoding = uint16.WrappingFrom(encoding)
+            layout.encoding = uint16.FromWrapping(encoding)
             layout.channels = uint32.From(bytes.ReadLittleEndian16(start + 2))
             layout.sampleRate = bytes.ReadLittleEndian32(start + 4)
             layout.bitsPerSample = uint32.From(bytes.ReadLittleEndian16(start + 14))
@@ -179,13 +179,13 @@ realtime function float32 SampleAt(Array<uint8> bytes, index start, WaveLayout l
     // 8 бит — без знака с серединой 128; остальные — со знаком.
     if (bits == 8)
     {
-        return float32.NearestFrom(int32.WrappingFrom(raw) - 128) / 128.0
+        return float32.FromNearest(int32.FromWrapping(raw) - 128) / 128.0
     }
     // Знак: старший бит отсчёта растягивается на все 32 бита.
     let shift = 32 - bits
-    let signed = int32.WrappingFrom(raw << shift) >> shift
-    let scale = float32.NearestFrom(uint32.From(1) << (bits - 1))
-    return float32.NearestFrom(signed) / scale
+    let signed = int32.FromWrapping(raw << shift) >> shift
+    let scale = float32.FromNearest(uint32.From(1) << (bits - 1))
+    return float32.FromNearest(signed) / scale
 }
 
 /// `count` байтов (до 4) с места `start`, младший первым: у звука бывает 3 байта на

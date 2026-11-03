@@ -25,7 +25,7 @@ public may_block function int32 Main(Array<Text> arguments)
     {
         match (int32.Parse(arguments[3]))
         {
-            Some(number) => size = float32.NearestFrom(number)
+            Some(number) => size = float32.FromNearest(number)
             None =>
             {
                 Console.PrintLine("the size is not a number")
@@ -62,17 +62,18 @@ public may_block function int32 Main(Array<Text> arguments)
         }
         let count = font.PlaceText(arguments[1], scale, placed)
         // Размер картинки: ширина текста, строки по шагу, отступы.
-        let ascent = float32.NearestFrom(font.Ascent()) * scale
-        let lineStep = float32.NearestFrom(font.LineStep()) * scale
+        let ascent = float32.FromNearest(font.Ascent()) * scale
+        let lineStep = float32.FromNearest(font.LineStep()) * scale
         mutable float32 lowest = 0.0
         for (let number in 0..count)
         {
             lowest = lowest.Maximum(placed[number].y)
         }
-        let width = int32.TryFrom(font.TextWidth(arguments[1], scale).Ceiling()).Or(0) + 2 * Margin
-        let height = int32.TryFrom((lowest + lineStep).Ceiling()).Or(0) + 2 * Margin
-        let pixelCount = index.From(uint32.WrappingFrom(width)) *
-            index.From(uint32.WrappingFrom(height))
+        let width = int32.FromChecked(font.TextWidth(arguments[1], scale).Ceiling()).Or(0) +
+            2 * Margin
+        let height = int32.FromChecked((lowest + lineStep).Ceiling()).Or(0) + 2 * Margin
+        let pixelCount = index.From(uint32.FromWrapping(width)) *
+            index.From(uint32.FromWrapping(height))
         uint8 white = 255
         var pixels = match (files.NewArray(pixelCount * 4, white))
         {
@@ -90,17 +91,17 @@ public may_block function int32 Main(Array<Text> arguments)
                     Ok(bitmap) => bitmap
                     Error(_) => return 1
                 }
-                let penX = int32.TryFrom((glyph.x).Floor()).Or(0) + Margin
-                let baseline = int32.TryFrom((glyph.y + ascent).Floor()).Or(0) + Margin
+                let penX = int32.FromChecked((glyph.x).Floor()).Or(0) + Margin
+                let baseline = int32.FromChecked((glyph.y + ascent).Floor()).Or(0) + Margin
                 for (let row in 0..bitmap.height)
                 {
                     for (let column in 0..bitmap.width)
                     {
-                        let x = penX + bitmap.left + int32.WrappingFrom(column)
-                        let y = baseline - bitmap.top + int32.WrappingFrom(row)
+                        let x = penX + bitmap.left + int32.FromWrapping(column)
+                        let y = baseline - bitmap.top + int32.FromWrapping(row)
                         if (x >= 0 && y >= 0 && x < width && y < height)
                         {
-                            let at = (index.From(uint32.WrappingFrom(y)) * index.From(uint32.WrappingFrom(width)) + index.From(uint32.WrappingFrom(x))) *
+                            let at = (index.From(uint32.FromWrapping(y)) * index.From(uint32.FromWrapping(width)) + index.From(uint32.FromWrapping(x))) *
                                 4
                             let coverage = bitmap.coverage[index.From(row) * index.From(bitmap.width) + index.From(column)]
                             let shade = pixels[at].Minimum(255 - coverage)
@@ -113,8 +114,8 @@ public may_block function int32 Main(Array<Text> arguments)
             }
         }
         let image = Image{
-            width: uint32.WrappingFrom(width),
-            height: uint32.WrappingFrom(height),
+            width: uint32.FromWrapping(width),
+            height: uint32.FromWrapping(height),
             pixels: pixels
         }
         let encoded = match (EncodePng(files, image))

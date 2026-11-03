@@ -85,6 +85,26 @@ function int32 F(int32 count)
 (help: rename it to `Projectile`)`. Встроенные имена (`int32`, `vector3_float32`) не проверяются:
 строчные имена с `_` принадлежат языку.
 
+### Варианты одного действия — общее начало
+
+Если у одного действия несколько вариантов, их имена начинаются одинаково, а отличие стоит в
+конце. Тогда при наборе `Show…` подсказка редактора показывает все варианты рядом, и по имени
+видно, что это одна функция, а не разные.
+
+| Так | Не так |
+|---|---|
+| `Add`, `AddWrapping`, `AddSaturating`, `AddChecked` | `WrappingAdd`, `SaturatingAdd`, `CheckedAdd` |
+| `From`, `FromWrapping`, `FromNearest`, `FromChecked` | `WrappingFrom`, `NearestFrom`, `TryFrom` |
+| `NewTexture`, `NewTextureSrgb`, `NewTextureFloat` | `NewSrgbTexture`, `NewFloatTexture` |
+| `Sort`, `SortBy`, `SortByStable` | `SortStableBy` |
+| `ShowText`, `HideText`, `HideTextAfter` | `AddTextCorners`, `FinishTextCorners` |
+| `StickLeft`, `StickRight`, `ShiftLeft`, `ShiftRight` | `LeftStick`, `RightShift` |
+
+Правило касается вариантов одного действия. Разные действия называются по смыслу:
+`IsKeyDown` (держится ли сейчас) и `WasKeyPressed` (нажималась ли с прошлого кадра) — два
+разных вопроса, а не варианты одного. Компилятор правило не проверяет: это решение при
+проектировании библиотеки и ОС.
+
 ## 7. Прочие проверки
 
 - Повтор имени в модуле, поля в структуре, варианта, поля данных варианта, регистра,
@@ -115,7 +135,7 @@ function int32 F(int32 count)
   или через значение (`vector.LengthSquared()`, это делает проверка типов).
 - `this` — локальное имя метода, объявленного с `this`. В функции или методе без `this`
   это ошибка.
-- Встроенные методы чисел (`int64.From`, `TryFrom`, `WrappingAdd` и другие, см. `types-v1.md`)
+- Встроенные методы чисел (`int64.From`, `FromChecked`, `AddWrapping` и другие, см. `types-v1.md`)
   объявлены компилятором.
 
 ## 10. Контракты

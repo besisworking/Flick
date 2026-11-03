@@ -286,13 +286,13 @@ function boolean Unfilter(exclusive Array<uint8> rows, PngLayout layout)
             }
             else if (filter == 3)
             {
-                prediction = uint8.WrappingFrom((uint32.From(left) + uint32.From(above)) / 2)
+                prediction = uint8.FromWrapping((uint32.From(left) + uint32.From(above)) / 2)
             }
             else if (filter == 4)
             {
                 prediction = Paeth(left, above, corner)
             }
-            rows[current + column] = rows[current + column].WrappingAdd(prediction)
+            rows[current + column] = rows[current + column].AddWrapping(prediction)
         }
     }
     return true
@@ -349,14 +349,14 @@ function uint8 Scaled(uint32 sample, uint32 depth)
 {
     if (depth == 16)
     {
-        return uint8.WrappingFrom(sample >> 8)
+        return uint8.FromWrapping(sample >> 8)
     }
     if (depth == 8)
     {
-        return uint8.WrappingFrom(sample)
+        return uint8.FromWrapping(sample)
     }
     let largest = (uint32.From(1) << depth) - 1
-    return uint8.WrappingFrom(sample * 255 / largest)
+    return uint8.FromWrapping(sample * 255 / largest)
 }
 
 /// 16-битное значение из куска `tRNS` (старший байт первым).

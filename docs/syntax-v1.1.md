@@ -43,7 +43,7 @@ function void Reset(exclusive Counter counter)
 |---|---|---|
 | Ключевые слова, эффекты, встроенные типы | строчные, слова через `_` | `function`, `realtime`, `may_block`, `int32`, `vector3_float32` |
 | Типы (struct, enum, distinct, контракты) | PascalCase, существительные | `Projectile`, `InputEvent`, `Nanoseconds` |
-| Функции и методы | PascalCase, начинаются с глагола | `AdvanceProjectiles`, `OpenFile`, `WrappingAdd` |
+| Функции и методы | PascalCase, начинаются с глагола | `AdvanceProjectiles`, `OpenFile`, `AddWrapping` |
 | Константы | PascalCase | `SupportedFormatVersion` |
 | Варианты `enum` | PascalCase | `KeyPressed`, `WindowLostFocus` |
 | Переменные, параметры, поля | camelCase | `elapsedSeconds`, `remainingLifetimeSeconds` |

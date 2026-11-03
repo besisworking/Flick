@@ -163,7 +163,7 @@ pub struct ImageSize {
     pub float: bool,
     /// Сэмплер привязки (как у `TextureBinding`).
     pub sampling: Sampling,
-    /// Точки — в гамме sRGB (`Gpu.NewSrgbTexture`): картинка со сэмплером раскодирует их
+    /// Точки — в гамме sRGB (`Gpu.NewTextureSrgb`): картинка со сэмплером раскодирует их
     /// (`srgb::decode`, как эталон), картинка хранения отдаёт как есть.
     pub srgb: bool,
     /// Уровней детализации (1 — только сама картинка): точки уровней — подряд в буфере.

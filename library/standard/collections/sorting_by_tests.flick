@@ -23,10 +23,10 @@ function Result<Array<Particle>, MemoryError> Particles(shared Region frame, ind
     mutable uint32 seed = 99
     for (let i in 0..count)
     {
-        seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
+        seed = seed.MultiplyWrapping(1664525).AddWrapping(1013904223)
         particles[i] = Particle{
-            depth: float32.NearestFrom((seed >> 16) % 25),
-            order: uint32.WrappingFrom(i)
+            depth: float32.FromNearest((seed >> 16) % 25),
+            order: uint32.FromWrapping(i)
         }
     }
     return ok(particles)
@@ -58,7 +58,7 @@ test StructuresSortByARuleAndByAKey
     {
         for (let size in [0, 1, 2, 3, 17, 100, 1001])
         {
-            let count = index.WrappingFrom(size)
+            let count = index.FromWrapping(size)
             match (Particles(frame, count))
             {
                 Ok(made) =>
@@ -89,7 +89,7 @@ test StableSortKeepsTheOrderOfEqualElements
     {
         for (let size in [0, 1, 2, 15, 16, 17, 33, 500, 1000])
         {
-            let count = index.WrappingFrom(size)
+            let count = index.FromWrapping(size)
             match (Particles(frame, count))
             {
                 Ok(made) =>
@@ -100,7 +100,7 @@ test StableSortKeepsTheOrderOfEqualElements
                         Ok(space) => space
                         Error(_) => return
                     }
-                    SortStableBy(particles, scratch, Closer)
+                    SortByStable(particles, scratch, Closer)
                     Test.Expect(IsOrderedByDepth(particles, count))
                     // Равные глубины — в исходном порядке.
                     for (let i in 1..particles.count)

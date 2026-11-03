@@ -33,8 +33,8 @@ kernel(8, 8) function void Paint(
     float32 radius
 )
 {
-    let point = vector2_float32{x: float32.NearestFrom(thread.x), y: float32.NearestFrom(thread.y)}
-    let height = point.y / float32.NearestFrom(Height)
+    let point = vector2_float32{x: float32.FromNearest(thread.x), y: float32.FromNearest(thread.y)}
+    let height = point.y / float32.FromNearest(Height)
     let wave = (point.x + point.y * 0.5 + time * 40.0) / 24.0
     let stripe = wave - wave.Floor()
     var color = vector4_float32{x: 0.02, y: 0.03 + 0.05 * height, z: 0.10 + 0.12 * height, w: 1.0}
@@ -147,9 +147,9 @@ function Result<Sound, MemoryError> Boom(shared Region sounds)
     mutable float32 phase = 0.0
     for (let i in 0..count)
     {
-        let progress = float32.NearestFrom(i) / float32.NearestFrom(count)
+        let progress = float32.FromNearest(i) / float32.FromNearest(count)
         let frequency = 70.0 + 150.0 * (1.0 - progress) * (1.0 - progress)
-        phase = phase + 2.0 * Pi * frequency / float32.NearestFrom(SampleRate)
+        phase = phase + 2.0 * Pi * frequency / float32.FromNearest(SampleRate)
         if (phase > 2.0 * Pi)
         {
             phase = phase - 2.0 * Pi
@@ -171,7 +171,7 @@ may_block function int32 Main()
         }
         Error(_) => { return 2 }
     }
-    var frame = match (Gpu.NewSrgbTexture(Width, Height, vector4_float32.Filled(0.0)))
+    var frame = match (Gpu.NewTextureSrgb(Width, Height, vector4_float32.Filled(0.0)))
     {
         Ok(texture) => texture
         Error(_) => { return 3 }
@@ -284,13 +284,13 @@ may_block function int32 Main()
                 )
             }
         }
-        let seconds = float32.NearestFrom(Clock.Nanoseconds() - started) / 1000000000.0
+        let seconds = float32.FromNearest(Clock.Nanoseconds() - started) / 1000000000.0
         Screen.Close()
         AudioOutput.Close()
         Console.Print("кадров: ")
         Console.PrintLine(frames)
         Console.Print("кадров в секунду: ")
-        Console.PrintLine(float32.NearestFrom(frames) / seconds)
+        Console.PrintLine(float32.FromNearest(frames) / seconds)
     }
     return 0
 }
@@ -342,7 +342,7 @@ may_block function uint64 Play(
             break
         }
         let now = Clock.Nanoseconds()
-        let elapsed = float32.NearestFrom(now - previous) / 1000000000.0
+        let elapsed = float32.FromNearest(now - previous) / 1000000000.0
         previous = now
         // Колесо — размер шара; C — захват мыши: цель ведёт само движение мыши.
         radius = (radius + Screen.MouseWheel() * 2.0).Maximum(4.0).Minimum(60.0)
@@ -355,7 +355,7 @@ may_block function uint64 Play(
         {
             let movement = vector2_float32{x: Screen.MouseMovementX(), y: Screen.MouseMovementY()}
             target = (target + movement.Scaled(0.5)).Maximum(vector2_float32.Filled(0.0)).Minimum(
-                vector2_float32{x: float32.NearestFrom(Width), y: float32.NearestFrom(Height)}
+                vector2_float32{x: float32.FromNearest(Width), y: float32.FromNearest(Height)}
             )
         }
         if (Screen.IsKeyDown(Key.MouseLeft))
@@ -363,7 +363,7 @@ may_block function uint64 Play(
             target = vector2_float32{x: Screen.MouseX(), y: Screen.MouseY()}
         }
         // Клавиши или левый стик геймпада первого игрока.
-        var keys = Gamepad.LeftStick(0)
+        var keys = Gamepad.StickLeft(0)
         if (controls)
         {
             keys = keys + KeyDirection()
@@ -381,7 +381,7 @@ may_block function uint64 Play(
             velocity = velocity.Scaled(3.0)
             rumble = 0.15
             // Слева или справа — там, где шар.
-            let pan = ball.x / float32.NearestFrom(Width) * 2.0 - 1.0
+            let pan = ball.x / float32.FromNearest(Width) * 2.0 - 1.0
             let _ = mixer.Play(boom, volume: 0.8, pan: pan, speed: 1.0, looping: false)
         }
         ball = ball + velocity.Scaled(elapsed)
@@ -402,7 +402,7 @@ may_block function uint64 Play(
             mixer.Mix(mixed[0..wanted * 2])
             let _ = AudioOutput.Write(mixed[0..wanted * 2])
         }
-        let time = float32.NearestFrom(now - started) / 1000000000.0
+        let time = float32.FromNearest(now - started) / 1000000000.0
         if (Gpu.Run(Paint, Width, Height, frame, ball, target, time, radius).IsError())
         {
             break

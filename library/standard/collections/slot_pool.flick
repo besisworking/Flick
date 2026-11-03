@@ -70,7 +70,7 @@ extend SlotPool<T>
         }
         this.freeCount = this.freeCount - 1
         let slot = this.free[this.freeCount]
-        let generation = this.generations[slot].WrappingAdd(1)
+        let generation = this.generations[slot].AddWrapping(1)
         this.generations[slot] = generation
         this.values[slot] = value
         return Option.Some(Handle{slot: slot, generation: generation})
@@ -111,7 +111,7 @@ extend SlotPool<T>
         {
             return false
         }
-        this.generations[handle.slot] = this.generations[handle.slot].WrappingAdd(1)
+        this.generations[handle.slot] = this.generations[handle.slot].AddWrapping(1)
         this.free[this.freeCount] = handle.slot
         this.freeCount = this.freeCount + 1
         return true

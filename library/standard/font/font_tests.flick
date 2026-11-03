@@ -5989,10 +5989,10 @@ test DamagedFontsNeverStopTheProgram
             }
             for (let _ in 0..4)
             {
-                seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
+                seed = seed.MultiplyWrapping(1664525).AddWrapping(1013904223)
                 let place = index.From(seed >> 8) % copy.count
-                seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
-                copy[place] = uint8.WrappingFrom(seed >> 24)
+                seed = seed.MultiplyWrapping(1664525).AddWrapping(1013904223)
+                copy[place] = uint8.FromWrapping(seed >> 24)
             }
             match (Font.Parse(copy))
             {
@@ -6042,13 +6042,13 @@ test DamagedPositioningNeverStopsTheProgram
         }
         for (let _ in 0..rounds)
         {
-            seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
+            seed = seed.MultiplyWrapping(1664525).AddWrapping(1013904223)
             let first = start + index.From(seed >> 8) % length
-            seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
+            seed = seed.MultiplyWrapping(1664525).AddWrapping(1013904223)
             let second = start + index.From(seed >> 8) % length
-            seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
-            copy[first] = uint8.WrappingFrom(seed >> 24)
-            copy[second] = uint8.WrappingFrom(seed >> 16)
+            seed = seed.MultiplyWrapping(1664525).AddWrapping(1013904223)
+            copy[first] = uint8.FromWrapping(seed >> 24)
+            copy[second] = uint8.FromWrapping(seed >> 16)
             match (Font.Parse(copy))
             {
                 Ok(font) =>

@@ -253,7 +253,7 @@ function void FixOggChecksums(exclusive Array<uint8> bytes, Array<uint32> table)
         index four = 4
         for (let part in 0..four)
         {
-            bytes[position + 22 + part] = uint8.WrappingFrom(crc >> (uint32.WrappingFrom(part) * 8))
+            bytes[position + 22 + part] = uint8.FromWrapping(crc >> (uint32.FromWrapping(part) * 8))
         }
         position = position + length
     }
@@ -365,12 +365,12 @@ test DamagedVorbisDataNeverStopsTheProgram
                         index flips = 1 + variant % 4
                         for (let _ in 0..flips)
                         {
-                            seed = seed.WrappingMultiply(1103515245).WrappingAdd(12345)
+                            seed = seed.MultiplyWrapping(1103515245).AddWrapping(12345)
                             let place = start + index.From(seed >> 8) % span
                             // Подписи и длины страниц не трогаем: проверяется кодек, а не Ogg.
                             if (!IsOggPageHeader(changed, place))
                             {
-                                changed[place] = changed[place] ^ uint8.WrappingFrom(seed >> 24)
+                                changed[place] = changed[place] ^ uint8.FromWrapping(seed >> 24)
                             }
                         }
                         FixOggChecksums(changed, table)

@@ -10,8 +10,8 @@ use crate::checker::{Checker, FieldInfo, Signature};
 use crate::expressions::{is_untyped_literal, most_similar, quote_list};
 use crate::types::{Inference, Primitive, Type, TypeParameter};
 
-/// Встроенные методы преобразования чисел: `int64.From(x)` и `int8.TryFrom(x)`.
-const CONVERSION_METHODS: [&str; 4] = ["From", "TryFrom", "WrappingFrom", "NearestFrom"];
+/// Встроенные методы преобразования чисел: `int64.From(x)` и `int8.FromChecked(x)`.
+const CONVERSION_METHODS: [&str; 4] = ["From", "FromChecked", "FromWrapping", "FromNearest"];
 
 impl Checker<'_> {
     pub(crate) fn call(
@@ -570,7 +570,7 @@ impl Checker<'_> {
         }
         // Неделимые операции видеокарты — над 32-битными целыми.
         if Some(owner) == self.library.gpu
-            && method_name == "NewAtomicArray"
+            && method_name == "NewArrayAtomic"
             && let Type::Named {
                 arguments: parts, ..
             } = &result
@@ -584,7 +584,7 @@ impl Checker<'_> {
             )
         {
             let message = format!(
-                "`GpuAtomicArray` holds `int32` or `uint32`, not `{}`",
+                "`GpuArrayAtomic` holds `int32` or `uint32`, not `{}`",
                 self.describe(&element)
             );
             self.error(
@@ -639,7 +639,7 @@ impl Checker<'_> {
                 .and_then(|methods| methods.get(&member.text))
                 .copied()
         });
-        // `duration.WrappingAdd(step)` у `distinct type Nanoseconds = uint64`: встроенные
+        // `duration.AddWrapping(step)` у `distinct type Nanoseconds = uint64`: встроенные
         // методы основы-числа работают и с `distinct`-типом (и дают его же).
         let mut distinct_over = None;
         if method.is_none()
@@ -738,7 +738,7 @@ impl Checker<'_> {
             );
         }
         if Some(owner) == self.library.atomic
-            && method_name.starts_with("Wrapping")
+            && method_name.contains("Wrapping")
             && let Type::Named { arguments, .. } = &object_type
             && arguments.first().is_some_and(|element| {
                 self.underlying_primitive(element) == Some(Primitive::Boolean)
@@ -986,14 +986,14 @@ impl Checker<'_> {
             });
         }
         // `Gpu.NewTexture(width, height, color)`: текстура, залитая одним цветом
-        // (`NewFloatTexture` — дробная).
+        // (`NewTextureFloat` — дробная).
         if Some(owner) == self.library.gpu
             && matches!(
                 self.symbol_name(method),
-                "NewTexture" | "NewSrgbTexture" | "NewFloatTexture"
+                "NewTexture" | "NewTextureSrgb" | "NewTextureFloat"
             )
         {
-            let texture = if self.symbol_name(method) != "NewFloatTexture" {
+            let texture = if self.symbol_name(method) != "NewTextureFloat" {
                 self.library.gpu_texture?
             } else {
                 self.library.gpu_float_texture?
@@ -1062,7 +1062,7 @@ impl Checker<'_> {
             });
         }
         if Some(owner) == self.library.gpu
-            && matches!(self.symbol_name(method), "NewArray" | "NewAtomicArray")
+            && matches!(self.symbol_name(method), "NewArray" | "NewArrayAtomic")
         {
             let element = TypeParameter {
                 owner: method,
@@ -1163,13 +1163,15 @@ impl Checker<'_> {
         // (есть ли `this`, параметры, результат)
         let (takes_this, parameters, return_type) = if primitive.is_integer() {
             match name {
-                "WrappingAdd" | "WrappingSubtract" | "WrappingMultiply" | "SaturatingAdd"
-                | "SaturatingSubtract" => (true, other(), value.clone()),
-                "CheckedAdd" | "CheckedSubtract" | "CheckedMultiply" => {
+                "AddWrapping" | "SubtractWrapping" | "MultiplyWrapping" | "AddSaturating"
+                | "SubtractSaturating" => (true, other(), value.clone()),
+                "AddChecked" | "SubtractChecked" | "MultiplyChecked" => {
                     (true, other(), self.option_of(value.clone()))
                 }
                 "Minimum" | "Maximum" => (true, other(), value.clone()),
-                "CountOnes" | "LeadingZeros" | "TrailingZeros" => (true, Vec::new(), value.clone()),
+                "CountOnes" | "CountLeadingZeros" | "CountTrailingZeros" => {
+                    (true, Vec::new(), value.clone())
+                }
                 // Модуль — только у чисел со знаком; у наименьшего числа модуля в типе нет,
                 // и это переполнение, как у `-x`.
                 "Absolute" if !primitive.is_unsigned_integer() => (true, Vec::new(), value.clone()),
@@ -1310,10 +1312,10 @@ impl Checker<'_> {
         let (parameters, return_type) = match self.symbol_name(method) {
             "IsConnected" => (vec![player()], Type::boolean()),
             "IsButtonDown" | "WasButtonPressed" => (vec![player(), button()?], Type::boolean()),
-            "LeftStick" | "RightStick" => {
+            "StickLeft" | "StickRight" => {
                 (vec![player()], Type::Primitive(Primitive::Vector2Float32))
             }
-            "LeftTrigger" | "RightTrigger" => (vec![player()], Type::Primitive(Primitive::Float32)),
+            "TriggerLeft" | "TriggerRight" => (vec![player()], Type::Primitive(Primitive::Float32)),
             "Vibrate" => (vec![player(), float("low"), float("high")], Type::void()),
             _ => return None,
         };
@@ -1644,8 +1646,8 @@ impl Checker<'_> {
                     },
                 });
             }
-            // `frame.ReadFile(path)`, `frame.ReadTextFile(path)`: файл целиком в регионе.
-            "ReadFile" | "ReadTextFile" => {
+            // `frame.ReadFile(path)`, `frame.ReadFileText(path)`: файл целиком в регионе.
+            "ReadFile" | "ReadFileText" => {
                 let value = if self.symbol_name(method) == "ReadFile" {
                     Type::Named {
                         symbol: self.library.array?,
@@ -1750,7 +1752,7 @@ impl Checker<'_> {
         })
     }
 
-    /// `counter.Load()`, `counter.WrappingAdd(1)`: значение ячейки `Atomic<T>` — `T`.
+    /// `counter.Load()`, `counter.AddWrapping(1)`: значение ячейки `Atomic<T>` — `T`.
     /// `Gpu.Run(Scale, 1024, numbers, 2.0)`: ядро, число потоков по каждому измерению его
     /// группы, затем аргументы ядра после `GpuThread`. Массивы ядро одалживает на время
     /// запуска; один массив нельзя дать запуску дважды, если хотя бы раз он `exclusive`.
@@ -1979,7 +1981,7 @@ impl Checker<'_> {
         else {
             return Type::Error;
         };
-        // Цель — `GpuTexture` или дробная `GpuFloatTexture` (HDR): вид — по переменной цели.
+        // Цель — `GpuTexture` или дробная `GpuTextureFloat` (HDR): вид — по переменной цели.
         let target_position = 3 + usize::from(is_instanced);
         let target_symbol = arguments
             .get(target_position)
@@ -2260,7 +2262,7 @@ impl Checker<'_> {
         })
     }
 
-    /// `GpuAtomicArray<T>`: те же операции, что у `Atomic<T>`, с номером элемента
+    /// `GpuArrayAtomic<T>`: те же операции, что у `Atomic<T>`, с номером элемента
     /// (`uint32`) впереди.
     fn gpu_atomic_array_method_signature(
         &self,
@@ -2277,10 +2279,10 @@ impl Checker<'_> {
         let (passing, parameters, return_type) = match self.symbol_name(method) {
             "Load" => (None, vec![index], element.clone()),
             "Store" => (None, vec![index, value()], Type::void()),
-            "Exchange" | "WrappingAdd" | "WrappingSubtract" | "Minimum" | "Maximum" => {
+            "Exchange" | "AddWrapping" | "SubtractWrapping" | "Minimum" | "Maximum" => {
                 (None, vec![index, value()], element.clone())
             }
-            "CompareExchange" => (
+            "ExchangeIfEqual" => (
                 None,
                 vec![
                     index,
@@ -2316,11 +2318,11 @@ impl Checker<'_> {
             "Load" | "LoadAcquire" | "LoadRelaxed" => (Vec::new(), element.clone()),
             "Store" | "StoreRelease" | "StoreRelaxed" => (vec![value()], Type::void()),
             "Exchange"
-            | "WrappingAdd"
-            | "WrappingSubtract"
-            | "WrappingAddRelaxed"
-            | "WrappingSubtractRelaxed" => (vec![value()], element.clone()),
-            "CompareExchange" => (
+            | "AddWrapping"
+            | "SubtractWrapping"
+            | "AddWrappingRelaxed"
+            | "SubtractWrappingRelaxed" => (vec![value()], element.clone()),
+            "ExchangeIfEqual" => (
                 vec![
                     FieldInfo::new(Some("expected".to_string()), element.clone()),
                     FieldInfo::new(Some("desired".to_string()), element.clone()),
@@ -2606,7 +2608,7 @@ impl Checker<'_> {
 
     /// `int64.From(value)` — без потерь, проверяется при компиляции. Так же достаётся число
     /// из `distinct`-типа: `uint64.From(duration)`.
-    /// `int8.TryFrom(value)` — `Option<int8>`: `None`, если значение не помещается
+    /// `int8.FromChecked(value)` — `Option<int8>`: `None`, если значение не помещается
     /// (у дробных чисел отбрасывается дробная часть; `NaN` не помещается никуда).
     fn conversion_call(
         &mut self,
@@ -2616,7 +2618,7 @@ impl Checker<'_> {
         span: Span,
     ) -> Type {
         let target_type = Type::Primitive(target);
-        let result = if method_name == "TryFrom" {
+        let result = if method_name == "FromChecked" {
             self.option_of(target_type.clone())
         } else {
             target_type.clone()
@@ -2654,22 +2656,24 @@ impl Checker<'_> {
                 return result;
             }
         };
-        // `uint8.WrappingFrom(x)` — младшие биты целого; `float32.NearestFrom(x)` — ближайшее
+        // `uint8.FromWrapping(x)` — младшие биты целого; `float32.FromNearest(x)` — ближайшее
         // дробное к любому числу.
-        if method_name == "WrappingFrom" && !(source_primitive.is_integer() && target.is_integer())
+        if method_name == "FromWrapping" && !(source_primitive.is_integer() && target.is_integer())
         {
             self.error(
                 span,
                 format!("`{callee}` converts an integer to an integer"),
-                Some("for a fraction use `TryFrom`, which drops the fractional part".to_string()),
+                Some(
+                    "for a fraction use `FromChecked`, which drops the fractional part".to_string(),
+                ),
             );
         }
-        if method_name == "NearestFrom" && !target.is_float() {
+        if method_name == "FromNearest" && !target.is_float() {
             self.error(
                 span,
                 format!("`{callee}` makes a `float32` or `float64`"),
                 Some(format!(
-                    "use `{}.TryFrom(value)` for an integer",
+                    "use `{}.FromChecked(value)` for an integer",
                     target.name()
                 )),
             );
@@ -2683,7 +2687,7 @@ impl Checker<'_> {
                     "`{callee}` cannot take `{source_name}`: not every `{source_name}` value fits in `{target_name}`"
                 ),
                 Some(format!(
-                    "use `{target_name}.TryFrom(value)`, which gives `Option<{target_name}>`"
+                    "use `{target_name}.FromChecked(value)`, which gives `Option<{target_name}>`"
                 )),
             );
         }
@@ -2892,7 +2896,7 @@ impl Checker<'_> {
 }
 
 /// Подпись встроенного метода числа для `distinct`-типа над ним: тип основы заменяется
-/// самим `distinct`-типом (`Nanoseconds.WrappingAdd(Nanoseconds) -> Nanoseconds`).
+/// самим `distinct`-типом (`Nanoseconds.AddWrapping(Nanoseconds) -> Nanoseconds`).
 fn replace_in_signature(signature: Signature, base: &Type, distinct: &Type) -> Signature {
     fn replace(value_type: &Type, base: &Type, distinct: &Type) -> Type {
         if value_type == base {

@@ -86,7 +86,7 @@ extend BitReader
         let value = this.pending & ((one << count) - 1)
         this.pending = this.pending >> count
         this.bitCount = this.bitCount - count
-        return uint32.WrappingFrom(value)
+        return uint32.FromWrapping(value)
     }
 
     /// Если в запасе меньше `count` битов, подкачивает байты до полного запаса (56 битов):
@@ -118,7 +118,7 @@ extend BitReader
     function uint32 Peek(this, uint32 count)
     {
         uint64 one = 1
-        return uint32.WrappingFrom(this.pending & ((one << count) - 1))
+        return uint32.FromWrapping(this.pending & ((one << count) - 1))
     }
 
     /// Забирает `count` битов из запаса.
@@ -526,7 +526,7 @@ function int32 Build(
         let length = index.From(lengths[symbol])
         if (length != 0)
         {
-            symbols[index.From(offsets[length])] = uint16.WrappingFrom(symbol)
+            symbols[index.From(offsets[length])] = uint16.FromWrapping(symbol)
             offsets[length] = offsets[length] + 1
         }
     }
@@ -558,7 +558,7 @@ function void FillFast(
             shorter = 0
         }
         code = (code + shorter) << 1
-        next[length] = uint16.WrappingFrom(code)
+        next[length] = uint16.FromWrapping(code)
     }
     for (let symbol in 0..lengths.count)
     {
@@ -578,7 +578,7 @@ function void FillFast(
             {
                 reversed = reversed << 1 | (assigned >> bitNumber & 1)
             }
-            let entry = uint16.WrappingFrom(uint32.WrappingFrom(symbol) | length << 9)
+            let entry = uint16.FromWrapping(uint32.FromWrapping(symbol) | length << 9)
             let step = index.From(uint32.From(1) << length)
             mutable index place = index.From(reversed)
             while (place < FastEntries)
@@ -614,11 +614,11 @@ function uint32 Decode(
     mutable int32 position = 0
     for (let length in 1..LengthSlots)
     {
-        code = code | int32.WrappingFrom(reader.Take(1))
+        code = code | int32.FromWrapping(reader.Take(1))
         let count = int32.From(counts[length])
         if (code - count < first)
         {
-            return uint32.From(symbols[index.WrappingFrom(position + code - first)])
+            return uint32.From(symbols[index.FromWrapping(position + code - first)])
         }
         position = position + count
         first = (first + count) * 2
@@ -655,7 +655,7 @@ function boolean ReadDynamicCodes(
     }
     for (let position in 0..codeCount)
     {
-        lengths[index.From(CodeLengthOrder[position])] = uint8.WrappingFrom(reader.Take(3))
+        lengths[index.From(CodeLengthOrder[position])] = uint8.FromWrapping(reader.Take(3))
     }
     // Код для длин — в таблицах символов (они ещё не заняты).
     if (Build(lengthCounts, lengthSymbols, lengths[0..CodeLengthSymbols], offsets) != 0)
@@ -674,7 +674,7 @@ function boolean ReadDynamicCodes(
         }
         if (symbol < 16)
         {
-            lengths[filled] = uint8.WrappingFrom(symbol)
+            lengths[filled] = uint8.FromWrapping(symbol)
             filled = filled + 1
         }
         else
@@ -752,7 +752,7 @@ function boolean DecodeBlock(
         }
         if (symbol < 256)
         {
-            output.Put(uint8.WrappingFrom(symbol))
+            output.Put(uint8.FromWrapping(symbol))
         }
         else if (symbol == 256)
         {

@@ -139,13 +139,13 @@ pub struct ArrayBinding {
     /// Размер элемента в байтах (шаг массива).
     pub stride: u32,
     pub is_written: bool,
-    /// `GpuAtomicArray`: потоки меняют элементы неделимыми операциями.
+    /// `GpuArrayAtomic`: потоки меняют элементы неделимыми операциями.
     pub is_atomic: bool,
 }
 
 /// Текстура `GpuTexture` в привязке набора 0: `shared` — картинка со сэмплером
 /// (`COMBINED_IMAGE_SAMPLER`: билинейный, `repeat`), `exclusive` — картинка хранения
-/// (`STORAGE_IMAGE`). Формат — `R8G8B8A8_UNORM` или, у `GpuFloatTexture` (`is_float`),
+/// (`STORAGE_IMAGE`). Формат — `R8G8B8A8_UNORM` или, у `GpuTextureFloat` (`is_float`),
 /// `R32G32B32A32_SFLOAT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextureBinding {

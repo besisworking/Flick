@@ -140,7 +140,7 @@ task void Count(shared Atomic<uint64> counter, uint64 times)
 {
     for (let _ in 0..times)
     {
-        counter.WrappingAdd(1)
+        counter.AddWrapping(1)
     }
 }
 
@@ -161,11 +161,11 @@ region frame capacity 1024
   передать нескольким задачам как `shared`: это единственный способ менять одни данные из
   нескольких задач, и он без гонок — каждая операция неделима.
 - Операции: `Load()`, `Store(value)`, `Exchange(value)` (прежнее значение),
-  `CompareExchange(expected, desired)` (прежнее значение; запись удалась, если оно равно
-  `expected`), `WrappingAdd(value)`, `WrappingSubtract(value)` (прежнее значение, по модулю
+  `ExchangeIfEqual(expected, desired)` (прежнее значение; запись удалась, если оно равно
+  `expected`), `AddWrapping(value)`, `SubtractWrapping(value)` (прежнее значение, по модулю
   2ⁿ). Все — с полным порядком памяти и разрешены в `realtime` (без блокировок).
 - С ручным порядком: `LoadAcquire`, `StoreRelease`, `LoadRelaxed`, `StoreRelaxed`,
-  `WrappingAddRelaxed`, `WrappingSubtractRelaxed` — только если модуль перечисляет
+  `AddWrappingRelaxed`, `SubtractWrappingRelaxed` — только если модуль перечисляет
   `concurrency_primitives` в `hardware_permissions`.
 - Прежнее значение атомарной операции можно не использовать — это не предупреждение.
 - Машинный код: `lock xadd`, `xchg`, `lock cmpxchg` на x86-64. Замер на 4 задачах:

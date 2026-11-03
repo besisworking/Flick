@@ -116,12 +116,12 @@ test SpatialGridAgreesWithCheckingEveryObject
                 mutable uint32 seed = 99
                 for (let object in 0..60)
                 {
-                    seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
-                    let x = float32.NearestFrom(seed >> 24) / 16.0
-                    seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
-                    let y = float32.NearestFrom(seed >> 24) / 16.0
+                    seed = seed.MultiplyWrapping(1664525).AddWrapping(1013904223)
+                    let x = float32.FromNearest(seed >> 24) / 16.0
+                    seed = seed.MultiplyWrapping(1664525).AddWrapping(1013904223)
+                    let y = float32.FromNearest(seed >> 24) / 16.0
                     placed[object] = UnitBoxAt(x, y, 0.0)
-                    Test.Expect(bench.grid.Insert(uint32.WrappingFrom(object), placed[object]))
+                    Test.Expect(bench.grid.Insert(uint32.FromWrapping(object), placed[object]))
                 }
                 for (let probe in 0..60)
                 {

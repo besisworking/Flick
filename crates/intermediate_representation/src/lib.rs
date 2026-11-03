@@ -92,15 +92,15 @@ pub mod texture_functions {
     /// Цвет → четыре байта (только на процессоре: запись и заливка).
     pub const PACK: &str = "GpuTexture.Pack";
 
-    /// То же для `GpuFloatTexture` (точка — четыре `float32`, формат `R32G32B32A32_SFLOAT`).
-    pub const FLOAT_READ: &str = "GpuFloatTexture.Read";
-    pub const FLOAT_WRITE: &str = "GpuFloatTexture.Write";
-    pub const FLOAT_SAMPLE: &str = "GpuFloatTexture.Sample";
-    pub const FLOAT_SAMPLE_NEAREST: &str = "GpuFloatTexture.SampleNearest";
-    pub const FLOAT_SAMPLE_CLAMPED: &str = "GpuFloatTexture.SampleClamped";
-    pub const FLOAT_SAMPLE_NEAREST_CLAMPED: &str = "GpuFloatTexture.SampleNearestClamped";
-    pub const FLOAT_WIDTH: &str = "GpuFloatTexture.Width";
-    pub const FLOAT_HEIGHT: &str = "GpuFloatTexture.Height";
+    /// То же для `GpuTextureFloat` (точка — четыре `float32`, формат `R32G32B32A32_SFLOAT`).
+    pub const FLOAT_READ: &str = "GpuTextureFloat.Read";
+    pub const FLOAT_WRITE: &str = "GpuTextureFloat.Write";
+    pub const FLOAT_SAMPLE: &str = "GpuTextureFloat.Sample";
+    pub const FLOAT_SAMPLE_NEAREST: &str = "GpuTextureFloat.SampleNearest";
+    pub const FLOAT_SAMPLE_CLAMPED: &str = "GpuTextureFloat.SampleClamped";
+    pub const FLOAT_SAMPLE_NEAREST_CLAMPED: &str = "GpuTextureFloat.SampleNearestClamped";
+    pub const FLOAT_WIDTH: &str = "GpuTextureFloat.Width";
+    pub const FLOAT_HEIGHT: &str = "GpuTextureFloat.Height";
 
     /// Уровни детализации (mipmap): все уровни лежат в массиве точек подряд — уровень 0,
     /// затем вдвое меньший и так до 1×1. `Sample…Level(point, level)` — чтение уровня
@@ -112,18 +112,18 @@ pub mod texture_functions {
     pub const SAMPLE_NEAREST_CLAMPED_LEVEL: &str = "GpuTexture.SampleNearestClampedLevel";
     pub const LEVELS: &str = "GpuTexture.Levels";
     pub const BUILD_MIPMAPS: &str = "GpuTexture.BuildMipmaps";
-    pub const FLOAT_SAMPLE_LEVEL: &str = "GpuFloatTexture.SampleLevel";
-    pub const FLOAT_SAMPLE_NEAREST_LEVEL: &str = "GpuFloatTexture.SampleNearestLevel";
-    pub const FLOAT_SAMPLE_CLAMPED_LEVEL: &str = "GpuFloatTexture.SampleClampedLevel";
+    pub const FLOAT_SAMPLE_LEVEL: &str = "GpuTextureFloat.SampleLevel";
+    pub const FLOAT_SAMPLE_NEAREST_LEVEL: &str = "GpuTextureFloat.SampleNearestLevel";
+    pub const FLOAT_SAMPLE_CLAMPED_LEVEL: &str = "GpuTextureFloat.SampleClampedLevel";
     pub const FLOAT_SAMPLE_NEAREST_CLAMPED_LEVEL: &str =
-        "GpuFloatTexture.SampleNearestClampedLevel";
-    pub const FLOAT_LEVELS: &str = "GpuFloatTexture.Levels";
-    pub const FLOAT_BUILD_MIPMAPS: &str = "GpuFloatTexture.BuildMipmaps";
+        "GpuTextureFloat.SampleNearestClampedLevel";
+    pub const FLOAT_LEVELS: &str = "GpuTextureFloat.Levels";
+    pub const FLOAT_BUILD_MIPMAPS: &str = "GpuTextureFloat.BuildMipmaps";
     /// Точка уровня по номерам (эталон: без проверки — номера считает сам эталон).
     pub const READ_LEVEL: &str = "GpuTexture.ReadLevel";
     pub const WRITE_LEVEL: &str = "GpuTexture.WriteLevel";
-    pub const FLOAT_READ_LEVEL: &str = "GpuFloatTexture.ReadLevel";
-    pub const FLOAT_WRITE_LEVEL: &str = "GpuFloatTexture.WriteLevel";
+    pub const FLOAT_READ_LEVEL: &str = "GpuTextureFloat.ReadLevel";
+    pub const FLOAT_WRITE_LEVEL: &str = "GpuTextureFloat.WriteLevel";
     /// Сглаженное чтение одного уровня (номер — `uint32`) каждым способом.
     pub const SAMPLE_AT: [&str; 4] = [
         "GpuTexture.SampleAt",
@@ -132,10 +132,10 @@ pub mod texture_functions {
         "GpuTexture.SampleNearestClampedAt",
     ];
     pub const FLOAT_SAMPLE_AT: [&str; 4] = [
-        "GpuFloatTexture.SampleAt",
-        "GpuFloatTexture.SampleNearestAt",
-        "GpuFloatTexture.SampleClampedAt",
-        "GpuFloatTexture.SampleNearestClampedAt",
+        "GpuTextureFloat.SampleAt",
+        "GpuTextureFloat.SampleNearestAt",
+        "GpuTextureFloat.SampleClampedAt",
+        "GpuTextureFloat.SampleNearestClampedAt",
     ];
     /// Начало уровня в массиве точек: `(ширина, высота, уровень) → index`.
     pub const MIP_OFFSET: &str = "GpuMip.Offset";
@@ -191,7 +191,7 @@ pub mod texture_functions {
         operation(name).map(|(operation, _)| operation)
     }
 
-    /// Цвета sRGB (`Gpu.NewSrgbTexture`): ступени красного, зелёного и синего → линейная
+    /// Цвета sRGB (`Gpu.NewTextureSrgb`): ступени красного, зелёного и синего → линейная
     /// яркость и обратно (прозрачность не меняется). Имена — не текстурные: генератор
     /// SPIR-V переводит их как обычные функции. Алгоритм — `srgb` ниже: тот же в эталоне,
     /// в коде видеокарты и в исполнителе SPIR-V, поэтому они совпадают до бита.
@@ -204,7 +204,7 @@ pub mod texture_functions {
         if let Some(operation) = name.strip_prefix("GpuTexture.") {
             return Some((operation, false));
         }
-        name.strip_prefix("GpuFloatTexture.")
+        name.strip_prefix("GpuTextureFloat.")
             .map(|operation| (operation, true))
     }
 
@@ -515,11 +515,11 @@ pub enum BinaryOperator {
 pub enum ArithmeticMode {
     /// Остановить программу (обычные `+ - *`).
     Checked,
-    /// Завернуть по модулю (`WrappingAdd`).
+    /// Завернуть по модулю (`AddWrapping`).
     Wrapping,
-    /// Остановиться на границе типа (`SaturatingAdd`).
+    /// Остановиться на границе типа (`AddSaturating`).
     Saturating,
-    /// Вернуть `Option`: `None` при переполнении (`CheckedAdd`). Раскладка — этот `Option`.
+    /// Вернуть `Option`: `None` при переполнении (`AddChecked`). Раскладка — этот `Option`.
     Optional(EnumId),
 }
 
@@ -612,11 +612,11 @@ pub enum ConversionMode {
     /// Те же биты в другом типе той же ширины: `float32` ↔ `uint32`, `float64` ↔ `uint64`
     /// (`float32.FromBits(raw)`, `value.Bits()`).
     Bits,
-    /// С проверкой: `Option` с этой раскладкой, `None`, если не помещается (`int8.TryFrom`).
+    /// С проверкой: `Option` с этой раскладкой, `None`, если не помещается (`int8.FromChecked`).
     Checked(EnumId),
-    /// Целое → целое: младшие биты (`uint8.WrappingFrom`), по модулю 2ⁿ.
+    /// Целое → целое: младшие биты (`uint8.FromWrapping`), по модулю 2ⁿ.
     Wrapping,
-    /// Число → дробное: ближайшее представимое (`float32.NearestFrom`); слишком большое —
+    /// Число → дробное: ближайшее представимое (`float32.FromNearest`); слишком большое —
     /// бесконечность.
     Nearest,
 }
@@ -912,7 +912,7 @@ pub enum Operation {
     },
     /// `Gpu.Draw` / `Gpu.DrawWithDepth` на видеокарте, если программа к ней подключена:
     /// аргументы — вершины, (копии), цель, буфер глубины (если `has_depth`), затем значения
-    /// вершинного и пиксельного шейдеров; `float_target` — цель `GpuFloatTexture`. `bool`:
+    /// вершинного и пиксельного шейдеров; `float_target` — цель `GpuTextureFloat`. `bool`:
     /// выполнено ли — если нет, рисует эталонный растеризатор на процессоре. Интерпретатор
     /// всегда отвечает `false`.
     GpuDraw {

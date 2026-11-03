@@ -96,7 +96,7 @@ function Result<OggPackets, AudioError> ReadOggPackets(shared Region frame, Arra
                 body = body + lacing
                 if (lacing < 255)
                 {
-                    ends[packet] = uint32.WrappingFrom(filled)
+                    ends[packet] = uint32.FromWrapping(filled)
                     packet = packet + 1
                 }
             }
@@ -158,7 +158,7 @@ function Result<index, AudioError> CheckOggPage(
 /// Отметка времени страницы (−1 — нет конца пакета на странице).
 realtime function int64 GranuleOf(Array<uint8> bytes, index position)
 {
-    return int64.WrappingFrom(bytes.ReadLittleEndian64(position + 6))
+    return int64.FromWrapping(bytes.ReadLittleEndian64(position + 6))
 }
 
 /// Таблица CRC Ogg: многочлен 0x04C11DB7, старший бит первым, без отражения.
@@ -173,7 +173,7 @@ function Result<Array<uint32>, AudioError> OggCrcTable(shared Region frame)
     index entries = 256
     for (let entry in 0..entries)
     {
-        mutable uint32 remainder = uint32.WrappingFrom(entry) << 24
+        mutable uint32 remainder = uint32.FromWrapping(entry) << 24
         for (let _ in 0..8)
         {
             if ((remainder & 0x80000000) != 0)

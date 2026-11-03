@@ -13,8 +13,8 @@ test PriorityQueueGivesTheSmallestFirst
                 mutable uint32 seed = 7
                 for (let _ in 0..100)
                 {
-                    seed = seed.WrappingMultiply(1664525).WrappingAdd(1013904223)
-                    let priority = int32.WrappingFrom(seed >> 20)
+                    seed = seed.MultiplyWrapping(1664525).AddWrapping(1013904223)
+                    let priority = int32.FromWrapping(seed >> 20)
                     Test.Expect(queue.Add(priority, priority * 2))
                 }
                 Test.ExpectEqual(queue.Count(), 100)

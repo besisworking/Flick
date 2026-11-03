@@ -60,7 +60,7 @@ extend Font
         Pen pen
     )
     {
-        let lineStep = float32.NearestFrom(this.LineStep()) * scale
+        let lineStep = float32.FromNearest(this.LineStep()) * scale
         mutable float32 x = pen.x
         mutable float32 y = pen.y
         mutable uint32 previous = pen.previous
@@ -79,7 +79,7 @@ extend Font
                 let glyph = this.GlyphOf(character)
                 if (hasPrevious)
                 {
-                    x = x + float32.NearestFrom(this.Kerning(previous, glyph)) * scale
+                    x = x + float32.FromNearest(this.Kerning(previous, glyph)) * scale
                 }
                 if (placedCount < placed.count)
                 {
@@ -91,7 +91,7 @@ extend Font
                     }
                     placedCount = placedCount + 1
                 }
-                x = x + float32.NearestFrom(this.Advance(glyph)) * scale
+                x = x + float32.FromNearest(this.Advance(glyph)) * scale
                 previous = glyph
                 hasPrevious = true
             }
@@ -119,9 +119,9 @@ extend Font
                 let glyph = this.GlyphOf(character)
                 if (hasPrevious)
                 {
-                    x = x + float32.NearestFrom(this.Kerning(previous, glyph)) * scale
+                    x = x + float32.FromNearest(this.Kerning(previous, glyph)) * scale
                 }
-                x = x + float32.NearestFrom(this.Advance(glyph)) * scale
+                x = x + float32.FromNearest(this.Advance(glyph)) * scale
                 previous = glyph
                 hasPrevious = true
             }

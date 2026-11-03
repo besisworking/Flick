@@ -191,7 +191,7 @@ extend MusicPlayer
                 return
             }
             let next = (frame + 1).Minimum(this.sourceFrames - 1)
-            let fraction = float32.NearestFrom(this.position & 0xFFFF_FFFF) / 4294967296.0
+            let fraction = float32.FromNearest(this.position & 0xFFFF_FFFF) / 4294967296.0
             let left = Between(
                 this.source[frame * channels],
                 this.source[next * channels],
@@ -204,7 +204,7 @@ extend MusicPlayer
             }
             if (this.fadeFrames > 0)
             {
-                let remaining = float32.NearestFrom(this.fadeFrames)
+                let remaining = float32.FromNearest(this.fadeFrames)
                 this.leftGain = this.leftGain + (this.leftTarget - this.leftGain) / remaining
                 this.rightGain = this.rightGain + (this.rightTarget - this.rightGain) / remaining
                 this.fadeFrames = this.fadeFrames - 1
@@ -258,5 +258,5 @@ extend MusicPlayer
 realtime function index FramesOf(float32 seconds, uint32 rate)
 {
     let frames = (float64.From(seconds.Maximum(0.0)) * float64.From(rate)).Round()
-    return index.TryFrom(uint64.TryFrom(frames).Or(0)).Or(0)
+    return index.FromChecked(uint64.FromChecked(frames).Or(0)).Or(0)
 }
