@@ -195,15 +195,18 @@ realtime function void ClearTextCorners(
 
 /// Место текста в массиве углов: свои `glyphCapacity` глифов с места `start`. Тексту места
 /// не нужен режим «неизменный» или «изменчивый»: каждый кадр месту говорят, что показать, а
-/// оно перекладывает углы **только тех глифов, что изменились**: при том же начале, цвете и
-/// атласе глифы до первого отличного символа стоят на прежних местах (место глифа зависит
-/// только от символов перед ним), и переложен будет лишь хвост. Неизменная надпись не стоит
-/// ничего, кроме рисования; в «кадров/с: 54» → «55» перекладывается одна цифра.
+/// оно раскладывает и перекладывает **только изменившийся хвост**: при том же начале, цвете
+/// и атласе глифы до первого отличного символа стоят на прежних местах (место глифа зависит
+/// только от символов перед ним), а раскладка продолжается с пера после них. Неизменная
+/// надпись стоит сравнения строки; в «кадров/с: 54» → «55» раскладывается одна цифра.
+///
+/// Место помнит прошлый показ — около 20 байтов на глиф. Если это не нужно (текст каждый
+/// раз новый), проще и дешевле по памяти `AddTextCorners`: она раскладывает всё заново.
 ///
 /// ```flick
 /// var rate = try TextSlot.Create(frame, 0, 24)
 /// // каждый кадр:
-/// let _ = rate.Show(corners, font, atlas, placed, line, origin, white)
+/// let _ = rate.Show(corners, font, atlas, line, origin, white)
 /// ```
 public struct TextSlot
 {
@@ -217,6 +220,8 @@ public struct TextSlot
     index shownCount
     /// С какого угла начинается каждый глиф показанного (и где кончается последний).
     Array<uint32> glyphStarts
+    /// Раскладка показанного: глифы на своих местах.
+    Array<PlacedGlyph> placed
     index glyphCount
     /// Сколько глифов переложено последним `Show` (для проверок и замеров).
     index relaid
@@ -236,6 +241,10 @@ extend TextSlot
         uint32 noCorner = 0
         let bytes = try frame.NewArray(index.From(glyphCapacity) * 4 + 16, noByte)
         let starts = try frame.NewArray(index.From(glyphCapacity) * 2 + 1, noCorner)
+        let placed = try frame.NewArray(
+            index.From(glyphCapacity) * 2,
+            PlacedGlyph{glyph: 0, character: 0, x: 0.0, y: 0.0}
+        )
         return ok(TextSlot{
             start: start,
             glyphCapacity: glyphCapacity,
@@ -244,6 +253,7 @@ extend TextSlot
             shownBytes: bytes,
             shownCount: 0,
             glyphStarts: starts,
+            placed: placed,
             glyphCount: 0,
             relaid: 0
         })
@@ -261,15 +271,14 @@ extend TextSlot
         return this.relaid
     }
 
-    /// Показывает `text`: перекладывает углы только изменившегося хвоста (или всего текста,
-    /// если сменились начало, цвет или атлас). Ответ — переложено ли что-нибудь. Глифы сверх
-    /// места не видны.
+    /// Показывает `text`: раскладывает и перекладывает только изменившийся хвост (или весь
+    /// текст, если сменились начало, цвет или атлас). Ответ — изменилось ли что-нибудь. Глифы
+    /// сверх места не видны.
     public function boolean Show(
         exclusive this,
         exclusive GpuArray<TextCorner> corners,
         Font font,
         GlyphAtlas atlas,
-        exclusive Array<PlacedGlyph> placed,
         Text text,
         vector2_float32 origin,
         vector4_float32 color
@@ -277,9 +286,11 @@ extend TextSlot
     {
         let settings = SettingsFingerprint(origin, color, atlas.Count())
         let bytes = text.Bytes()
-        // Сколько первых глифов остаётся: символы общего начала прошлого и нового текста.
-        mutable index kept = 0
+        // Общее начало прошлого и нового текста: `same` байтов, в них `kept` глифов, после
+        // последнего из них — `newlines` переводов строки.
         mutable index same = 0
+        mutable index kept = 0
+        mutable uint32 newlines = 0
         if (this.filled && settings == this.settings)
         {
             let limit = bytes.count.Minimum(this.shownCount)
@@ -292,7 +303,7 @@ extend TextSlot
                 this.relaid = 0
                 return false
             }
-            // Общее начало — до границы символа UTF-8 (байт продолжения — `10xxxxxx`).
+            // До границы символа UTF-8 (байт продолжения — `10xxxxxx`).
             while (same > 0 && same < bytes.count && (bytes[same] & 0xC0) == 0x80) maximum_iterations 3
             {
                 same = same - 1
@@ -300,41 +311,78 @@ extend TextSlot
             for (let at in 0..same)
             {
                 let byte = bytes[at]
-                if ((byte & 0xC0) != 0x80 && byte != 10)
+                if (byte == 10)
+                {
+                    newlines = newlines + 1
+                }
+                else if ((byte & 0xC0) != 0x80)
                 {
                     kept = kept + 1
+                    newlines = 0
                 }
             }
-            kept = kept.Minimum(this.glyphCount)
+            if (kept > this.glyphCount)
+            {
+                // Прошлое запомнено не целиком (текст длиннее запаса) — всё заново.
+                same = 0
+                kept = 0
+                newlines = 0
+            }
         }
+        // Перо после общего начала: за последним оставшимся глифом (его шаг) и переводами строк.
+        let scale = atlas.Scale()
+        var pen = PenAtStart
+        if (kept > 0)
+        {
+            let last = this.placed[kept - 1]
+            pen = Pen{
+                x: last.x + float32.NearestFrom(font.Advance(last.glyph)) * scale,
+                y: last.y,
+                previous: last.glyph,
+                hasPrevious: true
+            }
+        }
+        if (newlines > 0)
+        {
+            let lineStep = float32.NearestFrom(font.LineStep()) * scale
+            pen = Pen{
+                x: 0.0,
+                y: pen.y + float32.NearestFrom(newlines) * lineStep,
+                previous: 0,
+                hasPrevious: false
+            }
+        }
+        let count = font.PlaceTextFrom(text, same, scale, this.placed, kept, pen)
         let end = this.End()
-        let count = font.PlaceText(text, atlas.Scale(), placed)
         mutable uint32 next = this.start
         if (kept > 0)
         {
             next = this.glyphStarts[kept]
         }
-        let recorded = this.glyphStarts.count - 1
         for (let number in kept..count)
         {
-            if (number < recorded)
-            {
-                this.glyphStarts[number] = next
-            }
-            next = WriteGlyphCorners(corners, next, end, atlas, placed[number], origin, color)
+            this.glyphStarts[number] = next
+            next = WriteGlyphCorners(corners, next, end, atlas, this.placed[number], origin, color)
         }
-        let stored = count.Minimum(recorded)
-        this.glyphStarts[stored] = next
+        this.glyphStarts[count] = next
         ClearTextCorners(corners, next, end)
-        // Запомнить показанное: байты (сколько помещается) и глифы.
+        // Запомнить показанное (байты — сколько помещается; дальше запаса сравнения нет).
         let keep = bytes.count.Minimum(this.shownBytes.count)
         for (let at in same..keep)
         {
             this.shownBytes[at] = bytes[at]
         }
-        // Текст длиннее запаса сравнивается не дальше запаса: следующий показ переложит хвост.
         this.shownCount = keep
-        this.glyphCount = stored
+        if (keep < bytes.count)
+        {
+            // Запомнено не всё: следующий показ сравнит не дальше `keep` — глифы считаются
+            // только до него, поэтому прошлое берётся не целиком.
+            this.glyphCount = 0
+        }
+        else
+        {
+            this.glyphCount = count
+        }
         this.settings = settings
         this.filled = true
         this.relaid = count - kept

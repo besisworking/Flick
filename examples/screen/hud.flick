@@ -3,7 +3,6 @@ module game
 import standard.font.Font
 import standard.font.GlyphAtlas
 import standard.font.PlaceTextCorner
-import standard.font.PlacedGlyph
 import standard.font.ShadeText
 import standard.font.TextCorner
 import standard.font.TextSlot
@@ -76,7 +75,6 @@ may_block function void DrawHud(
     exclusive GpuTexture atlasTexture,
     exclusive GlyphAtlas atlas,
     exclusive Array<uint8> atlasPixels,
-    exclusive Array<PlacedGlyph> placed,
     exclusive HudSlots slots,
     Font font,
     shared Region scratch,
@@ -99,7 +97,7 @@ may_block function void DrawHud(
             Ok(rate) =>
             {
                 let at = vector2_float32{x: 8.0, y: 20.0}
-                let _ = slots.rate.Show(corners, font, atlas, placed, rate, at, HudColor)
+                let _ = slots.rate.Show(corners, font, atlas, rate, at, HudColor)
             }
             Error(_) => {}
         }
@@ -127,7 +125,7 @@ may_block function void DrawHud(
                         UploadAtlas(atlas, atlasPixels, atlasTexture)
                     }
                     let chatAt = vector2_float32{x: 8.0, y: float32.NearestFrom(Height) - 10.0}
-                    let _ = slots.chat.Show(corners, font, atlas, placed, chat, chatAt, ChatColor)
+                    let _ = slots.chat.Show(corners, font, atlas, chat, chatAt, ChatColor)
                 }
                 Error(_) => {}
             }

@@ -13,6 +13,18 @@ public struct PlacedGlyph
 /// Код перевода строки.
 constant uint32 LineFeed = 10
 
+/// Перо раскладки: место на строке (`x`, `y`) и прошлый глиф строки (для кернинга).
+struct Pen
+{
+    float32 x
+    float32 y
+    uint32 previous
+    boolean hasPrevious
+}
+
+/// Перо в начале текста.
+constant Pen PenAtStart = Pen{x: 0.0, y: 0.0, previous: 0, hasPrevious: false}
+
 extend Font
 {
     /// Шаг строк в единицах шрифта: `Ascent − Descent + LineGap`.
@@ -31,13 +43,30 @@ extend Font
         exclusive Array<PlacedGlyph> placed
     )
     {
+        return this.PlaceTextFrom(text, 0, scale, placed, 0, PenAtStart)
+    }
+
+    /// Продолжает раскладку: символы `text` с байта `fromByte` (граница символа), глифы — в
+    /// `placed` с места `count`, перо — `pen` (место, строка и прошлый глиф для кернинга).
+    /// Ответ — сколько всего глифов в `placed`. Так меняется только хвост строки: глифы до
+    /// изменения от следующих символов не зависят.
+    realtime function index PlaceTextFrom(
+        this,
+        Text text,
+        index fromByte,
+        float32 scale,
+        exclusive Array<PlacedGlyph> placed,
+        index count,
+        Pen pen
+    )
+    {
         let lineStep = float32.NearestFrom(this.LineStep()) * scale
-        mutable float32 x = 0.0
-        mutable float32 y = 0.0
-        mutable uint32 previous = 0
-        mutable boolean hasPrevious = false
-        mutable index count = 0
-        for (let character in text.Characters())
+        mutable float32 x = pen.x
+        mutable float32 y = pen.y
+        mutable uint32 previous = pen.previous
+        mutable boolean hasPrevious = pen.hasPrevious
+        mutable index placedCount = count
+        for (let character in text.Part(fromByte, text.byteCount).Characters())
         {
             if (character == LineFeed)
             {
@@ -52,17 +81,22 @@ extend Font
                 {
                     x = x + float32.NearestFrom(this.Kerning(previous, glyph)) * scale
                 }
-                if (count < placed.count)
+                if (placedCount < placed.count)
                 {
-                    placed[count] = PlacedGlyph{glyph: glyph, character: character, x: x, y: y}
-                    count = count + 1
+                    placed[placedCount] = PlacedGlyph{
+                        glyph: glyph,
+                        character: character,
+                        x: x,
+                        y: y
+                    }
+                    placedCount = placedCount + 1
                 }
                 x = x + float32.NearestFrom(this.Advance(glyph)) * scale
                 previous = glyph
                 hasPrevious = true
             }
         }
-        return count
+        return placedCount
     }
 
     /// Ширина текста в точках (самой длинной строки) при масштабе `scale`: шаги и кернинг.

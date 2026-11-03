@@ -127,11 +127,6 @@ test TextSlotsRelayOnlyWhatChanged
             Ok(corners) => corners
             Error(_) => return
         }
-        var placed = match (frame.NewArray(8, PlacedGlyph{glyph: 0, character: 0, x: 0.0, y: 0.0}))
-        {
-            Ok(placed) => placed
-            Error(_) => return
-        }
         // Два места по два глифа: углы 0…11 и 12…23.
         var label = match (TextSlot.Create(frame, 0, 2))
         {
@@ -146,18 +141,17 @@ test TextSlotsRelayOnlyWhatChanged
         Test.ExpectEqual(value.End(), 24)
         let at = vector2_float32{x: 4.0, y: 20.0}
         let white = vector4_float32.Filled(1.0)
-        Test.Expect(label.Show(corners, font, atlas, placed, "A", at, white))
+        Test.Expect(label.Show(corners, font, atlas, "A", at, white))
         // То же самое — ничего не делается.
-        Test.Expect(!label.Show(corners, font, atlas, placed, "A", at, white))
-        Test.Expect(value.Show(corners, font, atlas, placed, "O", at, white))
-        Test.Expect(!value.Show(corners, font, atlas, placed, "O", at, white))
+        Test.Expect(!label.Show(corners, font, atlas, "A", at, white))
+        Test.Expect(value.Show(corners, font, atlas, "O", at, white))
+        Test.Expect(!value.Show(corners, font, atlas, "O", at, white))
         // Другой текст, место или цвет — перекладывается.
-        Test.Expect(value.Show(corners, font, atlas, placed, "OA", at, white))
+        Test.Expect(value.Show(corners, font, atlas, "OA", at, white))
         Test.Expect(value.Show(
             corners,
             font,
             atlas,
-            placed,
             "OA",
             vector2_float32{x: 5.0, y: 20.0},
             white
@@ -166,23 +160,22 @@ test TextSlotsRelayOnlyWhatChanged
             corners,
             font,
             atlas,
-            placed,
             "OA",
             vector2_float32{x: 5.0, y: 20.0},
             vector4_float32.Filled(0.5)
         ))
         // Новые глифы атласа — один раз перекладываются все места.
         Test.Expect(atlas.AddText(font, "S"))
-        Test.Expect(label.Show(corners, font, atlas, placed, "A", at, white))
-        Test.Expect(!label.Show(corners, font, atlas, placed, "A", at, white))
+        Test.Expect(label.Show(corners, font, atlas, "A", at, white))
+        Test.Expect(!label.Show(corners, font, atlas, "A", at, white))
         // Больше глифов, чем места: лишние не залезают в соседнее место.
-        Test.Expect(label.Show(corners, font, atlas, placed, "AOS", at, white))
+        Test.Expect(label.Show(corners, font, atlas, "AOS", at, white))
         Test.Expect(corners.Read(6).color.w == 1.0)
         Test.Expect(corners.Read(12).color.w == 0.5)
         // Спрятанное место — пустые углы; показ после этого снова перекладывает.
         label.Hide(corners)
         Test.Expect(corners.Read(0).color.w == 0.0)
-        Test.Expect(label.Show(corners, font, atlas, placed, "A", at, white))
+        Test.Expect(label.Show(corners, font, atlas, "A", at, white))
     }
 }
 
@@ -212,11 +205,6 @@ test TextSlotsRelayOnlyTheChangedTail
             Ok(corners) => corners
             Error(_) => return
         }
-        var placed = match (frame.NewArray(16, PlacedGlyph{glyph: 0, character: 0, x: 0.0, y: 0.0}))
-        {
-            Ok(placed) => placed
-            Error(_) => return
-        }
         var line = match (TextSlot.Create(frame, 0, 10))
         {
             Ok(slot) => slot
@@ -224,26 +212,26 @@ test TextSlotsRelayOnlyTheChangedTail
         }
         let at = vector2_float32{x: 2.0, y: 12.0}
         let white = vector4_float32.Filled(1.0)
-        Test.Expect(line.Show(corners, font, atlas, placed, "AOAO", at, white))
+        Test.Expect(line.Show(corners, font, atlas, "AOAO", at, white))
         Test.ExpectEqual(line.RelaidGlyphCount(), 4)
         // Последний символ другой — один глиф.
-        Test.Expect(line.Show(corners, font, atlas, placed, "AOAS", at, white))
+        Test.Expect(line.Show(corners, font, atlas, "AOAS", at, white))
         Test.ExpectEqual(line.RelaidGlyphCount(), 1)
         // Дописали — только новые.
-        Test.Expect(line.Show(corners, font, atlas, placed, "AOASSA", at, white))
+        Test.Expect(line.Show(corners, font, atlas, "AOASSA", at, white))
         Test.ExpectEqual(line.RelaidGlyphCount(), 2)
         // Укоротили — перекладывать нечего, хвост гаснет.
-        Test.Expect(line.Show(corners, font, atlas, placed, "AO", at, white))
+        Test.Expect(line.Show(corners, font, atlas, "AO", at, white))
         Test.ExpectEqual(line.RelaidGlyphCount(), 0)
         Test.Expect(corners.Read(12).color.w == 0.0)
         // Углы — те же, что у места, разложенного заново целиком.
-        Test.Expect(line.Show(corners, font, atlas, placed, "AOSA", at, white))
+        Test.Expect(line.Show(corners, font, atlas, "AOSA", at, white))
         var fresh = match (TextSlot.Create(frame, 30, 4))
         {
             Ok(slot) => slot
             Error(_) => return
         }
-        Test.Expect(fresh.Show(corners, font, atlas, placed, "AOSA", at, white))
+        Test.Expect(fresh.Show(corners, font, atlas, "AOSA", at, white))
         mutable boolean same = true
         for (let corner in 0..24)
         {
@@ -262,11 +250,67 @@ test TextSlotsRelayOnlyTheChangedTail
             corners,
             font,
             atlas,
-            placed,
             "AOSA",
             at,
             vector4_float32.Filled(0.5)
         ))
         Test.ExpectEqual(line.RelaidGlyphCount(), 4)
+    }
+}
+
+/// Строки через перевод строки: продолжение раскладки после «\n» — с начала новой строки.
+test TextSlotsContinueAfterLineBreaks
+{
+    let font = match (Font.Parse(TestFont))
+    {
+        Ok(font) => font
+        Error(_) => return
+    }
+    region frame capacity 65536
+    {
+        var atlas = match (GlyphAtlas.Create(frame, 64, 64, 16, font.ScaleForPixelsPerEm(10.0)))
+        {
+            Ok(atlas) => atlas
+            Error(_) => return
+        }
+        Test.Expect(atlas.AddText(font, "AOS"))
+        let nothing = TextCorner{
+            place: vector2_float32.Filled(0.0),
+            atlasPoint: vector2_float32.Filled(0.0),
+            color: vector4_float32.Filled(0.0)
+        }
+        var corners = match (Gpu.NewArray(120, nothing))
+        {
+            Ok(corners) => corners
+            Error(_) => return
+        }
+        var line = match (TextSlot.Create(frame, 0, 10))
+        {
+            Ok(slot) => slot
+            Error(_) => return
+        }
+        var fresh = match (TextSlot.Create(frame, 60, 10))
+        {
+            Ok(slot) => slot
+            Error(_) => return
+        }
+        let at = vector2_float32{x: 2.0, y: 12.0}
+        let white = vector4_float32.Filled(1.0)
+        Test.Expect(line.Show(corners, font, atlas, "AO\nS", at, white))
+        // Изменение после перевода строки: «AO» остаются, «SA» — заново, с начала строки.
+        Test.Expect(line.Show(corners, font, atlas, "AO\n\nSA", at, white))
+        Test.ExpectEqual(line.RelaidGlyphCount(), 2)
+        Test.Expect(fresh.Show(corners, font, atlas, "AO\n\nSA", at, white))
+        mutable boolean same = true
+        for (let corner in 0..24)
+        {
+            let tail = corners.Read(uint32.WrappingFrom(corner))
+            let whole = corners.Read(uint32.WrappingFrom(corner) + 60)
+            if (tail.place.x != whole.place.x || tail.place.y != whole.place.y)
+            {
+                same = false
+            }
+        }
+        Test.Expect(same)
     }
 }

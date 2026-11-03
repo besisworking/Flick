@@ -7,7 +7,6 @@ import standard.math.Pi
 import standard.math.Sine
 import standard.font.Font
 import standard.font.GlyphAtlas
-import standard.font.PlacedGlyph
 import standard.font.TextCorner
 import standard.text.TextBuilder
 
@@ -224,14 +223,6 @@ may_block function int32 Main()
             Ok(made) => made
             Error(_) => { return 10 }
         }
-        var placed = match (sounds.NewArray(
-            96,
-            PlacedGlyph{glyph: 0, character: 0, x: 0.0, y: 0.0}
-        ))
-        {
-            Ok(made) => made
-            Error(_) => { return 11 }
-        }
         let started = Clock.Nanoseconds()
         mutable uint64 frames = 0
         region fonts capacity 32 * 1024 * 1024
@@ -289,8 +280,7 @@ may_block function int32 Main()
                     corners,
                     atlasTexture,
                     atlas,
-                    atlasPixels,
-                    placed
+                    atlasPixels
                 )
             }
         }
@@ -318,8 +308,7 @@ may_block function uint64 Play(
     exclusive GpuArray<TextCorner> corners,
     exclusive GpuTexture atlasTexture,
     exclusive GlyphAtlas atlas,
-    exclusive Array<uint8> atlasPixels,
-    exclusive Array<PlacedGlyph> placed
+    exclusive Array<uint8> atlasPixels
 )
 {
     var ball = vector2_float32{x: 320.0, y: 180.0}
@@ -426,7 +415,6 @@ may_block function uint64 Play(
                 atlasTexture,
                 atlas,
                 atlasPixels,
-                placed,
                 hudSlots,
                 found,
                 chat,
