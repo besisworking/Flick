@@ -53,21 +53,19 @@ function void UploadAtlas(
     }
 }
 
-/// Места текста панели: надпись, число и строка чата. Каждое перекладывает свои углы, только
-/// когда его текст меняется: надпись — никогда, число — раз в секунду, чат — при наборе.
+/// Места текста панели: строка частоты и строка чата. Место перекладывает только изменившийся
+/// хвост: в «кадров/с: 54» → «55» — одну цифру, надпись — никогда.
 struct HudSlots
 {
-    TextSlot label
-    TextSlot value
+    TextSlot rate
     TextSlot chat
 }
 
-function HudSlots NewHudSlots()
+function Result<HudSlots, MemoryError> NewHudSlots(shared Region frame)
 {
-    let label = TextSlot.Create(0, 16)
-    let value = TextSlot.Create(label.End(), 8)
-    let chat = TextSlot.Create(value.End(), 64)
-    return HudSlots{label: label, value: value, chat: chat}
+    let rate = try TextSlot.Create(frame, 0, 24)
+    let chat = try TextSlot.Create(frame, rate.End(), 64)
+    return ok(HudSlots{rate: rate, chat: chat})
 }
 
 /// Рисует текст кадра поверх `frame`: частоту кадров и, пока идёт набор, строку чата.
@@ -94,19 +92,14 @@ may_block function void DrawHud(
             Ok(made) => made
             Error(_) => return
         }
-        let label = "кадров/с: "
-        let labelAt = vector2_float32{x: 8.0, y: 20.0}
-        let _ = slots.label.Show(corners, font, atlas, placed, label, labelAt, HudColor)
+        let _ = line.Append("кадров/с: ")
         let _ = line.AppendUnsigned(framesPerSecond)
         match (line.ToText(lines))
         {
             Ok(rate) =>
             {
-                let valueAt = vector2_float32{
-                    x: labelAt.x + font.TextWidth(label, atlas.Scale()),
-                    y: labelAt.y
-                }
-                let _ = slots.value.Show(corners, font, atlas, placed, rate, valueAt, HudColor)
+                let at = vector2_float32{x: 8.0, y: 20.0}
+                let _ = slots.rate.Show(corners, font, atlas, placed, rate, at, HudColor)
             }
             Error(_) => {}
         }

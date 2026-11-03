@@ -336,7 +336,11 @@ may_block function uint64 Play(
     mutable uint64 secondStarted = started
     mutable uint64 framesThisSecond = 0
     mutable uint64 framesLastSecond = 0
-    var hudSlots = NewHudSlots()
+    var hudSlots = match (NewHudSlots(chat))
+    {
+        Ok(made) => made
+        Error(_) => { return 0 }
+    }
     mutable boolean typing = false
     while (Screen.IsOpen())
     {
