@@ -365,6 +365,7 @@ version = "0.1.0"
 dependencies = [
  "audio_output",
  "intermediate_representation",
+ "network",
  "screen",
 ]
 
@@ -492,12 +493,17 @@ dependencies = [
  "lowering",
  "machine_code",
  "name_resolution",
+ "network",
  "optimization",
  "parser",
  "screen",
  "source_files",
  "type_checking",
 ]
+
+[[package]]
+name = "network"
+version = "0.1.0"
 
 [[package]]
 name = "optimization"

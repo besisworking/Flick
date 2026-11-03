@@ -1,7 +1,8 @@
-//! Экран и ввод (`Screen`) и вывод звука (`AudioOutput`): одна команда IR на вызов.
+//! Экран и ввод (`Screen`), вывод звука (`AudioOutput`) и сеть (`Network`): одна команда
+//! IR на вызов.
 
 use intermediate_representation::{
-    AudioRequest, Constant, IntegerType, IrType, Operation, ScreenRequest, ValueId,
+    AudioRequest, Constant, IntegerType, IrType, NetworkRequest, Operation, ScreenRequest, ValueId,
 };
 use syntax_tree::{Argument, Expression};
 
@@ -149,6 +150,41 @@ impl Lowerer<'_> {
                 request,
                 arguments: values,
                 result,
+            },
+            result_type,
+        ))
+    }
+
+    /// `Network.UdpOpen(port)`, `UdpPort`, `UdpSend`, `UdpReceive`, `UdpSender`, `UdpClose`,
+    /// `Resolve`, `ResolvedAddress`.
+    pub(crate) fn lower_network_method(
+        &mut self,
+        state: &mut FunctionState,
+        name: &str,
+        arguments: &[Argument],
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let request = match name {
+            "UdpOpen" => NetworkRequest::UdpOpen,
+            "UdpPort" => NetworkRequest::UdpPort,
+            "UdpSend" => NetworkRequest::UdpSend,
+            "UdpReceive" => NetworkRequest::UdpReceive,
+            "UdpSender" => NetworkRequest::UdpSender,
+            "UdpClose" => NetworkRequest::UdpClose,
+            "Resolve" => NetworkRequest::Resolve,
+            "ResolvedAddress" => NetworkRequest::ResolvedAddress,
+            _ => return unsupported(expression.span, format!("`Network.{name}`")),
+        };
+        let mut values = Vec::new();
+        for argument in arguments {
+            values.push(self.lower_expression(state, &argument.value)?);
+        }
+        Ok(self.append(
+            state,
+            Operation::Network {
+                request,
+                arguments: values,
             },
             result_type,
         ))

@@ -1,0 +1,216 @@
+module standard.network
+
+import standard.text.TextBuilder
+
+/// Адрес текстом (или «?», если не поместился).
+function Text Written(NetworkAddress address, shared Region frame)
+{
+    var builder = match (TextBuilder.Create(frame, 64))
+    {
+        Ok(made) => made
+        Error(_) => return "?"
+    }
+    if (!address.AppendTo(builder))
+    {
+        return "?"
+    }
+    return match (builder.ToText(frame))
+    {
+        Ok(text) => text
+        Error(_) => "?"
+    }
+}
+
+/// Разбор и запись обратно дают `expected`.
+function boolean RoundTrip(Text text, Text expected, shared Region frame)
+{
+    return match (NetworkAddress.Parse(text))
+    {
+        Some(address) => Written(address, frame) == expected
+        None => false
+    }
+}
+
+test AddressesAreParsedAndWritten
+{
+    region frame capacity 16384
+    {
+        Test.Expect(RoundTrip("192.168.0.10:5000", "192.168.0.10:5000", frame))
+        Test.Expect(RoundTrip("10.0.0.1", "10.0.0.1", frame))
+        Test.Expect(RoundTrip("0.0.0.0:65535", "0.0.0.0:65535", frame))
+        Test.Expect(RoundTrip("[2001:db8::1]:27015", "[2001:db8::1]:27015", frame))
+        Test.Expect(RoundTrip("::1", "::1", frame))
+        Test.Expect(RoundTrip("::", "::", frame))
+        Test.Expect(RoundTrip("2001:DB8:0:0:1:0:0:1", "2001:db8::1:0:0:1", frame))
+        Test.Expect(RoundTrip("2001:db8:0:1:1:1:1:1", "2001:db8:0:1:1:1:1:1", frame))
+        Test.Expect(RoundTrip("fe80::", "fe80::", frame))
+        Test.Expect(RoundTrip("1::2:3:4:5:6:7", "1:0:2:3:4:5:6:7", frame))
+        // IPv4 внутри IPv6 — это IPv4.
+        Test.Expect(RoundTrip("::ffff:10.1.2.3", "10.1.2.3", frame))
+        Test.Expect(RoundTrip("[::ffff:10.1.2.3]:80", "10.1.2.3:80", frame))
+        Test.Expect(RoundTrip("64:ff9b::192.0.2.33", "64:ff9b::c000:221", frame))
+    }
+}
+
+test WrongAddressesAreNotParsed
+{
+    let wrong = [
+        "",
+        "1.2.3",
+        "1.2.3.4.5",
+        "256.1.1.1",
+        "1..2.3",
+        "1.2.3.4:",
+        "1.2.3.4:65536",
+        "1.2.3.4:12a",
+        "example.com",
+        ":::",
+        "1:2:3:4:5:6:7:8:9",
+        "1::2::3",
+        "12345::",
+        "[::1",
+        "[::1]5000",
+        "1:2:3:4:5:6:7",
+        ":1::",
+        "1:"
+    ]
+    for (let text in wrong)
+    {
+        Test.Expect(NetworkAddress.Parse(text).IsNone())
+    }
+}
+
+test AddressesAreMadeAndCompared
+{
+    let address = NetworkAddress.Version4(127, 0, 0, 1, 7777)
+    Test.Expect(address.IsVersion4())
+    Test.Expect(address == NetworkAddress.Loopback(7777))
+    Test.Expect(address != NetworkAddress.Loopback(7778))
+    Test.Expect(address.WithPort(7778) == NetworkAddress.Loopback(7778))
+    Test.Expect(address.Port() == 7777)
+    Test.Expect(address.High() == 0 && address.Low() == 0x0000_FFFF_7F00_0001)
+    let local = NetworkAddress.Version6(0, 1, 0)
+    Test.Expect(!local.IsVersion4())
+    match (NetworkAddress.Parse("::1"))
+    {
+        Some(parsed) => Test.Expect(parsed == local)
+        None => Test.Expect(false)
+    }
+}
+
+test PacketsGoBetweenTwoSockets
+{
+    var server = match (UdpSocket.Open(0))
+    {
+        Ok(made) => made
+        Error(_) =>
+        {
+            Test.Expect(false)
+            return
+        }
+    }
+    var client = match (UdpSocket.Open(0))
+    {
+        Ok(made) => made
+        Error(_) =>
+        {
+            Test.Expect(false)
+            return
+        }
+    }
+    Test.Expect(server.Port() != 0 && client.Port() != server.Port())
+    region frame capacity 4096
+    {
+        uint8 zero = 0
+        var buffer = match (frame.NewArray(64, zero))
+        {
+            Ok(made) => made
+            Error(_) => return
+        }
+        // Пакетов ещё нет — `None` сразу, без ожидания.
+        match (server.Receive(buffer))
+        {
+            Ok(None) => {}
+            _ => Test.Expect(false)
+        }
+        let hello = "привет".Bytes()
+        Test.Expect(client.Send(NetworkAddress.Loopback(server.Port()), hello).IsOk())
+        let packet = match (ReceiveSoon(server, buffer))
+        {
+            Some(found) => found
+            None =>
+            {
+                Test.Expect(false)
+                return
+            }
+        }
+        Test.Expect(packet.byteCount == hello.count)
+        mutable boolean same = true
+        for (let place in 0..hello.count)
+        {
+            same = same && buffer[place] == hello[place]
+        }
+        Test.Expect(same)
+        Test.Expect(packet.sender == NetworkAddress.Loopback(client.Port()))
+        // Ответ — на адрес отправителя.
+        let answer = "ok".Bytes()
+        Test.Expect(server.Send(packet.sender, answer).IsOk())
+        match (ReceiveSoon(client, buffer))
+        {
+            Some(back) => Test.Expect(back.byteCount == 2 && buffer[0] == 0x6F)
+            None => Test.Expect(false)
+        }
+    }
+}
+
+/// Ждёт пакет до секунды.
+may_block function Option<Packet> ReceiveSoon(UdpSocket socket, exclusive Array<uint8> buffer)
+{
+    for (let _ in 0..500)
+    {
+        match (socket.Receive(buffer))
+        {
+            Ok(Some(packet)) => return Option.Some(packet)
+            Ok(None) => Clock.Sleep(2000)
+            Error(_) => return Option.None
+        }
+    }
+    return Option.None
+}
+
+test ATakenPortIsReported
+{
+    var first = match (UdpSocket.Open(0))
+    {
+        Ok(made) => made
+        Error(_) =>
+        {
+            Test.Expect(false)
+            return
+        }
+    }
+    match (UdpSocket.Open(first.Port()))
+    {
+        Ok(_) => Test.Expect(false)
+        Error(problem) => Test.Expect(problem == NetworkError.PortInUse)
+    }
+}
+
+test NamesAreResolved
+{
+    match (NetworkAddress.Resolve("127.0.0.1", 80))
+    {
+        Ok(found) => Test.Expect(found == NetworkAddress.Loopback(80))
+        Error(_) => Test.Expect(false)
+    }
+    match (NetworkAddress.Resolve("localhost", 5))
+    {
+        Ok(found) => Test.Expect(found.Port() == 5)
+        Error(_) => Test.Expect(false)
+    }
+    match (NetworkAddress.Resolve("", 5))
+    {
+        Ok(_) => Test.Expect(false)
+        Error(problem) => Test.Expect(problem == NetworkError.NotFound)
+    }
+}

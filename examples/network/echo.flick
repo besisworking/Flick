@@ -1,0 +1,216 @@
+module echo
+
+import standard.network.NetworkAddress
+import standard.network.UdpSocket
+import standard.text.TextBuilder
+
+// Эхо по UDP: сервер отвечает на каждый пакет тем же текстом, клиент меряет время ответа.
+//   flick run examples/network -- server 27015
+//   flick run examples/network -- client 127.0.0.1:27015 привет
+//   flick run examples/network -- client localhost:27015 привет      (имя ищется через DNS)
+// На двух компьютерах: сервер на одном, клиент — с адресом первого (`192.168.0.10:27015`);
+// Windows спросит, разрешить ли программе сеть.
+
+/// Самый длинный пакет примера.
+constant index LongestPacket = 1500
+
+public may_block function int32 Main(Array<Text> arguments)
+{
+    if (arguments.count >= 2 && arguments[0] == "server")
+    {
+        return match (int32.Parse(arguments[1]))
+        {
+            Some(port) => match (uint16.FromChecked(port))
+            {
+                Some(checked) => Serve(checked)
+                None => Usage()
+            }
+            None => Usage()
+        }
+    }
+    if (arguments.count >= 3 && arguments[0] == "client")
+    {
+        return Ask(arguments[1], arguments[2])
+    }
+    return Usage()
+}
+
+may_block function int32 Usage()
+{
+    Console.PrintLine("usage: server PORT | client ADDRESS:PORT TEXT")
+    return 2
+}
+
+/// Сервер: отвечает каждому, пока программу не остановят.
+may_block function int32 Serve(uint16 port)
+{
+    var socket = match (UdpSocket.Open(port))
+    {
+        Ok(made) => made
+        Error(_) =>
+        {
+            Console.PrintLine("the port cannot be opened")
+            return 1
+        }
+    }
+    Console.Print("echo server on port ")
+    Console.PrintLine(socket.Port())
+    region memory capacity 64 * 1024
+    {
+        uint8 zero = 0
+        var buffer = match (memory.NewArray(LongestPacket, zero))
+        {
+            Ok(made) => made
+            Error(_) => return 1
+        }
+        while (true)
+        {
+            match (socket.Receive(buffer))
+            {
+                Ok(Some(packet)) =>
+                {
+                    region line capacity 4096 in memory
+                    {
+                        Console.Print(Written(packet.sender, line))
+                        Console.Print(": ")
+                        match (line.TextFromBytes(buffer[0..packet.byteCount]))
+                        {
+                            Ok(text) => Console.PrintLine(text)
+                            Error(_) => Console.PrintLine("(not UTF-8)")
+                        }
+                    }
+                    let _ = socket.Send(packet.sender, buffer[0..packet.byteCount])
+                }
+                // Пакетов нет — ждать миллисекунду (игра на этом месте рисовала бы кадр).
+                Ok(None) => Clock.Sleep(1000)
+                Error(_) => {}
+            }
+        }
+    }
+    return 0
+}
+
+/// Клиент: пять пакетов, время ответа на каждый.
+may_block function int32 Ask(Text where, Text message)
+{
+    let server = match (FindServer(where))
+    {
+        Some(found) => found
+        None =>
+        {
+            Console.PrintLine("the address is not found (ADDRESS:PORT, for example 127.0.0.1:27015)")
+            return 1
+        }
+    }
+    var socket = match (UdpSocket.Open(0))
+    {
+        Ok(made) => made
+        Error(_) =>
+        {
+            Console.PrintLine("a socket cannot be opened")
+            return 1
+        }
+    }
+    region memory capacity 64 * 1024
+    {
+        Console.Print("server ")
+        Console.PrintLine(Written(server, memory))
+        uint8 zero = 0
+        var buffer = match (memory.NewArray(LongestPacket, zero))
+        {
+            Ok(made) => made
+            Error(_) => return 1
+        }
+        for (let attempt in 1..6)
+        {
+            let sent = Clock.Nanoseconds()
+            match (socket.Send(server, message.Bytes()))
+            {
+                Ok() => {}
+                Error(_) =>
+                {
+                    Console.PrintLine("the packet cannot be sent")
+                    return 1
+                }
+            }
+            mutable boolean answered = false
+            // Ответ ждётся до секунды.
+            while (!answered && Clock.Nanoseconds() - sent < 1_000_000_000) maximum_iterations 2_000_000
+            {
+                match (socket.Receive(buffer))
+                {
+                    Ok(Some(packet)) =>
+                    {
+                        answered = packet.sender == server
+                    }
+                    _ => Clock.Sleep(100)
+                }
+            }
+            Console.Print(attempt)
+            if (answered)
+            {
+                Console.Print(": answer in ")
+                Console.Print((Clock.Nanoseconds() - sent) / 1000)
+                Console.PrintLine(" us")
+            }
+            else
+            {
+                Console.PrintLine(": no answer")
+            }
+        }
+    }
+    return 0
+}
+
+/// `ADDRESS:PORT`: число (`10.0.0.1:27015`, `[::1]:27015`) или имя (`localhost:27015`).
+may_block function Option<NetworkAddress> FindServer(Text where)
+{
+    match (NetworkAddress.Parse(where))
+    {
+        Some(address) => return Option.Some(address)
+        None => {}
+    }
+    let bytes = where.Bytes()
+    mutable index colon = bytes.count
+    for (let place in 0..bytes.count)
+    {
+        if (bytes[place] == 0x3A)
+        {
+            colon = place
+        }
+    }
+    if (colon == bytes.count)
+    {
+        return Option.None
+    }
+    let port = match (int32.Parse(where.Part(colon + 1, bytes.count)))
+    {
+        Some(number) => match (uint16.FromChecked(number))
+        {
+            Some(checked) => checked
+            None => return Option.None
+        }
+        None => return Option.None
+    }
+    return match (NetworkAddress.Resolve(where.Part(0, colon), port))
+    {
+        Ok(found) => Option.Some(found)
+        Error(_) => Option.None
+    }
+}
+
+/// Адрес текстом.
+function Text Written(NetworkAddress address, shared Region frame)
+{
+    var builder = match (TextBuilder.Create(frame, 64))
+    {
+        Ok(made) => made
+        Error(_) => return "?"
+    }
+    let _ = address.AppendTo(builder)
+    return match (builder.ToText(frame))
+    {
+        Ok(text) => text
+        Error(_) => "?"
+    }
+}

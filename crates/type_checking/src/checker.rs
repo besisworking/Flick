@@ -148,6 +148,7 @@ pub(crate) struct LibraryTypes {
     pub(crate) screen_error: Option<SymbolId>,
     pub(crate) key: Option<SymbolId>,
     pub(crate) audio_output: Option<SymbolId>,
+    pub(crate) network: Option<SymbolId>,
     pub(crate) audio_error: Option<SymbolId>,
     pub(crate) gamepad: Option<SymbolId>,
     pub(crate) gamepad_button: Option<SymbolId>,
@@ -401,6 +402,10 @@ impl<'a> Checker<'a> {
                 }
                 "AudioOutput" => {
                     self.library.audio_output = Some(symbol_id);
+                    0
+                }
+                "Network" => {
+                    self.library.network = Some(symbol_id);
                     0
                 }
                 "AudioError" => {

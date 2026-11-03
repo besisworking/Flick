@@ -27,8 +27,9 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 29] = [
+pub(crate) const LIBRARY_TYPES: [&str; 30] = [
     "Console",
+    "Network",
     "Screen",
     "Gamepad",
     "AudioOutput",
@@ -234,6 +235,22 @@ pub(crate) const SCREEN_METHODS: [&str; 14] = [
 /// сколько моментов нужно сейчас, `Write(samples)` — стерео-отсчёты, `IsOpen()`, `Close()`.
 pub(crate) const AUDIO_OUTPUT_METHODS: [&str; 5] =
     ["Open", "FramesWanted", "Write", "IsOpen", "Close"];
+
+/// Сеть — основа `standard.network` (сокет `UdpSocket`, адрес `NetworkAddress`): только
+/// числа и байты. Ответ — число: не меньше 0 — успех; −1 — данных нет (только
+/// `UdpReceive`); −2 − n — ошибка с номером n (`NetworkError`). Адрес отправителя
+/// последнего принятого пакета (`UdpSender`) и найденные по имени адреса
+/// (`ResolvedAddress`) хранятся у потока: память для них не нужна.
+pub(crate) const NETWORK_METHODS: [&str; 8] = [
+    "UdpOpen",
+    "UdpPort",
+    "UdpSend",
+    "UdpReceive",
+    "UdpSender",
+    "UdpClose",
+    "Resolve",
+    "ResolvedAddress",
+];
 
 /// Ошибки вывода звука: выводить некуда, уже открыт, не открыт, система отказала.
 pub(crate) const AUDIO_ERROR_TYPE: &str = "AudioError";

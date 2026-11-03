@@ -804,6 +804,37 @@ impl FunctionVerifier<'_> {
                 }
                 self.expect_result(&result_type, &returned);
             }
+            Operation::Network { request, arguments } => {
+                use crate::NetworkRequest;
+                let uint32 = IrType::integer(32, false);
+                let uint64 = IrType::integer(64, false);
+                let bytes = IrType::Array(Box::new(IrType::integer(8, false)));
+                let (expected, returned) = match request {
+                    NetworkRequest::UdpOpen => (vec![uint32], IrType::integer(64, true)),
+                    NetworkRequest::UdpPort => (vec![uint64], IrType::integer(64, true)),
+                    NetworkRequest::UdpSend => (
+                        vec![uint64.clone(), uint64.clone(), uint64, uint32, bytes],
+                        IrType::integer(64, true),
+                    ),
+                    NetworkRequest::UdpReceive => (vec![uint64, bytes], IrType::integer(64, true)),
+                    NetworkRequest::UdpSender => (vec![uint32], uint64),
+                    NetworkRequest::UdpClose => (vec![uint64], IrType::Unit),
+                    NetworkRequest::Resolve => (vec![IrType::Text], IrType::integer(64, true)),
+                    NetworkRequest::ResolvedAddress => (vec![uint32.clone(), uint32], uint64),
+                };
+                if arguments.len() != expected.len() {
+                    self.error(format!(
+                        "`network {}` takes {} values",
+                        request.name(),
+                        expected.len()
+                    ));
+                    return;
+                }
+                for (argument, wanted) in arguments.iter().zip(&expected) {
+                    self.expect_type(*argument, wanted, "the network value");
+                }
+                self.expect_result(&result_type, &returned);
+            }
             Operation::Screen {
                 request,
                 arguments,

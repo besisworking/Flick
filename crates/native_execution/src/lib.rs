@@ -23,15 +23,17 @@ use machine_code::{
     AUDIO_WRITE_NAME, CLOCK_NANOSECONDS_NAME, CLOCK_SLEEP_NAME, CodeGenerationError,
     DMA_ALLOCATE_NAME, DMA_RELEASE_NAME, FILE_DELETE_NAME, FILE_EXISTS_NAME, FILE_READ_NAME,
     FILE_WRITE_NAME, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, GAMEPAD_AXIS_NAME,
-    GAMEPAD_QUERY_NAME, GAMEPAD_VIBRATE_NAME, KEEP_VALUE_NAME, PAUSE_PROCESSOR_NAME,
-    PORT_READ_NAME, PORT_WRITE_NAME, PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME,
-    PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME, PROCESSOR_FEATURES_NAME,
-    READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME,
-    RUN_PARALLEL_NAME, RuntimeTrap, SCREEN_CLOSE_NAME, SCREEN_MOUSE_NAME, SCREEN_OPEN_NAME,
-    SCREEN_QUERY_NAME, SCREEN_SHOW_NAME, SCREEN_TYPED_TEXT_NAME, TEXT_CONCATENATE_NAME,
-    TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME,
-    TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
-    define_entry_trampoline, reachable_functions,
+    GAMEPAD_QUERY_NAME, GAMEPAD_VIBRATE_NAME, KEEP_VALUE_NAME, NETWORK_RESOLVE_NAME,
+    NETWORK_RESOLVED_ADDRESS_NAME, NETWORK_UDP_CLOSE_NAME, NETWORK_UDP_OPEN_NAME,
+    NETWORK_UDP_PORT_NAME, NETWORK_UDP_RECEIVE_NAME, NETWORK_UDP_SEND_NAME,
+    NETWORK_UDP_SENDER_NAME, PAUSE_PROCESSOR_NAME, PORT_READ_NAME, PORT_WRITE_NAME,
+    PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME,
+    PRINT_VECTOR_NAME, PROCESSOR_FEATURES_NAME, READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME,
+    REGION_PARTITION_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap, SCREEN_CLOSE_NAME,
+    SCREEN_MOUSE_NAME, SCREEN_OPEN_NAME, SCREEN_QUERY_NAME, SCREEN_SHOW_NAME,
+    SCREEN_TYPED_TEXT_NAME, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME,
+    TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME,
+    TRAP_HANDLER_NAME, compile_functions, define_entry_trampoline, reachable_functions,
 };
 
 mod gpu_runtime;
@@ -620,6 +622,98 @@ extern "C" fn flick_runtime_clock_nanoseconds() -> u64 {
 
 extern "C" fn flick_runtime_clock_sleep(microseconds: u64) {
     std::thread::sleep(std::time::Duration::from_micros(microseconds));
+}
+
+/// Ошибка сети как ответ: −2 − номер варианта `NetworkError`.
+fn network_failure(error: network::NetworkError) -> i64 {
+    -2 - error.number()
+}
+
+/// Сеть для машинного кода (`NETWORK_UDP_OPEN_NAME`…): ответы — как у `NetworkRequest`.
+extern "C" fn flick_runtime_network_udp_open(port: u32) -> i64 {
+    match network::udp_open(u16::try_from(port).unwrap_or(u16::MAX)) {
+        Ok(socket) => socket as i64,
+        Err(error) => network_failure(error),
+    }
+}
+
+extern "C" fn flick_runtime_network_udp_port(socket: u64) -> i64 {
+    match network::udp_port(socket) {
+        Ok(port) => i64::from(port),
+        Err(error) => network_failure(error),
+    }
+}
+
+#[allow(unsafe_code)]
+extern "C" fn flick_runtime_network_udp_send(
+    socket: u64,
+    high: u64,
+    low: u64,
+    port: u32,
+    address: u64,
+    count: u64,
+) -> i64 {
+    let bytes: &[u8] = if count == 0 {
+        &[]
+    } else {
+        // SAFETY: ручка массива `uint8` указывает на `count` живых байтов; срез живёт только
+        // во время вызова.
+        unsafe { std::slice::from_raw_parts(address as *const u8, count as usize) }
+    };
+    let to = network::Address::from_halves(high, low, port as u16);
+    match network::udp_send(socket, to, bytes) {
+        Ok(sent) => sent as i64,
+        Err(error) => network_failure(error),
+    }
+}
+
+#[allow(unsafe_code)]
+extern "C" fn flick_runtime_network_udp_receive(
+    socket: u64,
+    buffer: u64,
+    buffer_count: u64,
+) -> i64 {
+    let bytes: &mut [u8] = if buffer_count == 0 {
+        &mut []
+    } else {
+        // SAFETY: буфер — массив `uint8` на `buffer_count` байтов, отданный `exclusive`:
+        // других ссылок на него во время вызова нет.
+        unsafe { std::slice::from_raw_parts_mut(buffer as *mut u8, buffer_count as usize) }
+    };
+    match network::udp_receive(socket, bytes) {
+        Ok(Some((count, _))) => count.min(buffer_count as usize) as i64,
+        Ok(None) => -1,
+        Err(error) => network_failure(error),
+    }
+}
+
+extern "C" fn flick_runtime_network_udp_sender(part: u32) -> u64 {
+    network::last_sender().part(u64::from(part))
+}
+
+extern "C" fn flick_runtime_network_udp_close(socket: u64) {
+    network::udp_close(socket);
+}
+
+#[allow(unsafe_code)]
+extern "C" fn flick_runtime_network_resolve(name: u64, name_count: u64) -> i64 {
+    let name: &[u8] = if name_count == 0 {
+        &[]
+    } else {
+        // SAFETY: текст — `name_count` живых байтов UTF-8.
+        unsafe { std::slice::from_raw_parts(name as *const u8, name_count as usize) }
+    };
+    let Ok(name) = std::str::from_utf8(name) else {
+        return network_failure(network::NetworkError::NotFound);
+    };
+    match network::resolve_and_keep(name) {
+        Ok(count) => count as i64,
+        Err(error) => network_failure(error),
+    }
+}
+
+extern "C" fn flick_runtime_network_resolved_address(number: u32, part: u32) -> u64 {
+    network::resolved(number as usize).map_or(0, |address| address.part(u64::from(part)))
 }
 
 /// Вывод звука для машинного кода (`AUDIO_OPEN_NAME`): состояние — как у экрана.
@@ -1226,6 +1320,38 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     builder.symbol(AUDIO_WRITE_NAME, flick_runtime_audio_write as *const u8);
     builder.symbol(AUDIO_IS_OPEN_NAME, flick_runtime_audio_is_open as *const u8);
     builder.symbol(AUDIO_CLOSE_NAME, flick_runtime_audio_close as *const u8);
+    builder.symbol(
+        NETWORK_UDP_OPEN_NAME,
+        flick_runtime_network_udp_open as *const u8,
+    );
+    builder.symbol(
+        NETWORK_UDP_PORT_NAME,
+        flick_runtime_network_udp_port as *const u8,
+    );
+    builder.symbol(
+        NETWORK_UDP_SEND_NAME,
+        flick_runtime_network_udp_send as *const u8,
+    );
+    builder.symbol(
+        NETWORK_UDP_RECEIVE_NAME,
+        flick_runtime_network_udp_receive as *const u8,
+    );
+    builder.symbol(
+        NETWORK_UDP_SENDER_NAME,
+        flick_runtime_network_udp_sender as *const u8,
+    );
+    builder.symbol(
+        NETWORK_RESOLVED_ADDRESS_NAME,
+        flick_runtime_network_resolved_address as *const u8,
+    );
+    builder.symbol(
+        NETWORK_UDP_CLOSE_NAME,
+        flick_runtime_network_udp_close as *const u8,
+    );
+    builder.symbol(
+        NETWORK_RESOLVE_NAME,
+        flick_runtime_network_resolve as *const u8,
+    );
     builder.symbol(
         REGION_PARTITION_NAME,
         flick_runtime_region_partition as *const u8,

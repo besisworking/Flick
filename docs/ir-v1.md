@@ -138,6 +138,7 @@ function engine.math.SumOfSquares(v0: i64) -> i64
 | `file_write p, d`, `file_exists p`, `file_delete p` | службы файлов системы (`d` — байты или текст) |
 | `clock_nanoseconds`, `clock_sleep µs` | монотонное время и сон |
 | `screen_open w, h, t`, `screen_show точки, w, h, srgb`, `screen_is_open`, `screen_is_key_down k`, `screen_was_key_pressed k`, `screen_mouse_x`, `screen_mouse_y`, `screen_close` | экран и ввод (`Screen`); `k` — тег варианта `Key` |
+| `network_udp_open порт`, `network_udp_port s`, `network_udp_send s, старшая, младшая, порт, байты`, `network_udp_receive s, буфер`, `network_udp_sender часть`, `network_udp_close s`, `network_resolve имя`, `network_resolved_address номер, часть` | сеть (`Network`, основа `standard.network`): ответ — `i64` (не меньше 0 — успех, −1 — данных нет, −2 − n — ошибка n); отправитель и найденные адреса хранятся у потока |
 
 **Режимы арифметики** (только для целых):
 

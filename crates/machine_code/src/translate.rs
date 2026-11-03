@@ -13,8 +13,9 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module as CodeModule};
 use intermediate_representation::{
     ArithmeticMode, AudioRequest, BinaryOperator, BlockId, Comparison, Constant, ConversionMode,
-    DataLayout, EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation,
-    ScreenRequest, Terminator, TrapCode as IrTrapCode, UnaryOperator, ValueId,
+    DataLayout, EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module,
+    NetworkRequest, Operation, ScreenRequest, Terminator, TrapCode as IrTrapCode, UnaryOperator,
+    ValueId,
 };
 
 use crate::{CompiledFunctions, RuntimeTrap, is_aggregate, machine_type, register_fields};
@@ -51,6 +52,7 @@ struct ExternalFunctions {
     screen_functions: Option<[FuncRef; 9]>,
     /// Вывод звука: открыть, сколько нужно, отдать, открыт ли, закрыть (`AUDIO_OPEN_NAME`…).
     audio_functions: Option<[FuncRef; 5]>,
+    network_functions: Option<[FuncRef; 8]>,
     /// `Benchmark.Keep`: пустая функция среды выполнения, которой отдаётся значение.
     keep_value: Option<FuncRef>,
     /// `Gpu.Run` и `Gpu.Draw` на видеокарте (`GPU_RUN_NAME`, `GPU_DRAW_NAME`).
@@ -577,6 +579,49 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let network_functions = if uses(|operation| matches!(operation, Operation::Network { .. })) {
+        let pointer = target.target_config().pointer_type();
+        let word = types::I64;
+        let signatures: [(&str, Vec<types::Type>, Option<types::Type>); 8] = [
+            (crate::NETWORK_UDP_OPEN_NAME, vec![types::I32], Some(word)),
+            (crate::NETWORK_UDP_PORT_NAME, vec![word], Some(word)),
+            (
+                crate::NETWORK_UDP_SEND_NAME,
+                vec![word, word, word, types::I32, pointer, word],
+                Some(word),
+            ),
+            (
+                crate::NETWORK_UDP_RECEIVE_NAME,
+                vec![word, pointer, word],
+                Some(word),
+            ),
+            (crate::NETWORK_UDP_SENDER_NAME, vec![types::I32], Some(word)),
+            (crate::NETWORK_UDP_CLOSE_NAME, vec![word], None),
+            (crate::NETWORK_RESOLVE_NAME, vec![pointer, word], Some(word)),
+            (
+                crate::NETWORK_RESOLVED_ADDRESS_NAME,
+                vec![types::I32, types::I32],
+                Some(word),
+            ),
+        ];
+        let mut references = Vec::new();
+        for (name, parameters, returned) in signatures {
+            let mut signature = target.make_signature();
+            for parameter in parameters {
+                signature.params.push(AbiParam::new(parameter));
+            }
+            if let Some(returned) = returned {
+                signature.returns.push(AbiParam::new(returned));
+            }
+            let id = target
+                .declare_function(name, Linkage::Import, &signature)
+                .map_err(|error| error.to_string())?;
+            references.push(target.declare_func_in_func(id, &mut context.func));
+        }
+        references.try_into().ok()
+    } else {
+        None
+    };
     let gpu_run = if uses(|operation| matches!(operation, Operation::GpuRun { .. })) {
         let pointer = target.target_config().pointer_type();
         let mut signature = target.make_signature();
@@ -730,6 +775,7 @@ fn declare_external_functions<M: CodeModule>(
         system_functions,
         screen_functions,
         audio_functions,
+        network_functions,
         timestamp_counter_frequency,
         processor_features,
         pause_processor,
@@ -1463,6 +1509,9 @@ impl Translator<'_, '_> {
                 arguments,
                 result,
             } => self.translate_audio(*request, arguments, *result)?,
+            Operation::Network { request, arguments } => {
+                self.translate_network(*request, arguments)?
+            }
             Operation::ClockNanoseconds => {
                 let [.., nanoseconds, _] = self.system_functions()?;
                 let call = self.builder.ins().call(nanoseconds, &[]);
@@ -2402,6 +2451,74 @@ impl Translator<'_, '_> {
             }
             _ => Err(format!("`audio {}` with wrong values", request.name())),
         }
+    }
+
+    /// Сеть: вызов функции среды выполнения (`NETWORK_UDP_OPEN_NAME`…).
+    fn translate_network(
+        &mut self,
+        request: NetworkRequest,
+        arguments: &[ValueId],
+    ) -> TranslationResult<Option<Value>> {
+        let [
+            open,
+            port_of,
+            send,
+            receive,
+            sender,
+            close,
+            resolve,
+            resolved,
+        ] = self
+            .external
+            .network_functions
+            .ok_or("the network functions are not declared")?;
+        let call = match (request, arguments) {
+            (NetworkRequest::UdpOpen, [port]) => {
+                let port = self.value(*port)?;
+                self.builder.ins().call(open, &[port])
+            }
+            (NetworkRequest::UdpPort, [socket]) => {
+                let socket = self.value(*socket)?;
+                self.builder.ins().call(port_of, &[socket])
+            }
+            (NetworkRequest::UdpSend, [socket, high, low, port, bytes]) => {
+                let socket = self.value(*socket)?;
+                let high = self.value(*high)?;
+                let low = self.value(*low)?;
+                let port = self.value(*port)?;
+                let (address, count) = self.array_parts_of(*bytes)?;
+                self.builder
+                    .ins()
+                    .call(send, &[socket, high, low, port, address, count])
+            }
+            (NetworkRequest::UdpReceive, [socket, buffer]) => {
+                let socket = self.value(*socket)?;
+                let (buffer, buffer_count) = self.array_parts_of(*buffer)?;
+                self.builder
+                    .ins()
+                    .call(receive, &[socket, buffer, buffer_count])
+            }
+            (NetworkRequest::UdpSender, [part]) => {
+                let part = self.value(*part)?;
+                self.builder.ins().call(sender, &[part])
+            }
+            (NetworkRequest::UdpClose, [socket]) => {
+                let socket = self.value(*socket)?;
+                self.builder.ins().call(close, &[socket]);
+                return Ok(None);
+            }
+            (NetworkRequest::Resolve, [name]) => {
+                let (name, name_count) = self.array_parts_of(*name)?;
+                self.builder.ins().call(resolve, &[name, name_count])
+            }
+            (NetworkRequest::ResolvedAddress, [number, part]) => {
+                let number = self.value(*number)?;
+                let part = self.value(*part)?;
+                self.builder.ins().call(resolved, &[number, part])
+            }
+            _ => return Err(format!("`network {}` with wrong values", request.name())),
+        };
+        Ok(Some(self.builder.inst_results(call)[0]))
     }
 
     /// Экран и ввод: вызов функции среды выполнения (`SCREEN_OPEN_NAME`…).

@@ -9,8 +9,8 @@ use intermediate_representation::arithmetic::{
 use intermediate_representation::text_format;
 use intermediate_representation::{
     ArithmeticMode, AudioRequest, BinaryOperator, BlockId, Comparison, Constant, ConversionMode,
-    DataLayout, EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module, Operation,
-    ScreenRequest, Terminator, TrapCode, UnaryOperator, ValueId,
+    DataLayout, EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module,
+    NetworkRequest, Operation, ScreenRequest, Terminator, TrapCode, UnaryOperator, ValueId,
 };
 
 use crate::value::{Address, Value};
@@ -1078,6 +1078,7 @@ impl<'module> Machine<'module> {
                 arguments,
                 result,
             } => self.audio(*request, arguments, *result, values),
+            Operation::Network { request, arguments } => self.network(*request, arguments, values),
             // Интерпретатор — эталон на процессоре: ядро всегда выполняется циклами.
             Operation::GpuRun { .. } | Operation::GpuDraw { .. } => Ok(Value::Boolean(false)),
             Operation::ClockSleep { microseconds } => {
@@ -1628,6 +1629,137 @@ impl<'module> Machine<'module> {
             _ => Err(Trap::MalformedProgram(format!(
                 "`audio {}` with wrong values",
                 request.name()
+            ))),
+        }
+    }
+
+    /// Сеть — настоящая, как файлы и часы. Ответ — число (`NetworkRequest`).
+    fn network(
+        &mut self,
+        request: NetworkRequest,
+        arguments: &[ValueId],
+        values: &[Option<Value>],
+    ) -> Result<Value, Trap> {
+        let number = |value: ValueId| match get(values, value)? {
+            Value::Integer(number) => Ok(number),
+            other => Err(Trap::MalformedProgram(format!("{other} is not a number"))),
+        };
+        let failure =
+            |error: network::NetworkError| Value::Integer(-2 - i128::from(error.number()));
+        match (request, arguments) {
+            (NetworkRequest::UdpOpen, [port]) => {
+                let port = u16::try_from(number(*port)?).unwrap_or(u16::MAX);
+                Ok(match network::udp_open(port) {
+                    Ok(socket) => Value::Integer(i128::from(socket)),
+                    Err(error) => failure(error),
+                })
+            }
+            (NetworkRequest::UdpPort, [socket]) => {
+                Ok(match network::udp_port(number(*socket)? as u64) {
+                    Ok(port) => Value::Integer(i128::from(port)),
+                    Err(error) => failure(error),
+                })
+            }
+            (NetworkRequest::UdpSend, [socket, high, low, port, bytes]) => {
+                let to = network::Address::from_halves(
+                    number(*high)? as u64,
+                    number(*low)? as u64,
+                    number(*port)? as u16,
+                );
+                let bytes = self.byte_elements(&get(values, *bytes)?)?;
+                Ok(
+                    match network::udp_send(number(*socket)? as u64, to, &bytes) {
+                        Ok(sent) => Value::Integer(sent as i128),
+                        Err(error) => failure(error),
+                    },
+                )
+            }
+            (NetworkRequest::UdpReceive, [socket, buffer]) => {
+                let buffer = get(values, *buffer)?;
+                let mut bytes = vec![0u8; self.array_elements(&buffer)?.len()];
+                match network::udp_receive(number(*socket)? as u64, &mut bytes) {
+                    Ok(Some((count, _))) => {
+                        let count = count.min(bytes.len());
+                        self.write_elements(
+                            &buffer,
+                            bytes[..count]
+                                .iter()
+                                .map(|byte| Value::Integer(i128::from(*byte))),
+                        )?;
+                        Ok(Value::Integer(count as i128))
+                    }
+                    Ok(None) => Ok(Value::Integer(-1)),
+                    Err(error) => Ok(failure(error)),
+                }
+            }
+            (NetworkRequest::UdpSender, [part]) => {
+                let part = number(*part)? as u64;
+                Ok(Value::Integer(i128::from(
+                    network::last_sender().part(part),
+                )))
+            }
+            (NetworkRequest::UdpClose, [socket]) => {
+                network::udp_close(number(*socket)? as u64);
+                Ok(Value::Unit)
+            }
+            (NetworkRequest::Resolve, [name]) => {
+                let name = text_value(&get(values, *name)?)?;
+                Ok(match network::resolve_and_keep(&name) {
+                    Ok(count) => Value::Integer(count as i128),
+                    Err(error) => failure(error),
+                })
+            }
+            (NetworkRequest::ResolvedAddress, [found, part]) => {
+                let address = network::resolved(number(*found)? as usize);
+                let part = number(*part)? as u64;
+                Ok(Value::Integer(i128::from(
+                    address.map_or(0, |address| address.part(part)),
+                )))
+            }
+            _ => Err(Trap::MalformedProgram(format!(
+                "`network {}` with wrong values",
+                request.name()
+            ))),
+        }
+    }
+
+    /// Байты массива `uint8`.
+    fn byte_elements(&self, handle: &Value) -> Result<Vec<u8>, Trap> {
+        self.array_elements(handle)?
+            .iter()
+            .map(|byte| match byte {
+                Value::Integer(byte) => Ok(*byte as u8),
+                other => Err(Trap::MalformedProgram(format!("{other} is not a byte"))),
+            })
+            .collect()
+    }
+
+    /// Записывает значения в начало массива (сколько поместится).
+    fn write_elements(
+        &mut self,
+        handle: &Value,
+        new_values: impl IntoIterator<Item = Value>,
+    ) -> Result<(), Trap> {
+        let Value::Array {
+            storage,
+            start,
+            count,
+        } = handle
+        else {
+            return Err(Trap::MalformedProgram(format!("{handle} is not an array")));
+        };
+        let (start, count) = (*start, *count);
+        match self.at_mut(storage)? {
+            Value::Elements(elements) => {
+                for (place, value) in new_values.into_iter().take(count).enumerate() {
+                    if let Some(element) = elements.get_mut(start + place) {
+                        *element = value;
+                    }
+                }
+                Ok(())
+            }
+            other => Err(Trap::MalformedProgram(format!(
+                "{other} is not array storage"
             ))),
         }
     }

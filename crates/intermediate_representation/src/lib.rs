@@ -649,6 +649,46 @@ impl AudioRequest {
     }
 }
 
+/// Что просят у сети (`Operation::Network`). Ответ — `i64`: не меньше 0 — успех; −1 — данных
+/// нет; −2 − n — ошибка n (`NetworkError`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkRequest {
+    /// `[port: u32]` → `i64`: номер сокета.
+    UdpOpen,
+    /// `[socket: u64]` → `i64`: порт.
+    UdpPort,
+    /// `[socket: u64, high: u64, low: u64, port: u32, bytes: Array<u8>]` → `i64`: отправлено.
+    UdpSend,
+    /// `[socket: u64, buffer: Array<u8>]` → `i64`: принято байтов.
+    UdpReceive,
+    /// `[part: u32]` → `u64`: отправитель последнего принятого потоком пакета — 0: старшая
+    /// половина адреса, 1: младшая, 2: порт.
+    UdpSender,
+    /// `[socket: u64]` → `unit`.
+    UdpClose,
+    /// `[name: Text]` → `i64`: сколько адресов нашлось (ждёт ответа DNS).
+    Resolve,
+    /// `[number: u32, part: u32]` → `u64`: найденный потоком адрес — 0: старшая половина,
+    /// 1: младшая (нет такого — 0).
+    ResolvedAddress,
+}
+
+impl NetworkRequest {
+    /// Имя для печати IR.
+    pub fn name(self) -> &'static str {
+        match self {
+            NetworkRequest::UdpOpen => "udp_open",
+            NetworkRequest::UdpPort => "udp_port",
+            NetworkRequest::UdpSend => "udp_send",
+            NetworkRequest::UdpReceive => "udp_receive",
+            NetworkRequest::UdpSender => "udp_sender",
+            NetworkRequest::UdpClose => "udp_close",
+            NetworkRequest::Resolve => "resolve",
+            NetworkRequest::ResolvedAddress => "resolved_address",
+        }
+    }
+}
+
 /// Что спрашивают у экрана (`Operation::Screen`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenRequest {
@@ -894,6 +934,11 @@ pub enum Operation {
         request: AudioRequest,
         arguments: Vec<ValueId>,
         result: Option<EnumId>,
+    },
+    /// Сеть (`Network`), см. `NetworkRequest`.
+    Network {
+        request: NetworkRequest,
+        arguments: Vec<ValueId>,
     },
     /// Монотонное время в наносекундах (`u64`): только растёт, не зависит от часов системы.
     ClockNanoseconds,
@@ -1276,7 +1321,9 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::FileExists { path } | Operation::FileDelete { path, .. } => visit(path),
         Operation::ClockNanoseconds => {}
         Operation::ClockSleep { microseconds } => visit(microseconds),
-        Operation::Screen { arguments, .. } | Operation::Audio { arguments, .. } => {
+        Operation::Screen { arguments, .. }
+        | Operation::Audio { arguments, .. }
+        | Operation::Network { arguments, .. } => {
             for value in arguments.iter_mut() {
                 visit(value);
             }

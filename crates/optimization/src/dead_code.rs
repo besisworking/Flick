@@ -125,6 +125,7 @@ pub(crate) fn is_removable(operation: &Operation, value_types: &[IrType]) -> boo
         | Operation::ClockSleep { .. }
         | Operation::Screen { .. }
         | Operation::Audio { .. }
+        | Operation::Network { .. }
         | Operation::GpuRun { .. }
         | Operation::GpuDraw { .. }
         | Operation::PortWrite { .. }

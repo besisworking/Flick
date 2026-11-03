@@ -702,6 +702,18 @@ impl<'a> EffectChecker<'a> {
                     ..EffectSet::default()
                 };
             }
+            // Сеть: поиск имени ждёт ответа DNS; сокет создаёт и закрывает система (не
+            // `realtime`); отправка и приём не ждут.
+            if owner.location.is_none() && owner.name == "Network" {
+                return match symbol.name.as_str() {
+                    "Resolve" => EffectSet {
+                        may_block: true,
+                        ..EffectSet::default()
+                    },
+                    "UdpOpen" | "UdpClose" => EffectSet::default(),
+                    _ => EffectSet::builtin(),
+                };
+            }
             // Запуск ядра ждёт видеокарту; память видеокарты выдаёт система.
             if owner.location.is_none() && owner.name == "Gpu" {
                 return EffectSet {

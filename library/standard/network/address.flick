@@ -1,0 +1,553 @@
+module standard.network
+
+import standard.text.TextBuilder
+
+/// Почему сеть отказала.
+public enum NetworkError
+{
+    /// Сети нет: система не даёт сокетов.
+    Unavailable
+    /// Порт занят другой программой.
+    PortInUse
+    /// Сокет уже закрыт.
+    NotOpen
+    /// Пакет больше, чем можно отправить, или больше буфера приёма (он потерян).
+    TooLarge
+    /// До адреса нет пути: нет сети этого семейства или адрес недостижим.
+    Unreachable
+    /// Имя не нашлось.
+    NotFound
+    /// Система отказала по другой причине.
+    Failed
+}
+
+/// Ошибка по ответу `Network`: −2 − номер варианта.
+realtime function NetworkError NetworkErrorOf(int64 answer)
+{
+    match (-2 - answer)
+    {
+        0 => return NetworkError.Unavailable
+        1 => return NetworkError.PortInUse
+        2 => return NetworkError.NotOpen
+        3 => return NetworkError.TooLarge
+        4 => return NetworkError.Unreachable
+        5 => return NetworkError.NotFound
+        _ => return NetworkError.Failed
+    }
+}
+
+/// Адрес в сети: IPv6 и порт. Адрес IPv4 `a.b.c.d` хранится как IPv6 `::ffff:a.b.c.d` — у
+/// программы один вид адреса, а сокет сам выбирает семейство. Адреса сравниваются `==`.
+public struct NetworkAddress
+{
+    /// Первые и последние 8 байтов адреса IPv6 (старший байт — первый).
+    uint64 high
+    uint64 low
+    uint16 port
+}
+
+/// Младшая половина адреса IPv4 в IPv6: `::ffff:0.0.0.0`.
+constant uint64 Version4Prefix = 0x0000_FFFF_0000_0000
+
+/// Частей IPv4, групп IPv6, цифр группы.
+constant uint64 Version4Parts = 4
+constant index Version6Groups = 8
+constant uint64 GroupDigits = 4
+
+/// 128 бит по ходу разбора: старшая и младшая половины.
+struct Wide
+{
+    uint64 high
+    uint64 low
+}
+
+constant Wide WideZero = Wide{high: 0, low: 0}
+
+extend NetworkAddress
+{
+    /// Адрес IPv4 `a.b.c.d` и порт.
+    public realtime function NetworkAddress Version4(
+        uint8 a,
+        uint8 b,
+        uint8 c,
+        uint8 d,
+        uint16 port
+    )
+    {
+        let ip = uint64.From(a) << 24 | uint64.From(b) << 16 | uint64.From(c) << 8 | uint64.From(d)
+        return NetworkAddress{high: 0, low: Version4Prefix | ip, port: port}
+    }
+
+    /// Адрес IPv6 по половинам (`high` — первые 8 байтов) и порт.
+    public realtime function NetworkAddress Version6(uint64 high, uint64 low, uint16 port)
+    {
+        return NetworkAddress{high: high, low: low, port: port}
+    }
+
+    /// Свой компьютер (`127.0.0.1`) на порту `port`.
+    public realtime function NetworkAddress Loopback(uint16 port)
+    {
+        return NetworkAddress.Version4(127, 0, 0, 1, port)
+    }
+
+    public realtime function uint16 Port(this)
+    {
+        return this.port
+    }
+
+    /// Тот же адрес на другом порту.
+    public realtime function NetworkAddress WithPort(this, uint16 port)
+    {
+        return NetworkAddress{high: this.high, low: this.low, port: port}
+    }
+
+    /// Адрес IPv4 (`::ffff:a.b.c.d`).
+    public realtime function boolean IsVersion4(this)
+    {
+        return this.high == 0 && (this.low >> 32) == 0xFFFF
+    }
+
+    /// Первые 8 байтов адреса IPv6.
+    public realtime function uint64 High(this)
+    {
+        return this.high
+    }
+
+    /// Последние 8 байтов адреса IPv6 (у IPv4 — `0xFFFF` и четыре байта адреса).
+    public realtime function uint64 Low(this)
+    {
+        return this.low
+    }
+
+    /// Адрес из текста: `192.168.0.10:5000`, `[2001:db8::1]:5000`, `2001:db8::1`,
+    /// `10.0.0.1` (без порта — порт 0). `None` — это не адрес (имена ищет `Resolve`).
+    public realtime function Option<NetworkAddress> Parse(Text text)
+    {
+        let bytes = text.Bytes()
+        let count = bytes.count
+        if (count == 0)
+        {
+            return Option.None
+        }
+        if (bytes[0] == 0x5B)
+        {
+            // [адрес IPv6] и, может быть, :порт.
+            mutable index close = 1
+            while (close < count && bytes[close] != 0x5D) maximum_iterations count
+            {
+                close = close + 1
+            }
+            if (close == count)
+            {
+                return Option.None
+            }
+            mutable uint16 port = 0
+            if (close + 1 < count)
+            {
+                if (bytes[close + 1] != 0x3A)
+                {
+                    return Option.None
+                }
+                port = match (ParsePort(bytes, close + 2, count))
+                {
+                    Some(found) => found
+                    None => return Option.None
+                }
+            }
+            return match (ParseVersion6(bytes, 1, close))
+            {
+                Some(wide) => Option.Some(NetworkAddress{
+                    high: wide.high,
+                    low: wide.low,
+                    port: port
+                })
+                None => Option.None
+            }
+        }
+        mutable index colons = 0
+        mutable index lastColon = 0
+        for (let place in 0..count)
+        {
+            if (bytes[place] == 0x3A)
+            {
+                colons = colons + 1
+                lastColon = place
+            }
+        }
+        if (colons >= 2)
+        {
+            return match (ParseVersion6(bytes, 0, count))
+            {
+                Some(wide) => Option.Some(NetworkAddress{high: wide.high, low: wide.low, port: 0})
+                None => Option.None
+            }
+        }
+        mutable index hostEnd = count
+        mutable uint16 port = 0
+        if (colons == 1)
+        {
+            hostEnd = lastColon
+            port = match (ParsePort(bytes, lastColon + 1, count))
+            {
+                Some(found) => found
+                None => return Option.None
+            }
+        }
+        return match (ParseVersion4(bytes, 0, hostEnd))
+        {
+            Some(ip) => Option.Some(NetworkAddress{
+                high: 0,
+                low: Version4Prefix | uint64.From(ip),
+                port: port
+            })
+            None => Option.None
+        }
+    }
+
+    /// Пишет адрес текстом: `192.168.0.10:5000` или `[2001:db8::1]:5000` (порт 0 не пишется;
+    /// IPv6 — как велит RFC 5952: строчные цифры, самая длинная серия нулей — `::`). Ответ —
+    /// всё ли поместилось.
+    public realtime function boolean AppendTo(this, exclusive TextBuilder builder)
+    {
+        mutable boolean fits = true
+        if (this.IsVersion4())
+        {
+            for (let part in 0..Version4Parts)
+            {
+                if (part > 0)
+                {
+                    fits = builder.AppendCharacter(0x2E) && fits
+                }
+                fits = builder.AppendUnsigned((this.low >> (24 - part * 8)) & 0xFF) && fits
+            }
+        }
+        else
+        {
+            if (this.port != 0)
+            {
+                fits = builder.AppendCharacter(0x5B) && fits
+            }
+            fits = this.AppendVersion6(builder) && fits
+            if (this.port != 0)
+            {
+                fits = builder.AppendCharacter(0x5D) && fits
+            }
+        }
+        if (this.port != 0)
+        {
+            fits = builder.AppendCharacter(0x3A) && fits
+            fits = builder.AppendUnsigned(uint64.From(this.port)) && fits
+        }
+        return fits
+    }
+
+    /// Восемь групп IPv6, самая длинная серия нулевых (от двух) — `::`.
+    realtime function boolean AppendVersion6(this, exclusive TextBuilder builder)
+    {
+        mutable index longestStart = 8
+        mutable index longestLength = 0
+        mutable index runStart = 0
+        mutable index runLength = 0
+        for (let group in 0..Version6Groups)
+        {
+            if (this.Group(group) == 0)
+            {
+                if (runLength == 0)
+                {
+                    runStart = group
+                }
+                runLength = runLength + 1
+                if (runLength > longestLength)
+                {
+                    longestStart = runStart
+                    longestLength = runLength
+                }
+            }
+            else
+            {
+                runLength = 0
+            }
+        }
+        if (longestLength < 2)
+        {
+            longestStart = 8
+            longestLength = 0
+        }
+        mutable boolean fits = true
+        mutable index group = 0
+        while (group < 8) maximum_iterations 8
+        {
+            if (group == longestStart)
+            {
+                fits = builder.Append("::") && fits
+                group = group + longestLength
+            }
+            else
+            {
+                if (group > 0 && group != longestStart + longestLength)
+                {
+                    fits = builder.AppendCharacter(0x3A) && fits
+                }
+                fits = AppendHex(builder, this.Group(group)) && fits
+                group = group + 1
+            }
+        }
+        return fits
+    }
+
+    /// Группа `number` (0…7) адреса IPv6.
+    realtime function uint64 Group(this, index number)
+    {
+        if (number < 4)
+        {
+            return (this.high >> (48 - uint64.From(number) * 16)) & 0xFFFF
+        }
+        return (this.low >> (48 - uint64.From(number - 4) * 16)) & 0xFFFF
+    }
+
+    /// Адрес по имени (`example.com`, `localhost` или число вроде `10.0.0.1`) и порт — ждёт
+    /// ответа системы (DNS). Если адресов несколько, первый IPv4 (в домашних сетях и у игровых
+    /// серверов он есть почти всегда), иначе первый IPv6.
+    public may_block function Result<NetworkAddress, NetworkError> Resolve(Text name, uint16 port)
+    {
+        let count = Network.Resolve(name)
+        if (count < 0)
+        {
+            return error(NetworkErrorOf(count))
+        }
+        if (count == 0)
+        {
+            return error(NetworkError.NotFound)
+        }
+        return ok(NetworkAddress{
+            high: Network.ResolvedAddress(0, 0),
+            low: Network.ResolvedAddress(0, 1),
+            port: port
+        })
+    }
+}
+
+/// Шестнадцатеричное число без ведущих нулей, строчными цифрами.
+realtime function boolean AppendHex(exclusive TextBuilder builder, uint64 value)
+{
+    mutable boolean started = false
+    mutable boolean fits = true
+    for (let place in 0..GroupDigits)
+    {
+        let digit = (value >> (12 - place * 4)) & 0xF
+        if (digit != 0 || started || place == 3)
+        {
+            started = true
+            if (digit < 10)
+            {
+                fits = builder.AppendCharacter(0x30 + uint32.FromWrapping(digit)) && fits
+            }
+            else
+            {
+                fits = builder.AppendCharacter(0x57 + uint32.FromWrapping(digit)) && fits
+            }
+        }
+    }
+    return fits
+}
+
+/// Порт: от одной до пяти цифр, не больше 65535.
+realtime function Option<uint16> ParsePort(Array<uint8> bytes, index from, index to)
+{
+    if (to <= from || to - from > 5)
+    {
+        return Option.None
+    }
+    mutable uint32 value = 0
+    for (let place in from..to)
+    {
+        let byte = bytes[place]
+        if (byte < 0x30 || byte > 0x39)
+        {
+            return Option.None
+        }
+        value = value * 10 + uint32.From(byte - 0x30)
+    }
+    return uint16.FromChecked(value)
+}
+
+/// IPv4 `a.b.c.d`: четыре числа 0…255 (до трёх цифр), без пустых частей.
+realtime function Option<uint32> ParseVersion4(Array<uint8> bytes, index from, index to)
+{
+    mutable uint32 ip = 0
+    mutable uint32 part = 0
+    mutable index digits = 0
+    mutable index parts = 0
+    for (let place in from..to)
+    {
+        let byte = bytes[place]
+        if (byte == 0x2E)
+        {
+            if (digits == 0 || parts == 3)
+            {
+                return Option.None
+            }
+            ip = ip << 8 | part
+            parts = parts + 1
+            part = 0
+            digits = 0
+        }
+        else if (byte >= 0x30 && byte <= 0x39 && digits < 3)
+        {
+            part = part * 10 + uint32.From(byte - 0x30)
+            digits = digits + 1
+            if (part > 255)
+            {
+                return Option.None
+            }
+        }
+        else
+        {
+            return Option.None
+        }
+    }
+    if (digits == 0 || parts != 3)
+    {
+        return Option.None
+    }
+    return Option.Some(ip << 8 | part)
+}
+
+/// IPv6: группы до четырёх шестнадцатеричных цифр через `:`, одна серия нулей — `::`, в
+/// конце может стоять IPv4 (`::ffff:10.0.0.1`).
+realtime function Option<Wide> ParseVersion6(Array<uint8> bytes, index from, index to)
+{
+    // Группы до `::` и после него — отдельно; потом первые сдвигаются на своё место.
+    var head = WideZero
+    var tail = WideZero
+    mutable index headGroups = 0
+    mutable index tailGroups = 0
+    mutable boolean compressed = false
+    mutable index place = from
+    if (to - from >= 2 && bytes[from] == 0x3A && bytes[from + 1] == 0x3A)
+    {
+        compressed = true
+        place = from + 2
+    }
+    else if (to > from && bytes[from] == 0x3A)
+    {
+        return Option.None
+    }
+    while (place < to) maximum_iterations 64
+    {
+        // Число до следующего `:` — группа или, в самом конце, IPv4.
+        mutable index end = place
+        mutable boolean dotted = false
+        while (end < to && bytes[end] != 0x3A) maximum_iterations 64
+        {
+            if (bytes[end] == 0x2E)
+            {
+                dotted = true
+            }
+            end = end + 1
+        }
+        if (dotted)
+        {
+            if (end != to || headGroups + tailGroups > 6)
+            {
+                return Option.None
+            }
+            let ip = match (ParseVersion4(bytes, place, end))
+            {
+                Some(found) => uint64.From(found)
+                None => return Option.None
+            }
+            if (compressed)
+            {
+                tail = PushGroup(PushGroup(tail, ip >> 16), ip & 0xFFFF)
+                tailGroups = tailGroups + 2
+            }
+            else
+            {
+                head = PushGroup(PushGroup(head, ip >> 16), ip & 0xFFFF)
+                headGroups = headGroups + 2
+            }
+            place = to
+        }
+        else
+        {
+            if (end == place || end - place > 4 || headGroups + tailGroups == 8)
+            {
+                return Option.None
+            }
+            mutable uint64 group = 0
+            for (let digit in place..end)
+            {
+                let value = match (HexDigit(bytes[digit]))
+                {
+                    Some(found) => found
+                    None => return Option.None
+                }
+                group = group << 4 | value
+            }
+            if (compressed)
+            {
+                tail = PushGroup(tail, group)
+                tailGroups = tailGroups + 1
+            }
+            else
+            {
+                head = PushGroup(head, group)
+                headGroups = headGroups + 1
+            }
+            place = end
+            if (place < to)
+            {
+                // `:` — дальше группа; `::` — серия нулей (одна на адрес).
+                place = place + 1
+                if (place < to && bytes[place] == 0x3A)
+                {
+                    if (compressed)
+                    {
+                        return Option.None
+                    }
+                    compressed = true
+                    place = place + 1
+                }
+                else if (place == to)
+                {
+                    return Option.None
+                }
+            }
+        }
+    }
+    let groups = headGroups + tailGroups
+    if ((compressed && groups > 7) || (!compressed && groups != 8))
+    {
+        return Option.None
+    }
+    for (let _ in 0..Version6Groups - headGroups)
+    {
+        head = PushGroup(head, 0)
+    }
+    return Option.Some(Wide{high: head.high | tail.high, low: head.low | tail.low})
+}
+
+/// 128 бит, сдвинутые на группу влево, с новой группой справа.
+realtime function Wide PushGroup(Wide value, uint64 group)
+{
+    return Wide{high: value.high << 16 | value.low >> 48, low: value.low << 16 | group}
+}
+
+/// Значение шестнадцатеричной цифры (`0-9`, `a-f`, `A-F`).
+realtime function Option<uint64> HexDigit(uint8 byte)
+{
+    if (byte >= 0x30 && byte <= 0x39)
+    {
+        return Option.Some(uint64.From(byte - 0x30))
+    }
+    if (byte >= 0x61 && byte <= 0x66)
+    {
+        return Option.Some(uint64.From(byte - 0x57))
+    }
+    if (byte >= 0x41 && byte <= 0x46)
+    {
+        return Option.Some(uint64.From(byte - 0x37))
+    }
+    return Option.None
+}

@@ -1,0 +1,11 @@
+[package]
+name = "network"
+version.workspace = true
+edition.workspace = true
+
+# Сеть программы (`standard.network` во Flick): UDP и поиск адреса по имени — на сокетах
+# стандартной библиотеки Rust, одинаково в Windows и других системах.
+[dependencies]
+
+[lints]
+workspace = true

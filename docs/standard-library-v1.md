@@ -795,6 +795,62 @@ let _ = AudioOutput.Write(mixed[0..wanted * 2])
 `flick test` всегда без звуковой карты, у каждой проверки свой вывод. В Clutch OS звук уходит
 прямо в звуковую карту, без смешивания системой.
 
+## Сеть: `standard.network`
+
+Сеть для игр: пакеты UDP (то, на чём идут почти все сетевые игры) и поиск адреса по имени.
+Отправка и приём **не ждут**: игра каждый кадр принимает всё, что пришло, и отправляет своё —
+кадр не замирает из-за сети.
+
+| Вызов | Что делает |
+|---|---|
+| `UdpSocket.Open(port)` | `Result<UdpSocket, NetworkError>`: сокет на порту; 0 — любой свободный (клиент), известный порт — сервер. Один сокет говорит и по IPv4, и по IPv6 |
+| `socket.Send(to, bytes)` | `Result<void, NetworkError>`: пакет на адрес, без ожидания (очередь полна — пакет теряется, как в сети); `realtime` |
+| `socket.Receive(buffer)` | `Result<Option<Packet>, NetworkError>`: пакет, если пришёл, — байты в начало `buffer`, `Packet{byteCount, sender}`; `None` — пакетов нет; пакет длиннее буфера — `TooLarge` (потерян); `realtime` |
+| `socket.Port()` | порт сокета (тот, что выбрала система) |
+| `socket.Close()` | закрыть; сокет — ресурс (`resource struct`), закрывается сам, когда владелец кончается |
+| `NetworkAddress.Version4(a, b, c, d, port)`, `Version6(high, low, port)`, `Loopback(port)` | адрес: IPv6 и порт; IPv4 хранится как `::ffff:a.b.c.d` — у программы один вид адреса; сравнение — `==` |
+| `NetworkAddress.Parse(text)` | `Option<NetworkAddress>`: `192.168.0.10:5000`, `[2001:db8::1]:5000`, `::1`, `10.0.0.1` (без порта — 0) |
+| `NetworkAddress.Resolve(name, port)` | `Result<NetworkAddress, NetworkError>`: адрес по имени (`game.example.com`) — ждёт DNS (`may_block`); из нескольких — первый IPv4, иначе первый IPv6 |
+| `address.AppendTo(builder)` | адрес текстом в `TextBuilder`: `10.0.0.1:5000`, `[2001:db8::1]:5000` (IPv6 — по RFC 5952) |
+| `address.Port()`, `WithPort(port)`, `IsVersion4()`, `High()`, `Low()` | части адреса |
+
+`NetworkError`: `Unavailable` (сети нет), `PortInUse`, `NotOpen`, `TooLarge`, `Unreachable`
+(нет пути: нет сети этого семейства), `NotFound` (имя не нашлось), `Failed`.
+
+```flick
+var socket = try UdpSocket.Open(0)
+let server = try NetworkAddress.Resolve("game.example.com", 27015)
+// каждый кадр:
+let _ = socket.Send(server, input)
+while (true)
+{
+    match (socket.Receive(buffer))
+    {
+        Ok(Some(packet)) => ApplyState(buffer[0..packet.byteCount], packet.sender)
+        _ => break
+    }
+}
+```
+
+Пакет UDP может потеряться, прийти дважды или не по порядку — это цена скорости; игра сама
+решает, что повторять (обычно — состояние мира каждый кадр, а не изменения). Надёжно, без
+дробления в сети, доходят пакеты до 1200 байтов. Пример — `examples/network` (эхо-сервер и
+клиент с временем ответа).
+
+**Основа.** Сокет и адрес написаны на Flick поверх встроенных `Network.*`: `UdpOpen(port)`,
+`UdpPort`, `UdpSend(socket, high, low, port, bytes)`, `UdpReceive(socket, buffer)`,
+`UdpSender(part)`, `UdpClose`, `Resolve(name)`, `ResolvedAddress(number, part)`. Они отвечают
+числом (не меньше 0 — успех, −1 — данных нет, −2 − n — ошибка n), а адрес отправителя и
+найденные адреса хранятся у потока — поэтому приём не выделяет память и разрешён в
+`realtime`. Открытие и закрытие сокета — вызовы системы (не `realtime`), `Resolve` —
+`may_block`.
+
+**Как это сделано сейчас.** Сокеты стандартной библиотеки Rust: внутри — сокет IPv6 и, где
+семейства раздельны (Windows), сокет IPv4 на том же порту; без IPv6 — только IPv4. Сокеты
+общие для всех задач программы; номер сокета несёт поколение — закрытый не спутать с
+новым. Сообщения Windows «порт закрыт» о прошлых отправках приём пропускает: это не пакеты.
+В Clutch OS сокет станет очередью пакетов прямо в памяти игры, без копий через ядро.
+
 ## Как библиотека проверяется памятью
 
 Коллекция кладёт элементы в свой массив. Компилятор не знает заранее, откуда эти элементы

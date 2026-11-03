@@ -1,0 +1,105 @@
+module standard.network
+
+/// Сокет UDP: отправляет и принимает пакеты, не ожидая. Один сокет говорит и по IPv4, и по
+/// IPv6. Закрывается сам, когда его владелец кончается (`cleanup`).
+///
+/// ```flick
+/// var socket = try UdpSocket.Open(0)                 // клиент: порт выберет система
+/// let server = try NetworkAddress.Resolve("game.example.com", 27015)
+/// let _ = socket.Send(server, request)
+/// // каждый кадр — пока есть пакеты:
+/// match (socket.Receive(buffer)) { Ok(Some(packet)) => ..., _ => {} }
+/// ```
+///
+/// Пакет UDP может потеряться, прийти дважды или не по порядку — это обычная цена скорости;
+/// игра сама решает, что повторять. Надёжно доходят пакеты до 1200 байтов.
+public resource struct UdpSocket
+{
+    uint64 socket
+}
+
+/// Принятый пакет: сколько байтов легло в начало буфера и от кого.
+public struct Packet
+{
+    public index byteCount
+    public NetworkAddress sender
+}
+
+extend UdpSocket
+{
+    /// Открывает сокет на порту `port`; 0 — любой свободный (так открывает клиент, сервер
+    /// берёт известный порт).
+    public function Result<UdpSocket, NetworkError> Open(uint16 port)
+    {
+        let answer = Network.UdpOpen(uint32.From(port))
+        if (answer < 0)
+        {
+            return error(NetworkErrorOf(answer))
+        }
+        return ok(UdpSocket{socket: uint64.FromWrapping(answer)})
+    }
+
+    /// Закрывает сокет (сам — когда владелец кончается).
+    public cleanup function void Close(owned this)
+    {
+        Network.UdpClose(this.socket)
+    }
+
+    /// Порт сокета — тот, что выбрала система, если открывали с 0.
+    public realtime function uint16 Port(this)
+    {
+        let answer = Network.UdpPort(this.socket)
+        if (answer < 0)
+        {
+            return 0
+        }
+        return uint16.FromWrapping(answer)
+    }
+
+    /// Отправляет пакет `bytes` на адрес `to`, не ожидая. Если очередь отправки полна, пакет
+    /// теряется, как теряется в сети.
+    public realtime function Result<void, NetworkError> Send(
+        this,
+        NetworkAddress to,
+        Array<uint8> bytes
+    )
+    {
+        let answer = Network.UdpSend(
+            this.socket,
+            to.High(),
+            to.Low(),
+            uint32.From(to.Port()),
+            bytes
+        )
+        if (answer < 0)
+        {
+            return error(NetworkErrorOf(answer))
+        }
+        return ok()
+    }
+
+    /// Принимает пакет, если он пришёл: байты — в начало `buffer`, ответ — сколько их и от
+    /// кого. `None` — пакетов нет; каждый кадр принимают, пока не `None`. Пакет длиннее
+    /// буфера — `TooLarge` (он потерян): буфер берут на самый длинный пакет игры.
+    public realtime function Result<Option<Packet>, NetworkError> Receive(
+        this,
+        exclusive Array<uint8> buffer
+    )
+    {
+        let answer = Network.UdpReceive(this.socket, buffer)
+        if (answer == -1)
+        {
+            return ok(Option.None)
+        }
+        if (answer < 0)
+        {
+            return error(NetworkErrorOf(answer))
+        }
+        let sender = NetworkAddress.Version6(
+            Network.UdpSender(0),
+            Network.UdpSender(1),
+            uint16.FromWrapping(Network.UdpSender(2))
+        )
+        return ok(Option.Some(Packet{byteCount: index.FromWrapping(answer), sender: sender}))
+    }
+}

@@ -100,6 +100,20 @@ pub const AUDIO_WRITE_NAME: &str = "flick_runtime_audio_write";
 pub const AUDIO_IS_OPEN_NAME: &str = "flick_runtime_audio_is_open";
 pub const AUDIO_CLOSE_NAME: &str = "flick_runtime_audio_close";
 
+/// Сеть (`Network`). Ответ — `i64`: не меньше 0 — успех, −1 — данных нет, −2 − n — ошибка n.
+/// `udp_open(порт u32)`, `udp_port(сокет)`, `udp_send(сокет, старшая, младшая, порт, адрес
+/// байтов, число)`, `udp_receive(сокет, адрес буфера, длина)`, `udp_sender(часть u32) -> u64`,
+/// `udp_close(сокет)`, `resolve(адрес имени, длина)`, `resolved_address(номер u32, часть u32)
+/// -> u64`.
+pub const NETWORK_UDP_OPEN_NAME: &str = "flick_runtime_network_udp_open";
+pub const NETWORK_UDP_PORT_NAME: &str = "flick_runtime_network_udp_port";
+pub const NETWORK_UDP_SEND_NAME: &str = "flick_runtime_network_udp_send";
+pub const NETWORK_UDP_RECEIVE_NAME: &str = "flick_runtime_network_udp_receive";
+pub const NETWORK_UDP_SENDER_NAME: &str = "flick_runtime_network_udp_sender";
+pub const NETWORK_UDP_CLOSE_NAME: &str = "flick_runtime_network_udp_close";
+pub const NETWORK_RESOLVE_NAME: &str = "flick_runtime_network_resolve";
+pub const NETWORK_RESOLVED_ADDRESS_NAME: &str = "flick_runtime_network_resolved_address";
+
 /// Функции среды выполнения для `Processor`: счётчик тактов (`u64`) и пауза в цикле
 /// ожидания. В ядре Clutch OS это будут команды `rdtsc` и `pause` прямо в коде.
 pub const READ_TIMESTAMP_COUNTER_NAME: &str = "flick_runtime_read_timestamp_counter";

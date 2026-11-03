@@ -7,6 +7,7 @@ edition.workspace = true
 intermediate_representation = { path = "../intermediate_representation" }
 screen = { path = "../screen" }
 audio_output = { path = "../audio_output" }
+network = { path = "../network" }
 
 [lints]
 workspace = true

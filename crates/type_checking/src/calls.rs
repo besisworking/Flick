@@ -882,6 +882,9 @@ impl Checker<'_> {
         if Some(owner) == self.library.audio_output {
             return self.audio_output_method_signature(method);
         }
+        if Some(owner) == self.library.network {
+            return self.network_method_signature(method);
+        }
         if Some(owner) == self.library.option || Some(owner) == self.library.result {
             return self.option_method_signature(method, owner);
         }
@@ -1361,6 +1364,79 @@ impl Checker<'_> {
             ),
             "IsOpen" => (Vec::new(), Type::boolean()),
             "Close" => (Vec::new(), Type::void()),
+            _ => return None,
+        };
+        Some(Signature {
+            inferred_parameters: Vec::new(),
+            explicit_parameters: Vec::new(),
+            receiver: None,
+            parameters,
+            return_type,
+        })
+    }
+
+    /// Сеть (основа `standard.network`): `Network.UdpOpen(port)`, `UdpPort(socket)`,
+    /// `UdpSend(socket, high, low, port, bytes)`, `UdpReceive(socket, buffer)`,
+    /// `UdpSender(part)`, `UdpClose(socket)`, `Resolve(name)`, `ResolvedAddress(number, part)`.
+    /// Ответ — `int64` (см. `NETWORK_METHODS`), части адреса — `uint64`.
+    fn network_method_signature(&self, method: SymbolId) -> Option<Signature> {
+        let number = |name: &str, primitive: Primitive| {
+            FieldInfo::new(Some(name.to_string()), Type::Primitive(primitive))
+        };
+        let array = |name: &str, element: Primitive, exclusive: bool| -> Option<FieldInfo> {
+            let mut field = FieldInfo::new(
+                Some(name.to_string()),
+                Type::Named {
+                    symbol: self.library.array?,
+                    arguments: vec![Type::Primitive(element)],
+                },
+            );
+            if exclusive {
+                field.passing = Some(PassingMode::Exclusive);
+            }
+            Some(field)
+        };
+        let socket = || number("socket", Primitive::UInt64);
+        let answer = Type::Primitive(Primitive::Int64);
+        let (parameters, return_type) = match self.symbol_name(method) {
+            "UdpOpen" => (vec![number("port", Primitive::UInt32)], answer),
+            "UdpPort" => (vec![socket()], answer),
+            "UdpSend" => (
+                vec![
+                    socket(),
+                    number("high", Primitive::UInt64),
+                    number("low", Primitive::UInt64),
+                    number("port", Primitive::UInt32),
+                    array("bytes", Primitive::UInt8, false)?,
+                ],
+                answer,
+            ),
+            "UdpReceive" => (
+                vec![socket(), array("buffer", Primitive::UInt8, true)?],
+                answer,
+            ),
+            "UdpSender" => (
+                vec![number("part", Primitive::UInt32)],
+                Type::Primitive(Primitive::UInt64),
+            ),
+            "UdpClose" => (vec![socket()], Type::void()),
+            "Resolve" => (
+                vec![FieldInfo::new(
+                    Some("name".to_string()),
+                    Type::Named {
+                        symbol: self.library.text?,
+                        arguments: Vec::new(),
+                    },
+                )],
+                answer,
+            ),
+            "ResolvedAddress" => (
+                vec![
+                    number("number", Primitive::UInt32),
+                    number("part", Primitive::UInt32),
+                ],
+                Type::Primitive(Primitive::UInt64),
+            ),
             _ => return None,
         };
         Some(Signature {
