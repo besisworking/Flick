@@ -91,7 +91,7 @@ touches_hardware function Result<void, DriverError> EnableController(exclusive D
 кода не склеивает, не убирает и не переставляет их. Тесты сверяют интерпретатор (он хранит
 «память устройства» сам) с машинным кодом, который пишет в настоящую память.
 
-## Память устройств: `DmaRegion` (правило F, реализовано)
+## Память устройств: `RegionDma` (правило F, реализовано)
 
 ```flick
 module drivers.nvme
@@ -106,7 +106,7 @@ touches_hardware function Result<void, MemoryError> SetUpQueue(...)
 {
     hardware
     {
-        let queue = try DmaRegion.Allocate(4096)
+        let queue = try RegionDma.Allocate(4096)
         queue.Write<uint32>(0, command)              // запись числа по значению
         let status = queue.Read<uint16>(14)          // чтение числа по значению
         controller.submissionQueueBase.WriteValue(queue.DeviceAddress())
@@ -117,14 +117,14 @@ touches_hardware function Result<void, MemoryError> SetUpQueue(...)
 }
 ```
 
-- **`DmaRegion.Allocate(byteCount)`** — память, которую видит устройство: страницы,
-  заполненные нулями. `Result<DmaRegion, MemoryError>`; создание — не `realtime`.
+- **`RegionDma.Allocate(byteCount)`** — память, которую видит устройство: страницы,
+  заполненные нулями. `Result<RegionDma, MemoryError>`; создание — не `realtime`.
 - Обычных ссылок на неё нет: только **`Read<T>(offset)`** и **`Write<T>(offset, value)`**
   чисел (`T` — целое) — каждое ровно одно обращение нужной ширины, оптимизатор их не
   склеивает, не убирает и не переставляет (как регистры). Выход за границы — остановка
   **до** обращения (`an access outside the device memory`).
 - **`DeviceAddress()`** — адрес, который сообщают устройству; **`ByteCount()`** — размер.
-- `DmaRegion` — **ресурс**: у него один владелец, **`Release()`** забирает его и
+- `RegionDma` — **ресурс**: у него один владелец, **`Release()`** забирает его и
   возвращает память; пользоваться после этого нельзя (проверяет компилятор). Если
   владелец кончился раньше (`return`, ошибка `try`, конец блока), память возвращает
   компилятор сам (`types-v1.md`, «Освобождение: метод `cleanup`»): утечки памяти
@@ -156,7 +156,7 @@ hardware
 | Разрешение | Что открывает |
 |---|---|
 | `map_device_registers` | `Registers.At(address)` — регистры устройства по адресу |
-| `dma_memory` | `DmaRegion` — память устройств |
+| `dma_memory` | `RegionDma` — память устройств |
 | `port_io` | порты ввода-вывода (`Port`) |
 | `concurrency_primitives` | атомарные операции с ручным порядком памяти |
 | `inline_assembly` | `assembly (...) { ... }` — команды процессора как есть |
@@ -217,7 +217,7 @@ kernel.SetHandler(0x21, OnKey)    // тип значения: interrupt_handler 
 - **Барьер памяти** (реализовано): `Processor.MemoryBarrier()` — все чтения и записи до него
   видны другим ядрам и устройствам раньше любых после него (`mfence` на x86-64).
   Оптимизатор не переносит и не склеивает обращения к памяти сквозь барьер. Нужен драйверу
-  между записью данных в `DmaRegion` и «звонком» устройству (запись в регистр), если
+  между записью данных в `RegionDma` и «звонком» устройству (запись в регистр), если
   память устройства — с объединением записей (видеопамять); с обычной памятью x86-64 и так
   не переставляет записи, но барьер делает порядок явным и переносимым. Разрешён везде.
 - **Ассемблерные вставки** только внутри `hardware`, с явно объявленными входами, выходами и затронутыми регистрами.

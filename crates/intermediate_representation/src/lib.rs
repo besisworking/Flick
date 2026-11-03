@@ -1611,7 +1611,7 @@ pub enum TrapCode {
     BitFieldOverflow,
     /// Не сбылось ожидание проверки (`Test.Expect`); сообщение уже выведено.
     ExpectationFailed,
-    /// Чтение или запись за пределами памяти устройства (`DmaRegion`).
+    /// Чтение или запись за пределами памяти устройства (`RegionDma`).
     DeviceAccessOutOfBounds,
     /// Точка за краем текстуры видеокарты.
     PointOutsideTexture,

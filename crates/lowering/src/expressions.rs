@@ -1899,7 +1899,7 @@ impl Lowerer<'_> {
         }
         if let SymbolKind::Method { owner } = self.program.symbol(method).kind
             && self.program.symbol(owner).location.is_none()
-            && self.program.symbol(owner).name == "DmaRegion"
+            && self.program.symbol(owner).name == "RegionDma"
         {
             return self.lower_dma_method(state, &name, callee, arguments, expression, result_type);
         }
@@ -2198,9 +2198,9 @@ impl Lowerer<'_> {
             "Minimum" => Some(MathFunction::Minimum),
             "Maximum" => Some(MathFunction::Maximum),
             "Dot" => Some(MathFunction::Dot),
-            "CountOnes" => Some(MathFunction::CountOnes),
-            "CountLeadingZeros" => Some(MathFunction::LeadingZeros),
-            "CountTrailingZeros" => Some(MathFunction::TrailingZeros),
+            "OnesCount" => Some(MathFunction::CountOnes),
+            "ZerosLeadingCount" => Some(MathFunction::LeadingZeros),
+            "ZerosTrailingCount" => Some(MathFunction::TrailingZeros),
             _ => None,
         };
         if let Some(function) = math {

@@ -1,7 +1,7 @@
 module standard.audio
 
 import standard.math.Cosine
-import standard.math.HalfPi
+import standard.math.PiHalf
 import standard.math.Pi
 import standard.math.Sine
 
@@ -377,8 +377,8 @@ function Result<Array<float32>, AudioError> BuildSlope(shared Region work, index
     let size = float32.FromNearest(length)
     for (let point in 0..length)
     {
-        let inner = Sine((float32.FromNearest(point) + 0.5) / size * HalfPi)
-        slope[point] = Sine(HalfPi * inner * inner)
+        let inner = Sine((float32.FromNearest(point) + 0.5) / size * PiHalf)
+        slope[point] = Sine(PiHalf * inner * inner)
     }
     return ok(slope)
 }
@@ -414,7 +414,7 @@ function Result<ImdctTables, AudioError> BuildImdct(shared Region work, index si
         rootSin[point] = Sine(root)
     }
     // Перестановка «обратный порядок битов» для БПФ.
-    let bitCount = 63 - uint64.From(quarter).CountLeadingZeros()
+    let bitCount = 63 - uint64.From(quarter).ZerosLeadingCount()
     for (let point in 0..quarter)
     {
         mutable uint64 value = uint64.From(point)

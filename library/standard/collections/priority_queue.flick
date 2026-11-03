@@ -13,7 +13,7 @@ public struct PriorityQueue<Comparable P, V>
 }
 
 /// Значение очереди вместе с его приоритетом.
-public struct PriorityEntry<P, V>
+public struct PriorityQueueEntry<P, V>
 {
     public P priority
     public V value
@@ -82,26 +82,26 @@ extend PriorityQueue<P, V>
     }
 
     /// Значение с наименьшим приоритетом, не забирая его; `None`, если очередь пуста.
-    public realtime function Option<PriorityEntry<P, V>> First(this)
+    public realtime function Option<PriorityQueueEntry<P, V>> First(this)
     {
         if (this.count == 0)
         {
             return Option.None
         }
-        return Option.Some(PriorityEntry<P, V>{
+        return Option.Some(PriorityQueueEntry<P, V>{
             priority: this.priorities[0],
             value: this.values[0]
         })
     }
 
     /// Забирает значение с наименьшим приоритетом; `None`, если очередь пуста.
-    public realtime function Option<PriorityEntry<P, V>> RemoveFirst(exclusive this)
+    public realtime function Option<PriorityQueueEntry<P, V>> RemoveFirst(exclusive this)
     {
         if (this.count == 0)
         {
             return Option.None
         }
-        let first = PriorityEntry<P, V>{priority: this.priorities[0], value: this.values[0]}
+        let first = PriorityQueueEntry<P, V>{priority: this.priorities[0], value: this.values[0]}
         this.count = this.count - 1
         if (this.count > 0)
         {

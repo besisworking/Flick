@@ -237,7 +237,7 @@ extend Font
     }
 
     /// Отступ от пера до левого края глифа — в единицах шрифта.
-    public realtime function int32 LeftBearing(this, uint32 glyph)
+    public realtime function int32 BearingLeft(this, uint32 glyph)
     {
         if (glyph >= this.glyphCount)
         {

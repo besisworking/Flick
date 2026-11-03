@@ -1,6 +1,6 @@
 module standard.geometry
 
-import standard.math.HalfPi
+import standard.math.PiHalf
 import standard.math.Matrix4
 
 function boolean Near(float32 actual, float32 expected)
@@ -44,7 +44,7 @@ test TransformedBoxesStayAroundTheShape
 {
     let box = Box{lowest: Point(0.0, 0.0, 0.0), highest: Point(2.0, 1.0, 1.0)}
     // Поворот на 90° вокруг Z: x → y, y → −x; потом сдвиг на (10, 0, 0).
-    let matrix = Matrix4.Translation(10.0, 0.0, 0.0) * Matrix4.RotationAroundZ(HalfPi)
+    let matrix = Matrix4.Translation(10.0, 0.0, 0.0) * Matrix4.RotationAroundZ(PiHalf)
     let moved = box.Transformed(matrix)
     Test.Expect(NearVector(moved.lowest, Point(9.0, 0.0, 0.0)))
     Test.Expect(NearVector(moved.highest, Point(10.0, 2.0, 1.0)))
@@ -109,7 +109,7 @@ test TheFrustumKeepsWhatTheCameraSees
 {
     // Камера в начале координат смотрит вдоль −Z, угол обзора 90°, ближе 0.5, дальше 100.
     let view = Matrix4.LookAt(Point(0.0, 0.0, 0.0), Point(0.0, 0.0, -1.0), Point(0.0, 1.0, 0.0))
-    let camera = Frustum.FromMatrix(Matrix4.Perspective(HalfPi, 1.0, 0.5, 100.0) * view)
+    let camera = Frustum.FromMatrix(Matrix4.Perspective(PiHalf, 1.0, 0.5, 100.0) * view)
     Test.Expect(camera.MayContainSphere(Sphere{center: Point(0.0, 0.0, -10.0), radius: 1.0}))
     // За камерой, сбоку за краем (при 90° на глубине 10 край — x = 10), за дальней плоскостью.
     Test.Expect(!camera.MayContainSphere(Sphere{center: Point(0.0, 0.0, 10.0), radius: 1.0}))

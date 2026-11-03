@@ -559,7 +559,7 @@ fn hardware_operations_need_their_permissions() {
         "    hardware",
         "    {",
         "        let controller = Controller.At(address)",
-        "        let buffer = try DmaRegion.Allocate(4096)",
+        "        let buffer = try RegionDma.Allocate(4096)",
         "        let size = buffer.ByteCount()",
         "        buffer.Release()",
         "        return ok(size)",

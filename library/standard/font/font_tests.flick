@@ -5736,9 +5736,9 @@ may_block function boolean MetricsMatch(Array<uint8> bytes)
         Console.PrintLine("failed: font.Advance(0) == 600")
         return false
     }
-    if (!(font.LeftBearing(0) == 50))
+    if (!(font.BearingLeft(0) == 50))
     {
-        Console.PrintLine("failed: font.LeftBearing(0) == 50")
+        Console.PrintLine("failed: font.BearingLeft(0) == 50")
         return false
     }
     if (!(font.Advance(1) == 600))
@@ -5746,9 +5746,9 @@ may_block function boolean MetricsMatch(Array<uint8> bytes)
         Console.PrintLine("failed: font.Advance(1) == 600")
         return false
     }
-    if (!(font.LeftBearing(1) == 20))
+    if (!(font.BearingLeft(1) == 20))
     {
-        Console.PrintLine("failed: font.LeftBearing(1) == 20")
+        Console.PrintLine("failed: font.BearingLeft(1) == 20")
         return false
     }
     if (!(font.Advance(2) == 600))
@@ -5756,9 +5756,9 @@ may_block function boolean MetricsMatch(Array<uint8> bytes)
         Console.PrintLine("failed: font.Advance(2) == 600")
         return false
     }
-    if (!(font.LeftBearing(2) == 40))
+    if (!(font.BearingLeft(2) == 40))
     {
-        Console.PrintLine("failed: font.LeftBearing(2) == 40")
+        Console.PrintLine("failed: font.BearingLeft(2) == 40")
         return false
     }
     if (!(font.Advance(3) == 600))
@@ -5766,9 +5766,9 @@ may_block function boolean MetricsMatch(Array<uint8> bytes)
         Console.PrintLine("failed: font.Advance(3) == 600")
         return false
     }
-    if (!(font.LeftBearing(3) == 100))
+    if (!(font.BearingLeft(3) == 100))
     {
-        Console.PrintLine("failed: font.LeftBearing(3) == 100")
+        Console.PrintLine("failed: font.BearingLeft(3) == 100")
         return false
     }
     if (!(font.Advance(4) == 600))
@@ -5776,9 +5776,9 @@ may_block function boolean MetricsMatch(Array<uint8> bytes)
         Console.PrintLine("failed: font.Advance(4) == 600")
         return false
     }
-    if (!(font.LeftBearing(4) == 250))
+    if (!(font.BearingLeft(4) == 250))
     {
-        Console.PrintLine("failed: font.LeftBearing(4) == 250")
+        Console.PrintLine("failed: font.BearingLeft(4) == 250")
         return false
     }
     if (!(font.Advance(5) == 600))
@@ -5786,9 +5786,9 @@ may_block function boolean MetricsMatch(Array<uint8> bytes)
         Console.PrintLine("failed: font.Advance(5) == 600")
         return false
     }
-    if (!(font.LeftBearing(5) == 20))
+    if (!(font.BearingLeft(5) == 20))
     {
-        Console.PrintLine("failed: font.LeftBearing(5) == 20")
+        Console.PrintLine("failed: font.BearingLeft(5) == 20")
         return false
     }
     if (!(font.Advance(6) == 1000))
@@ -5796,9 +5796,9 @@ may_block function boolean MetricsMatch(Array<uint8> bytes)
         Console.PrintLine("failed: font.Advance(6) == 1000")
         return false
     }
-    if (!(font.LeftBearing(6) == 100))
+    if (!(font.BearingLeft(6) == 100))
     {
-        Console.PrintLine("failed: font.LeftBearing(6) == 100")
+        Console.PrintLine("failed: font.BearingLeft(6) == 100")
         return false
     }
     if (!(font.Advance(7) == 500))
@@ -5806,9 +5806,9 @@ may_block function boolean MetricsMatch(Array<uint8> bytes)
         Console.PrintLine("failed: font.Advance(7) == 500")
         return false
     }
-    if (!(font.LeftBearing(7) == 0))
+    if (!(font.BearingLeft(7) == 0))
     {
-        Console.PrintLine("failed: font.LeftBearing(7) == 0")
+        Console.PrintLine("failed: font.BearingLeft(7) == 0")
         return false
     }
     if (!(font.Advance(8) == 500))
@@ -5816,9 +5816,9 @@ may_block function boolean MetricsMatch(Array<uint8> bytes)
         Console.PrintLine("failed: font.Advance(8) == 500")
         return false
     }
-    if (!(font.LeftBearing(8) == 230))
+    if (!(font.BearingLeft(8) == 230))
     {
-        Console.PrintLine("failed: font.LeftBearing(8) == 230")
+        Console.PrintLine("failed: font.BearingLeft(8) == 230")
         return false
     }
     return font.UnitsPerEm() == 1000 &&

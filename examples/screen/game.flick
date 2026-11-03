@@ -349,7 +349,7 @@ may_block function uint64 Play(
         if (controls && Screen.WasKeyPressed(Key.C))
         {
             captured = !captured
-            Screen.CaptureMouse(captured)
+            Screen.MouseCapture(captured)
         }
         if (captured)
         {

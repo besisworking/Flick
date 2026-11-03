@@ -731,7 +731,7 @@ impl<'a> EffectChecker<'a> {
             }
             // Память устройства выдаёт система: как создание региона, это не `realtime`.
             if owner.location.is_none()
-                && owner.name == "DmaRegion"
+                && owner.name == "RegionDma"
                 && matches!(symbol.name.as_str(), "Allocate" | "Release")
             {
                 return EffectSet::default();
@@ -786,7 +786,7 @@ impl<'a> EffectChecker<'a> {
             && self.program.symbol(owner).location.is_none()
         {
             match self.program.symbol(owner).name.as_str() {
-                "DmaRegion" => self.require_permission(span, "dma_memory", "device memory"),
+                "RegionDma" => self.require_permission(span, "dma_memory", "device memory"),
                 "Port" => self.require_permission(span, "port_io", "an I/O port"),
                 _ => {}
             }

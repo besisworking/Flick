@@ -519,7 +519,7 @@ impl<'a> Checker<'a> {
                     0
                 }
                 // Память устройства — ресурс: один владелец, `Release` забирает её.
-                "DmaRegion" => {
+                "RegionDma" => {
                     self.library.dma_region = Some(symbol_id);
                     self.resource_types.insert(symbol_id);
                     // Забытая память устройства возвращается системе сама.

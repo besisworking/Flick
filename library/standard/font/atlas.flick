@@ -2,7 +2,7 @@ module standard.font
 
 /// Где глиф в атласе: прямоугольник `x, y, width, height` (точки атласа) и смещение его
 /// картинки от пера (`left`, `top` — как у `GlyphBitmap`).
-public struct AtlasGlyph
+public struct GlyphAtlasEntry
 {
     public uint32 x
     public uint32 y
@@ -24,7 +24,7 @@ public struct GlyphAtlas
     Array<uint8> coverage
     /// Номер глифа и его место — по порядку добавления.
     Array<uint32> glyphs
-    Array<AtlasGlyph> places
+    Array<GlyphAtlasEntry> places
     index count
     /// Полка, на которую кладётся следующий глиф: её верх, высота и занятая ширина.
     uint32 shelfTop
@@ -51,7 +51,7 @@ extend GlyphAtlas
         uint32 noGlyph = 0
         let coverage = try frame.NewArray(index.From(width) * index.From(height), blank)
         let glyphs = try frame.NewArray(capacity, noGlyph)
-        let empty = AtlasGlyph{x: 0, y: 0, width: 0, height: 0, left: 0, top: 0}
+        let empty = GlyphAtlasEntry{x: 0, y: 0, width: 0, height: 0, left: 0, top: 0}
         let places = try frame.NewArray(capacity, empty)
         return ok(GlyphAtlas{
             width: width,
@@ -95,7 +95,7 @@ extend GlyphAtlas
     }
 
     /// Место глифа в атласе, если он там есть.
-    public realtime function Option<AtlasGlyph> Find(this, uint32 glyph)
+    public realtime function Option<GlyphAtlasEntry> Find(this, uint32 glyph)
     {
         for (let number in 0..this.count)
         {
@@ -109,7 +109,7 @@ extend GlyphAtlas
 
     /// Рисует глиф шрифта и кладёт его в атлас (если его там ещё нет). `None` — места нет
     /// (атлас полон) или шрифт испорчен. Пустой глиф (пробел) занимает место 0×0.
-    public function Option<AtlasGlyph> Add(exclusive this, Font font, uint32 glyph)
+    public function Option<GlyphAtlasEntry> Add(exclusive this, Font font, uint32 glyph)
     {
         let known = this.Find(glyph)
         if (known.IsSome() || this.count == this.glyphs.count)
@@ -134,7 +134,7 @@ extend GlyphAtlas
             {
                 return Option.None
             }
-            let place = AtlasGlyph{
+            let place = GlyphAtlasEntry{
                 x: this.shelfFilled,
                 y: this.shelfTop,
                 width: bitmap.width,

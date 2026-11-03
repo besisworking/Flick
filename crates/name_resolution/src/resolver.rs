@@ -191,7 +191,7 @@ impl<'a> Resolver<'a> {
             (["Array"].as_slice(), ARRAY_METHODS.as_slice()),
             (["Result"].as_slice(), RESULT_METHODS.as_slice()),
             (["Benchmark"].as_slice(), BENCHMARK_METHODS.as_slice()),
-            (["DmaRegion"].as_slice(), DMA_METHODS.as_slice()),
+            (["RegionDma"].as_slice(), DMA_METHODS.as_slice()),
             (["Port"].as_slice(), PORT_METHODS.as_slice()),
             (["File"].as_slice(), FILE_METHODS.as_slice()),
             (["Clock"].as_slice(), CLOCK_METHODS.as_slice()),

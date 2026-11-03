@@ -925,7 +925,7 @@ fn a_constant_that_fails_is_a_compile_error() {
 fn forgotten_device_memory_is_released() {
     let compiled = lower(&[(
         "ring.flick",
-        "module drivers.ring\n\nhardware_permissions\n{\n    dma_memory\n}\n\ntouches_hardware function uint64 Peek()\n{\n    hardware\n    {\n        match (DmaRegion.Allocate(64))\n        {\n            Ok(buffer) =>\n            {\n                buffer.Write<uint64>(0, 7)\n                return buffer.Read<uint64>(0)\n            }\n            Error(_) =>\n            {\n                return 0\n            }\n        }\n    }\n}\n",
+        "module drivers.ring\n\nhardware_permissions\n{\n    dma_memory\n}\n\ntouches_hardware function uint64 Peek()\n{\n    hardware\n    {\n        match (RegionDma.Allocate(64))\n        {\n            Ok(buffer) =>\n            {\n                buffer.Write<uint64>(0, 7)\n                return buffer.Read<uint64>(0)\n            }\n            Error(_) =>\n            {\n                return 0\n            }\n        }\n    }\n}\n",
     )]);
     let text = render_module(&compiled.plain);
     let releases = text.matches("dma_release").count();

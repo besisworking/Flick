@@ -236,7 +236,7 @@ pub struct Machine<'module> {
     device_memory: std::collections::HashMap<u64, u8>,
     /// Всё, что программа вывела (`Console.Print`).
     output: String,
-    /// Где начнётся следующая память устройства (`DmaRegion.Allocate`): адреса
+    /// Где начнётся следующая память устройства (`RegionDma.Allocate`): адреса
     /// придуманы, байты лежат в `device_memory`.
     next_device_memory: u64,
     /// Порты ввода-вывода: последнее записанное в каждый (порт без устройства отдаёт

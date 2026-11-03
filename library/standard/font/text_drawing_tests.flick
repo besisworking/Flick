@@ -40,7 +40,7 @@ test TextIsDrawnFromTheAtlasOverTheFrame
             Ok(corners) => corners
             Error(_) => return
         }
-        var placed = match (frame.NewArray(8, PlacedGlyph{glyph: 0, character: 0, x: 0.0, y: 0.0}))
+        var placed = match (frame.NewArray(8, GlyphPlaced{glyph: 0, character: 0, x: 0.0, y: 0.0}))
         {
             Ok(placed) => placed
             Error(_) => return

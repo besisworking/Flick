@@ -55,7 +55,7 @@ pub(crate) const LIBRARY_TYPES: [&str; 29] = [
     "Text",
     "TextCharacters",
     "Region",
-    "DmaRegion",
+    "RegionDma",
     "DeviceRegisters",
 ];
 
@@ -218,7 +218,7 @@ pub(crate) const SCREEN_METHODS: [&str; 14] = [
     "MouseWheel",
     "MouseMovementX",
     "MouseMovementY",
-    "CaptureMouse",
+    "MouseCapture",
     "Open",
     "Show",
     "IsOpen",
@@ -443,9 +443,9 @@ pub(crate) const INTEGER_TYPES: [&str; 9] = [
     "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "index",
 ];
 pub(crate) const INTEGER_METHODS: [&str; 14] = [
-    "CountOnes",
-    "CountLeadingZeros",
-    "CountTrailingZeros",
+    "OnesCount",
+    "ZerosLeadingCount",
+    "ZerosTrailingCount",
     "Minimum",
     "Maximum",
     "Absolute",
@@ -501,7 +501,7 @@ pub(crate) const HASH_METHODS: [&str; 1] = ["Of"];
 /// работу, которая его дала.
 pub(crate) const BENCHMARK_METHODS: [&str; 1] = ["Keep"];
 
-/// Память, видимая устройствам (правило F): `DmaRegion.Allocate(byteCount)`,
+/// Память, видимая устройствам (правило F): `RegionDma.Allocate(byteCount)`,
 /// `buffer.Read<uint32>(offset)`, `buffer.Write(offset, value)` — чтение и запись по
 /// значению, `buffer.DeviceAddress()` — адрес для устройства, `buffer.Release()`.
 /// Порты ввода-вывода x86 (разрешение `port_io`): `Port.Read<uint8>(0x3F8)`,

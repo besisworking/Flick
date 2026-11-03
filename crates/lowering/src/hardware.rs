@@ -1,4 +1,4 @@
-//! Память устройств (`DmaRegion`, правило F) в IR.
+//! Память устройств (`RegionDma`, правило F) в IR.
 //!
 //! Значение — структура `{ address, byteCount }`. Чтение и запись — обращения к памяти
 //! устройства по значению (`device_read`, `device_write`: каждое — ровно одно обращение,
@@ -15,7 +15,7 @@ use type_checking::{Primitive, Type};
 use crate::lowerer::{FunctionState, Lowerer, LoweringResult, unsupported};
 
 impl Lowerer<'_> {
-    /// Раскладка `DmaRegion`: адрес и число байтов.
+    /// Раскладка `RegionDma`: адрес и число байтов.
     pub(crate) fn dma_layout(&mut self) -> StructId {
         if let Some(id) = self.dma_layout_id {
             return id;
@@ -23,7 +23,7 @@ impl Lowerer<'_> {
         let id = StructId(self.module.structs.len());
         let index = IrType::Integer(IntegerType::INDEX);
         self.module.structs.push(StructLayout {
-            name: "DmaRegion".to_string(),
+            name: "RegionDma".to_string(),
             fields: vec![
                 ("address".to_string(), index.clone()),
                 ("byteCount".to_string(), index),
@@ -33,7 +33,7 @@ impl Lowerer<'_> {
         id
     }
 
-    /// `DmaRegion.Allocate(n)`, `buffer.Read<T>(offset)`, `buffer.Write(offset, value)`,
+    /// `RegionDma.Allocate(n)`, `buffer.Read<T>(offset)`, `buffer.Write(offset, value)`,
     /// `buffer.DeviceAddress()`, `buffer.ByteCount()`, `buffer.Release()`.
     pub(crate) fn lower_dma_method(
         &mut self,
@@ -141,7 +141,7 @@ impl Lowerer<'_> {
                 );
                 Ok(self.constant(state, Constant::Unit, IrType::Unit))
             }
-            _ => unsupported(expression.span, format!("`DmaRegion.{name}`")),
+            _ => unsupported(expression.span, format!("`RegionDma.{name}`")),
         }
     }
 
@@ -194,7 +194,7 @@ impl Lowerer<'_> {
         Ok(())
     }
 
-    /// Адрес от системы → `Ok(DmaRegion{address, byteCount})` или `Error(RegionFull)`.
+    /// Адрес от системы → `Ok(RegionDma{address, byteCount})` или `Error(RegionFull)`.
     fn lower_dma_allocate(
         &mut self,
         state: &mut FunctionState,

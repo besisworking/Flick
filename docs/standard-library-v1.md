@@ -73,7 +73,7 @@ import standard.math.Clamp
 |---|---|
 | `PriorityQueue.Create(frame, capacity, priorityFiller, valueFiller)` | `Result<PriorityQueue<P, V>, MemoryError>` |
 | `queue.Add(priority, value)` | `boolean`: `false` — очередь полна |
-| `queue.First()`, `queue.RemoveFirst()` | `Option<PriorityEntry<P, V>>` (поля `priority`, `value`): наименьший приоритет — первым |
+| `queue.First()`, `queue.RemoveFirst()` | `Option<PriorityQueueEntry<P, V>>` (поля `priority`, `value`): наименьший приоритет — первым |
 | `queue.Count()`, `queue.Capacity()`, `queue.IsEmpty()`, `queue.Clear()` | |
 
 Двоичная пирамида: добавление и извлечение за O(log n), без памяти после создания. Для
@@ -135,15 +135,15 @@ import standard.math.Clamp
 | `Clamp(value, lowest, highest)` | значение в границах (включительно) |
 | `Interpolate(from, to, amount)` | точка между `from` и `to` (`float32`) |
 | `Sine(radians)`, `Cosine(radians)` | `float32`, погрешность < 10⁻⁶; только сложения и умножения — ответ одинаков на любом процессоре, можно в константах |
-| `Tangent(radians)`, `ArcTangent(value)`, `ArcTangent2(y, x)`, `ArcSine(value)`, `ArcCosine(value)` | `float32`, погрешность < 10⁻⁶, тоже только сложения, умножения, деления (и корень у `ArcSine`/`ArcCosine`) — одинаково везде; `ArcTangent2` — угол точки от −π до π |
-| `Pi`, `HalfPi`, `TwoPi` | постоянные |
+| `Tangent(radians)`, `TangentInverse(value)`, `TangentInverse2(y, x)`, `SineInverse(value)`, `CosineInverse(value)` | `float32`, погрешность < 10⁻⁶, тоже только сложения, умножения, деления (и корень у `SineInverse`/`CosineInverse`) — одинаково везде; `TangentInverse2` — угол точки от −π до π |
+| `Pi`, `PiHalf`, `PiDouble` | постоянные |
 | `Exponential(x)`, `Logarithm(x)`, `Power(base, exponent)`, `LogarithmOfTwo` | eˣ, ln x, xʸ (`float32`): только сложения, умножения и биты числа — одинаково везде, можно в константах; погрешность eˣ и ln x — меньше единицы последнего знака `float32` (≈10⁻⁷), у `Power` растёт с \|y·ln x\| |
 | `InterpolateInverse(from, to, value)`, `Remap(value, fromLow, fromHigh, toLow, toHigh)` | где значение между концами; перевод из одного отрезка в другой |
 | `SmoothStep(low, high, value)`, `SmoothStepSmoother(...)` | плавные ступеньки 0 → 1 (`3t² − 2t³`, `6t⁵ − 15t⁴ + 10t³`) |
 | `Damp(current, target, rate, seconds)`, `DampVector3(...)` | приближение к цели, не зависящее от частоты кадров: за секунду остаётся `e^(−rate)` расстояния (камера, сглаживание ввода) |
 | `MoveTowards(current, target, maximumStep)`, `WrapAngle(radians)` | шаг к цели без перелёта; угол в −π…π |
 | `CatmullRom(a, b, c, d, amount)`, `CubicBezier(start, startHandle, endHandle, end, amount)` | точки кривых `vector3_float32`: сплайн через все точки пути (от `b` к `c`) и кривая Безье |
-| `EaseIn/Out/InOutQuadratic`, `EaseIn/Out/InOutCubic`, `EaseOutBack`, `EaseOutElastic`, `EaseOutBounce` | кривые движения 0 → 1 для интерфейса и анимации |
+| `EaseIn/Out/InOutQuadratic`, `EaseIn/Out/InOutCubic`, `EaseBackOut`, `EaseElasticOut`, `EaseBounceOut` | кривые движения 0 → 1 для интерфейса и анимации |
 | `Noise3(point)`, `Noise2(point)`, `NoiseFractal3(point, octaves)`, `NoiseFractal2(...)` | градиентный шум Перлина (улучшенный, 2002): плавное поле около −1…1, ноль на целой решётке, период 256; фрактальный — слои вдвое мельче и слабее. Рельеф, облака, огонь, дрожание камеры; совпадает с образцом Перлина до 10⁻⁶ |
 
 `Matrix4` — матрица 4×4 по столбцам (`column0`…`column3` — `vector4_float32`):
@@ -415,14 +415,14 @@ realtime function void SoundFrame(
 |---|---|
 | `Font.Parse(bytes)` | `Result<Font, FontError>`: таблицы `head`, `hhea`, `maxp`, `cmap` (форматы 4 и 12 — символы и за пределами BMP), `loca` (обеих длин), `glyf`, `hmtx`, `kern`. `FontError`: `WrongFormat`, `Unsupported` (контуры CFF), `Damaged`, `RegionFull`. Испорченный файл — ошибка, а не остановка программы |
 | `font.GlyphOf(character)` | номер глифа символа Unicode (0 — нет в шрифте) |
-| `font.Advance(glyph)`, `LeftBearing(glyph)`, `Kerning(left, right)` | шаг глифа, отступ до него, поправка шага пары — в единицах шрифта. Кернинг — из `GPOS` (возможность `kern`: пары глифов и классов, расширения), а если её нет — из таблицы `kern`; совпадает с HarfBuzz на всех проверенных парах |
+| `font.Advance(glyph)`, `BearingLeft(glyph)`, `Kerning(left, right)` | шаг глифа, отступ до него, поправка шага пары — в единицах шрифта. Кернинг — из `GPOS` (возможность `kern`: пары глифов и классов, расширения), а если её нет — из таблицы `kern`; совпадает с HarfBuzz на всех проверенных парах |
 | `font.UnitsPerEm()`, `Ascent()`, `Descent()`, `LineGap()`, `LineStep()` | размеры шрифта |
 | `font.ScaleForPixelsPerEm(pixels)`, `ScaleForPixelHeight(pixels)` | масштаб «точек на единицу» |
 | `font.RenderGlyph(frame, glyph, scale)` | `GlyphBitmap` (`width`, `height`, `left`, `top`, `coverage` 0…255): покрытие по точной площади контура; кривые — отрезками с отклонением меньше 1/64 точки; составные глифы со сдвигом, масштабом и поворотом |
-| `font.PlaceText(text, scale, placed)` | раскладка строк (`\n` — новая строка) с шагами и кернингом: `PlacedGlyph` (`glyph`, `character`, `x`, `y`) |
+| `font.PlaceText(text, scale, placed)` | раскладка строк (`\n` — новая строка) с шагами и кернингом: `GlyphPlaced` (`glyph`, `character`, `x`, `y`) |
 | `font.TextWidth(text, scale)` | ширина самой длинной строки |
 | `GlyphAtlas.Create(frame, width, height, capacity, scale)` | атлас глифов одного размера на одной картинке покрытия (полками, с промежутком в точку) |
-| `atlas.Add(font, glyph)`, `AddText(font, text)`, `Find(glyph)` | положить глиф, все глифы текста, найти место (`AtlasGlyph`: прямоугольник и смещение от пера) |
+| `atlas.Add(font, glyph)`, `AddText(font, text)`, `Find(glyph)` | положить глиф, все глифы текста, найти место (`GlyphAtlasEntry`: прямоугольник и смещение от пера) |
 | `atlas.ToRgba(pixels)` | атлас как RGBA для `GpuTexture.WritePixels`: белый, прозрачность — покрытие |
 | `ShowText(corners, start, font, atlas, placed, text, origin, color)` | текст поверх кадра: углы глифов (`TextCorner`, шесть на глиф — два треугольника с картинкой из атласа) в `GpuArray` с места `start`; `origin` — начало линии первой строки в точках кадра; ответ — где продолжать (несколько текстов — один массив) |
 | `HideTextAfter(corners, end)` | остаток массива — пустые треугольники: один массив служит текстам разной длины |
@@ -653,7 +653,7 @@ may_block function int32 Main(Array<Text> arguments)
 | `Screen.MouseMovementX()`, `Screen.MouseMovementY()` | `float32`: движение мыши с прошлого кадра в единицах мыши — «сырое», без ускорения системы и без упора в край экрана (для камеры) |
 | `Screen.MouseWheel()` | `float32`: щелчки колеса с прошлого кадра (вверх — больше нуля; у точных колёс — доли щелчка) |
 | `Screen.TypedText(frame)` | `Result<Text, MemoryError>`: текст, набранный с прошлого кадра, — по раскладке, с Shift, русские буквы, эмодзи; только печатные символы (Backspace, Enter, Tab — это клавиши `Key`); копия — в регионе `frame`, как у `Concatenate` |
-| `Screen.CaptureMouse(captured)` | захват мыши: курсор скрыт и не уходит из окна; действует, пока игра впереди — в фоне курсор свободен, при возврате захват восстанавливается сам |
+| `Screen.MouseCapture(captured)` | захват мыши: курсор скрыт и не уходит из окна; действует, пока игра впереди — в фоне курсор свободен, при возврате захват восстанавливается сам |
 | `Screen.Close()` | закрывает экран; `may_block` |
 
 **Фон.** Активно ровно одно окно — то, с которым пользователь работает сейчас (куда идёт

@@ -59,7 +59,7 @@ impl Lowerer<'_> {
             "MouseWheel" => ScreenRequest::MouseWheel,
             "MouseMovementX" => ScreenRequest::MouseMovementX,
             "MouseMovementY" => ScreenRequest::MouseMovementY,
-            "CaptureMouse" => ScreenRequest::CaptureMouse,
+            "MouseCapture" => ScreenRequest::CaptureMouse,
             "Close" => ScreenRequest::Close,
             _ => return unsupported(expression.span, format!("`Screen.{name}`")),
         };

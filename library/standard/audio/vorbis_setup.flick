@@ -132,7 +132,7 @@ struct VorbisSetup
 /// Сколько битов нужно для числа (`ilog` спецификации): 0 → 0, 1 → 1, 7 → 3.
 realtime function uint32 BitLength(uint32 value)
 {
-    return 32 - value.CountLeadingZeros()
+    return 32 - value.ZerosLeadingCount()
 }
 
 /// Читатель битов пакета номер `packet`.

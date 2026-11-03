@@ -138,8 +138,8 @@ realtime function Option<int32> PairInSubtable(
         Some(found) => found
         None => return Option.None
     }
-    let firstSize = index.From(firstFormat & 0xFF).CountOnes() * 2
-    let secondSize = index.From(secondFormat & 0xFF).CountOnes() * 2
+    let firstSize = index.From(firstFormat & 0xFF).OnesCount() * 2
+    let secondSize = index.From(secondFormat & 0xFF).OnesCount() * 2
     if (format == 1)
     {
         let setCount = index.From(Read16(bytes, table, subtable + 8))
@@ -199,7 +199,7 @@ realtime function int32 AdvanceIn(Array<uint8> bytes, TableSpan table, index rec
     {
         return 0
     }
-    let before = index.From(format & 3).CountOnes() * 2
+    let before = index.From(format & 3).OnesCount() * 2
     let value = int32.FromWrapping(Read16(bytes, table, record + before))
     if (value >= 32768)
     {

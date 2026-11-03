@@ -210,7 +210,7 @@ impl<'a> Lowerer<'a> {
             atomic_symbol: builtin("Atomic"),
             text_symbol: builtin("Text"),
             text_characters_symbol: builtin("TextCharacters"),
-            dma_region_symbol: builtin("DmaRegion"),
+            dma_region_symbol: builtin("RegionDma"),
             dma_layout_id: None,
             gpu_array_symbol: builtin("GpuArray"),
             gpu_atomic_array_symbol: builtin("GpuArrayAtomic"),

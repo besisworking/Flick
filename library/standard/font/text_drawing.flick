@@ -65,7 +65,7 @@ public function uint32 ShowText(
     uint32 start,
     Font font,
     GlyphAtlas atlas,
-    exclusive Array<PlacedGlyph> placed,
+    exclusive Array<GlyphPlaced> placed,
     Text text,
     vector2_float32 origin,
     vector4_float32 color
@@ -91,7 +91,7 @@ function uint32 WriteTextCorners(
     uint32 limit,
     Font font,
     GlyphAtlas atlas,
-    exclusive Array<PlacedGlyph> placed,
+    exclusive Array<GlyphPlaced> placed,
     Text text,
     vector2_float32 origin,
     vector4_float32 color
@@ -114,7 +114,7 @@ realtime function uint32 WriteGlyphCorners(
     uint32 at,
     uint32 end,
     GlyphAtlas atlas,
-    PlacedGlyph glyph,
+    GlyphPlaced glyph,
     vector2_float32 origin,
     vector4_float32 color
 )
@@ -221,7 +221,7 @@ public struct TextSlot
     /// С какого угла начинается каждый глиф показанного (и где кончается последний).
     Array<uint32> glyphStarts
     /// Раскладка показанного: глифы на своих местах.
-    Array<PlacedGlyph> placed
+    Array<GlyphPlaced> placed
     index glyphCount
     /// Сколько глифов переложено последним `ShowText` (для проверок и замеров).
     index relaid
@@ -243,7 +243,7 @@ extend TextSlot
         let starts = try frame.NewArray(index.From(glyphCapacity) * 2 + 1, noCorner)
         let placed = try frame.NewArray(
             index.From(glyphCapacity) * 2,
-            PlacedGlyph{glyph: 0, character: 0, x: 0.0, y: 0.0}
+            GlyphPlaced{glyph: 0, character: 0, x: 0.0, y: 0.0}
         )
         return ok(TextSlot{
             start: start,

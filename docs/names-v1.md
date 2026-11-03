@@ -85,11 +85,10 @@ function int32 F(int32 count)
 (help: rename it to `Projectile`)`. Встроенные имена (`int32`, `vector3_float32`) не проверяются:
 строчные имена с `_` принадлежат языку.
 
-### Варианты одного действия — общее начало
+### Общая часть — слева
 
-Если у одного действия несколько вариантов, их имена начинаются одинаково, а отличие стоит в
-конце. Тогда при наборе `Show…` подсказка редактора показывает все варианты рядом, и по имени
-видно, что это одна функция, а не разные.
+Повторяющаяся часть имён стоит в начале, отличие — в конце. Тогда при наборе `Sine…` подсказка
+редактора показывает все родственные имена рядом, и по имени видно, что это одна семья.
 
 | Так | Не так |
 |---|---|
@@ -97,13 +96,24 @@ function int32 F(int32 count)
 | `From`, `FromWrapping`, `FromNearest`, `FromChecked` | `WrappingFrom`, `NearestFrom`, `TryFrom` |
 | `NewTexture`, `NewTextureSrgb`, `NewTextureFloat` | `NewSrgbTexture`, `NewFloatTexture` |
 | `Sort`, `SortBy`, `SortByStable` | `SortStableBy` |
+| `Sine`, `SineInverse`, `Tangent`, `TangentInverse2` | `ArcSine`, `ArcTangent2` |
+| `EaseCubicIn`, `EaseCubicOut`, `EaseCubicInOut` | `EaseInCubic`, `EaseOutCubic` |
+| `Pi`, `PiHalf`, `PiDouble` | `HalfPi`, `TwoPi` |
+| `MouseX`, `MouseWheel`, `MouseCapture` | `CaptureMouse` |
+| `Region`, `RegionDma`; `GlyphAtlas`, `GlyphPlaced`, `GlyphAtlasEntry` | `DmaRegion`; `PlacedGlyph`, `AtlasGlyph` |
+| `StickLeft`, `ShiftLeft`, `BearingLeft` | `LeftStick`, `LeftShift`, `LeftBearing` |
 | `ShowText`, `HideText`, `HideTextAfter` | `AddTextCorners`, `FinishTextCorners` |
-| `StickLeft`, `StickRight`, `ShiftLeft`, `ShiftRight` | `LeftStick`, `RightShift` |
 
-Правило касается вариантов одного действия. Разные действия называются по смыслу:
-`IsKeyDown` (держится ли сейчас) и `WasKeyPressed` (нажималась ли с прошлого кадра) — два
-разных вопроса, а не варианты одного. Компилятор правило не проверяет: это решение при
-проектировании библиотеки и ОС.
+Решения автора (3.11.2026) о границах правила:
+
+- **Глагол-вопрос и глагол-изменение — слева.** `IsMuted` / `SetMuted`, `VolumeMaster` /
+  `SetVolumeMaster`, `IsKeyDown` / `WasKeyPressed`: это разные действия над одним предметом,
+  а не варианты одного действия.
+- **Количество — предмет слева, `Count` в конце:** `ByteCount`, `CharacterCount`,
+  `GlyphCount`, `FrameCount`, у битов — `OnesCount`, `ZerosLeadingCount`,
+  `ZerosTrailingCount`. Так же ошибки модулей — `AudioError`, `FontError`: предмет слева.
+
+Компилятор правило не проверяет: это решение при проектировании библиотеки и ОС.
 
 ## 7. Прочие проверки
 
@@ -124,7 +134,7 @@ function int32 F(int32 count)
 Примитивы: `void`, `boolean`, `int8`…`int64`, `uint8`…`uint64`, `float32`, `float64`, `index`,
 `vector2_float32`, `vector3_float32`, `vector4_float32`.
 
-Библиотечные типы, пока встроенные в компилятор: `Array`, `Result`, `Text`, `Region`, `DmaRegion`,
+Библиотечные типы, пока встроенные в компилятор: `Array`, `Result`, `Text`, `Region`, `RegionDma`,
 `DeviceRegisters`, а также перечисление `Option` с вариантами `Some` и `None`. Когда появится
 стандартная библиотека на Flick, они переедут в неё.
 

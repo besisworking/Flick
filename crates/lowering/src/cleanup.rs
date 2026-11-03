@@ -1,6 +1,6 @@
 //! Освобождение ресурсов, которое добавляет компилятор (`TypedProgram::cleanups`).
 //!
-//! Владелец кончается — вызывается метод `cleanup` его типа (у `DmaRegion` — команда
+//! Владелец кончается — вызывается метод `cleanup` его типа (у `RegionDma` — команда
 //! `dma_release`). Ресурс без своего метода, который держит ресурсы, освобождается по
 //! частям: поля по порядку, у перечисления — данные того варианта, что лежит в значении.
 
@@ -153,7 +153,7 @@ impl Lowerer<'_> {
                 return Ok(());
             }
             if self.program.symbol(*symbol).location.is_none() {
-                // Встроенный `DmaRegion`: значение — `{адрес, число байтов}`.
+                // Встроенный `RegionDma`: значение — `{адрес, число байтов}`.
                 let address = state.builder.append(
                     Operation::ExtractField { value, field: 0 },
                     IrType::Integer(IntegerType::INDEX),

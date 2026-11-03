@@ -97,7 +97,7 @@ for code in [0x41, 0x4F, 0x53, 0xB4, 0xC1, 0x1F600, 0x20, 0x7C, 0x42, 0x2603, 0x
 for index in range(len(order)):
     advance, bearing = hmtx[order[index]]
     checks.append(f'font.Advance({index}) == {advance}')
-    checks.append(f'font.LeftBearing({index}) == {bearing}')
+    checks.append(f'font.BearingLeft({index}) == {bearing}')
 out += ['/// Номера глифов (cmap 4 и 12) и метрики (hmtx, общая ширина последних глифов).',
         'may_block function boolean MetricsMatch(Array<uint8> bytes)', '{', font_value('bytes')]
 for check in checks:

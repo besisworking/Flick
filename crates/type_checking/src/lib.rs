@@ -97,7 +97,7 @@ pub struct TypedProgram {
 /// владельцев — в порядке освобождения (сначала объявленные последними).
 #[derive(Debug, Default, Clone)]
 pub struct Cleanups {
-    /// Метод `cleanup` каждого типа-ресурса (у `DmaRegion` — встроенный `Release`).
+    /// Метод `cleanup` каждого типа-ресурса (у `RegionDma` — встроенный `Release`).
     pub methods: HashMap<SymbolId, SymbolId>,
     /// Обычный конец блока (место блока): владельцы, объявленные в нём (у тела функции —
     /// и параметры `owned`).

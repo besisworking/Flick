@@ -3,9 +3,9 @@ module standard.math
 /// Число π с точностью `float32`.
 public constant float32 Pi = 3.14159265
 /// π/2: четверть оборота.
-public constant float32 HalfPi = 1.57079633
+public constant float32 PiHalf = 1.57079633
 /// 2π: полный оборот.
-public constant float32 TwoPi = 6.28318531
+public constant float32 PiDouble = 6.28318531
 
 /// Синус угла в радианах. Считается только сложениями и умножениями (ряд Тейлора до x¹¹
 /// после приведения угла к −π/2…π/2), поэтому ответ одинаков на любом процессоре — это
@@ -13,13 +13,13 @@ public constant float32 TwoPi = 6.28318531
 /// (тысячи оборотов) теряется точность приведения: храните углы в пределах оборота.
 public realtime compile_time function float32 Sine(float32 radians)
 {
-    let turns = (radians / TwoPi).Round()
-    mutable float32 angle = radians - turns * TwoPi
-    if (angle > HalfPi)
+    let turns = (radians / PiDouble).Round()
+    mutable float32 angle = radians - turns * PiDouble
+    if (angle > PiHalf)
     {
         angle = Pi - angle
     }
-    if (angle < -HalfPi)
+    if (angle < -PiHalf)
     {
         angle = -Pi - angle
     }
@@ -35,7 +35,7 @@ public realtime compile_time function float32 Sine(float32 radians)
 /// Косинус угла в радианах (через синус, с той же точностью).
 public realtime compile_time function float32 Cosine(float32 radians)
 {
-    return Sine(radians + HalfPi)
+    return Sine(radians + PiHalf)
 }
 
 /// Тангенс угла в радианах. Около ±π/2 растёт без предела; ровно там — деление на ноль
@@ -47,7 +47,7 @@ public realtime compile_time function float32 Tangent(float32 radians)
 
 /// Угол, тангенс которого `value`: от −π/2 до π/2. Только сложения, умножения и деления —
 /// ответ одинаков на любом процессоре; погрешность меньше 10⁻⁶.
-public realtime compile_time function float32 ArcTangent(float32 value)
+public realtime compile_time function float32 TangentInverse(float32 value)
 {
     mutable float32 x = value
     mutable float32 sign = 1.0
@@ -62,7 +62,7 @@ public realtime compile_time function float32 ArcTangent(float32 value)
     if (x > 1.0)
     {
         x = 1.0 / x
-        added = HalfPi
+        added = PiHalf
         direction = -1.0
     }
     // Ещё ближе к нулю: atan(x) = π/6 + atan((x·√3 − 1) / (x + √3)).
@@ -81,39 +81,39 @@ public realtime compile_time function float32 ArcTangent(float32 value)
 
 /// Угол точки `(x, y)` от оси X: от −π до π (против часовой стрелки — положительный).
 /// У точки `(0, 0)` — 0.
-public realtime compile_time function float32 ArcTangent2(float32 y, float32 x)
+public realtime compile_time function float32 TangentInverse2(float32 y, float32 x)
 {
     if (x > 0.0)
     {
-        return ArcTangent(y / x)
+        return TangentInverse(y / x)
     }
     if (x < 0.0)
     {
         if (y < 0.0)
         {
-            return ArcTangent(y / x) - Pi
+            return TangentInverse(y / x) - Pi
         }
-        return ArcTangent(y / x) + Pi
+        return TangentInverse(y / x) + Pi
     }
     if (y > 0.0)
     {
-        return HalfPi
+        return PiHalf
     }
     if (y < 0.0)
     {
-        return -HalfPi
+        return -PiHalf
     }
     return 0.0
 }
 
 /// Угол, синус которого `value` (от −1 до 1): от −π/2 до π/2.
-public realtime compile_time function float32 ArcSine(float32 value)
+public realtime compile_time function float32 SineInverse(float32 value)
 {
-    return ArcTangent2(value, (1.0 - value * value).SquareRoot())
+    return TangentInverse2(value, (1.0 - value * value).SquareRoot())
 }
 
 /// Угол, косинус которого `value` (от −1 до 1): от 0 до π.
-public realtime compile_time function float32 ArcCosine(float32 value)
+public realtime compile_time function float32 CosineInverse(float32 value)
 {
-    return ArcTangent2((1.0 - value * value).SquareRoot(), value)
+    return TangentInverse2((1.0 - value * value).SquareRoot(), value)
 }

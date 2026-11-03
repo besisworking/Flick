@@ -1,7 +1,7 @@
 module text
 
 import standard.font.Font
-import standard.font.PlacedGlyph
+import standard.font.GlyphPlaced
 import standard.image.EncodePng
 import standard.image.Image
 
@@ -54,7 +54,7 @@ public may_block function int32 Main(Array<Text> arguments)
             }
         }
         let scale = font.ScaleForPixelsPerEm(size)
-        let nowhere = PlacedGlyph{glyph: 0, character: 0, x: 0.0, y: 0.0}
+        let nowhere = GlyphPlaced{glyph: 0, character: 0, x: 0.0, y: 0.0}
         var placed = match (files.NewArray(4096, nowhere))
         {
             Ok(array) => array

@@ -1436,18 +1436,18 @@ fn float_bits_match_the_interpreter() {
 #[test]
 fn bit_counting_matches_the_interpreter_at_every_width() {
     let module = compile_one(&[
-        "function int8 Ones8(int8 value) { return value.CountOnes() }",
-        "function int8 Leading8(int8 value) { return value.CountLeadingZeros() }",
-        "function int8 Trailing8(int8 value) { return value.CountTrailingZeros() }",
-        "function uint16 Ones16(uint16 value) { return value.CountOnes() }",
-        "function uint16 Leading16(uint16 value) { return value.CountLeadingZeros() }",
-        "function uint16 Trailing16(uint16 value) { return value.CountTrailingZeros() }",
-        "function int32 Ones32(int32 value) { return value.CountOnes() }",
-        "function int32 Leading32(int32 value) { return value.CountLeadingZeros() }",
-        "function int32 Trailing32(int32 value) { return value.CountTrailingZeros() }",
-        "function uint64 Ones64(uint64 value) { return value.CountOnes() }",
-        "function uint64 Leading64(uint64 value) { return value.CountLeadingZeros() }",
-        "function uint64 Trailing64(uint64 value) { return value.CountTrailingZeros() }",
+        "function int8 Ones8(int8 value) { return value.OnesCount() }",
+        "function int8 Leading8(int8 value) { return value.ZerosLeadingCount() }",
+        "function int8 Trailing8(int8 value) { return value.ZerosTrailingCount() }",
+        "function uint16 Ones16(uint16 value) { return value.OnesCount() }",
+        "function uint16 Leading16(uint16 value) { return value.ZerosLeadingCount() }",
+        "function uint16 Trailing16(uint16 value) { return value.ZerosTrailingCount() }",
+        "function int32 Ones32(int32 value) { return value.OnesCount() }",
+        "function int32 Leading32(int32 value) { return value.ZerosLeadingCount() }",
+        "function int32 Trailing32(int32 value) { return value.ZerosTrailingCount() }",
+        "function uint64 Ones64(uint64 value) { return value.OnesCount() }",
+        "function uint64 Leading64(uint64 value) { return value.ZerosLeadingCount() }",
+        "function uint64 Trailing64(uint64 value) { return value.ZerosTrailingCount() }",
     ]);
     let widths: [(&str, Vec<i128>); 4] = [
         ("8", INT8_EDGES.to_vec()),
@@ -3400,7 +3400,7 @@ fn partitions_allocate_in_parallel() {
 fn device_memory_is_read_and_written_by_value() {
     let module = compile(&[(
         "ring.flick",
-        "module drivers.ring\n\nhardware_permissions\n{\n    dma_memory\n}\n\ntouches_hardware function Result<uint64, MemoryError> Exercise(index readAt)\n{\n    hardware\n    {\n        let buffer = try DmaRegion.Allocate(64)\n        buffer.Write<uint32>(0, 0x12345678)\n        buffer.Write<uint8>(8, 255)\n        buffer.Write<uint64>(56, 7)\n        let low = buffer.Read<uint16>(0)\n        let byte = buffer.Read<uint8>(3)\n        let far = buffer.Read<uint64>(readAt)\n        let size = buffer.ByteCount()\n        let device = buffer.DeviceAddress()\n        buffer.Release()\n        return ok(uint64.From(low) + uint64.From(byte) * 100000 + far + uint64.From(size) * 1000000 + (device & 0))\n    }\n}\n\ntouches_hardware function uint64 Go(index readAt)\n{\n    return match (Exercise(readAt))\n    {\n        Ok(value) => value\n        Error(_) => 0\n    }\n}\n",
+        "module drivers.ring\n\nhardware_permissions\n{\n    dma_memory\n}\n\ntouches_hardware function Result<uint64, MemoryError> Exercise(index readAt)\n{\n    hardware\n    {\n        let buffer = try RegionDma.Allocate(64)\n        buffer.Write<uint32>(0, 0x12345678)\n        buffer.Write<uint8>(8, 255)\n        buffer.Write<uint64>(56, 7)\n        let low = buffer.Read<uint16>(0)\n        let byte = buffer.Read<uint8>(3)\n        let far = buffer.Read<uint64>(readAt)\n        let size = buffer.ByteCount()\n        let device = buffer.DeviceAddress()\n        buffer.Release()\n        return ok(uint64.From(low) + uint64.From(byte) * 100000 + far + uint64.From(size) * 1000000 + (device & 0))\n    }\n}\n\ntouches_hardware function uint64 Go(index readAt)\n{\n    return match (Exercise(readAt))\n    {\n        Ok(value) => value\n        Error(_) => 0\n    }\n}\n",
     )]);
     // 57: восемь байт с 57-го выходят за 64 — остановка, этот набор пропускается.
     assert_eq!(

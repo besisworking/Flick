@@ -92,7 +92,7 @@ public realtime compile_time function float32 MoveTowards(
 /// Угол, приведённый к −π…π (разница направлений: `WrapAngle(target − current)`).
 public realtime compile_time function float32 WrapAngle(float32 radians)
 {
-    return radians - (radians / TwoPi).Round() * TwoPi
+    return radians - (radians / PiDouble).Round() * PiDouble
 }
 
 /// Точка сплайна Катмулла — Рома между `second` (`amount = 0`) и `third` (`amount = 1`):
@@ -134,19 +134,19 @@ public realtime compile_time function vector3_float32 CubicBezier(
 // ----- Кривые движения (easing): 0 → 0, 1 → 1 -----
 
 /// Разгон: медленно в начале.
-public realtime compile_time function float32 EaseInQuadratic(float32 t)
+public realtime compile_time function float32 EaseQuadraticIn(float32 t)
 {
     return t * t
 }
 
 /// Торможение: медленно в конце.
-public realtime compile_time function float32 EaseOutQuadratic(float32 t)
+public realtime compile_time function float32 EaseQuadraticOut(float32 t)
 {
     return t * (2.0 - t)
 }
 
 /// Разгон и торможение.
-public realtime compile_time function float32 EaseInOutQuadratic(float32 t)
+public realtime compile_time function float32 EaseQuadraticInOut(float32 t)
 {
     if (t < 0.5)
     {
@@ -156,20 +156,20 @@ public realtime compile_time function float32 EaseInOutQuadratic(float32 t)
 }
 
 /// Разгон сильнее квадратичного.
-public realtime compile_time function float32 EaseInCubic(float32 t)
+public realtime compile_time function float32 EaseCubicIn(float32 t)
 {
     return t * t * t
 }
 
 /// Торможение сильнее квадратичного.
-public realtime compile_time function float32 EaseOutCubic(float32 t)
+public realtime compile_time function float32 EaseCubicOut(float32 t)
 {
     let rest = 1.0 - t
     return 1.0 - rest * rest * rest
 }
 
 /// Разгон и торможение, сильнее квадратичных.
-public realtime compile_time function float32 EaseInOutCubic(float32 t)
+public realtime compile_time function float32 EaseCubicInOut(float32 t)
 {
     if (t < 0.5)
     {
@@ -180,7 +180,7 @@ public realtime compile_time function float32 EaseInOutCubic(float32 t)
 }
 
 /// Торможение с небольшим перелётом цели и возвратом (кнопки, всплывающие окна).
-public realtime compile_time function float32 EaseOutBack(float32 t)
+public realtime compile_time function float32 EaseBackOut(float32 t)
 {
     let overshoot = 1.70158
     let rest = t - 1.0
@@ -188,7 +188,7 @@ public realtime compile_time function float32 EaseOutBack(float32 t)
 }
 
 /// Пружина: колебания около цели, затухающие к концу.
-public realtime compile_time function float32 EaseOutElastic(float32 t)
+public realtime compile_time function float32 EaseElasticOut(float32 t)
 {
     if (t <= 0.0)
     {
@@ -198,11 +198,11 @@ public realtime compile_time function float32 EaseOutElastic(float32 t)
     {
         return 1.0
     }
-    return Power(2.0, -10.0 * t) * Sine((t * 10.0 - 0.75) * TwoPi / 3.0) + 1.0
+    return Power(2.0, -10.0 * t) * Sine((t * 10.0 - 0.75) * PiDouble / 3.0) + 1.0
 }
 
 /// Отскоки мяча, затухающие к концу.
-public realtime compile_time function float32 EaseOutBounce(float32 t)
+public realtime compile_time function float32 EaseBounceOut(float32 t)
 {
     let strength = 7.5625
     if (t < 1.0 / 2.75)
