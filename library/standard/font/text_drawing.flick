@@ -71,6 +71,33 @@ public function uint32 AddTextCorners(
     vector4_float32 color
 )
 {
+    return WriteTextCorners(
+        corners,
+        start,
+        corners.Count(),
+        font,
+        atlas,
+        placed,
+        text,
+        origin,
+        color
+    )
+}
+
+/// Как `AddTextCorners`, но не дальше места `limit`.
+function uint32 WriteTextCorners(
+    exclusive GpuArray<TextCorner> corners,
+    uint32 start,
+    uint32 limit,
+    Font font,
+    GlyphAtlas atlas,
+    exclusive Array<PlacedGlyph> placed,
+    Text text,
+    vector2_float32 origin,
+    vector4_float32 color
+)
+{
+    let end = limit.Minimum(corners.Count())
     let count = font.PlaceText(text, atlas.Scale(), placed)
     let atlasWidth = float32.NearestFrom(atlas.Width())
     let atlasHeight = float32.NearestFrom(atlas.Height())
@@ -82,7 +109,7 @@ public function uint32 AddTextCorners(
         {
             Some(place) =>
             {
-                if (place.width > 0 && place.height > 0 && next + 6 <= corners.Count())
+                if (place.width > 0 && place.height > 0 && next + 6 <= end)
                 {
                     // Картинка глифа: левый край — перо + `left`, верх — линия − `top`.
                     let left = origin.x + glyph.x + float32.NearestFrom(place.left)
@@ -132,13 +159,137 @@ public function uint32 AddTextCorners(
 /// один массив углов служит текстам разной длины.
 public realtime function void FinishTextCorners(exclusive GpuArray<TextCorner> corners, uint32 end)
 {
+    ClearTextCorners(corners, end, corners.Count())
+}
+
+/// Углы с места `from` до `to` — пустые.
+realtime function void ClearTextCorners(
+    exclusive GpuArray<TextCorner> corners,
+    uint32 from,
+    uint32 to
+)
+{
     let nothing = TextCorner{
         place: vector2_float32.Filled(0.0),
         atlasPoint: vector2_float32.Filled(0.0),
         color: vector4_float32.Filled(0.0)
     }
-    for (let place in end..corners.Count())
+    for (let place in from..to.Minimum(corners.Count()))
     {
         corners.Write(place, nothing)
     }
+}
+
+/// Место текста в массиве углов: свои `glyphCapacity` глифов с места `start`. Тексту места
+/// не нужен режим «неизменный» или «изменчивый»: каждый кадр месту говорят, что показать,
+/// и оно перекладывает углы, **только если** текст, начало, цвет или атлас (новые глифы)
+/// изменились с прошлого раза. Неизменная надпись стоит только рисования; число, меняющееся
+/// раз в секунду, перекладывается раз в секунду.
+///
+/// ```flick
+/// var label = TextSlot.Create(0, 16)
+/// var value = TextSlot.Create(label.End(), 8)
+/// // каждый кадр:
+/// let _ = label.Show(corners, font, atlas, placed, "кадров/с: ", origin, white)
+/// let _ = value.Show(corners, font, atlas, placed, number, after, white)
+/// ```
+public struct TextSlot
+{
+    uint32 start
+    uint32 glyphCapacity
+    /// Отпечаток показанного: байты текста, начало, цвет, число глифов атласа.
+    uint64 shown
+    boolean filled
+}
+
+extend TextSlot
+{
+    /// Место на `glyphCapacity` глифов с места `start` массива углов (по шесть углов на глиф).
+    public realtime function TextSlot Create(uint32 start, uint32 glyphCapacity)
+    {
+        return TextSlot{start: start, glyphCapacity: glyphCapacity, shown: 0, filled: false}
+    }
+
+    /// Место сразу за этим: начало следующего места.
+    public realtime function uint32 End(this)
+    {
+        return this.start + this.glyphCapacity * 6
+    }
+
+    /// Показывает `text`: углы перекладываются, только если показанное отличается от
+    /// прошлого раза. Ответ — переложены ли углы. Лишние глифы (больше места) не видны.
+    public function boolean Show(
+        exclusive this,
+        exclusive GpuArray<TextCorner> corners,
+        Font font,
+        GlyphAtlas atlas,
+        exclusive Array<PlacedGlyph> placed,
+        Text text,
+        vector2_float32 origin,
+        vector4_float32 color
+    )
+    {
+        let fingerprint = Fingerprint(text, origin, color, atlas.Count())
+        if (this.filled && fingerprint == this.shown)
+        {
+            return false
+        }
+        let end = this.End()
+        let next = WriteTextCorners(
+            corners,
+            this.start,
+            end,
+            font,
+            atlas,
+            placed,
+            text,
+            origin,
+            color
+        )
+        ClearTextCorners(corners, next, end)
+        this.shown = fingerprint
+        this.filled = true
+        return true
+    }
+
+    /// Убирает текст из места (до следующего `Show`).
+    public realtime function void Hide(exclusive this, exclusive GpuArray<TextCorner> corners)
+    {
+        if (this.filled)
+        {
+            ClearTextCorners(corners, this.start, this.End())
+            this.filled = false
+        }
+    }
+}
+
+/// Отпечаток показанного (FNV-1a по 64 битам): одинаковые — одинаковы, разные почти наверняка
+/// различаются.
+realtime function uint64 Fingerprint(
+    Text text,
+    vector2_float32 origin,
+    vector4_float32 color,
+    index glyphCount
+)
+{
+    mutable uint64 hash = 0xCBF2_9CE4_8422_2325
+    for (let byte in text.Bytes())
+    {
+        hash = (hash ^ uint64.From(byte)).WrappingMultiply(0x0100_0000_01B3)
+    }
+    hash = Mix(hash, origin.x.Bits())
+    hash = Mix(hash, origin.y.Bits())
+    hash = Mix(hash, color.x.Bits())
+    hash = Mix(hash, color.y.Bits())
+    hash = Mix(hash, color.z.Bits())
+    hash = Mix(hash, color.w.Bits())
+    hash = (hash ^ uint64.From(glyphCount)).WrappingMultiply(0x0100_0000_01B3)
+    // Длина отличает «ab» + «» от «a» + «b» в соседних полях.
+    return (hash ^ uint64.From(text.byteCount)).WrappingMultiply(0x0100_0000_01B3)
+}
+
+/// Шаг FNV-1a: число в отпечаток.
+realtime function uint64 Mix(uint64 hash, uint32 number)
+{
+    return (hash ^ uint64.From(number)).WrappingMultiply(0x0100_0000_01B3)
 }

@@ -336,6 +336,7 @@ may_block function uint64 Play(
     mutable uint64 secondStarted = started
     mutable uint64 framesThisSecond = 0
     mutable uint64 framesLastSecond = 0
+    var hudSlots = NewHudSlots()
     mutable boolean typing = false
     while (Screen.IsOpen())
     {
@@ -422,6 +423,7 @@ may_block function uint64 Play(
                 atlas,
                 atlasPixels,
                 placed,
+                hudSlots,
                 found,
                 chat,
                 framesLastSecond,

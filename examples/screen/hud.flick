@@ -1,13 +1,12 @@
 module game
 
-import standard.font.AddTextCorners
-import standard.font.FinishTextCorners
 import standard.font.Font
 import standard.font.GlyphAtlas
 import standard.font.PlaceTextCorner
 import standard.font.PlacedGlyph
 import standard.font.ShadeText
 import standard.font.TextCorner
+import standard.font.TextSlot
 import standard.text.TextBuilder
 
 // Текст поверх кадра: частота кадров в углу и строка чата. Шрифт — системный (Windows:
@@ -54,6 +53,23 @@ function void UploadAtlas(
     }
 }
 
+/// Места текста панели: надпись, число и строка чата. Каждое перекладывает свои углы, только
+/// когда его текст меняется: надпись — никогда, число — раз в секунду, чат — при наборе.
+struct HudSlots
+{
+    TextSlot label
+    TextSlot value
+    TextSlot chat
+}
+
+function HudSlots NewHudSlots()
+{
+    let label = TextSlot.Create(0, 16)
+    let value = TextSlot.Create(label.End(), 8)
+    let chat = TextSlot.Create(value.End(), 64)
+    return HudSlots{label: label, value: value, chat: chat}
+}
+
 /// Рисует текст кадра поверх `frame`: частоту кадров и, пока идёт набор, строку чата.
 /// Глифы чата, которых ещё нет в атласе, добавляются, и текстура атласа обновляется.
 may_block function void DrawHud(
@@ -63,6 +79,7 @@ may_block function void DrawHud(
     exclusive GlyphAtlas atlas,
     exclusive Array<uint8> atlasPixels,
     exclusive Array<PlacedGlyph> placed,
+    exclusive HudSlots slots,
     Font font,
     shared Region scratch,
     uint64 framesPerSecond,
@@ -77,23 +94,22 @@ may_block function void DrawHud(
             Ok(made) => made
             Error(_) => return
         }
-        let _ = line.Append("кадров/с: ")
+        let label = "кадров/с: "
+        let labelAt = vector2_float32{x: 8.0, y: 20.0}
+        let _ = slots.label.Show(corners, font, atlas, placed, label, labelAt, HudColor)
         let _ = line.AppendUnsigned(framesPerSecond)
-        let rate = match (line.ToText(lines))
+        match (line.ToText(lines))
         {
-            Ok(text) => text
-            Error(_) => return
+            Ok(rate) =>
+            {
+                let valueAt = vector2_float32{
+                    x: labelAt.x + font.TextWidth(label, atlas.Scale()),
+                    y: labelAt.y
+                }
+                let _ = slots.value.Show(corners, font, atlas, placed, rate, valueAt, HudColor)
+            }
+            Error(_) => {}
         }
-        mutable uint32 next = AddTextCorners(
-            corners,
-            0,
-            font,
-            atlas,
-            placed,
-            rate,
-            vector2_float32{x: 8.0, y: 20.0},
-            HudColor
-        )
         if (typing)
         {
             line.Clear()
@@ -117,22 +133,18 @@ may_block function void DrawHud(
                     {
                         UploadAtlas(atlas, atlasPixels, atlasTexture)
                     }
-                    next = AddTextCorners(
-                        corners,
-                        next,
-                        font,
-                        atlas,
-                        placed,
-                        chat,
-                        vector2_float32{x: 8.0, y: float32.NearestFrom(Height) - 10.0},
-                        ChatColor
-                    )
+                    let chatAt = vector2_float32{x: 8.0, y: float32.NearestFrom(Height) - 10.0}
+                    let _ = slots.chat.Show(corners, font, atlas, placed, chat, chatAt, ChatColor)
                 }
                 Error(_) => {}
             }
         }
-        FinishTextCorners(corners, next)
+        else
+        {
+            slots.chat.Hide(corners)
+        }
     }
+    // Рисование — каждый кадр (кадр под текстом новый), но это два треугольника на букву.
     let size = vector2_float32{x: float32.NearestFrom(Width), y: float32.NearestFrom(Height)}
     let _ = Gpu.Draw(PlaceTextCorner, ShadeText, corners, frame, size, atlasTexture)
 }
