@@ -444,8 +444,8 @@ pub(crate) const INTEGER_TYPES: [&str; 9] = [
 ];
 pub(crate) const INTEGER_METHODS: [&str; 14] = [
     "OnesCount",
-    "ZerosLeadingCount",
-    "ZerosTrailingCount",
+    "LeadingZerosCount",
+    "TrailingZerosCount",
     "Minimum",
     "Maximum",
     "Absolute",

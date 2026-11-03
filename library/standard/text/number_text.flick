@@ -249,7 +249,7 @@ function DecimalDigits ShortestDigits(uint64 mantissa, int32 exponent, boolean n
         // Сколько частей нужно: двоичный сдвиг и множитель 10ⁿ (меньше 4 битов на десятку)
         // с запасом — обычные числа считаются шестью частями, а не сорока.
         let shift = exponent - 2
-        let topBit = 63 - int32.FromWrapping(mantissa.ZerosLeadingCount()) + exponent
+        let topBit = 63 - int32.FromWrapping(mantissa.LeadingZerosCount()) + exponent
         mutable int32 power = int32.FromWrapping(
             int64.FromChecked((float64.From(topBit) * 0.30102999566398114 - 0.0000000001).Ceiling()).Or(0)
         )

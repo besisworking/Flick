@@ -1169,7 +1169,7 @@ impl Checker<'_> {
                     (true, other(), self.option_of(value.clone()))
                 }
                 "Minimum" | "Maximum" => (true, other(), value.clone()),
-                "OnesCount" | "ZerosLeadingCount" | "ZerosTrailingCount" => {
+                "OnesCount" | "LeadingZerosCount" | "TrailingZerosCount" => {
                     (true, Vec::new(), value.clone())
                 }
                 // Модуль — только у чисел со знаком; у наименьшего числа модуля в типе нет,

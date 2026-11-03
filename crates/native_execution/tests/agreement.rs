@@ -1437,17 +1437,17 @@ fn float_bits_match_the_interpreter() {
 fn bit_counting_matches_the_interpreter_at_every_width() {
     let module = compile_one(&[
         "function int8 Ones8(int8 value) { return value.OnesCount() }",
-        "function int8 Leading8(int8 value) { return value.ZerosLeadingCount() }",
-        "function int8 Trailing8(int8 value) { return value.ZerosTrailingCount() }",
+        "function int8 Leading8(int8 value) { return value.LeadingZerosCount() }",
+        "function int8 Trailing8(int8 value) { return value.TrailingZerosCount() }",
         "function uint16 Ones16(uint16 value) { return value.OnesCount() }",
-        "function uint16 Leading16(uint16 value) { return value.ZerosLeadingCount() }",
-        "function uint16 Trailing16(uint16 value) { return value.ZerosTrailingCount() }",
+        "function uint16 Leading16(uint16 value) { return value.LeadingZerosCount() }",
+        "function uint16 Trailing16(uint16 value) { return value.TrailingZerosCount() }",
         "function int32 Ones32(int32 value) { return value.OnesCount() }",
-        "function int32 Leading32(int32 value) { return value.ZerosLeadingCount() }",
-        "function int32 Trailing32(int32 value) { return value.ZerosTrailingCount() }",
+        "function int32 Leading32(int32 value) { return value.LeadingZerosCount() }",
+        "function int32 Trailing32(int32 value) { return value.TrailingZerosCount() }",
         "function uint64 Ones64(uint64 value) { return value.OnesCount() }",
-        "function uint64 Leading64(uint64 value) { return value.ZerosLeadingCount() }",
-        "function uint64 Trailing64(uint64 value) { return value.ZerosTrailingCount() }",
+        "function uint64 Leading64(uint64 value) { return value.LeadingZerosCount() }",
+        "function uint64 Trailing64(uint64 value) { return value.TrailingZerosCount() }",
     ]);
     let widths: [(&str, Vec<i128>); 4] = [
         ("8", INT8_EDGES.to_vec()),

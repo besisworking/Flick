@@ -296,7 +296,7 @@ fn gpu_code_agrees_with_the_processor() {
         "    let unsignedLarger = uint32.FromWrapping(total).Maximum(uint32.FromWrapping(number))",
         "    let floatBits = int32.FromWrapping((float32.FromNearest(number) * 1.5).Bits() >> 7)",
         "    let restored = float32.FromBits(uint32.FromWrapping(number) + 0x3F800000)",
-        "    let counted = total.OnesCount() + (number * 4).ZerosTrailingCount() * 3 + number.ZerosLeadingCount() * 5",
+        "    let counted = total.OnesCount() + (number * 4).TrailingZerosCount() * 3 + number.LeadingZerosCount() * 5",
         "    var result = wrapped ^ saturated ^ shifted + small + rounded + clamped ^ int32.FromWrapping(unsignedLarger) + counted + floatBits ^ int32.FromChecked((restored * 1000.0).Round()).Or(0)",
         "    if (same)",
         "    {",

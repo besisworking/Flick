@@ -414,7 +414,7 @@ function Result<ImdctTables, AudioError> BuildImdct(shared Region work, index si
         rootSin[point] = Sine(root)
     }
     // Перестановка «обратный порядок битов» для БПФ.
-    let bitCount = 63 - uint64.From(quarter).ZerosLeadingCount()
+    let bitCount = 63 - uint64.From(quarter).LeadingZerosCount()
     for (let point in 0..quarter)
     {
         mutable uint64 value = uint64.From(point)

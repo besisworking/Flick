@@ -297,7 +297,7 @@ function Match FindMatch(Deflater deflater, index position, index chainLimit)
                     input.ReadLittleEndian64(position + length)
                 if (difference != 0)
                 {
-                    length = length + index.From(difference.ZerosTrailingCount() / 8)
+                    length = length + index.From(difference.TrailingZerosCount() / 8)
                     break
                 }
                 length = length + 8

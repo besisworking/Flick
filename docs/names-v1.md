@@ -106,12 +106,18 @@ function int32 F(int32 count)
 
 Решения автора (3.11.2026) о границах правила:
 
+- **Слева — слово, с которого человек начнёт искать.** Цели правила: имя понятно сразу,
+  автодополнение и подсказка при наборе показывают нужное по первым буквам. Семья, которую
+  ищут по общему слову (`Text…`, `Add…`, `Sine…`) и которая может разрастись, начинается с
+  него. Если общее слово — не то, что человек наберёт первым, а вариантов мало, слева стоит
+  отличие: `LeadingZerosCount` и `TrailingZerosCount` (набрал `Tra` — и Tab), а не
+  `ZerosLeadingCount`.
 - **Глагол-вопрос и глагол-изменение — слева.** `IsMuted` / `SetMuted`, `VolumeMaster` /
   `SetVolumeMaster`, `IsKeyDown` / `WasKeyPressed`: это разные действия над одним предметом,
   а не варианты одного действия.
 - **Количество — предмет слева, `Count` в конце:** `ByteCount`, `CharacterCount`,
-  `GlyphCount`, `FrameCount`, у битов — `OnesCount`, `ZerosLeadingCount`,
-  `ZerosTrailingCount`. Так же ошибки модулей — `AudioError`, `FontError`: предмет слева.
+  `GlyphCount`, `FrameCount`, у битов — `OnesCount`, `LeadingZerosCount`,
+  `TrailingZerosCount`. Так же ошибки модулей — `AudioError`, `FontError`: предмет слева.
 
 Компилятор правило не проверяет: это решение при проектировании библиотеки и ОС.
 

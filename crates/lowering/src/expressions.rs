@@ -2199,8 +2199,8 @@ impl Lowerer<'_> {
             "Maximum" => Some(MathFunction::Maximum),
             "Dot" => Some(MathFunction::Dot),
             "OnesCount" => Some(MathFunction::CountOnes),
-            "ZerosLeadingCount" => Some(MathFunction::LeadingZeros),
-            "ZerosTrailingCount" => Some(MathFunction::TrailingZeros),
+            "LeadingZerosCount" => Some(MathFunction::LeadingZeros),
+            "TrailingZerosCount" => Some(MathFunction::TrailingZeros),
             _ => None,
         };
         if let Some(function) = math {
