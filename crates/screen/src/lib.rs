@@ -158,6 +158,10 @@ pub(crate) struct Input {
     capture_active: bool,
     /// Геймпады: состояние кадра.
     gamepads: Gamepads,
+    /// Набранный с прошлого кадра текст (только печатные символы).
+    typed: String,
+    /// Первая половина символа UTF-16, ждущая вторую (эмодзи и редкие символы).
+    pending_surrogate: Option<u16>,
 }
 
 impl Input {
@@ -174,6 +178,8 @@ impl Input {
         capture_wanted: false,
         capture_active: false,
         gamepads: Gamepads::NONE,
+        typed: String::new(),
+        pending_surrogate: None,
     };
 
     pub(crate) fn set_key(&mut self, code: u8, is_down: bool) {
@@ -207,8 +213,35 @@ impl Input {
         self.capture_active
     }
 
+    /// Набранный символ — кусок UTF-16 из сообщения окна. Управляющие символы (Backspace,
+    /// Enter, Tab, Escape) не текст: их игра узнаёт как клавиши.
+    #[cfg_attr(not(any(windows, flick_check_windows)), allow(dead_code))]
+    pub(crate) fn type_unit(&mut self, unit: u16) {
+        let character = match (self.pending_surrogate.take(), unit) {
+            (_, 0xD800..=0xDBFF) => {
+                self.pending_surrogate = Some(unit);
+                return;
+            }
+            (Some(high), 0xDC00..=0xDFFF) => {
+                char::decode_utf16([high, unit]).next().and_then(Result::ok)
+            }
+            (_, 0xDC00..=0xDFFF) => None,
+            (_, unit) => char::from_u32(u32::from(unit)),
+        };
+        if let Some(character) = character {
+            self.type_character(character);
+        }
+    }
+
+    pub(crate) fn type_character(&mut self, character: char) {
+        if !character.is_control() {
+            self.typed.push(character);
+        }
+    }
+
     /// Начало нового кадра: «с прошлого кадра» — заново.
     fn start_frame(&mut self) {
+        self.typed.clear();
         self.pressed = [0; 4];
         self.wheel = 0.0;
         self.movement_x = 0.0;
@@ -306,6 +339,12 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<(), ScreenError> {
         return Err(ScreenError::Failed);
     }
     with_input(|input| *input = Input::EMPTY);
+    // Экран без окна: `FLICK_SCREEN_TYPING` — текст, «набранный» к первому кадру (проверки).
+    if headless_wanted()
+        && let Ok(typing) = std::env::var("FLICK_SCREEN_TYPING")
+    {
+        simulate_typing(&typing);
+    }
     let backend = if headless_wanted() {
         Backend::Headless {
             capture: std::env::var("FLICK_SCREEN_CAPTURE").ok(),
@@ -632,6 +671,20 @@ pub fn mouse_movement(vertical: bool) -> f32 {
     })
 }
 
+/// Текст, набранный с прошлого кадра: буквы по раскладке, с Shift, русские, эмодзи — только
+/// печатные символы.
+pub fn typed_text() -> String {
+    with_input(|input| input.typed.clone())
+}
+
+/// Набор текста для проверок экрана без окна: его увидит этот кадр.
+pub fn simulate_typing(text: &str) {
+    with_input(|input| {
+        text.chars()
+            .for_each(|character| input.type_character(character))
+    });
+}
+
 /// Захват мыши: курсор скрыт и не уходит из окна, пока игра впереди (с конца этого кадра).
 pub fn capture_mouse(wanted: bool) {
     with_input(|input| input.capture_wanted = wanted);
@@ -924,6 +977,27 @@ mod tests {
         assert_eq!(fit(640, 360, 1920, 1200), (0, 60, 1920, 1080));
         // 4:3 на 16:9 — полосы слева и справа.
         assert_eq!(fit(800, 600, 1920, 1080), (240, 0, 1440, 1080));
+    }
+
+    #[test]
+    fn typed_text_keeps_printable_characters_until_the_next_frame() {
+        if !headless_wanted() {
+            return;
+        }
+        close();
+        open(2, 2, "test").unwrap();
+        simulate_typing("Привет\u{8}\r!");
+        // Эмодзи по Windows приходит двумя половинами UTF-16.
+        with_input(|input| {
+            for unit in "🎮".encode_utf16() {
+                input.type_unit(unit);
+            }
+            input.type_unit(0xDC00);
+        });
+        assert_eq!(typed_text(), "Привет!🎮");
+        show(&[0; 4], 2, 2, true).unwrap();
+        assert_eq!(typed_text(), "");
+        close();
     }
 
     #[test]

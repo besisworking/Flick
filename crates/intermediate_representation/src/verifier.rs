@@ -874,6 +874,7 @@ impl FunctionVerifier<'_> {
                         | ScreenRequest::GamepadAxis,
                         _,
                     ) => IrType::Float32,
+                    (ScreenRequest::TypedText, _) => IrType::Text,
                     (
                         ScreenRequest::Close
                         | ScreenRequest::CaptureMouse

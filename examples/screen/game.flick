@@ -5,10 +5,12 @@ import standard.audio.Sound
 import standard.math.Exponential
 import standard.math.Pi
 import standard.math.Sine
+import standard.text.TextBuilder
 
 // Окно, клавиатура, мышь и звук: шар летит стрелками или WASD, щелчок мыши переносит цель,
 // пробел — рывок со звуком (слева или справа — где шар), колесо — размер шара, C — захват
-// мыши (курсор скрыт, цель ведёт движение мыши), Escape — выход. Геймпад: левый стик — полёт,
+// мыши (курсор скрыт, цель ведёт движение мыши), Enter — чат (сообщение — в консоль),
+// Escape — выход. Геймпад: левый стик — полёт,
 // A — рывок с вибрацией. Картинку рисует ядро (на
 // видеокарте, если она есть); в фоне звук заглушён, захват снят.
 //   flick run examples/screen
@@ -49,6 +51,62 @@ kernel(8, 8) function void Paint(
         color = vector4_float32{x: 0.2 + 0.8 * light, y: 0.8 * light, z: 0.3 + 0.7 * light, w: 1.0}
     }
     frame.Write(thread.x, thread.y, color)
+}
+
+/// Чат: Enter — начать набор или отправить, Escape — отменить, Backspace — стереть символ.
+/// Набранное за кадр (`Screen.TypedText`) живёт во внутреннем регионе этого кадра. Ответ —
+/// идёт ли набор дальше.
+may_block function boolean UpdateChat(
+    exclusive TextBuilder message,
+    shared Region chat,
+    boolean typing
+)
+{
+    if (!typing)
+    {
+        if (Screen.WasKeyPressed(Key.Enter))
+        {
+            message.Clear()
+            Console.PrintLine("чат: пишите; Enter — отправить, Escape — отменить")
+            return true
+        }
+        return false
+    }
+    if (Screen.WasKeyPressed(Key.Escape))
+    {
+        Console.PrintLine("чат: отменено")
+        return false
+    }
+    if (Screen.WasKeyPressed(Key.Backspace))
+    {
+        let _ = message.RemoveLastCharacter()
+    }
+    mutable boolean sent = false
+    region typed capacity 1024 in chat
+    {
+        match (Screen.TypedText(typed))
+        {
+            Ok(text) =>
+            {
+                let _ = message.Append(text)
+            }
+            Error(_) => {}
+        }
+        if (Screen.WasKeyPressed(Key.Enter))
+        {
+            match (message.ToText(typed))
+            {
+                Ok(text) =>
+                {
+                    Console.Print("чат: ")
+                    Console.PrintLine(text)
+                }
+                Error(_) => {}
+            }
+            sent = true
+        }
+    }
+    return !sent
 }
 
 /// Куда тянут клавиши: −1, 0 или 1 по каждой оси.
@@ -135,8 +193,17 @@ may_block function int32 Main()
             Ok(made) => made
             Error(_) => { return 6 }
         }
+        var message = match (TextBuilder.Create(sounds, 256))
+        {
+            Ok(made) => made
+            Error(_) => { return 7 }
+        }
         let started = Clock.Nanoseconds()
-        let frames = Play(frame, mixer, mixed, boom, hasSound)
+        mutable uint64 frames = 0
+        region chat capacity 64 * 1024
+        {
+            frames = Play(frame, mixer, mixed, boom, hasSound, message, chat)
+        }
         let seconds = float32.NearestFrom(Clock.Nanoseconds() - started) / 1000000000.0
         Screen.Close()
         AudioOutput.Close()
@@ -154,7 +221,9 @@ may_block function uint64 Play(
     exclusive Mixer mixer,
     exclusive Array<float32> mixed,
     Sound boom,
-    boolean hasSound
+    boolean hasSound,
+    exclusive TextBuilder message,
+    shared Region chat
 )
 {
     var ball = vector2_float32{x: 320.0, y: 180.0}
@@ -170,9 +239,14 @@ may_block function uint64 Play(
     // Частота кадров — раз в секунду в консоль (в фоне — ровно 100).
     mutable uint64 secondStarted = started
     mutable uint64 framesThisSecond = 0
+    mutable boolean typing = false
     while (Screen.IsOpen())
     {
-        if (Screen.WasKeyPressed(Key.Escape))
+        // Чат: пока идёт набор, клавиши — буквы, а не управление.
+        let wasTyping = typing
+        typing = UpdateChat(message, chat, typing)
+        let controls = !wasTyping && !typing
+        if (controls && Screen.WasKeyPressed(Key.Escape))
         {
             break
         }
@@ -181,7 +255,7 @@ may_block function uint64 Play(
         previous = now
         // Колесо — размер шара; C — захват мыши: цель ведёт само движение мыши.
         radius = (radius + Screen.MouseWheel() * 2.0).Maximum(4.0).Minimum(60.0)
-        if (Screen.WasKeyPressed(Key.C))
+        if (controls && Screen.WasKeyPressed(Key.C))
         {
             captured = !captured
             Screen.CaptureMouse(captured)
@@ -198,7 +272,11 @@ may_block function uint64 Play(
             target = vector2_float32{x: Screen.MouseX(), y: Screen.MouseY()}
         }
         // Клавиши или левый стик геймпада первого игрока.
-        let keys = KeyDirection() + Gamepad.LeftStick(0)
+        var keys = Gamepad.LeftStick(0)
+        if (controls)
+        {
+            keys = keys + KeyDirection()
+        }
         if (keys.Dot(keys) > 0.0)
         {
             target = ball + keys.Scaled(60.0)
@@ -206,7 +284,8 @@ may_block function uint64 Play(
         // Пружина к цели с затуханием — не зависит от частоты кадров.
         let pull = (target - ball).Scaled(30.0) - velocity.Scaled(9.0)
         velocity = velocity + pull.Scaled(elapsed)
-        if (Screen.WasKeyPressed(Key.Space) || Gamepad.WasButtonPressed(0, GamepadButton.A))
+        if ((controls && Screen.WasKeyPressed(Key.Space)) ||
+            Gamepad.WasButtonPressed(0, GamepadButton.A))
         {
             velocity = velocity.Scaled(3.0)
             rumble = 0.15

@@ -1685,6 +1685,9 @@ impl<'module> Machine<'module> {
                 let vertical = request == ScreenRequest::MouseMovementY;
                 return Ok(Value::Float(f64::from(screen::mouse_movement(vertical))));
             }
+            (ScreenRequest::TypedText, []) => {
+                return Ok(Value::Text(screen::typed_text().into()));
+            }
             (ScreenRequest::GamepadConnected, [player]) => {
                 let player = number(get(values, *player)?)? as u32;
                 return Ok(Value::Boolean(screen::gamepad_connected(player)));

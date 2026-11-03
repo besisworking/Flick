@@ -201,6 +201,7 @@ const SYSTEM_KEY_UP: u32 = 0x0105;
 const MOUSE_MOVE: u32 = 0x0200;
 const MOUSE_WHEEL: u32 = 0x020A;
 const SYSTEM_CHARACTER: u32 = 0x0106; // WM_SYSCHAR
+const CHARACTER: u32 = 0x0102; // WM_CHAR
 const RAW_INPUT: u32 = 0x00FF; // WM_INPUT
 const SET_CURSOR: u32 = 0x0020;
 /// Курсор над внутренней частью окна (`HTCLIENT`).
@@ -502,6 +503,10 @@ unsafe extern "system" fn window_procedure(
                 return 0;
             }
             // Прочие системные клавиши (Alt, F10) — дальше системе: Alt+F4 закрывает окно.
+        }
+        CHARACTER => {
+            with_input(|input| input.type_unit(word as u16));
+            return 0;
         }
         // Символ Alt+Enter — без звука ошибки системы.
         SYSTEM_CHARACTER if word == 0x0D => return 0,

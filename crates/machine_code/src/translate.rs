@@ -48,7 +48,7 @@ struct ExternalFunctions {
     /// Файлы и время: чтение, запись, есть ли, удаление, наносекунды, сон.
     system_functions: Option<[FuncRef; 6]>,
     /// Экран: открыть, показать, вопрос о вводе, мышь, закрыть (`SCREEN_OPEN_NAME`…).
-    screen_functions: Option<[FuncRef; 8]>,
+    screen_functions: Option<[FuncRef; 9]>,
     /// Вывод звука: открыть, сколько нужно, отдать, открыт ли, закрыть (`AUDIO_OPEN_NAME`…).
     audio_functions: Option<[FuncRef; 5]>,
     /// `Benchmark.Keep`: пустая функция среды выполнения, которой отдаётся значение.
@@ -489,7 +489,7 @@ fn declare_external_functions<M: CodeModule>(
     };
     let screen_functions = if uses(|operation| matches!(operation, Operation::Screen { .. })) {
         let pointer = target.target_config().pointer_type();
-        let signatures: [(&str, Vec<types::Type>, Option<types::Type>); 8] = [
+        let signatures: [(&str, Vec<types::Type>, Option<types::Type>); 9] = [
             (
                 crate::SCREEN_OPEN_NAME,
                 vec![types::I32, types::I32, pointer, types::I64],
@@ -522,6 +522,7 @@ fn declare_external_functions<M: CodeModule>(
                 vec![types::I32, types::F32, types::F32],
                 None,
             ),
+            (crate::SCREEN_TYPED_TEXT_NAME, vec![pointer], None),
         ];
         let mut references = Vec::new();
         for (name, parameters, returned) in signatures {
@@ -2419,6 +2420,7 @@ impl Translator<'_, '_> {
             gamepad_query,
             gamepad_axis,
             gamepad_vibrate,
+            typed_text,
         ] = self
             .external
             .screen_functions
@@ -2524,6 +2526,11 @@ impl Translator<'_, '_> {
                 let values = [self.value(*player)?, self.value(*low)?, self.value(*high)?];
                 self.builder.ins().call(gamepad_vibrate, &values);
                 return Ok(None);
+            }
+            ScreenRequest::TypedText => {
+                let text = self.new_slot(&IrType::Text);
+                self.builder.ins().call(typed_text, &[text]);
+                return Ok(Some(text));
             }
             ScreenRequest::CaptureMouse => {
                 let [captured] = arguments else {

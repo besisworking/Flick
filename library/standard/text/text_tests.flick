@@ -162,3 +162,25 @@ test DecimalsThatDoNotFitAddNothing
         }
     }
 }
+
+test BuilderRemovesWholeCharacters
+{
+    region frame capacity 4096
+    {
+        var line = match (TextBuilder.Create(frame, 64))
+        {
+            Ok(builder) => builder
+            Error(_) => return
+        }
+        Test.Expect(line.Append("aё🎮"))
+        Test.ExpectEqual(line.ByteCount(), 7)
+        // Эмодзи — четыре байта, «ё» — два, «a» — один.
+        Test.Expect(line.RemoveLastCharacter())
+        Test.ExpectEqual(line.ByteCount(), 3)
+        Test.Expect(line.RemoveLastCharacter())
+        Test.ExpectEqual(line.ByteCount(), 1)
+        Test.Expect(line.RemoveLastCharacter())
+        Test.Expect(!line.RemoveLastCharacter())
+        Test.ExpectEqual(line.ByteCount(), 0)
+    }
+}

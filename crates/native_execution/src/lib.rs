@@ -28,8 +28,8 @@ use machine_code::{
     PRINT_NEWLINE_NAME, PRINT_TEXT_NAME, PRINT_VECTOR_NAME, PROCESSOR_FEATURES_NAME,
     READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME,
     RUN_PARALLEL_NAME, RuntimeTrap, SCREEN_CLOSE_NAME, SCREEN_MOUSE_NAME, SCREEN_OPEN_NAME,
-    SCREEN_QUERY_NAME, SCREEN_SHOW_NAME, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME,
-    TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME,
+    SCREEN_QUERY_NAME, SCREEN_SHOW_NAME, SCREEN_TYPED_TEXT_NAME, TEXT_CONCATENATE_NAME,
+    TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME, TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME,
     TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME, compile_functions,
     define_entry_trampoline, reachable_functions,
 };
@@ -738,6 +738,24 @@ extern "C" fn flick_runtime_gamepad_vibrate(player: u32, low: f32, high: f32) {
     screen::gamepad_vibrate(player, low, high);
 }
 
+/// Набранный текст: адрес и длина байтов UTF-8 в ручку `out`. Байты лежат в запасе потока
+/// до следующего вызова — машинный код сразу копирует их в регион.
+#[allow(unsafe_code)]
+extern "C" fn flick_runtime_screen_typed_text(out: *mut u64) {
+    thread_local! {
+        static TYPED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    TYPED.with(|typed| {
+        let mut typed = typed.borrow_mut();
+        *typed = screen::typed_text();
+        // SAFETY: `out` — ручка текста (два слова) в кадре вызывающего.
+        unsafe {
+            out.write(typed.as_ptr() as u64);
+            out.add(1).write(typed.len() as u64);
+        }
+    });
+}
+
 extern "C" fn flick_runtime_screen_close() {
     gpu_runtime::forget_presenter();
     screen::close();
@@ -1191,6 +1209,10 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     builder.symbol(SCREEN_MOUSE_NAME, flick_runtime_screen_mouse as *const u8);
     builder.symbol(SCREEN_CLOSE_NAME, flick_runtime_screen_close as *const u8);
     builder.symbol(GAMEPAD_QUERY_NAME, flick_runtime_gamepad_query as *const u8);
+    builder.symbol(
+        SCREEN_TYPED_TEXT_NAME,
+        flick_runtime_screen_typed_text as *const u8,
+    );
     builder.symbol(GAMEPAD_AXIS_NAME, flick_runtime_gamepad_axis as *const u8);
     builder.symbol(
         GAMEPAD_VIBRATE_NAME,

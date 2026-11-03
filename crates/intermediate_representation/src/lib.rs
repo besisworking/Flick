@@ -676,6 +676,9 @@ pub enum ScreenRequest {
     MouseMovementY,
     /// `[captured: bool]` → `unit`.
     CaptureMouse,
+    /// `[]` → `Text`: набранное с прошлого кадра. Текст живёт до следующего кадра — его сразу
+    /// копируют в регион (`TextConcatenate`).
+    TypedText,
     /// `[player: u32]` → `bool` (`Gamepad.IsConnected`).
     GamepadConnected,
     /// `[player: u32, button]` (тег варианта `GamepadButton`) → `bool`.
@@ -706,6 +709,7 @@ impl ScreenRequest {
             ScreenRequest::MouseMovementX => "mouse_movement_x",
             ScreenRequest::MouseMovementY => "mouse_movement_y",
             ScreenRequest::CaptureMouse => "capture_mouse",
+            ScreenRequest::TypedText => "typed_text",
             ScreenRequest::GamepadConnected => "gamepad_connected",
             ScreenRequest::GamepadButtonDown => "gamepad_button_down",
             ScreenRequest::GamepadButtonPressed => "gamepad_button_pressed",

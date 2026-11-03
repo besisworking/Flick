@@ -295,7 +295,7 @@ fn tests_are_chosen_by_name() {
         .expect("flick запускается");
     let report = standard_output(&output);
     assert!(output.status.success(), "{report}");
-    assert!(report.ends_with("3 tests: 3 passed, 0 failed"), "{report}");
+    assert!(report.ends_with("4 tests: 4 passed, 0 failed"), "{report}");
     assert!(report.contains("BuilderRefusesWhatDoesNotFit"), "{report}");
     assert!(!report.contains("DecimalsThatDoNotFit"), "{report}");
 }
@@ -1129,6 +1129,52 @@ fn sound_without_a_sound_card_is_written_to_a_file() {
         assert_eq!(wave.len(), 44 + 2000 * 2);
         assert_eq!(i16::from_le_bytes([wave[44], wave[45]]), 16384);
         let _ = std::fs::remove_file(&capture);
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn typed_text_reaches_the_program_in_its_region() {
+    let folder: PathBuf =
+        std::env::temp_dir().join(format!("flick-run-typing-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("временная папка создаётся");
+    let source = [
+        "module game",
+        "",
+        "may_block function int32 Main()",
+        "{",
+        "    if (Screen.Open(2, 2, \"текст\").IsError())",
+        "    {",
+        "        return 1",
+        "    }",
+        "    region frame capacity 4096",
+        "    {",
+        "        match (Screen.TypedText(frame))",
+        "        {",
+        "            Ok(typed) => Console.PrintLine(typed)",
+        "            Error(_) => { return 2 }",
+        "        }",
+        "    }",
+        "    Screen.Close()",
+        "    return 0",
+        "}",
+    ];
+    std::fs::write(folder.join("main.flick"), source.join("\n")).expect("файл пишется");
+    for options in [&[][..], &["--interpreter"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+            .arg("run")
+            .args(options)
+            .arg(&folder)
+            .env("FLICK_SCREEN", "headless")
+            .env("FLICK_SCREEN_TYPING", "Ник: Ёжик 🎮\u{8}")
+            .output()
+            .expect("flick запускается");
+        assert_eq!(
+            standard_output(&output),
+            "Ник: Ёжик 🎮",
+            "{options:?}: {}",
+            standard_error(&output)
+        );
     }
     let _ = std::fs::remove_dir_all(&folder);
 }

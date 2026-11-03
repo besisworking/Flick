@@ -213,7 +213,8 @@ pub(crate) const GPU_ERROR_VARIANTS: [&str; 2] = ["OutOfMemory", "DeviceLost"];
 
 /// Экран и ввод (`Screen`): один на программу. `Open(width, height, title)`, `Show(texture)`,
 /// `IsOpen()`, `IsInBackground()`, `IsKeyDown(key)`, `WasKeyPressed(key)`, `MouseX()`, `MouseY()`, `Close()`.
-pub(crate) const SCREEN_METHODS: [&str; 13] = [
+pub(crate) const SCREEN_METHODS: [&str; 14] = [
+    "TypedText",
     "MouseWheel",
     "MouseMovementX",
     "MouseMovementY",

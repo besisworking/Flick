@@ -18,6 +18,35 @@ impl Lowerer<'_> {
         expression: &Expression,
         result_type: IrType,
     ) -> LoweringResult<ValueId> {
+        // Набранный текст: служба отдаёт его на миг (до следующего кадра), и он сразу
+        // копируется в регион вызывающего той же командой, что и `Concatenate`.
+        if name == "TypedText" {
+            let ([frame], IrType::Enum(result)) = (arguments, &result_type) else {
+                return unsupported(expression.span, "`Screen.TypedText` without a region");
+            };
+            let region = self.lower_expression(state, &frame.value)?;
+            let typed = self.append(
+                state,
+                Operation::Screen {
+                    request: ScreenRequest::TypedText,
+                    arguments: Vec::new(),
+                    result: None,
+                },
+                IrType::Text,
+            );
+            let nothing = self.constant(state, Constant::Text(String::new()), IrType::Text);
+            let result = *result;
+            return Ok(self.append(
+                state,
+                Operation::TextConcatenate {
+                    region,
+                    first: typed,
+                    second: nothing,
+                    result,
+                },
+                result_type,
+            ));
+        }
         let request = match name {
             "Open" => ScreenRequest::Open,
             "Show" => ScreenRequest::Show,

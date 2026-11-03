@@ -87,6 +87,8 @@ pub const SCREEN_CLOSE_NAME: &str = "flick_runtime_screen_close";
 pub const GAMEPAD_QUERY_NAME: &str = "flick_runtime_gamepad_query";
 pub const GAMEPAD_AXIS_NAME: &str = "flick_runtime_gamepad_axis";
 pub const GAMEPAD_VIBRATE_NAME: &str = "flick_runtime_gamepad_vibrate";
+/// Набранный текст: `typed_text(*ручка)` пишет адрес и длину (байты живут до следующего кадра).
+pub const SCREEN_TYPED_TEXT_NAME: &str = "flick_runtime_screen_typed_text";
 
 /// Вывод звука (`AudioOutput`). `open(частота u32) -> i8` (состояние — как у экрана: 1 —
 /// удалось, 0 — выводить некуда, 2 — уже открыт, 4 — система отказала),

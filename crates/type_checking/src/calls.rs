@@ -1426,6 +1426,29 @@ impl Checker<'_> {
             "MouseX" | "MouseY" | "MouseWheel" | "MouseMovementX" | "MouseMovementY" => {
                 (Vec::new(), Type::Primitive(Primitive::Float32))
             }
+            // Набранный текст — новый текст, поэтому в регионе вызывающего, как `Concatenate`.
+            "TypedText" => (
+                vec![FieldInfo::new(
+                    Some("frame".to_string()),
+                    Type::Named {
+                        symbol: self.library.region?,
+                        arguments: Vec::new(),
+                    },
+                )],
+                Type::Named {
+                    symbol: self.library.result?,
+                    arguments: vec![
+                        Type::Named {
+                            symbol: self.library.text?,
+                            arguments: Vec::new(),
+                        },
+                        Type::Named {
+                            symbol: self.library.memory_error?,
+                            arguments: Vec::new(),
+                        },
+                    ],
+                },
+            ),
             "CaptureMouse" => (
                 vec![FieldInfo::new(
                     Some("captured".to_string()),

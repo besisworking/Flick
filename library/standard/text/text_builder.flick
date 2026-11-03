@@ -44,6 +44,24 @@ extend TextBuilder
         this.count = 0
     }
 
+    /// Убирает последний символ (все его байты UTF-8) — так работает Backspace в поле ввода.
+    /// `false` — убирать нечего.
+    public realtime function boolean RemoveLastCharacter(exclusive this)
+    {
+        if (this.count == 0)
+        {
+            return false
+        }
+        // Байты продолжения UTF-8 — `10xxxxxx`; символ начинается с первого другого байта.
+        mutable index start = this.count - 1
+        while (start > 0 && (this.buffer[start] & 0xC0) == 0x80) maximum_iterations 3
+        {
+            start = start - 1
+        }
+        this.count = start
+        return true
+    }
+
     /// Добавляет текст. `false` — не поместился; тогда ничего не добавлено.
     public realtime function boolean Append(exclusive this, Text part)
     {
