@@ -255,6 +255,12 @@ pub struct Machine<'module> {
     callers: Vec<intermediate_representation::SourcePosition>,
     /// Начало отсчёта `Clock.Nanoseconds`.
     started: std::time::Instant,
+    /// Байты текстов (`text.Bytes()`): у одного текста — один массив. Текст неизменен, а его
+    /// байты только читаются, поэтому копия на каждый вызов не нужна (машинный код отдаёт
+    /// байты без копии); без этого поиск по тексту в цикле копировал бы его снова и снова.
+    /// Ключ — адрес и длина текста; сам текст держится здесь, поэтому адрес не достанется
+    /// другому тексту.
+    text_bytes: std::collections::HashMap<(usize, usize), (Rc<str>, Value)>,
 }
 
 impl Drop for Machine<'_> {
@@ -294,6 +300,7 @@ impl<'module> Machine<'module> {
             position: None,
             callers: Vec::new(),
             started: std::time::Instant::now(),
+            text_bytes: std::collections::HashMap::new(),
         }
     }
 
@@ -1265,11 +1272,19 @@ impl<'module> Machine<'module> {
                 Ok(Value::Text(Rc::from(&text[first as usize..last as usize])))
             }
             Operation::TextBytes { text } => match get(values, *text)? {
-                Value::Text(text) => Ok(self.allocate_array(
-                    text.bytes()
-                        .map(|byte| Value::Integer(i128::from(byte)))
-                        .collect(),
-                )),
+                Value::Text(text) => {
+                    let key = (text.as_ptr() as usize, text.len());
+                    if let Some((_, bytes)) = self.text_bytes.get(&key) {
+                        return Ok(bytes.clone());
+                    }
+                    let bytes = self.allocate_array(
+                        text.bytes()
+                            .map(|byte| Value::Integer(i128::from(byte)))
+                            .collect(),
+                    );
+                    self.text_bytes.insert(key, (text, bytes.clone()));
+                    Ok(bytes)
+                }
                 other => Err(Trap::MalformedProgram(format!("{other} is not a text"))),
             },
             Operation::TextFromBytes {

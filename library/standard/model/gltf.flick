@@ -1,0 +1,1219 @@
+module standard.model
+
+import standard.geometry.Box
+import standard.json.JsonDocument
+import standard.json.JsonProblem
+import standard.json.JsonValue
+import standard.math.Matrix4
+import standard.math.Quaternion
+
+/// Почему модель не прочиталась.
+public enum ModelError
+{
+    /// Не glTF в двоичном виде (`.glb`).
+    WrongFormat
+    /// glTF, но такое не поддержано: версия не 2, разреженные данные, внешние файлы буферов,
+    /// места вершин не числами `float32`.
+    Unsupported
+    /// Части файла выходят за его пределы или противоречат друг другу.
+    Damaged
+    /// Модель не поместилась в регион.
+    RegionFull
+}
+
+/// Вершина модели: место, нормаль и координаты текстуры (0…1, `y` — вниз по картинке).
+public struct ModelVertex
+{
+    public vector3_float32 position
+    public vector3_float32 normal
+    public vector2_float32 textureCoordinate
+}
+
+/// Кусок модели одним материалом: треугольники — номера `indices[firstIndex..firstIndex +
+/// indexCount]` по три.
+public struct ModelPart
+{
+    public uint32 firstIndex
+    public uint32 indexCount
+    /// Номер материала (`Materials()`); `None` — материал по умолчанию (белый).
+    public Option<uint32> material
+}
+
+/// Материал (металл-шероховатость glTF): основной цвет, его картинка, металличность и
+/// шероховатость (0…1).
+public struct ModelMaterial
+{
+    public vector4_float32 baseColor
+    /// Номер картинки (`ImageBytes`) основного цвета; цвет картинки умножается на `baseColor`.
+    public Option<uint32> baseColorImage
+    public float32 metallic
+    public float32 roughness
+}
+
+/// Модель из файла glTF 2.0 (`.glb`): все сетки сцены одним списком вершин и номеров — узлы
+/// (переносы, повороты, масштабы) уже применены, так что модель рисуется одной матрицей. Части
+/// делят её по материалам. Картинки остаются байтами файла (PNG — `DecodePng`).
+public struct Model
+{
+    Array<ModelVertex> vertices
+    Array<uint32> indices
+    Array<ModelPart> parts
+    Array<ModelMaterial> materials
+    Array<ImageSpan> images
+    Array<uint8> binary
+    Box bounds
+}
+
+/// Где картинка в двоичной части файла; длина 0 — картинка во внешнем файле.
+struct ImageSpan
+{
+    index start
+    index length
+}
+
+/// Данные одного доступа (`accessor`): где первый элемент, сколько элементов, шаг между ними,
+/// вид и число частей, приводятся ли целые к 0…1.
+struct Accessor
+{
+    index start
+    index count
+    index stride
+    uint32 componentType
+    index components
+    boolean normalized
+}
+
+/// Что собирается: в первый проход только считается, во второй — пишется.
+struct Building
+{
+    Array<ModelVertex> vertices
+    Array<uint32> indices
+    Array<ModelPart> parts
+    index vertexCount
+    index indexCount
+    index partCount
+    boolean fill
+    vector3_float32 lowest
+    vector3_float32 highest
+}
+
+constant uint32 GlbMagic = 0x46546C67
+constant uint32 JsonChunk = 0x4E4F534A
+constant uint32 BinaryChunk = 0x004E4942
+
+/// Виды чисел glTF.
+constant uint32 SignedByte = 5120
+constant uint32 UnsignedByte = 5121
+constant uint32 SignedShort = 5122
+constant uint32 UnsignedShort = 5123
+constant uint32 UnsignedInteger = 5125
+constant uint32 Float = 5126
+
+/// Пустая вершина (заполнитель массивов).
+constant ModelVertex NoVertex = ModelVertex{
+    position: vector3_float32{x: 0.0, y: 0.0, z: 0.0},
+    normal: vector3_float32{x: 0.0, y: 0.0, z: 0.0},
+    textureCoordinate: vector2_float32{x: 0.0, y: 0.0}
+}
+
+/// Режим примитива «треугольники».
+constant int64 Triangles = 4
+
+extend Model
+{
+    /// Читает модель из байтов файла `.glb`. Вершины, номера и части — в регионе `frame`;
+    /// картинки ссылаются на `bytes` (они должны жить, пока нужны картинки).
+    public function Result<Model, ModelError> Parse(shared Region frame, shared Array<uint8> bytes)
+    {
+        if (bytes.count < 20 || bytes.ReadLittleEndian32(0) != GlbMagic)
+        {
+            return error(ModelError.WrongFormat)
+        }
+        if (bytes.ReadLittleEndian32(4) != 2)
+        {
+            return error(ModelError.Unsupported)
+        }
+        let total = index.From(bytes.ReadLittleEndian32(8)).Minimum(bytes.count)
+        let jsonLength = index.From(bytes.ReadLittleEndian32(12))
+        if (total < 20 || bytes.ReadLittleEndian32(16) != JsonChunk || jsonLength > total - 20)
+        {
+            return error(ModelError.Damaged)
+        }
+        let jsonEnd = 20 + jsonLength
+        mutable index binaryStart = jsonEnd
+        mutable index binaryEnd = jsonEnd
+        if (total - jsonEnd >= 8 && bytes.ReadLittleEndian32(jsonEnd + 4) == BinaryChunk)
+        {
+            let binaryLength = index.From(bytes.ReadLittleEndian32(jsonEnd))
+            if (binaryLength > total - jsonEnd - 8)
+            {
+                return error(ModelError.Damaged)
+            }
+            binaryStart = jsonEnd + 8
+            binaryEnd = binaryStart + binaryLength
+        }
+        let binary = bytes[binaryStart..binaryEnd]
+        let text = match (frame.TextFromBytes(bytes[20..jsonEnd]))
+        {
+            Ok(text) => text
+            Error(_) => return error(ModelError.Damaged)
+        }
+        let document = match (JsonDocument.Parse(frame, text))
+        {
+            Ok(document) => document
+            Error(problem) =>
+            {
+                if (problem.problem == JsonProblem.RegionFull)
+                {
+                    return error(ModelError.RegionFull)
+                }
+                return error(ModelError.Damaged)
+            }
+        }
+        let root = document.Root()
+        let version = match (root.Field("asset"))
+        {
+            Some(asset) => TextField(asset, "version", frame)
+            None => Option.None
+        }
+        match (version)
+        {
+            Some(found) =>
+            {
+                if (found != "2.0")
+                {
+                    return error(ModelError.Unsupported)
+                }
+            }
+            None => return error(ModelError.Damaged)
+        }
+        // Буфер — только двоичная часть этого файла.
+        match (root.Field("buffers"))
+        {
+            Some(buffers) =>
+            {
+                for (let number in 0..buffers.Count())
+                {
+                    match (buffers.Item(number))
+                    {
+                        Some(buffer) =>
+                        {
+                            if (buffer.Field("uri").IsSome())
+                            {
+                                return error(ModelError.Unsupported)
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        // Стек обхода узлов: каждый узел — не больше одного раза.
+        let nodeCount = CountOf(root, "nodes")
+        int64 noNode = -1
+        var stackNodes = match (frame.NewArray(nodeCount + 1, noNode))
+        {
+            Ok(made) => made
+            Error(_) => return error(ModelError.RegionFull)
+        }
+        var stackMatrices = match (frame.NewArray(nodeCount + 1, Matrix4.Identity()))
+        {
+            Ok(made) => made
+            Error(_) => return error(ModelError.RegionFull)
+        }
+        // Проход первый — сколько; второй — сами вершины и номера.
+        uint32 noIndex = 0
+        let noPart = ModelPart{firstIndex: 0, indexCount: 0, material: Option.None}
+        var counting = match (NewBuilding(frame, 0, 0, 0, NoVertex, noIndex, noPart, false))
+        {
+            Ok(made) => made
+            Error(_) => return error(ModelError.RegionFull)
+        }
+        try WalkScene(frame, root, binary, stackNodes, stackMatrices, counting)
+        var filling = match (NewBuilding(
+            frame,
+            counting.vertexCount,
+            counting.indexCount,
+            counting.partCount,
+            NoVertex,
+            noIndex,
+            noPart,
+            true
+        ))
+        {
+            Ok(made) => made
+            Error(_) => return error(ModelError.RegionFull)
+        }
+        try WalkScene(frame, root, binary, stackNodes, stackMatrices, filling)
+        let materials = try ReadMaterials(frame, root)
+        let images = try ReadImages(frame, root, binary.count)
+        mutable Box bounds = Box{
+            lowest: vector3_float32.Filled(0.0),
+            highest: vector3_float32.Filled(0.0)
+        }
+        if (filling.vertexCount > 0)
+        {
+            bounds = Box{lowest: filling.lowest, highest: filling.highest}
+        }
+        return ok(Model{
+            vertices: filling.vertices,
+            indices: filling.indices,
+            parts: filling.parts,
+            materials: materials,
+            images: images,
+            binary: binary,
+            bounds: bounds
+        })
+    }
+
+    /// Вершины всех сеток (узлы применены).
+    public realtime function Array<ModelVertex> Vertices(this)
+    {
+        return this.vertices
+    }
+
+    /// Номера вершин, по три на треугольник (обход против часовой стрелки — лицевая сторона).
+    public realtime function Array<uint32> Indices(this)
+    {
+        return this.indices
+    }
+
+    public realtime function Array<ModelPart> Parts(this)
+    {
+        return this.parts
+    }
+
+    public realtime function Array<ModelMaterial> Materials(this)
+    {
+        return this.materials
+    }
+
+    /// Коробка вокруг всех вершин (у пустой модели — точка 0).
+    public realtime function Box Bounds(this)
+    {
+        return this.bounds
+    }
+
+    public realtime function index ImageCount(this)
+    {
+        return this.images.count
+    }
+
+    /// Байты картинки `number` (обычно PNG — `DecodePng`); `None` — нет такой или она во
+    /// внешнем файле.
+    public realtime function Option<Array<uint8>> ImageBytes(this, index number)
+    {
+        if (number >= this.images.count)
+        {
+            return Option.None
+        }
+        let span = this.images[number]
+        if (span.length == 0)
+        {
+            return Option.None
+        }
+        return Option.Some(this.binary[span.start..span.start + span.length])
+    }
+
+    /// Вершины треугольников подряд — по три на треугольник, для `Gpu.Draw` (он рисует
+    /// список треугольников без номеров).
+    public function Result<Array<ModelVertex>, MemoryError> TriangleCorners(
+        this,
+        shared Region frame
+    )
+    {
+        var corners = try frame.NewArray(this.indices.count, NoVertex)
+        for (let place in 0..this.indices.count)
+        {
+            corners[place] = this.vertices[index.From(this.indices[place])]
+        }
+        return ok(corners)
+    }
+}
+
+function Result<Building, MemoryError> NewBuilding(
+    shared Region frame,
+    index vertexCount,
+    index indexCount,
+    index partCount,
+    ModelVertex noVertex,
+    uint32 noIndex,
+    ModelPart noPart,
+    boolean fill
+)
+{
+    let vertices = try frame.NewArray(vertexCount, noVertex)
+    let indices = try frame.NewArray(indexCount, noIndex)
+    let parts = try frame.NewArray(partCount, noPart)
+    return ok(Building{
+        vertices: vertices,
+        indices: indices,
+        parts: parts,
+        vertexCount: 0,
+        indexCount: 0,
+        partCount: 0,
+        fill: fill,
+        lowest: vector3_float32.Filled(0.0),
+        highest: vector3_float32.Filled(0.0)
+    })
+}
+
+/// Обходит сцену (`scene` или первую): узлы с их сетками, от корней к детям. Без сцен —
+/// каждая сетка один раз, как есть.
+function Result<void, ModelError> WalkScene(
+    shared Region frame,
+    JsonValue root,
+    Array<uint8> binary,
+    exclusive Array<int64> stackNodes,
+    exclusive Array<Matrix4> stackMatrices,
+    exclusive Building building
+)
+{
+    let scenes = match (root.Field("scenes"))
+    {
+        Some(scenes) => scenes
+        None =>
+        {
+            for (let mesh in 0..CountOf(root, "meshes"))
+            {
+                try AddMesh(
+                    frame,
+                    root,
+                    binary,
+                    int64.FromWrapping(mesh),
+                    Matrix4.Identity(),
+                    building
+                )
+            }
+            return ok()
+        }
+    }
+    let chosen = IntegerField(root, "scene").Or(0)
+    let scene = match (ItemOf(scenes, chosen))
+    {
+        Some(scene) => scene
+        None => return error(ModelError.Damaged)
+    }
+    let nodes = match (root.Field("nodes"))
+    {
+        Some(nodes) => nodes
+        None => return ok()
+    }
+    let roots = match (scene.Field("nodes"))
+    {
+        Some(roots) => roots
+        None => return ok()
+    }
+    mutable index depth = 0
+    mutable index visited = 0
+    for (let rootNumber in 0..roots.Count())
+    {
+        let first = match (ItemOf(roots, int64.FromWrapping(rootNumber)))
+        {
+            Some(value) => value.Integer().Or(-1)
+            None => -1
+        }
+        stackNodes[0] = first
+        stackMatrices[0] = Matrix4.Identity()
+        depth = 1
+        while (depth > 0) maximum_iterations stackNodes.count * 2
+        {
+            depth = depth - 1
+            let number = stackNodes[depth]
+            let parent = stackMatrices[depth]
+            let node = match (ItemOf(nodes, number))
+            {
+                Some(node) => node
+                None => return error(ModelError.Damaged)
+            }
+            // Узел — у одного родителя, без кругов: больше узлов, чем есть, не обойти.
+            visited = visited + 1
+            if (visited > nodes.Count())
+            {
+                return error(ModelError.Damaged)
+            }
+            let world = parent * (try NodeMatrix(node))
+            match (node.Field("mesh"))
+            {
+                Some(mesh) =>
+                {
+                    try AddMesh(frame, root, binary, mesh.Integer().Or(-1), world, building)
+                }
+                None => {}
+            }
+            match (node.Field("children"))
+            {
+                Some(children) =>
+                {
+                    for (let child in 0..children.Count())
+                    {
+                        if (depth >= stackNodes.count)
+                        {
+                            return error(ModelError.Damaged)
+                        }
+                        stackNodes[depth] = match (ItemOf(children, int64.FromWrapping(child)))
+                        {
+                            Some(value) => value.Integer().Or(-1)
+                            None => -1
+                        }
+                        stackMatrices[depth] = world
+                        depth = depth + 1
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    return ok()
+}
+
+/// Матрица узла: `matrix` (16 чисел по столбцам) или перенос · поворот · масштаб.
+function Result<Matrix4, ModelError> NodeMatrix(JsonValue node)
+{
+    match (node.Field("matrix"))
+    {
+        Some(matrix) =>
+        {
+            if (matrix.Count() != 16)
+            {
+                return error(ModelError.Damaged)
+            }
+            return ok(Matrix4{
+                column0: Vector4Of(matrix, 0, 0.0),
+                column1: Vector4Of(matrix, 4, 0.0),
+                column2: Vector4Of(matrix, 8, 0.0),
+                column3: Vector4Of(matrix, 12, 1.0)
+            })
+        }
+        None => {}
+    }
+    var result = Matrix4.Identity()
+    match (node.Field("translation"))
+    {
+        Some(translation) =>
+        {
+            let moved = Vector3Of(translation, 0.0)
+            result = Matrix4.Translation(moved.x, moved.y, moved.z)
+        }
+        None => {}
+    }
+    match (node.Field("rotation"))
+    {
+        Some(rotation) =>
+        {
+            let parts = vector4_float32{
+                x: NumberAt(rotation, 0, 0.0),
+                y: NumberAt(rotation, 1, 0.0),
+                z: NumberAt(rotation, 2, 0.0),
+                w: NumberAt(rotation, 3, 1.0)
+            }
+            result = result * Quaternion{parts: parts}.Normalized().ToMatrix()
+        }
+        None => {}
+    }
+    match (node.Field("scale"))
+    {
+        Some(scale) =>
+        {
+            let sizes = Vector3Of(scale, 1.0)
+            result = result * Matrix4.Scaling(sizes.x, sizes.y, sizes.z)
+        }
+        None => {}
+    }
+    return ok(result)
+}
+
+/// Сетка `mesh` с матрицей `world`: её примитивы-треугольники — в собираемое.
+function Result<void, ModelError> AddMesh(
+    shared Region frame,
+    JsonValue root,
+    Array<uint8> binary,
+    int64 mesh,
+    Matrix4 world,
+    exclusive Building building
+)
+{
+    let meshes = match (root.Field("meshes"))
+    {
+        Some(meshes) => meshes
+        None => return error(ModelError.Damaged)
+    }
+    let meshValue = match (ItemOf(meshes, mesh))
+    {
+        Some(value) => value
+        None => return error(ModelError.Damaged)
+    }
+    let primitives = match (meshValue.Field("primitives"))
+    {
+        Some(primitives) => primitives
+        None => return error(ModelError.Damaged)
+    }
+    // Нормали поворачиваются обратной транспонированной матрицей (при неравном масштабе
+    // иначе они перестают быть перпендикулярами).
+    let normalMatrix = match (world.Inverse())
+    {
+        Some(inverse) => inverse.Transposed()
+        None => world
+    }
+    for (let number in 0..primitives.Count())
+    {
+        let primitive = match (primitives.Item(number))
+        {
+            Some(primitive) => primitive
+            None => return error(ModelError.Damaged)
+        }
+        // Точки и линии — не треугольники: пропускаются.
+        if (IntegerField(primitive, "mode").Or(Triangles) != Triangles)
+        {
+            continue
+        }
+        let attributes = match (primitive.Field("attributes"))
+        {
+            Some(attributes) => attributes
+            None => return error(ModelError.Damaged)
+        }
+        let positionNumber = match (IntegerField(attributes, "POSITION"))
+        {
+            Some(found) => found
+            None => return error(ModelError.Damaged)
+        }
+        let positions = try ReadAccessor(frame, root, binary.count, positionNumber, 3)
+        if (positions.componentType != Float)
+        {
+            return error(ModelError.Unsupported)
+        }
+        let vertexBase = building.vertexCount
+        let indexBase = building.indexCount
+        mutable index indexCount = positions.count
+        mutable boolean indexed = false
+        var indices = positions
+        match (IntegerField(primitive, "indices"))
+        {
+            Some(found) =>
+            {
+                indices = try ReadAccessor(frame, root, binary.count, found, 1)
+                if (indices.componentType != UnsignedByte &&
+                    indices.componentType != UnsignedShort &&
+                    indices.componentType != UnsignedInteger)
+                {
+                    return error(ModelError.Damaged)
+                }
+                indexCount = indices.count
+                indexed = true
+            }
+            None => {}
+        }
+        if (indexCount % 3 != 0)
+        {
+            return error(ModelError.Damaged)
+        }
+        building.vertexCount = vertexBase + positions.count
+        building.indexCount = indexBase + indexCount
+        // Номера вершин — `uint32`: больше вершин в одной модели не бывает.
+        if (building.vertexCount > 0xFFFF_FFFF || building.indexCount > 0xFFFF_FFFF)
+        {
+            return error(ModelError.Unsupported)
+        }
+        building.partCount = building.partCount + 1
+        if (!building.fill)
+        {
+            continue
+        }
+        // Номера и часть.
+        for (let place in 0..indexCount)
+        {
+            mutable uint32 local = uint32.FromWrapping(place)
+            if (indexed)
+            {
+                local = ReadIndex(binary, indices, place)
+            }
+            if (index.From(local) >= positions.count)
+            {
+                return error(ModelError.Damaged)
+            }
+            building.indices[indexBase + place] = uint32.FromWrapping(vertexBase) + local
+        }
+        mutable Option<uint32> material = Option.None
+        match (IntegerField(primitive, "material"))
+        {
+            Some(found) =>
+            {
+                if (found < 0 || found >= int64.FromWrapping(CountOf(root, "materials")))
+                {
+                    return error(ModelError.Damaged)
+                }
+                material = Option.Some(uint32.FromWrapping(found))
+            }
+            None => {}
+        }
+        building.parts[building.partCount - 1] = ModelPart{
+            firstIndex: uint32.FromWrapping(indexBase),
+            indexCount: uint32.FromWrapping(indexCount),
+            material: material
+        }
+        // Места.
+        for (let vertex in 0..positions.count)
+        {
+            let local = vector4_float32{
+                x: ReadComponent(binary, positions, vertex, 0),
+                y: ReadComponent(binary, positions, vertex, 1),
+                z: ReadComponent(binary, positions, vertex, 2),
+                w: 1.0
+            }
+            let placed = world * local
+            let position = vector3_float32{x: placed.x, y: placed.y, z: placed.z}
+            building.vertices[vertexBase + vertex] = ModelVertex{
+                position: position,
+                normal: vector3_float32.Filled(0.0),
+                textureCoordinate: vector2_float32.Filled(0.0)
+            }
+            if (vertexBase + vertex == 0)
+            {
+                building.lowest = position
+                building.highest = position
+            }
+            else
+            {
+                building.lowest = building.lowest.Minimum(position)
+                building.highest = building.highest.Maximum(position)
+            }
+        }
+        // Координаты текстуры.
+        match (IntegerField(attributes, "TEXCOORD_0"))
+        {
+            Some(found) =>
+            {
+                let coordinates = try ReadAccessor(frame, root, binary.count, found, 2)
+                if (coordinates.count != positions.count)
+                {
+                    return error(ModelError.Damaged)
+                }
+                for (let vertex in 0..positions.count)
+                {
+                    var changed = building.vertices[vertexBase + vertex]
+                    changed.textureCoordinate = vector2_float32{
+                        x: ReadComponent(binary, coordinates, vertex, 0),
+                        y: ReadComponent(binary, coordinates, vertex, 1)
+                    }
+                    building.vertices[vertexBase + vertex] = changed
+                }
+            }
+            None => {}
+        }
+        // Нормали: из файла (повёрнутые) или по треугольникам.
+        match (IntegerField(attributes, "NORMAL"))
+        {
+            Some(found) =>
+            {
+                let normals = try ReadAccessor(frame, root, binary.count, found, 3)
+                if (normals.count != positions.count)
+                {
+                    return error(ModelError.Damaged)
+                }
+                for (let vertex in 0..positions.count)
+                {
+                    let local = vector4_float32{
+                        x: ReadComponent(binary, normals, vertex, 0),
+                        y: ReadComponent(binary, normals, vertex, 1),
+                        z: ReadComponent(binary, normals, vertex, 2),
+                        w: 0.0
+                    }
+                    let turned = normalMatrix * local
+                    var changed = building.vertices[vertexBase + vertex]
+                    changed.normal = UnitOr(vector3_float32{x: turned.x, y: turned.y, z: turned.z})
+                    building.vertices[vertexBase + vertex] = changed
+                }
+            }
+            None =>
+            {
+                // Сумма нормалей треугольников вокруг вершины (длина — вдвое площадь: большие
+                // треугольники весят больше), потом длина 1.
+                for (let triangle in 0..indexCount / 3)
+                {
+                    let first = index.From(building.indices[indexBase + triangle * 3])
+                    let second = index.From(building.indices[indexBase + triangle * 3 + 1])
+                    let third = index.From(building.indices[indexBase + triangle * 3 + 2])
+                    let a = building.vertices[first].position
+                    let b = building.vertices[second].position
+                    let c = building.vertices[third].position
+                    let face = CrossOf(b - a, c - a)
+                    AddToNormal(building, first, face)
+                    AddToNormal(building, second, face)
+                    AddToNormal(building, third, face)
+                }
+                for (let vertex in 0..positions.count)
+                {
+                    var changed = building.vertices[vertexBase + vertex]
+                    changed.normal = UnitOr(changed.normal)
+                    building.vertices[vertexBase + vertex] = changed
+                }
+            }
+        }
+    }
+    return ok()
+}
+
+/// Прибавляет нормаль треугольника к нормали вершины.
+realtime function void AddToNormal(exclusive Building building, index vertex, vector3_float32 face)
+{
+    var changed = building.vertices[vertex]
+    changed.normal = changed.normal + face
+    building.vertices[vertex] = changed
+}
+
+/// Вектор длины 1 по направлению `value`; нулевой — остаётся нулевым.
+realtime function vector3_float32 UnitOr(vector3_float32 value)
+{
+    let length = value.Length()
+    if (length == 0.0)
+    {
+        return value
+    }
+    return value.Scaled(1.0 / length)
+}
+
+realtime function vector3_float32 CrossOf(vector3_float32 left, vector3_float32 right)
+{
+    return vector3_float32{
+        x: left.y * right.z - left.z * right.y,
+        y: left.z * right.x - left.x * right.z,
+        z: left.x * right.y - left.y * right.x
+    }
+}
+
+/// Доступ `number` к данным с `components` частями на элемент — с проверкой, что все
+/// элементы в пределах своего вида буфера, а вид — в пределах двоичной части.
+function Result<Accessor, ModelError> ReadAccessor(
+    shared Region frame,
+    JsonValue root,
+    index binaryLength,
+    int64 number,
+    index components
+)
+{
+    let accessor = match (root.Field("accessors"))
+    {
+        Some(accessors) => match (ItemOf(accessors, number))
+        {
+            Some(accessor) => accessor
+            None => return error(ModelError.Damaged)
+        }
+        None => return error(ModelError.Damaged)
+    }
+    if (accessor.Field("sparse").IsSome())
+    {
+        return error(ModelError.Unsupported)
+    }
+    let kind = match (TextField(accessor, "type", frame))
+    {
+        Some(kind) => kind
+        None => return error(ModelError.Damaged)
+    }
+    let actualComponents = ComponentsOf(kind)
+    if (actualComponents != components)
+    {
+        return error(ModelError.Damaged)
+    }
+    let componentType = uint32.FromWrapping(IntegerField(accessor, "componentType").Or(0))
+    let size = ComponentSize(componentType)
+    if (size == 0)
+    {
+        return error(ModelError.Damaged)
+    }
+    let count = try IndexField(accessor, "count", 0)
+    let viewNumber = match (IntegerField(accessor, "bufferView"))
+    {
+        Some(found) => found
+        None => return error(ModelError.Unsupported)
+    }
+    let view = match (root.Field("bufferViews"))
+    {
+        Some(views) => match (ItemOf(views, viewNumber))
+        {
+            Some(view) => view
+            None => return error(ModelError.Damaged)
+        }
+        None => return error(ModelError.Damaged)
+    }
+    let viewOffset = try IndexField(view, "byteOffset", 0)
+    let viewLength = try IndexField(view, "byteLength", 0)
+    let elementSize = size * components
+    let stride = try IndexField(view, "byteStride", elementSize)
+    let offset = try IndexField(accessor, "byteOffset", 0)
+    if (viewOffset > binaryLength || viewLength > binaryLength - viewOffset || stride < elementSize)
+    {
+        return error(ModelError.Damaged)
+    }
+    if (count > 0)
+    {
+        // Последний элемент: `offset + stride·(count − 1) + elementSize ≤ viewLength`.
+        if (offset > viewLength || count - 1 > (viewLength - offset) / stride)
+        {
+            return error(ModelError.Damaged)
+        }
+        if (elementSize > viewLength - offset - stride * (count - 1))
+        {
+            return error(ModelError.Damaged)
+        }
+    }
+    let normalized = match (accessor.Field("normalized"))
+    {
+        Some(flag) => flag.Boolean().Or(false)
+        None => false
+    }
+    return ok(Accessor{
+        start: viewOffset + offset,
+        count: count,
+        stride: stride,
+        componentType: componentType,
+        components: components,
+        normalized: normalized
+    })
+}
+
+/// Часть `component` элемента `element` как `float32` (целые с `normalized` — к 0…1 или
+/// −1…1, как велит glTF).
+realtime function float32 ReadComponent(
+    Array<uint8> binary,
+    Accessor accessor,
+    index element,
+    index component
+)
+{
+    let place = accessor.start +
+        element * accessor.stride +
+        component * ComponentSize(accessor.componentType)
+    match (accessor.componentType)
+    {
+        Float => return float32.FromBits(binary.ReadLittleEndian32(place))
+        UnsignedByte =>
+        {
+            let value = float32.FromNearest(binary[place])
+            if (accessor.normalized)
+            {
+                return value / 255.0
+            }
+            return value
+        }
+        UnsignedShort =>
+        {
+            let value = float32.FromNearest(binary.ReadLittleEndian16(place))
+            if (accessor.normalized)
+            {
+                return value / 65535.0
+            }
+            return value
+        }
+        SignedByte =>
+        {
+            let value = float32.FromNearest(int32.FromWrapping(binary[place]) - 256 * int32.FromWrapping(binary[place] >> 7))
+            if (accessor.normalized)
+            {
+                return (value / 127.0).Maximum(-1.0)
+            }
+            return value
+        }
+        SignedShort =>
+        {
+            let raw = int32.FromWrapping(binary.ReadLittleEndian16(place))
+            let value = float32.FromNearest(raw - 65536 * (raw >> 15))
+            if (accessor.normalized)
+            {
+                return (value / 32767.0).Maximum(-1.0)
+            }
+            return value
+        }
+        _ => return float32.FromNearest(binary.ReadLittleEndian32(place))
+    }
+}
+
+/// Номер вершины `element` из доступа номеров.
+realtime function uint32 ReadIndex(Array<uint8> binary, Accessor accessor, index element)
+{
+    let place = accessor.start + element * accessor.stride
+    match (accessor.componentType)
+    {
+        UnsignedByte => return uint32.From(binary[place])
+        UnsignedShort => return uint32.From(binary.ReadLittleEndian16(place))
+        _ => return binary.ReadLittleEndian32(place)
+    }
+}
+
+/// Байтов в одной части; 0 — неизвестный вид.
+realtime function index ComponentSize(uint32 componentType)
+{
+    match (componentType)
+    {
+        SignedByte => return 1
+        UnsignedByte => return 1
+        SignedShort => return 2
+        UnsignedShort => return 2
+        UnsignedInteger => return 4
+        Float => return 4
+        _ => return 0
+    }
+}
+
+/// Частей у вида `SCALAR`, `VEC2`, `VEC3`, `VEC4`; 0 — другой (матрицы не нужны).
+realtime function index ComponentsOf(Text kind)
+{
+    if (kind == "SCALAR")
+    {
+        return 1
+    }
+    if (kind == "VEC2")
+    {
+        return 2
+    }
+    if (kind == "VEC3")
+    {
+        return 3
+    }
+    if (kind == "VEC4")
+    {
+        return 4
+    }
+    return 0
+}
+
+/// Материалы: основной цвет, его картинка (через `textures[i].source`), металличность и
+/// шероховатость.
+function Result<Array<ModelMaterial>, ModelError> ReadMaterials(shared Region frame, JsonValue root)
+{
+    let count = CountOf(root, "materials")
+    let plain = ModelMaterial{
+        baseColor: vector4_float32.Filled(1.0),
+        baseColorImage: Option.None,
+        metallic: 1.0,
+        roughness: 1.0
+    }
+    var materials = match (frame.NewArray(count, plain))
+    {
+        Ok(made) => made
+        Error(_) => return error(ModelError.RegionFull)
+    }
+    let list = match (root.Field("materials"))
+    {
+        Some(list) => list
+        None => return ok(materials)
+    }
+    for (let number in 0..count)
+    {
+        let material = match (list.Item(number))
+        {
+            Some(material) => material
+            None => return error(ModelError.Damaged)
+        }
+        var read = plain
+        match (material.Field("pbrMetallicRoughness"))
+        {
+            Some(pbr) =>
+            {
+                match (pbr.Field("baseColorFactor"))
+                {
+                    Some(factor) =>
+                    {
+                        read.baseColor = vector4_float32{
+                            x: NumberAt(factor, 0, 1.0),
+                            y: NumberAt(factor, 1, 1.0),
+                            z: NumberAt(factor, 2, 1.0),
+                            w: NumberAt(factor, 3, 1.0)
+                        }
+                    }
+                    None => {}
+                }
+                read.metallic = float32.FromNearest(NumberField(pbr, "metallicFactor", 1.0))
+                read.roughness = float32.FromNearest(NumberField(pbr, "roughnessFactor", 1.0))
+                match (pbr.Field("baseColorTexture"))
+                {
+                    Some(texture) =>
+                    {
+                        let textureNumber = IntegerField(texture, "index").Or(-1)
+                        let source = match (root.Field("textures"))
+                        {
+                            Some(textures) => match (ItemOf(textures, textureNumber))
+                            {
+                                Some(found) => IntegerField(found, "source")
+                                None => return error(ModelError.Damaged)
+                            }
+                            None => return error(ModelError.Damaged)
+                        }
+                        match (source)
+                        {
+                            Some(image) =>
+                            {
+                                if (image < 0 ||
+                                    image >= int64.FromWrapping(CountOf(root, "images")))
+                                {
+                                    return error(ModelError.Damaged)
+                                }
+                                read.baseColorImage = Option.Some(uint32.FromWrapping(image))
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        materials[number] = read
+    }
+    return ok(materials)
+}
+
+/// Картинки в двоичной части (`bufferView`); во внешних файлах — длина 0.
+function Result<Array<ImageSpan>, ModelError> ReadImages(
+    shared Region frame,
+    JsonValue root,
+    index binaryLength
+)
+{
+    let count = CountOf(root, "images")
+    var spans = match (frame.NewArray(count, ImageSpan{start: 0, length: 0}))
+    {
+        Ok(made) => made
+        Error(_) => return error(ModelError.RegionFull)
+    }
+    let list = match (root.Field("images"))
+    {
+        Some(list) => list
+        None => return ok(spans)
+    }
+    for (let number in 0..count)
+    {
+        let image = match (list.Item(number))
+        {
+            Some(image) => image
+            None => return error(ModelError.Damaged)
+        }
+        match (IntegerField(image, "bufferView"))
+        {
+            Some(viewNumber) =>
+            {
+                let view = match (root.Field("bufferViews"))
+                {
+                    Some(views) => match (ItemOf(views, viewNumber))
+                    {
+                        Some(view) => view
+                        None => return error(ModelError.Damaged)
+                    }
+                    None => return error(ModelError.Damaged)
+                }
+                let start = try IndexField(view, "byteOffset", 0)
+                let length = try IndexField(view, "byteLength", 0)
+                if (start > binaryLength || length > binaryLength - start)
+                {
+                    return error(ModelError.Damaged)
+                }
+                spans[number] = ImageSpan{start: start, length: length}
+            }
+            None => {}
+        }
+    }
+    return ok(spans)
+}
+
+// ----- Чтение JSON -----
+
+/// Число элементов массива-поля (нет поля — 0).
+realtime function index CountOf(JsonValue value, Text name)
+{
+    return match (value.Field(name))
+    {
+        Some(found) => found.Count()
+        None => 0
+    }
+}
+
+/// Элемент массива по номеру из JSON (отрицательный или за концом — `None`).
+realtime function Option<JsonValue> ItemOf(JsonValue list, int64 number)
+{
+    if (number < 0)
+    {
+        return Option.None
+    }
+    return list.Item(index.FromWrapping(number))
+}
+
+realtime function Option<int64> IntegerField(JsonValue value, Text name)
+{
+    return match (value.Field(name))
+    {
+        Some(found) => found.Integer()
+        None => Option.None
+    }
+}
+
+realtime function float64 NumberField(JsonValue value, Text name, float64 missing)
+{
+    return match (value.Field(name))
+    {
+        Some(found) => found.Number().Or(missing)
+        None => missing
+    }
+}
+
+/// Неотрицательное целое поле (нет поля — `missing`); отрицательное или дробное — `Damaged`.
+realtime function Result<index, ModelError> IndexField(JsonValue value, Text name, index missing)
+{
+    let found = match (value.Field(name))
+    {
+        Some(found) => found
+        None => return ok(missing)
+    }
+    let number = match (found.Integer())
+    {
+        Some(number) => number
+        None => return error(ModelError.Damaged)
+    }
+    if (number < 0 || number > 0x7FFF_FFFF_FFFF)
+    {
+        return error(ModelError.Damaged)
+    }
+    return ok(index.FromWrapping(number))
+}
+
+/// Текстовое поле (без `\` — часть текста файла, без копии в `frame`).
+function Option<Text> TextField(JsonValue value, Text name, shared Region frame)
+{
+    return match (value.Field(name))
+    {
+        Some(found) => found.TextIn(frame)
+        None => Option.None
+    }
+}
+
+realtime function float32 NumberAt(JsonValue list, index number, float32 missing)
+{
+    return match (list.Item(number))
+    {
+        Some(found) => match (found.Number())
+        {
+            Some(value) => float32.FromNearest(value)
+            None => missing
+        }
+        None => missing
+    }
+}
+
+realtime function vector3_float32 Vector3Of(JsonValue list, float32 missing)
+{
+    return vector3_float32{
+        x: NumberAt(list, 0, missing),
+        y: NumberAt(list, 1, missing),
+        z: NumberAt(list, 2, missing)
+    }
+}
+
+/// Столбец матрицы: числа `first..first + 4`.
+realtime function vector4_float32 Vector4Of(JsonValue list, index first, float32 missing)
+{
+    return vector4_float32{
+        x: NumberAt(list, first, 0.0),
+        y: NumberAt(list, first + 1, 0.0),
+        z: NumberAt(list, first + 2, 0.0),
+        w: NumberAt(list, first + 3, missing)
+    }
+}
