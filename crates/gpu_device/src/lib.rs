@@ -44,6 +44,11 @@ pub struct GpuDevice {
     next_shared: std::sync::atomic::AtomicU64,
     /// Собранные конвейеры ядер и рисования.
     pipelines: std::sync::Mutex<std::collections::HashMap<PipelineKey, CachedPipeline>>,
+    /// Запас буферов и картинок прошлых запусков: следующий запуск берёт готовые того же
+    /// размера вместо нового выделения памяти (оно у драйвера дорогое — в Windows это доли
+    /// миллисекунды, а игра рисует каждый кадр).
+    spare_buffers: std::sync::Mutex<Vec<Buffer>>,
+    spare_images: std::sync::Mutex<Vec<drawing::Image>>,
     /// Выбранная видеокарта (для вывода на экран).
     physical: Handle,
     /// Функции вывода на экран: `None` — драйвер не умеет выводить в окно (нет расширений).
@@ -218,6 +223,8 @@ impl GpuDevice {
             shared: std::sync::Mutex::new(std::collections::HashMap::new()),
             next_shared: std::sync::atomic::AtomicU64::new(1),
             pipelines: std::sync::Mutex::new(std::collections::HashMap::new()),
+            spare_buffers: std::sync::Mutex::new(Vec::new()),
+            spare_images: std::sync::Mutex::new(Vec::new()),
             physical: std::ptr::null_mut(),
             present_functions,
         };
@@ -620,6 +627,27 @@ impl Drop for GpuDevice {
                         );
                     }
                 }
+                let spare_buffers = std::mem::take(
+                    &mut *self
+                        .spare_buffers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                for buffer in spare_buffers {
+                    (self.functions.DestroyBuffer)(self.device, buffer.buffer, std::ptr::null());
+                    (self.functions.FreeMemory)(self.device, buffer.memory, std::ptr::null());
+                }
+                let spare_images = std::mem::take(
+                    &mut *self
+                        .spare_images
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                for image in spare_images {
+                    (self.functions.DestroyImageView)(self.device, image.view, std::ptr::null());
+                    (self.functions.DestroyImage)(self.device, image.image, std::ptr::null());
+                    (self.functions.FreeMemory)(self.device, image.memory, std::ptr::null());
+                }
                 for allocation in shared.into_values() {
                     (self.functions.DestroyBuffer)(
                         self.device,
@@ -634,6 +662,11 @@ impl Drop for GpuDevice {
         }
     }
 }
+
+/// Сколько буферов и картинок держит запас, и буфер какого размера в него ещё кладётся.
+const SPARE_BUFFERS: usize = 32;
+const SPARE_IMAGES: usize = 16;
+const LARGEST_SPARE_BUFFER: u64 = 64 * 1024 * 1024;
 
 /// Буфер в памяти, видной и процессору, и видеокарте.
 struct Buffer {
@@ -707,6 +740,22 @@ impl<'d> Run<'d> {
         let functions = self.functions();
         let device = self.device.device;
         let size = (bytes.len().max(16) as u64).next_multiple_of(16);
+        let spare = {
+            let mut spare = self
+                .device
+                .spare_buffers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            spare
+                .iter()
+                .position(|buffer| buffer.size == size)
+                .map(|place| spare.swap_remove(place))
+        };
+        if let Some(buffer) = spare {
+            self.buffers.push(buffer);
+            self.write_buffer(self.buffers.len() - 1, bytes)?;
+            return Ok(self.buffers.len() - 1);
+        }
         let info = vulkan::BufferCreateInfo {
             sType: structure::BUFFER_CREATE_INFO,
             pNext: std::ptr::null(),
@@ -1357,13 +1406,24 @@ impl Drop for Run<'_> {
             for &render_pass in &self.render_passes {
                 (functions.DestroyRenderPass)(device, render_pass, std::ptr::null());
             }
-            for image in &self.images {
+            // Картинки и буферы — в запас (сверх запаса — освободить).
+            let mut spare_images = self
+                .device
+                .spare_images
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for image in self.images.drain(..) {
+                if image.view != 0 && spare_images.len() < SPARE_IMAGES {
+                    spare_images.push(image);
+                    continue;
+                }
                 if image.view != 0 {
                     (functions.DestroyImageView)(device, image.view, std::ptr::null());
                 }
                 (functions.DestroyImage)(device, image.image, std::ptr::null());
                 (functions.FreeMemory)(device, image.memory, std::ptr::null());
             }
+            drop(spare_images);
             for &pipeline in &self.pipelines {
                 (functions.DestroyPipeline)(device, pipeline, std::ptr::null());
             }
@@ -1376,7 +1436,16 @@ impl Drop for Run<'_> {
             for &module in &self.shader_modules {
                 (functions.DestroyShaderModule)(device, module, std::ptr::null());
             }
-            for buffer in &self.buffers {
+            let mut spare_buffers = self
+                .device
+                .spare_buffers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for buffer in self.buffers.drain(..) {
+                if spare_buffers.len() < SPARE_BUFFERS && buffer.size <= LARGEST_SPARE_BUFFER {
+                    spare_buffers.push(buffer);
+                    continue;
+                }
                 (functions.DestroyBuffer)(device, buffer.buffer, std::ptr::null());
                 (functions.FreeMemory)(device, buffer.memory, std::ptr::null());
             }

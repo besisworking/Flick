@@ -159,6 +159,9 @@ pub(crate) struct Image {
     pub(crate) image: NonDispatchable,
     pub(crate) memory: NonDispatchable,
     pub(crate) view: NonDispatchable,
+    /// Как создана: формат, назначение, часть, ширина, высота, уровни, уровни вида — по
+    /// этому картинка из запаса подходит новому запуску.
+    pub(crate) kind: [u32; 7],
 }
 
 impl Run<'_> {
@@ -177,6 +180,24 @@ impl Run<'_> {
     ) -> Result<usize, String> {
         let functions = self.functions();
         let device = self.device.device;
+        let kind = [format, usage, aspect, width, height, levels, view_levels];
+        let spare = {
+            let mut spare = self
+                .device
+                .spare_images
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            spare
+                .iter()
+                .position(|image| image.kind == kind)
+                .map(|place| spare.swap_remove(place))
+        };
+        if let Some(image) = spare {
+            // Содержимое прежнее, но запуск всегда начинает картинку с `UNDEFINED`
+            // (переход отбрасывает старое) и заполняет её сам.
+            self.images.push(image);
+            return Ok(self.images.len() - 1);
+        }
         let info = vulkan::ImageCreateInfo {
             sType: structure::IMAGE_CREATE_INFO,
             pNext: std::ptr::null(),
@@ -231,6 +252,7 @@ impl Run<'_> {
             image,
             memory,
             view: 0,
+            kind,
         });
         let index = self.images.len() - 1;
         check(
