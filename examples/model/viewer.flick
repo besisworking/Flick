@@ -1,0 +1,455 @@
+module viewer
+
+import standard.image.DecodePng
+import standard.image.TextureFromImage
+import standard.math.Matrix4
+import standard.math.PiHalf
+import standard.model.Model
+import standard.model.ModelVertex
+
+// 3D-модель glTF (.glb) в окне: свет, буфер глубины, вращение мышью.
+//   flick run examples/model -- модель.glb
+//   flick run examples/model -- examples/model/sphere.glb   (сфера с текстурой)
+//   flick run examples/model                 (без файла — куб)
+// Левая кнопка мыши — повернуть, колесо — ближе и дальше, Escape — выход. Пока мышь не
+// трогают, модель медленно вращается. Модели — из Blender (File → Export → glTF 2.0,
+// формат «glTF Binary»); текстуры — PNG.
+// Без окна (проверка): FLICK_SCREEN=headless FLICK_SCREEN_FRAMES=30 flick run examples/model
+
+constant uint32 Width = 1280
+constant uint32 Height = 720
+
+/// Вершина для видеокарты: место и нормаль модели, координаты текстуры, цвет материала и
+/// есть ли у материала картинка (1 — есть).
+public struct Corner
+{
+    vector3_float32 place
+    vector3_float32 normal
+    vector2_float32 surface
+    vector4_float32 color
+    float32 textured
+}
+
+/// Что вершинный шейдер передаёт пиксельному.
+public struct Lit
+{
+    vector4_float32 position
+    vector3_float32 normal
+    vector2_float32 surface
+    vector4_float32 color
+    float32 textured
+}
+
+/// Вершина: модель (поворот и масштаб) → мир → экран.
+vertex function Lit Place(Corner corner, Matrix4 model, Matrix4 viewProjection)
+{
+    let world = model *
+        vector4_float32{x: corner.place.x, y: corner.place.y, z: corner.place.z, w: 1.0}
+    let turned = model *
+        vector4_float32{x: corner.normal.x, y: corner.normal.y, z: corner.normal.z, w: 0.0}
+    return Lit{
+        position: viewProjection * world,
+        normal: vector3_float32{x: turned.x, y: turned.y, z: turned.z},
+        surface: corner.surface,
+        color: corner.color,
+        textured: corner.textured
+    }
+}
+
+/// Цвет точки: свет сверху-спереди (по Ламберту), заполняющий снизу и немного общего —
+/// так видна форма. Цвет материала умножается на картинку, если она есть.
+fragment function vector4_float32 Shade(Lit pixel, shared GpuTexture picture, vector3_float32 light)
+{
+    let length = pixel.normal.Length()
+    var normal = pixel.normal
+    if (length > 0.0)
+    {
+        normal = normal.Scaled(1.0 / length)
+    }
+    let main = normal.Dot(light).Maximum(0.0)
+    let fill = normal.Dot(vector3_float32{x: -0.3, y: -0.8, z: -0.2}).Maximum(0.0) * 0.25
+    let brightness = 0.18 + main * 0.85 + fill
+    var color = pixel.color
+    if (pixel.textured > 0.5)
+    {
+        color = color * picture.Sample(pixel.surface)
+    }
+    return vector4_float32{
+        x: color.x * brightness,
+        y: color.y * brightness,
+        z: color.z * brightness,
+        w: 1.0
+    }
+}
+
+/// Фон: тёмный градиент сверху вниз.
+kernel(8, 8) function void Background(GpuThread thread, exclusive GpuTexture frame)
+{
+    let height = float32.FromNearest(thread.y) / float32.FromNearest(Height)
+    let color = vector4_float32{
+        x: 0.06 + 0.05 * height,
+        y: 0.07 + 0.06 * height,
+        z: 0.10 + 0.08 * height,
+        w: 1.0
+    }
+    frame.Write(thread.x, thread.y, color)
+}
+
+public may_block function int32 Main(Array<Text> arguments)
+{
+    match (Screen.Open(Width, Height, "Flick — модель"))
+    {
+        Ok(_) => {}
+        Error(Unavailable) =>
+        {
+            Console.PrintLine("здесь нет экрана: FLICK_SCREEN=headless — без окна")
+            return 1
+        }
+        Error(_) => return 2
+    }
+    region memory capacity 512 * 1024 * 1024
+    {
+        var picture = match (Gpu.NewTexture(1, 1, vector4_float32.Filled(1.0)))
+        {
+            Ok(made) => made
+            Error(_) => return 3
+        }
+        let corners = match (LoadCorners(memory, arguments, picture))
+        {
+            Some(made) => made
+            None => return 4
+        }
+        Console.Print("треугольников: ")
+        Console.PrintLine(corners.count / 3)
+        var gpuCorners = match (Gpu.NewArray(
+            uint32.FromWrapping(corners.count.Maximum(3)),
+            NoCorner
+        ))
+        {
+            Ok(made) => made
+            Error(_) => return 5
+        }
+        for (let place in 0..corners.count)
+        {
+            gpuCorners.Write(uint32.FromWrapping(place), corners[place])
+        }
+        var frame = match (Gpu.NewTextureSrgb(Width, Height, vector4_float32.Filled(0.0)))
+        {
+            Ok(made) => made
+            Error(_) => return 6
+        }
+        var depth = match (Gpu.NewDepthBuffer(Width, Height))
+        {
+            Ok(made) => made
+            Error(_) => return 7
+        }
+        Show(frame, depth, gpuCorners, picture, Fit(corners))
+        Screen.Close()
+    }
+    return 0
+}
+
+/// Пустая вершина.
+constant Corner NoCorner = Corner{
+    place: vector3_float32{x: 0.0, y: 0.0, z: 0.0},
+    normal: vector3_float32{x: 0.0, y: 0.0, z: 0.0},
+    surface: vector2_float32{x: 0.0, y: 0.0},
+    color: vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0},
+    textured: 0.0
+}
+
+/// Вершины для видеокарты: из файла (аргумент) или куб. Картинку первого материала с
+/// картинкой PNG кладёт в `picture`.
+may_block function Option<Array<Corner>> LoadCorners(
+    shared Region memory,
+    Array<Text> arguments,
+    exclusive GpuTexture picture
+)
+{
+    if (arguments.count == 0)
+    {
+        return match (Cube(memory))
+        {
+            Ok(made) => Option.Some(made)
+            Error(_) => Option.None
+        }
+    }
+    let bytes = match (memory.ReadFile(arguments[0]))
+    {
+        Ok(bytes) => bytes
+        Error(_) =>
+        {
+            Console.PrintLine("файл не читается")
+            return Option.None
+        }
+    }
+    let model = match (Model.Parse(memory, bytes))
+    {
+        Ok(model) => model
+        Error(problem) =>
+        {
+            Console.Print("модель не читается: ")
+            match (problem)
+            {
+                WrongFormat => Console.PrintLine("это не glTF в двоичном виде (.glb)")
+                Unsupported => Console.PrintLine("такое ещё не поддержано (внешние файлы, разреженные данные)")
+                Damaged => Console.PrintLine("файл испорчен")
+                RegionFull => Console.PrintLine("модель слишком большая")
+            }
+            return Option.None
+        }
+    }
+    // Картинка: первая PNG у материалов.
+    mutable Option<uint32> pictured = Option.None
+    for (let number in 0..model.Materials().count)
+    {
+        match (model.Materials()[number].baseColorImage)
+        {
+            Some(image) =>
+            {
+                if (pictured.IsNone() && LoadPicture(memory, model, index.From(image), picture))
+                {
+                    pictured = Option.Some(uint32.FromWrapping(number))
+                }
+            }
+            None => {}
+        }
+    }
+    var corners = match (memory.NewArray(model.Indices().count, NoCorner))
+    {
+        Ok(made) => made
+        Error(_) => return Option.None
+    }
+    for (let part in model.Parts())
+    {
+        mutable vector4_float32 color = vector4_float32.Filled(1.0)
+        mutable float32 textured = 0.0
+        match (part.material)
+        {
+            Some(material) =>
+            {
+                color = model.Materials()[index.From(material)].baseColor
+                if (pictured == Option.Some(material))
+                {
+                    textured = 1.0
+                }
+            }
+            None => {}
+        }
+        for (let place in index.From(part.firstIndex)..index.From(part.firstIndex + part.indexCount))
+        {
+            let vertex = model.Vertices()[index.From(model.Indices()[place])]
+            corners[place] = CornerOf(vertex, color, textured)
+        }
+    }
+    return Option.Some(corners)
+}
+
+function Corner CornerOf(ModelVertex vertex, vector4_float32 color, float32 textured)
+{
+    return Corner{
+        place: vertex.position,
+        normal: vertex.normal,
+        surface: vertex.textureCoordinate,
+        color: color,
+        textured: textured
+    }
+}
+
+/// Картинка `number` модели (PNG) — в текстуру `picture`. Ответ — получилось ли.
+may_block function boolean LoadPicture(
+    shared Region memory,
+    Model model,
+    index number,
+    exclusive GpuTexture picture
+)
+{
+    let bytes = match (model.ImageBytes(number))
+    {
+        Some(bytes) => bytes
+        None => return false
+    }
+    let image = match (DecodePng(memory, bytes))
+    {
+        Ok(image) => image
+        Error(_) =>
+        {
+            Console.PrintLine("картинка модели — не PNG: модель будет без неё")
+            return false
+        }
+    }
+    picture = match (TextureFromImage(image, true))
+    {
+        Ok(made) => made
+        Error(_) => return false
+    }
+    return true
+}
+
+/// Куб со сторонами разных цветов.
+function Result<Array<Corner>, MemoryError> Cube(shared Region memory)
+{
+    var corners = try memory.NewArray(36, NoCorner)
+    let colors = [
+        vector4_float32{x: 0.9, y: 0.3, z: 0.2, w: 1.0},
+        vector4_float32{x: 0.2, y: 0.7, z: 0.3, w: 1.0},
+        vector4_float32{x: 0.2, y: 0.4, z: 0.9, w: 1.0},
+        vector4_float32{x: 0.9, y: 0.8, z: 0.2, w: 1.0},
+        vector4_float32{x: 0.7, y: 0.3, z: 0.8, w: 1.0},
+        vector4_float32{x: 0.3, y: 0.8, z: 0.8, w: 1.0}
+    ]
+    let normals = [
+        vector3_float32{x: 1.0, y: 0.0, z: 0.0},
+        vector3_float32{x: -1.0, y: 0.0, z: 0.0},
+        vector3_float32{x: 0.0, y: 1.0, z: 0.0},
+        vector3_float32{x: 0.0, y: -1.0, z: 0.0},
+        vector3_float32{x: 0.0, y: 0.0, z: 1.0},
+        vector3_float32{x: 0.0, y: 0.0, z: -1.0}
+    ]
+    for (let face in 0..6)
+    {
+        let normal = normals[face]
+        // Две оси на стороне: `side × up` = нормаль (обход против часовой стрелки снаружи).
+        mutable vector3_float32 up = vector3_float32{x: 0.0, y: 1.0, z: 0.0}
+        if (normal.y != 0.0)
+        {
+            up = vector3_float32{x: 0.0, y: 0.0, z: 1.0}
+        }
+        let side = vector3_float32{
+            x: up.y * normal.z - up.z * normal.y,
+            y: up.z * normal.x - up.x * normal.z,
+            z: up.x * normal.y - up.y * normal.x
+        }
+        let quad = [
+            vector2_float32{x: -1.0, y: -1.0},
+            vector2_float32{x: 1.0, y: -1.0},
+            vector2_float32{x: 1.0, y: 1.0},
+            vector2_float32{x: -1.0, y: -1.0},
+            vector2_float32{x: 1.0, y: 1.0},
+            vector2_float32{x: -1.0, y: 1.0}
+        ]
+        for (let number in 0..6)
+        {
+            let at = quad[number]
+            corners[face * 6 + number] = Corner{
+                place: normal + side.Scaled(at.x) + up.Scaled(at.y),
+                normal: normal,
+                surface: vector2_float32{x: 0.0, y: 0.0},
+                color: colors[face],
+                textured: 0.0
+            }
+        }
+    }
+    return ok(corners)
+}
+
+/// Как вписать модель: центр и радиус рамки.
+struct Fitting
+{
+    vector3_float32 center
+    float32 radius
+}
+
+function Fitting Fit(Array<Corner> corners)
+{
+    if (corners.count == 0)
+    {
+        return Fitting{center: vector3_float32.Filled(0.0), radius: 1.0}
+    }
+    var lowest = corners[0].place
+    var highest = corners[0].place
+    for (let corner in corners)
+    {
+        lowest = lowest.Minimum(corner.place)
+        highest = highest.Maximum(corner.place)
+    }
+    let radius = (highest - lowest).Length() * 0.5
+    return Fitting{center: (lowest + highest).Scaled(0.5), radius: radius.Maximum(0.0001)}
+}
+
+/// Кадры, пока окно открыто.
+may_block function void Show(
+    exclusive GpuTexture frame,
+    exclusive GpuDepthBuffer depth,
+    GpuArray<Corner> corners,
+    GpuTexture picture,
+    Fitting fitting
+)
+{
+    let aspect = float32.FromNearest(Width) / float32.FromNearest(Height)
+    let projection = Matrix4.Perspective(0.8, aspect, 0.05, 100.0)
+    // Модель — в шар радиуса 1 вокруг начала координат.
+    let centered = Matrix4.Scaling(
+        1.0 / fitting.radius,
+        1.0 / fitting.radius,
+        1.0 / fitting.radius
+    ) *
+        Matrix4.Translation(-fitting.center.x, -fitting.center.y, -fitting.center.z)
+    let toward = vector3_float32{x: 0.35, y: 0.75, z: 0.55}
+    let light = toward.Scaled(1.0 / toward.Length())
+    mutable float32 yaw = 0.6
+    mutable float32 pitch = 0.35
+    mutable float32 distance = 2.7
+    mutable uint64 lastTouch = 0
+    mutable uint64 previous = Clock.Nanoseconds()
+    mutable uint64 secondStart = previous
+    mutable uint64 frames = 0
+    while (Screen.IsOpen())
+    {
+        if (Screen.WasKeyPressed(Key.Escape))
+        {
+            return
+        }
+        let now = Clock.Nanoseconds()
+        let seconds = float32.FromNearest(now - previous) / 1_000_000_000.0
+        previous = now
+        if (Screen.IsKeyDown(Key.MouseLeft))
+        {
+            yaw = yaw + Screen.MouseMovementX() * 0.006
+            pitch = (pitch + Screen.MouseMovementY() * 0.006).Maximum(-PiHalf + 0.05).Minimum(PiHalf - 0.05)
+            lastTouch = now
+        }
+        else if (now - lastTouch > 2_000_000_000)
+        {
+            yaw = yaw + seconds * 0.4
+        }
+        distance = (distance * (1.0 - Screen.MouseWheel() * 0.1)).Maximum(1.3).Minimum(20.0)
+        let model = Matrix4.RotationAroundX(pitch) * Matrix4.RotationAroundY(yaw) * centered
+        let view = Matrix4.LookAt(
+            vector3_float32{x: 0.0, y: 0.0, z: distance},
+            vector3_float32.Filled(0.0),
+            vector3_float32{x: 0.0, y: 1.0, z: 0.0}
+        )
+        if (Gpu.Run(Background, Width, Height, frame).IsError())
+        {
+            return
+        }
+        depth.Clear()
+        if (Gpu.DrawWithDepth(
+            Place,
+            Shade,
+            corners,
+            frame,
+            depth,
+            model,
+            projection * view,
+            picture,
+            light
+        ).IsError())
+        {
+            return
+        }
+        if (Screen.Show(frame).IsError())
+        {
+            return
+        }
+        frames = frames + 1
+        if (now - secondStart >= 1_000_000_000)
+        {
+            Console.Print("кадров за секунду: ")
+            Console.PrintLine(frames)
+            frames = 0
+            secondStart = now
+        }
+    }
+}
