@@ -5,7 +5,7 @@ use intermediate_representation::{
 };
 use name_resolution::Resolution;
 use source_files::Span;
-use syntax_tree::{MatchArmBody, MatchExpression, Name, Pattern, PatternKind};
+use syntax_tree::{ExpressionKind, MatchArmBody, MatchExpression, Name, Pattern, PatternKind};
 use type_checking::Type;
 
 use crate::lowerer::{FunctionState, Local, Lowerer, LoweringResult, unsupported};
@@ -77,7 +77,14 @@ impl Lowerer<'_> {
             }
             match &arm.body {
                 MatchArmBody::Expression(expression) => {
-                    let value = self.lower_expression(state, expression)?;
+                    // `match` в ветке `match` без значения — тоже без значения (его ветки —
+                    // вызовы `void`), как `match` отдельной строкой.
+                    let value = match &expression.kind {
+                        ExpressionKind::Match(inner) if result_ir.is_none() => {
+                            self.lower_match(state, inner, expression.span, true)?
+                        }
+                        _ => self.lower_expression(state, expression)?,
+                    };
                     self.clean_arm_end(state, expression.span)?;
                     let value = result_ir.is_some().then_some(value);
                     self.chain_case_end(state, &chain, value);

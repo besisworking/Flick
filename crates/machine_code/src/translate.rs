@@ -3465,6 +3465,33 @@ impl Translator<'_, '_> {
                 };
                 return Ok(self.builder.ins().icmp(condition, left_value, right_value));
             }
+            // Векторы равны, когда равны все их числа (лишние места регистра не смотрятся);
+            // `NaN` не равен ничему — как у одного дробного числа.
+            IrType::Vector(lanes)
+                if matches!(comparison, Comparison::Equal | Comparison::NotEqual) =>
+            {
+                let mut equal = None;
+                for lane in 0..lanes {
+                    let left_lane = self.builder.ins().extractlane(left_value, lane);
+                    let right_lane = self.builder.ins().extractlane(right_value, lane);
+                    let same = self
+                        .builder
+                        .ins()
+                        .fcmp(FloatCC::Equal, left_lane, right_lane);
+                    equal = Some(match equal {
+                        Some(before) => self.builder.ins().band(before, same),
+                        None => same,
+                    });
+                }
+                let equal = match equal {
+                    Some(equal) => equal,
+                    None => self.builder.ins().iconst(types::I8, 1),
+                };
+                return Ok(match comparison {
+                    Comparison::Equal => equal,
+                    _ => self.builder.ins().bxor_imm_u(equal, 1),
+                });
+            }
             IrType::Integer(_) | IrType::Boolean | IrType::Pointer(_) => {}
             other => {
                 return Err(format!(

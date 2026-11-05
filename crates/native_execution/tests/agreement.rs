@@ -4869,3 +4869,65 @@ fn columns_keep_each_field_in_its_own_array() {
         .expect("runs");
     assert_eq!(refused, Value::Float(-1.0));
 }
+
+#[test]
+fn vectors_are_compared_number_by_number() {
+    let module = compile_one(&[
+        "function boolean Same(float32 x, float32 y)",
+        "{",
+        "    let left = vector3_float32{x: x, y: y, z: 1.0}",
+        "    let right = vector3_float32{x: y, y: x, z: 1.0}",
+        "    return left == right",
+        "}",
+        "function boolean Different(float32 x, float32 y)",
+        "{",
+        "    return vector4_float32{x: x, y: 0.0, z: y, w: 1.0} != vector4_float32{x: y, y: 0.0, z: x, w: 1.0}",
+        "}",
+        "function boolean SameFlat(float32 x, float32 y)",
+        "{",
+        "    return vector2_float32{x: x, y: 2.0} == vector2_float32{x: y, y: 2.0}",
+        "}",
+    ]);
+    let values = [0.0, -0.0, 1.5, -2.0, f64::NAN, f64::INFINITY];
+    let mut pairs = Vec::new();
+    for left in values {
+        for right in values {
+            pairs.push(vec![Value::Float(left), Value::Float(right)]);
+        }
+    }
+    for function in ["game.Same", "game.Different", "game.SameFlat"] {
+        assert_eq!(assert_agreement(&module, function, &pairs), pairs.len());
+    }
+}
+
+#[test]
+fn a_match_inside_a_statement_match_needs_no_value() {
+    let module = compile_one(&[
+        "function Option<int32> NumberOf(int32 value)",
+        "{",
+        "    if (value < 0)",
+        "    {",
+        "        return Option.None",
+        "    }",
+        "    return Option.Some(value)",
+        "}",
+        "function int32 Pick(int32 first, int32 second)",
+        "{",
+        "    mutable int32 answer = 0",
+        "    match (NumberOf(first))",
+        "    {",
+        "        Some(a) => match (NumberOf(second))",
+        "        {",
+        "            Some(b) => answer = a + b",
+        "            None => answer = a",
+        "        }",
+        "        None => answer = -1",
+        "    }",
+        "    return answer",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(&module, "game.Pick", &integer_pairs(&[-3, 0, 2, 40])),
+        16
+    );
+}
