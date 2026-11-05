@@ -1,0 +1,191 @@
+module standard.model
+
+import standard.math.Matrix4
+import standard.math.Quaternion
+
+/// Поза модели со скелетом в момент анимации: матрицы костей для вершинного шейдера.
+/// Вершина со скелетом рисуется так: место = Σ `weights[i]` · (`Joints()[joints[i]]` ·
+/// место привязки) — четыре кости с весами.
+///
+/// ```flick
+/// var pose = try ModelPose.Create(frame, model)
+/// // каждый кадр:
+/// pose.Update(model, 0, time % model.AnimationDuration(0))
+/// for (let joint in 0..pose.Joints().count) { gpuJoints.Write(joint, pose.Joints()[joint]) }
+/// ```
+public struct ModelPose
+{
+    Array<vector3_float32> translations
+    Array<vector4_float32> rotations
+    Array<vector3_float32> scales
+    Array<Matrix4> worlds
+    Array<Matrix4> joints
+}
+
+extend ModelPose
+{
+    /// Поза модели `model` (память — в регионе `frame`): сначала — положение привязки.
+    public function Result<ModelPose, MemoryError> Create(shared Region frame, Model model)
+    {
+        let count = model.nodes.count
+        let translations = try frame.NewArray(count, vector3_float32.Filled(0.0))
+        let rotations = try frame.NewArray(count, vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 1.0})
+        let scales = try frame.NewArray(count, vector3_float32.Filled(1.0))
+        let worlds = try frame.NewArray(count, Matrix4.Identity())
+        let joints = try frame.NewArray(model.joints.count, Matrix4.Identity())
+        var pose = ModelPose{
+            translations: translations,
+            rotations: rotations,
+            scales: scales,
+            worlds: worlds,
+            joints: joints
+        }
+        pose.Update(model, model.animations.count, 0.0)
+        return ok(pose)
+    }
+
+    /// Матрицы костей позы — по номерам костей вершин (`ModelVertex.joints`).
+    public realtime function Array<Matrix4> Joints(this)
+    {
+        return this.joints
+    }
+
+    /// Мировая матрица узла `number` (для предметов в руке и камер на костях).
+    public realtime function Matrix4 NodeMatrix(this, index number)
+    {
+        if (number >= this.worlds.count)
+        {
+            return Matrix4.Identity()
+        }
+        return this.worlds[number]
+    }
+
+    /// Поза анимации `animation` в момент `time` (секунды; вне 0…длительность — крайний
+    /// ключ; повтор по кругу — `time % длительность`). Номер за концом списка анимаций —
+    /// положение привязки.
+    public realtime function void Update(exclusive this, Model model, index animation, float32 time)
+    {
+        for (let node in 0..model.nodes.count)
+        {
+            let rest = model.nodes[node]
+            this.translations[node] = rest.translation
+            this.rotations[node] = rest.rotation
+            this.scales[node] = rest.scale
+        }
+        if (animation < model.animations.count)
+        {
+            let chosen = model.animations[animation]
+            for (let channel in chosen.firstChannel..chosen.firstChannel + chosen.channelCount)
+            {
+                this.Apply(model, model.channels[channel], time)
+            }
+        }
+        // Родитель — раньше детей: его мировая матрица уже готова.
+        for (let place in 0..model.nodeOrder.count)
+        {
+            let node = index.From(model.nodeOrder[place])
+            let rest = model.nodes[node]
+            var local = rest.matrix
+            if (!rest.hasMatrix)
+            {
+                let moved = this.translations[node]
+                let sizes = this.scales[node]
+                local = Matrix4.Translation(moved.x, moved.y, moved.z) *
+                    Quaternion{parts: this.rotations[node]}.Normalized().ToMatrix() *
+                    Matrix4.Scaling(sizes.x, sizes.y, sizes.z)
+            }
+            if (rest.parent >= 0)
+            {
+                this.worlds[node] = this.worlds[index.FromWrapping(rest.parent)] * local
+            }
+            else
+            {
+                this.worlds[node] = local
+            }
+        }
+        for (let joint in 0..model.joints.count)
+        {
+            this.joints[joint] = this.worlds[index.From(model.joints[joint])] *
+                model.inverseBinds[joint]
+        }
+    }
+
+    /// Значение канала в момент `time` — в узел позы.
+    realtime function void Apply(exclusive this, Model model, ModelChannel channel, float32 time)
+    {
+        let times = channel.times
+        let binary = model.binary
+        // Ключ слева от момента: последний с моментом не больше `time` (поиск делением).
+        mutable index low = 0
+        mutable index high = times.count
+        while (high - low > 1) maximum_iterations 64
+        {
+            let middle = (low + high) / 2
+            if (ReadComponent(binary, times, middle, 0) <= time)
+            {
+                low = middle
+            }
+            else
+            {
+                high = middle
+            }
+        }
+        let left = low
+        mutable index right = low
+        mutable float32 amount = 0.0
+        let leftTime = ReadComponent(binary, times, left, 0)
+        if (time > leftTime && left + 1 < times.count && channel.interpolation != StepKeys)
+        {
+            right = left + 1
+            let rightTime = ReadComponent(binary, times, right, 0)
+            if (rightTime > leftTime)
+            {
+                amount = ((time - leftTime) / (rightTime - leftTime)).Minimum(1.0)
+            }
+        }
+        // У кубических ключей по три значения: касательная, значение, касательная.
+        mutable index stride = 1
+        mutable index offset = 0
+        if (channel.interpolation == CubicKeys)
+        {
+            stride = 3
+            offset = 1
+        }
+        let first = ColumnOf4(binary, channel.values, left * stride + offset)
+        let second = ColumnOf4(binary, channel.values, right * stride + offset)
+        if (channel.path == RotationPath)
+        {
+            this.rotations[channel.node] = Quaternion{parts: first}.Interpolate(
+                Quaternion{parts: second},
+                amount
+            ).parts
+            return
+        }
+        let blended = first.Scaled(1.0 - amount) + second.Scaled(amount)
+        let value = vector3_float32{x: blended.x, y: blended.y, z: blended.z}
+        if (channel.path == TranslationPath)
+        {
+            this.translations[channel.node] = value
+        }
+        else
+        {
+            this.scales[channel.node] = value
+        }
+    }
+}
+
+/// Значение ключа: три или четыре части (у трёх `w` — 0).
+realtime function vector4_float32 ColumnOf4(Array<uint8> binary, Accessor accessor, index element)
+{
+    mutable float32 last = 0.0
+    if (accessor.components == 4)
+    {
+        last = ReadComponent(binary, accessor, element, 3)
+    }
+    return vector4_float32{
+        x: ReadComponent(binary, accessor, element, 0),
+        y: ReadComponent(binary, accessor, element, 1),
+        z: ReadComponent(binary, accessor, element, 2),
+        w: last
+    }
+}

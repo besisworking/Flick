@@ -5,14 +5,17 @@ import standard.image.TextureFromImage
 import standard.math.Matrix4
 import standard.math.PiHalf
 import standard.model.Model
+import standard.model.ModelPose
 import standard.model.ModelVertex
 
 // 3D-модель glTF (.glb) в окне: свет, буфер глубины, вращение мышью.
 //   flick run examples/model -- модель.glb
 //   flick run examples/model -- examples/model/sphere.glb   (сфера с текстурой)
+//   flick run examples/model -- examples/model/tube.glb     (цилиндр со скелетом качается)
 //   flick run examples/model                 (без файла — куб)
 // Левая кнопка мыши — повернуть, колесо — ближе и дальше, Escape — выход. Пока мышь не
-// трогают, модель медленно вращается. Модели — из Blender (File → Export → glTF 2.0,
+// трогают, модель медленно вращается. Модель со скелетом и анимацией играет первую анимацию
+// по кругу (кости сгибает вершинный шейдер). Модели — из Blender (File → Export → glTF 2.0,
 // формат «glTF Binary»); текстуры — PNG.
 // Без окна (проверка): FLICK_SCREEN=headless FLICK_SCREEN_FRAMES=30 flick run examples/model
 
@@ -28,6 +31,12 @@ public struct Corner
     vector2_float32 surface
     vector4_float32 color
     float32 textured
+    /// Кости (номера в массиве костей) и их веса — у модели со скелетом.
+    uint32 joint0
+    uint32 joint1
+    uint32 joint2
+    uint32 joint3
+    vector4_float32 weights
 }
 
 /// Что вершинный шейдер передаёт пиксельному.
@@ -50,6 +59,36 @@ vertex function Lit Place(Corner corner, Matrix4 model, Matrix4 viewProjection)
     return Lit{
         position: viewProjection * world,
         normal: vector3_float32{x: turned.x, y: turned.y, z: turned.z},
+        surface: corner.surface,
+        color: corner.color,
+        textured: corner.textured
+    }
+}
+
+/// Вершина модели со скелетом: место и нормаль сгибают четыре кости с весами (матрицы костей
+/// позы — в массиве видеокарты), дальше — как у `Place`.
+vertex function Lit PlaceSkinned(
+    Corner corner,
+    Matrix4 model,
+    Matrix4 viewProjection,
+    shared GpuArray<Matrix4> joints
+)
+{
+    let place = vector4_float32{x: corner.place.x, y: corner.place.y, z: corner.place.z, w: 1.0}
+    let normal = vector4_float32{x: corner.normal.x, y: corner.normal.y, z: corner.normal.z, w: 0.0}
+    let bent = (joints[corner.joint0] * place).Scaled(corner.weights.x) +
+        (joints[corner.joint1] * place).Scaled(corner.weights.y) +
+        (joints[corner.joint2] * place).Scaled(corner.weights.z) +
+        (joints[corner.joint3] * place).Scaled(corner.weights.w)
+    let turned = (joints[corner.joint0] * normal).Scaled(corner.weights.x) +
+        (joints[corner.joint1] * normal).Scaled(corner.weights.y) +
+        (joints[corner.joint2] * normal).Scaled(corner.weights.z) +
+        (joints[corner.joint3] * normal).Scaled(corner.weights.w)
+    let world = model * vector4_float32{x: bent.x, y: bent.y, z: bent.z, w: 1.0}
+    let normalWorld = model * vector4_float32{x: turned.x, y: turned.y, z: turned.z, w: 0.0}
+    return Lit{
+        position: viewProjection * world,
+        normal: vector3_float32{x: normalWorld.x, y: normalWorld.y, z: normalWorld.z},
         surface: corner.surface,
         color: corner.color,
         textured: corner.textured
@@ -114,10 +153,27 @@ public may_block function int32 Main(Array<Text> arguments)
             Ok(made) => made
             Error(_) => return 3
         }
-        let corners = match (LoadCorners(memory, arguments, picture))
+        mutable Option<Model> loaded = Option.None
+        if (arguments.count > 0)
         {
-            Some(made) => made
-            None => return 4
+            loaded = LoadModel(memory, arguments[0])
+            if (loaded.IsNone())
+            {
+                return 4
+            }
+        }
+        let corners = match (loaded)
+        {
+            Some(model) => match (CornersOf(memory, model, picture))
+            {
+                Some(made) => made
+                None => return 4
+            }
+            None => match (Cube(memory))
+            {
+                Ok(made) => made
+                Error(_) => return 4
+            }
         }
         Console.Print("треугольников: ")
         Console.PrintLine(corners.count / 3)
@@ -143,7 +199,39 @@ public may_block function int32 Main(Array<Text> arguments)
             Ok(made) => made
             Error(_) => return 7
         }
-        Show(frame, depth, gpuCorners, picture, Fit(corners))
+        let fitting = Fit(corners)
+        match (loaded)
+        {
+            Some(model) =>
+            {
+                if (model.JointCount() > 0)
+                {
+                    var pose = match (ModelPose.Create(memory, model))
+                    {
+                        Ok(made) => made
+                        Error(_) => return 8
+                    }
+                    var joints = match (Gpu.NewArray(
+                        uint32.FromWrapping(model.JointCount()),
+                        Matrix4.Identity()
+                    ))
+                    {
+                        Ok(made) => made
+                        Error(_) => return 9
+                    }
+                    Console.Print("костей: ")
+                    Console.Print(model.JointCount())
+                    Console.Print(", анимаций: ")
+                    Console.PrintLine(model.AnimationCount())
+                    ShowAnimated(frame, depth, gpuCorners, picture, fitting, model, pose, joints)
+                }
+                else
+                {
+                    Show(frame, depth, gpuCorners, picture, fitting)
+                }
+            }
+            None => Show(frame, depth, gpuCorners, picture, fitting)
+        }
         Screen.Close()
     }
     return 0
@@ -155,26 +243,18 @@ constant Corner NoCorner = Corner{
     normal: vector3_float32{x: 0.0, y: 0.0, z: 0.0},
     surface: vector2_float32{x: 0.0, y: 0.0},
     color: vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0},
-    textured: 0.0
+    textured: 0.0,
+    joint0: 0,
+    joint1: 0,
+    joint2: 0,
+    joint3: 0,
+    weights: vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0}
 }
 
-/// Вершины для видеокарты: из файла (аргумент) или куб. Картинку первого материала с
-/// картинкой PNG кладёт в `picture`.
-may_block function Option<Array<Corner>> LoadCorners(
-    shared Region memory,
-    Array<Text> arguments,
-    exclusive GpuTexture picture
-)
+/// Модель из файла `path` (`None` — не читается; почему — в консоли).
+may_block function Option<Model> LoadModel(shared Region memory, Text path)
 {
-    if (arguments.count == 0)
-    {
-        return match (Cube(memory))
-        {
-            Ok(made) => Option.Some(made)
-            Error(_) => Option.None
-        }
-    }
-    let bytes = match (memory.ReadFile(arguments[0]))
+    let bytes = match (memory.ReadFile(path))
     {
         Ok(bytes) => bytes
         Error(_) =>
@@ -199,6 +279,17 @@ may_block function Option<Array<Corner>> LoadCorners(
             return Option.None
         }
     }
+    return Option.Some(model)
+}
+
+/// Вершины треугольников модели для видеокарты. Картинку первого материала с картинкой PNG
+/// кладёт в `picture`.
+may_block function Option<Array<Corner>> CornersOf(
+    shared Region memory,
+    Model model,
+    exclusive GpuTexture picture
+)
+{
     // Картинка: первая PNG у материалов.
     mutable Option<uint32> pictured = Option.None
     for (let number in 0..model.Materials().count)
@@ -252,8 +343,19 @@ function Corner CornerOf(ModelVertex vertex, vector4_float32 color, float32 text
         normal: vertex.normal,
         surface: vertex.textureCoordinate,
         color: color,
-        textured: textured
+        textured: textured,
+        joint0: JointOf(vertex.joints.x),
+        joint1: JointOf(vertex.joints.y),
+        joint2: JointOf(vertex.joints.z),
+        joint3: JointOf(vertex.joints.w),
+        weights: vertex.weights
     }
+}
+
+/// Номер кости из числа вершины.
+function uint32 JointOf(float32 value)
+{
+    return uint32.FromChecked(value).Or(0)
 }
 
 /// Картинка `number` модели (PNG) — в текстуру `picture`. Ответ — получилось ли.
@@ -336,7 +438,12 @@ function Result<Array<Corner>, MemoryError> Cube(shared Region memory)
                 normal: normal,
                 surface: vector2_float32{x: 0.0, y: 0.0},
                 color: colors[face],
-                textured: 0.0
+                textured: 0.0,
+                joint0: 0,
+                joint1: 0,
+                joint2: 0,
+                joint3: 0,
+                weights: vector4_float32.Filled(0.0)
             }
         }
     }
@@ -367,7 +474,96 @@ function Fitting Fit(Array<Corner> corners)
     return Fitting{center: (lowest + highest).Scaled(0.5), radius: radius.Maximum(0.0001)}
 }
 
-/// Кадры, пока окно открыто.
+/// Камера и счёт кадров: поворот мышью, расстояние колесом, частота раз в секунду.
+struct View
+{
+    float32 yaw
+    float32 pitch
+    float32 distance
+    uint64 lastTouch
+    uint64 previous
+    uint64 secondStart
+    uint64 frames
+    /// Секунды с начала (для анимации).
+    float32 time
+}
+
+constant View StartView = View{
+    yaw: 0.6,
+    pitch: 0.35,
+    distance: 2.7,
+    lastTouch: 0,
+    previous: 0,
+    secondStart: 0,
+    frames: 0,
+    time: 0.0
+}
+
+/// Шаг кадра: мышь, колесо, вращение без мыши, частота кадров. `false` — выход (Escape или
+/// окно закрыто).
+may_block function boolean Step(exclusive View view)
+{
+    if (!Screen.IsOpen() || Screen.WasKeyPressed(Key.Escape))
+    {
+        return false
+    }
+    let now = Clock.Nanoseconds()
+    if (view.previous == 0)
+    {
+        view.previous = now
+        view.secondStart = now
+    }
+    let seconds = float32.FromNearest(now - view.previous) / 1_000_000_000.0
+    view.previous = now
+    view.time = view.time + seconds
+    if (Screen.IsKeyDown(Key.MouseLeft))
+    {
+        view.yaw = view.yaw + Screen.MouseMovementX() * 0.006
+        view.pitch = (view.pitch + Screen.MouseMovementY() * 0.006).Maximum(-PiHalf + 0.05).Minimum(PiHalf - 0.05)
+        view.lastTouch = now
+    }
+    else if (now - view.lastTouch > 2_000_000_000)
+    {
+        view.yaw = view.yaw + seconds * 0.4
+    }
+    view.distance = (view.distance * (1.0 - Screen.MouseWheel() * 0.1)).Maximum(1.3).Minimum(20.0)
+    view.frames = view.frames + 1
+    if (now - view.secondStart >= 1_000_000_000)
+    {
+        Console.Print("кадров за секунду: ")
+        Console.PrintLine(view.frames)
+        view.frames = 0
+        view.secondStart = now
+    }
+    return true
+}
+
+/// Поворот модели (вписанной в шар радиуса 1) и камера с перспективой.
+function Matrix4 ModelMatrix(View view, Fitting fitting)
+{
+    let inverse = 1.0 / fitting.radius
+    let centered = Matrix4.Scaling(inverse, inverse, inverse) *
+        Matrix4.Translation(-fitting.center.x, -fitting.center.y, -fitting.center.z)
+    return Matrix4.RotationAroundX(view.pitch) * Matrix4.RotationAroundY(view.yaw) * centered
+}
+
+function Matrix4 CameraMatrix(View view)
+{
+    let aspect = float32.FromNearest(Width) / float32.FromNearest(Height)
+    let projection = Matrix4.Perspective(0.8, aspect, 0.05, 100.0)
+    let eye = vector3_float32{x: 0.0, y: 0.0, z: view.distance}
+    let up = vector3_float32{x: 0.0, y: 1.0, z: 0.0}
+    return projection * Matrix4.LookAt(eye, vector3_float32.Filled(0.0), up)
+}
+
+/// Свет сверху-спереди (длина 1).
+function vector3_float32 Light()
+{
+    let toward = vector3_float32{x: 0.35, y: 0.75, z: 0.55}
+    return toward.Scaled(1.0 / toward.Length())
+}
+
+/// Кадры модели без скелета, пока окно открыто.
 may_block function void Show(
     exclusive GpuTexture frame,
     exclusive GpuDepthBuffer depth,
@@ -376,55 +572,17 @@ may_block function void Show(
     Fitting fitting
 )
 {
-    let aspect = float32.FromNearest(Width) / float32.FromNearest(Height)
-    let projection = Matrix4.Perspective(0.8, aspect, 0.05, 100.0)
-    // Модель — в шар радиуса 1 вокруг начала координат.
-    let centered = Matrix4.Scaling(
-        1.0 / fitting.radius,
-        1.0 / fitting.radius,
-        1.0 / fitting.radius
-    ) *
-        Matrix4.Translation(-fitting.center.x, -fitting.center.y, -fitting.center.z)
-    let toward = vector3_float32{x: 0.35, y: 0.75, z: 0.55}
-    let light = toward.Scaled(1.0 / toward.Length())
-    mutable float32 yaw = 0.6
-    mutable float32 pitch = 0.35
-    mutable float32 distance = 2.7
-    mutable uint64 lastTouch = 0
-    mutable uint64 previous = Clock.Nanoseconds()
-    mutable uint64 secondStart = previous
-    mutable uint64 frames = 0
-    while (Screen.IsOpen())
+    var view = StartView
+    let light = Light()
+    while (Step(view))
     {
-        if (Screen.WasKeyPressed(Key.Escape))
-        {
-            return
-        }
-        let now = Clock.Nanoseconds()
-        let seconds = float32.FromNearest(now - previous) / 1_000_000_000.0
-        previous = now
-        if (Screen.IsKeyDown(Key.MouseLeft))
-        {
-            yaw = yaw + Screen.MouseMovementX() * 0.006
-            pitch = (pitch + Screen.MouseMovementY() * 0.006).Maximum(-PiHalf + 0.05).Minimum(PiHalf - 0.05)
-            lastTouch = now
-        }
-        else if (now - lastTouch > 2_000_000_000)
-        {
-            yaw = yaw + seconds * 0.4
-        }
-        distance = (distance * (1.0 - Screen.MouseWheel() * 0.1)).Maximum(1.3).Minimum(20.0)
-        let model = Matrix4.RotationAroundX(pitch) * Matrix4.RotationAroundY(yaw) * centered
-        let view = Matrix4.LookAt(
-            vector3_float32{x: 0.0, y: 0.0, z: distance},
-            vector3_float32.Filled(0.0),
-            vector3_float32{x: 0.0, y: 1.0, z: 0.0}
-        )
         if (Gpu.Run(Background, Width, Height, frame).IsError())
         {
             return
         }
         depth.Clear()
+        let model = ModelMatrix(view, fitting)
+        let camera = CameraMatrix(view)
         if (Gpu.DrawWithDepth(
             Place,
             Shade,
@@ -432,7 +590,7 @@ may_block function void Show(
             frame,
             depth,
             model,
-            projection * view,
+            camera,
             picture,
             light
         ).IsError())
@@ -443,13 +601,61 @@ may_block function void Show(
         {
             return
         }
-        frames = frames + 1
-        if (now - secondStart >= 1_000_000_000)
+    }
+}
+
+/// Кадры модели со скелетом: каждый кадр — поза первой анимации (по кругу) в массив костей
+/// видеокарты; без анимаций — положение привязки.
+may_block function void ShowAnimated(
+    exclusive GpuTexture frame,
+    exclusive GpuDepthBuffer depth,
+    GpuArray<Corner> corners,
+    GpuTexture picture,
+    Fitting fitting,
+    Model model,
+    exclusive ModelPose pose,
+    exclusive GpuArray<Matrix4> joints
+)
+{
+    var view = StartView
+    let light = Light()
+    let duration = model.AnimationDuration(0)
+    while (Step(view))
+    {
+        if (model.AnimationCount() > 0 && duration > 0.0)
         {
-            Console.Print("кадров за секунду: ")
-            Console.PrintLine(frames)
-            frames = 0
-            secondStart = now
+            let moment = view.time - (view.time / duration).Floor() * duration
+            pose.Update(model, 0, moment)
+        }
+        for (let joint in 0..pose.Joints().count)
+        {
+            joints.Write(uint32.FromWrapping(joint), pose.Joints()[joint])
+        }
+        if (Gpu.Run(Background, Width, Height, frame).IsError())
+        {
+            return
+        }
+        depth.Clear()
+        let placement = ModelMatrix(view, fitting)
+        let camera = CameraMatrix(view)
+        if (Gpu.DrawWithDepth(
+            PlaceSkinned,
+            Shade,
+            corners,
+            frame,
+            depth,
+            placement,
+            camera,
+            joints,
+            picture,
+            light
+        ).IsError())
+        {
+            return
+        }
+        if (Screen.Show(frame).IsError())
+        {
+            return
         }
     }
 }

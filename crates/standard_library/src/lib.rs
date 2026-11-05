@@ -70,6 +70,10 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/model/gltf.flick"),
     },
     LibraryFile {
+        name: "<standard>/model/pose.flick",
+        text: include_str!("../../../library/standard/model/pose.flick"),
+    },
+    LibraryFile {
         name: "<standard>/network/address.flick",
         text: include_str!("../../../library/standard/network/address.flick"),
     },

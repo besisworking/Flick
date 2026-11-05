@@ -315,6 +315,164 @@ emit('        }')
 emit('    }')
 emit('    Test.Expect(accepted > 0)')
 emit('}')
+
+# ----- Модель со скелетом и анимацией -----
+binary2 = bytearray(); views2 = []; accessors2 = []
+def view2(data):
+    while len(binary2) % 4:
+        binary2.append(0)
+    views2.append({"buffer": 0, "byteOffset": len(binary2), "byteLength": len(data)})
+    binary2.extend(data)
+    return len(views2) - 1
+def accessor2(view_number, component, kind, count):
+    accessors2.append({"bufferView": view_number, "componentType": component, "type": kind, "count": count})
+    return len(accessors2) - 1
+s_positions = [(0, 0, 0), (0, 1, 0), (0, 2, 0)]
+s_joints = [(0, 0, 0, 0), (1, 0, 0, 0), (1, 0, 0, 0)]
+s_weights = [(1, 0, 0, 0), (0.25, 0.75, 0, 0), (0, 1, 0, 0)]
+sp = accessor2(view2(b''.join(struct.pack('<3f', *v) for v in s_positions)), FLOAT, "VEC3", 3)
+sj = accessor2(view2(b''.join(bytes(v) for v in s_joints)), U8, "VEC4", 3)
+sw = accessor2(view2(b''.join(struct.pack('<4f', *v) for v in s_weights)), FLOAT, "VEC4", 3)
+si = accessor2(view2(struct.pack('<3H', 0, 1, 2) + b'\x00\x00'), U16, "SCALAR", 3)
+# Обратные матрицы привязки (по столбцам): кость 0 — в начале, кость 1 — на (0, 1, 0).
+identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+down = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1]
+sb = accessor2(view2(struct.pack('<32f', *(identity + down))), FLOAT, "MAT4", 2)
+quarter = math.sin(math.pi / 4)
+rt = accessor2(view2(struct.pack('<2f', 0, 1)), FLOAT, "SCALAR", 2)
+rv = accessor2(view2(struct.pack('<8f', 0, 0, 0, 1, 0, 0, quarter, quarter)), FLOAT, "VEC4", 2)
+tt = accessor2(view2(struct.pack('<2f', 0, 0.5)), FLOAT, "SCALAR", 2)
+tv = accessor2(view2(struct.pack('<6f', 0, 0, 0, 1, 0, 0)), FLOAT, "VEC3", 2)
+skin_document = {
+    "asset": {"version": "2.0"},
+    "scene": 0,
+    "scenes": [{"nodes": [0, 1]}],
+    "nodes": [
+        {"mesh": 0, "skin": 0, "translation": [5, 0, 0]},
+        {"children": [2]},
+        {"translation": [0, 1, 0]},
+    ],
+    "meshes": [{"primitives": [{"attributes": {"POSITION": sp, "JOINTS_0": sj, "WEIGHTS_0": sw}, "indices": si}]}],
+    "skins": [{"joints": [1, 2], "inverseBindMatrices": sb}],
+    "animations": [{
+        "samplers": [
+            {"input": rt, "output": rv},
+            {"input": tt, "output": tv, "interpolation": "STEP"},
+        ],
+        "channels": [
+            {"sampler": 0, "target": {"node": 2, "path": "rotation"}},
+            {"sampler": 1, "target": {"node": 1, "path": "translation"}},
+        ],
+    }],
+    "accessors": accessors2,
+    "bufferViews": views2,
+    "buffers": [{"byteLength": 0}],
+}
+while len(binary2) % 4:
+    binary2.append(0)
+skin_document["buffers"][0]["byteLength"] = len(binary2)
+skin_json = json.dumps(skin_document, separators=(',', ':')).encode()
+while len(skin_json) % 4:
+    skin_json += b' '
+skin_glb = (struct.pack('<III', 0x46546C67, 2, 12 + 8 + len(skin_json) + 8 + len(binary2))
+            + struct.pack('<II', len(skin_json), 0x4E4F534A) + skin_json
+            + struct.pack('<II', len(binary2), 0x004E4942) + bytes(binary2))
+
+def rotation_z(angle):
+    c, s = math.cos(angle), math.sin(angle)
+    return lambda p: (c * p[0] - s * p[1], s * p[0] + c * p[1], p[2])
+def skinned(time, point, joint, weight_table):
+    # Кость 0: перенос бедра; кость 1: перенос бедра · (0,1,0) · поворот колена · (0,−1,0).
+    hip = (1.0, 0.0, 0.0) if time >= 0.5 else (0.0, 0.0, 0.0)
+    angle = min(time, 1.0) * math.pi / 2
+    def joint0(p):
+        return (p[0] + hip[0], p[1] + hip[1], p[2] + hip[2])
+    def joint1(p):
+        q = rotation_z(angle)((p[0], p[1] - 1, p[2]))
+        return (q[0] + hip[0], q[1] + 1 + hip[1], q[2] + hip[2])
+    a, b = joint0(point), joint1(point)
+    w0, w1 = weight_table
+    return tuple(w0 * x + w1 * y for x, y in zip(a, b))
+
+emit('')
+emit('/// Модель со скелетом: две кости, анимация — поворот колена (линейно) и перенос бедра')
+emit('/// (ступенькой); у узла сетки свой перенос, его кости не учитывают.')
+emit('constant Array<uint8> TestSkin = [')
+row = []
+for byte in skin_glb:
+    row.append(str(byte))
+    if len(row) == 24:
+        emit('    ' + ', '.join(row) + ',')
+        row = []
+if row:
+    emit('    ' + ', '.join(row))
+else:
+    lines[-1] = lines[-1].rstrip(',')
+emit(']')
+emit('')
+emit('/// Вершина, согнутая позой: Σ вес · (матрица кости · место).')
+emit('function vector3_float32 Skinned(ModelPose pose, ModelVertex vertex)')
+emit('{')
+emit('    let place = vector4_float32{x: vertex.position.x, y: vertex.position.y, z: vertex.position.z, w: 1.0}')
+emit('    let joints = pose.Joints()')
+emit('    let first = joints[index.FromChecked(vertex.joints.x).Or(0)] * place')
+emit('    let second = joints[index.FromChecked(vertex.joints.y).Or(0)] * place')
+emit('    let sum = first.Scaled(vertex.weights.x) + second.Scaled(vertex.weights.y)')
+emit('    return vector3_float32{x: sum.x, y: sum.y, z: sum.z}')
+emit('}')
+emit('')
+emit('test ASkeletonIsPosedByItsAnimation')
+emit('{')
+emit('    region frame capacity 65536')
+emit('    {')
+emit('        let model = match (Model.Parse(frame, TestSkin))')
+emit('        {')
+emit('            Ok(model) => model')
+emit('            Error(_) =>')
+emit('            {')
+emit('                Test.Expect(false)')
+emit('                return')
+emit('            }')
+emit('        }')
+emit('        Test.Expect(model.JointCount() == 2 && model.AnimationCount() == 1)')
+emit('        Test.Expect(Near(model.AnimationDuration(0), 1.0))')
+emit('        // Сетку со скелетом узел не двигает: места — как в файле.')
+for i, p_ in enumerate(s_positions):
+    emit(f'        Test.Expect(NearVector(model.Vertices()[{i}].position, {number(p_[0])}, {number(p_[1])}, {number(p_[2])}))')
+emit('        Test.Expect(model.Vertices()[1].joints.x == 1.0 && Near(model.Vertices()[1].weights.y, 0.75))')
+emit('        var pose = match (ModelPose.Create(frame, model))')
+emit('        {')
+emit('            Ok(made) => made')
+emit('            Error(_) =>')
+emit('            {')
+emit('                Test.Expect(false)')
+emit('                return')
+emit('            }')
+emit('        }')
+for time in [0.0, 0.25, 0.5, 0.75, 1.0, 2.0]:
+    emit(f'        pose.Update(model, 0, {number(time)})')
+    for i, p_ in enumerate(s_positions):
+        j = s_joints[i]
+        w = s_weights[i]
+        weights = (w[0], w[1]) if j[0] == 0 else (w[0], w[1])
+        # Номера костей вершины: первая — j[0], вторая — j[1].
+        def apply(time, p_, j, w):
+            hip_point = None
+        e = None
+        # Вершина берёт кости j[0] с весом w[0] и j[1] с весом w[1].
+        def joint_point(joint):
+            full = skinned(time, p_, joint, (1.0, 0.0) if joint == 0 else (0.0, 1.0))
+            return full
+        a = joint_point(j[0]); b = joint_point(j[1])
+        expected = tuple(w[0] * x + w[1] * y for x, y in zip(a, b))
+        emit(f'        Test.Expect(NearVector(Skinned(pose, model.Vertices()[{i}]), {number(expected[0])}, {number(expected[1])}, {number(expected[2])}))')
+emit('        // Номер за концом списка анимаций — положение привязки.')
+emit(f'        pose.Update(model, 1, 0.5)')
+emit('        Test.Expect(NearVector(Skinned(pose, model.Vertices()[2]), 0.0, 2.0, 0.0))')
+emit('        Test.Expect(NearVector(Skinned(pose, model.Vertices()[1]), 0.0, 1.0, 0.0))')
+emit('    }')
+emit('}')
+
 out = os.path.join(os.path.dirname(__file__), '..', '..', 'library', 'standard', 'model', 'model_tests.flick')
 open(out, 'w').write('\n'.join(lines) + '\n')
 print('bytes', len(glb))

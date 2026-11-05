@@ -21,12 +21,16 @@ public enum ModelError
     RegionFull
 }
 
-/// Вершина модели: место, нормаль и координаты текстуры (0…1, `y` — вниз по картинке).
+/// Вершина модели: место, нормаль и координаты текстуры (0…1, `y` — вниз по картинке); у
+/// вершины со скелетом — четыре кости (номера в `ModelPose.Joints()`, числами) и их веса
+/// (сумма — 1). Без скелета кости — 0, веса — 0.
 public struct ModelVertex
 {
     public vector3_float32 position
     public vector3_float32 normal
     public vector2_float32 textureCoordinate
+    public vector4_float32 joints
+    public vector4_float32 weights
 }
 
 /// Кусок модели одним материалом: треугольники — номера `indices[firstIndex..firstIndex +
@@ -62,6 +66,47 @@ public struct Model
     Array<ImageSpan> images
     Array<uint8> binary
     Box bounds
+    /// Узлы: родитель и положение по умолчанию; порядок обхода — родитель раньше детей.
+    Array<ModelNode> nodes
+    Array<uint32> nodeOrder
+    /// Скелет (первый `skin`): узел каждой кости и обратная матрица привязки.
+    Array<uint32> joints
+    Array<Matrix4> inverseBinds
+    /// Анимации: каналы подряд, у каждой анимации — свой кусок и длительность.
+    Array<ModelChannel> channels
+    Array<ModelAnimation> animations
+}
+
+/// Узел сцены: родитель (−1 — корень) и положение по умолчанию — перенос, поворот, масштаб
+/// или матрица (`hasMatrix`; анимации у такого узла нет).
+struct ModelNode
+{
+    int64 parent
+    vector3_float32 translation
+    vector4_float32 rotation
+    vector3_float32 scale
+    boolean hasMatrix
+    Matrix4 matrix
+}
+
+/// Канал анимации: что меняется (узел и путь: 0 — перенос, 1 — поворот, 2 — масштаб), как
+/// смешиваются ключи (0 — линейно, 1 — ступенькой, 2 — кубически: берутся сами значения)
+/// и где ключи — моменты и значения — в двоичной части файла.
+struct ModelChannel
+{
+    index node
+    uint32 path
+    uint32 interpolation
+    Accessor times
+    Accessor values
+}
+
+/// Анимация: её каналы и длительность в секундах.
+struct ModelAnimation
+{
+    index firstChannel
+    index channelCount
+    float32 duration
 }
 
 /// Где картинка в двоичной части файла; длина 0 — картинка во внешнем файле.
@@ -113,8 +158,18 @@ constant uint32 Float = 5126
 constant ModelVertex NoVertex = ModelVertex{
     position: vector3_float32{x: 0.0, y: 0.0, z: 0.0},
     normal: vector3_float32{x: 0.0, y: 0.0, z: 0.0},
-    textureCoordinate: vector2_float32{x: 0.0, y: 0.0}
+    textureCoordinate: vector2_float32{x: 0.0, y: 0.0},
+    joints: vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0},
+    weights: vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 0.0}
 }
+
+/// Пути каналов и виды смешивания ключей.
+constant uint32 TranslationPath = 0
+constant uint32 RotationPath = 1
+constant uint32 ScalePath = 2
+constant uint32 LinearKeys = 0
+constant uint32 StepKeys = 1
+constant uint32 CubicKeys = 2
 
 /// Режим примитива «треугольники».
 constant int64 Triangles = 4
@@ -248,6 +303,17 @@ extend Model
         try WalkScene(frame, root, binary, stackNodes, stackMatrices, filling)
         let materials = try ReadMaterials(frame, root)
         let images = try ReadImages(frame, root, binary.count)
+        let nodes = try ReadNodes(frame, root)
+        let nodeOrder = try OrderNodes(frame, nodes)
+        let skinJoints = try ReadJoints(frame, root, nodes.count)
+        let inverseBinds = try ReadInverseBinds(frame, root, binary, skinJoints.count)
+        let channelCount = try CountChannels(root)
+        var channels = match (frame.NewArray(channelCount, NoChannel))
+        {
+            Ok(made) => made
+            Error(_) => return error(ModelError.RegionFull)
+        }
+        let animations = try ReadAnimations(frame, root, binary, nodes.count, channels)
         mutable Box bounds = Box{
             lowest: vector3_float32.Filled(0.0),
             highest: vector3_float32.Filled(0.0)
@@ -263,7 +329,13 @@ extend Model
             materials: materials,
             images: images,
             binary: binary,
-            bounds: bounds
+            bounds: bounds,
+            nodes: nodes,
+            nodeOrder: nodeOrder,
+            joints: skinJoints,
+            inverseBinds: inverseBinds,
+            channels: channels,
+            animations: animations
         })
     }
 
@@ -293,6 +365,28 @@ extend Model
     public realtime function Box Bounds(this)
     {
         return this.bounds
+    }
+
+    /// Костей в скелете (0 — модели без скелета).
+    public realtime function index JointCount(this)
+    {
+        return this.joints.count
+    }
+
+    /// Анимаций в модели.
+    public realtime function index AnimationCount(this)
+    {
+        return this.animations.count
+    }
+
+    /// Длительность анимации `number` в секундах (0 — нет такой).
+    public realtime function float32 AnimationDuration(this, index number)
+    {
+        if (number >= this.animations.count)
+        {
+            return 0.0
+        }
+        return this.animations[number].duration
     }
 
     public realtime function index ImageCount(this)
@@ -383,6 +477,7 @@ function Result<void, ModelError> WalkScene(
                     binary,
                     int64.FromWrapping(mesh),
                     Matrix4.Identity(),
+                    false,
                     building
                 )
             }
@@ -438,7 +533,17 @@ function Result<void, ModelError> WalkScene(
             {
                 Some(mesh) =>
                 {
-                    try AddMesh(frame, root, binary, mesh.Integer().Or(-1), world, building)
+                    // Сетку со скелетом двигают кости, а не узел (так велит glTF).
+                    let skinned = node.Field("skin").IsSome()
+                    try AddMesh(
+                        frame,
+                        root,
+                        binary,
+                        mesh.Integer().Or(-1),
+                        world,
+                        skinned,
+                        building
+                    )
                 }
                 None => {}
             }
@@ -530,10 +635,16 @@ function Result<void, ModelError> AddMesh(
     JsonValue root,
     Array<uint8> binary,
     int64 mesh,
-    Matrix4 world,
+    Matrix4 placement,
+    boolean skinned,
     exclusive Building building
 )
 {
+    var world = placement
+    if (skinned)
+    {
+        world = Matrix4.Identity()
+    }
     let meshes = match (root.Field("meshes"))
     {
         Some(meshes) => meshes
@@ -666,7 +777,9 @@ function Result<void, ModelError> AddMesh(
             building.vertices[vertexBase + vertex] = ModelVertex{
                 position: position,
                 normal: vector3_float32.Filled(0.0),
-                textureCoordinate: vector2_float32.Filled(0.0)
+                textureCoordinate: vector2_float32.Filled(0.0),
+                joints: vector4_float32.Filled(0.0),
+                weights: vector4_float32.Filled(0.0)
             }
             if (vertexBase + vertex == 0)
             {
@@ -696,6 +809,34 @@ function Result<void, ModelError> AddMesh(
                         x: ReadComponent(binary, coordinates, vertex, 0),
                         y: ReadComponent(binary, coordinates, vertex, 1)
                     }
+                    building.vertices[vertexBase + vertex] = changed
+                }
+            }
+            None => {}
+        }
+        // Кости и веса (вершины со скелетом).
+        match (IntegerField(attributes, "JOINTS_0"))
+        {
+            Some(found) =>
+            {
+                let joints = try ReadAccessor(frame, root, binary.count, found, 4)
+                let weightNumber = match (IntegerField(attributes, "WEIGHTS_0"))
+                {
+                    Some(weightNumber) => weightNumber
+                    None => return error(ModelError.Damaged)
+                }
+                let weights = try ReadAccessor(frame, root, binary.count, weightNumber, 4)
+                if (joints.count != positions.count ||
+                    weights.count != positions.count ||
+                    joints.normalized)
+                {
+                    return error(ModelError.Damaged)
+                }
+                for (let vertex in 0..positions.count)
+                {
+                    var changed = building.vertices[vertexBase + vertex]
+                    changed.joints = ColumnOf(binary, joints, vertex, 0)
+                    changed.weights = ColumnOf(binary, weights, vertex, 0)
                     building.vertices[vertexBase + vertex] = changed
                 }
             }
@@ -955,7 +1096,7 @@ realtime function index ComponentSize(uint32 componentType)
     }
 }
 
-/// Частей у вида `SCALAR`, `VEC2`, `VEC3`, `VEC4`; 0 — другой (матрицы не нужны).
+/// Частей у вида `SCALAR`, `VEC2`, `VEC3`, `VEC4`, `MAT4`; 0 — другой.
 realtime function index ComponentsOf(Text kind)
 {
     if (kind == "SCALAR")
@@ -973,6 +1114,10 @@ realtime function index ComponentsOf(Text kind)
     if (kind == "VEC4")
     {
         return 4
+    }
+    if (kind == "MAT4")
+    {
+        return 16
     }
     return 0
 }
@@ -1113,6 +1258,443 @@ function Result<Array<ImageSpan>, ModelError> ReadImages(
         }
     }
     return ok(spans)
+}
+
+// ----- Узлы, скелет, анимации -----
+
+/// Пустой доступ и канал (заполнители массивов).
+constant Accessor NoAccessor = Accessor{
+    start: 0,
+    count: 0,
+    stride: 0,
+    componentType: 0,
+    components: 0,
+    normalized: false
+}
+
+constant ModelChannel NoChannel = ModelChannel{
+    node: 0,
+    path: 0,
+    interpolation: 0,
+    times: NoAccessor,
+    values: NoAccessor
+}
+
+/// Узлы: положение по умолчанию и родители (у каждого узла — не больше одного).
+function Result<Array<ModelNode>, ModelError> ReadNodes(shared Region frame, JsonValue root)
+{
+    let count = CountOf(root, "nodes")
+    let plain = ModelNode{
+        parent: -1,
+        translation: vector3_float32.Filled(0.0),
+        rotation: vector4_float32{x: 0.0, y: 0.0, z: 0.0, w: 1.0},
+        scale: vector3_float32.Filled(1.0),
+        hasMatrix: false,
+        matrix: Matrix4.Identity()
+    }
+    var nodes = match (frame.NewArray(count, plain))
+    {
+        Ok(made) => made
+        Error(_) => return error(ModelError.RegionFull)
+    }
+    let list = match (root.Field("nodes"))
+    {
+        Some(list) => list
+        None => return ok(nodes)
+    }
+    for (let number in 0..count)
+    {
+        let node = match (list.Item(number))
+        {
+            Some(node) => node
+            None => return error(ModelError.Damaged)
+        }
+        var read = nodes[number]
+        if (node.Field("matrix").IsSome())
+        {
+            read.hasMatrix = true
+            read.matrix = try NodeMatrix(node)
+        }
+        match (node.Field("translation"))
+        {
+            Some(translation) => read.translation = Vector3Of(translation, 0.0)
+            None => {}
+        }
+        match (node.Field("rotation"))
+        {
+            Some(rotation) =>
+            {
+                read.rotation = vector4_float32{
+                    x: NumberAt(rotation, 0, 0.0),
+                    y: NumberAt(rotation, 1, 0.0),
+                    z: NumberAt(rotation, 2, 0.0),
+                    w: NumberAt(rotation, 3, 1.0)
+                }
+            }
+            None => {}
+        }
+        match (node.Field("scale"))
+        {
+            Some(scale) => read.scale = Vector3Of(scale, 1.0)
+            None => {}
+        }
+        // Родитель мог быть записан раньше (узел — чей-то ребёнок): его не терять.
+        read.parent = nodes[number].parent
+        nodes[number] = read
+        match (node.Field("children"))
+        {
+            Some(children) =>
+            {
+                for (let place in 0..children.Count())
+                {
+                    let child = match (children.Item(place))
+                    {
+                        Some(value) => value.Integer().Or(-1)
+                        None => -1
+                    }
+                    if (child < 0 || child >= int64.FromWrapping(count))
+                    {
+                        return error(ModelError.Damaged)
+                    }
+                    if (nodes[index.FromWrapping(child)].parent != -1)
+                    {
+                        return error(ModelError.Damaged)
+                    }
+                    nodes[index.FromWrapping(child)].parent = int64.FromWrapping(number)
+                }
+            }
+            None => {}
+        }
+    }
+    return ok(nodes)
+}
+
+/// Порядок обхода: родитель раньше детей (от корней вширь). Узел, до которого от корней
+/// не дойти, — в круге родителей: `Damaged`.
+function Result<Array<uint32>, ModelError> OrderNodes(shared Region frame, Array<ModelNode> nodes)
+{
+    uint32 none = 0
+    var order = match (frame.NewArray(nodes.count, none))
+    {
+        Ok(made) => made
+        Error(_) => return error(ModelError.RegionFull)
+    }
+    mutable index filled = 0
+    for (let number in 0..nodes.count)
+    {
+        if (nodes[number].parent == -1)
+        {
+            order[filled] = uint32.FromWrapping(number)
+            filled = filled + 1
+        }
+    }
+    // Дети каждого узла порядка — следом (дети ищутся перебором: узлов в моделях — сотни).
+    mutable index next = 0
+    while (next < filled) maximum_iterations nodes.count + 1
+    {
+        let parent = int64.From(order[next])
+        for (let number in 0..nodes.count)
+        {
+            if (nodes[number].parent == parent && filled < nodes.count)
+            {
+                order[filled] = uint32.FromWrapping(number)
+                filled = filled + 1
+            }
+        }
+        next = next + 1
+    }
+    if (filled != nodes.count)
+    {
+        return error(ModelError.Damaged)
+    }
+    return ok(order)
+}
+
+/// Первый скелет файла (`skins[0]`).
+realtime function Option<JsonValue> FirstSkin(JsonValue root)
+{
+    return match (root.Field("skins"))
+    {
+        Some(skins) => skins.Item(0)
+        None => Option.None
+    }
+}
+
+/// Узлы костей первого скелета.
+function Result<Array<uint32>, ModelError> ReadJoints(
+    shared Region frame,
+    JsonValue root,
+    index nodeCount
+)
+{
+    let list = match (FirstSkin(root))
+    {
+        Some(skin) => skin.Field("joints")
+        None => Option.None
+    }
+    mutable index count = 0
+    match (list)
+    {
+        Some(found) => count = found.Count()
+        None => {}
+    }
+    uint32 none = 0
+    var joints = match (frame.NewArray(count, none))
+    {
+        Ok(made) => made
+        Error(_) => return error(ModelError.RegionFull)
+    }
+    match (list)
+    {
+        Some(found) =>
+        {
+            for (let number in 0..count)
+            {
+                let node = match (found.Item(number))
+                {
+                    Some(value) => value.Integer().Or(-1)
+                    None => -1
+                }
+                if (node < 0 || node >= int64.FromWrapping(nodeCount))
+                {
+                    return error(ModelError.Damaged)
+                }
+                joints[number] = uint32.FromWrapping(node)
+            }
+        }
+        None => {}
+    }
+    return ok(joints)
+}
+
+/// Обратные матрицы привязки костей (их нет в файле — единичные).
+function Result<Array<Matrix4>, ModelError> ReadInverseBinds(
+    shared Region frame,
+    JsonValue root,
+    Array<uint8> binary,
+    index jointCount
+)
+{
+    var matrices = match (frame.NewArray(jointCount, Matrix4.Identity()))
+    {
+        Ok(made) => made
+        Error(_) => return error(ModelError.RegionFull)
+    }
+    let number = match (FirstSkin(root))
+    {
+        Some(skin) => IntegerField(skin, "inverseBindMatrices")
+        None => Option.None
+    }
+    match (number)
+    {
+        Some(found) =>
+        {
+            let accessor = try ReadAccessor(frame, root, binary.count, found, 16)
+            if (accessor.count < jointCount || accessor.componentType != Float)
+            {
+                return error(ModelError.Damaged)
+            }
+            for (let joint in 0..jointCount)
+            {
+                matrices[joint] = Matrix4{
+                    column0: ColumnOf(binary, accessor, joint, 0),
+                    column1: ColumnOf(binary, accessor, joint, 4),
+                    column2: ColumnOf(binary, accessor, joint, 8),
+                    column3: ColumnOf(binary, accessor, joint, 12)
+                }
+            }
+        }
+        None => {}
+    }
+    return ok(matrices)
+}
+
+/// Четыре части элемента подряд, начиная с `first`.
+realtime function vector4_float32 ColumnOf(
+    Array<uint8> binary,
+    Accessor accessor,
+    index element,
+    index first
+)
+{
+    return vector4_float32{
+        x: ReadComponent(binary, accessor, element, first),
+        y: ReadComponent(binary, accessor, element, first + 1),
+        z: ReadComponent(binary, accessor, element, first + 2),
+        w: ReadComponent(binary, accessor, element, first + 3)
+    }
+}
+
+/// Каналов во всех анимациях.
+function Result<index, ModelError> CountChannels(JsonValue root)
+{
+    let list = match (root.Field("animations"))
+    {
+        Some(list) => list
+        None => return ok(0)
+    }
+    mutable index total = 0
+    for (let number in 0..list.Count())
+    {
+        match (list.Item(number))
+        {
+            Some(animation) => total = total + CountOf(animation, "channels")
+            None => return error(ModelError.Damaged)
+        }
+    }
+    return ok(total)
+}
+
+/// Анимации и их каналы (каналы весов морфов пропускаются: морфов нет).
+function Result<Array<ModelAnimation>, ModelError> ReadAnimations(
+    shared Region frame,
+    JsonValue root,
+    Array<uint8> binary,
+    index nodeCount,
+    exclusive Array<ModelChannel> channels
+)
+{
+    let count = CountOf(root, "animations")
+    let empty = ModelAnimation{firstChannel: 0, channelCount: 0, duration: 0.0}
+    var animations = match (frame.NewArray(count, empty))
+    {
+        Ok(made) => made
+        Error(_) => return error(ModelError.RegionFull)
+    }
+    let list = match (root.Field("animations"))
+    {
+        Some(list) => list
+        None => return ok(animations)
+    }
+    mutable index filled = 0
+    for (let number in 0..count)
+    {
+        let animation = match (list.Item(number))
+        {
+            Some(animation) => animation
+            None => return error(ModelError.Damaged)
+        }
+        let samplers = match (animation.Field("samplers"))
+        {
+            Some(samplers) => samplers
+            None => return error(ModelError.Damaged)
+        }
+        let channelList = match (animation.Field("channels"))
+        {
+            Some(found) => found
+            None => return error(ModelError.Damaged)
+        }
+        let first = filled
+        mutable float32 duration = 0.0
+        for (let place in 0..channelList.Count())
+        {
+            let channel = match (channelList.Item(place))
+            {
+                Some(channel) => channel
+                None => return error(ModelError.Damaged)
+            }
+            let target = match (channel.Field("target"))
+            {
+                Some(target) => target
+                None => return error(ModelError.Damaged)
+            }
+            let path = match (TextField(target, "path", frame))
+            {
+                Some(path) => path
+                None => return error(ModelError.Damaged)
+            }
+            mutable uint32 kind = TranslationPath
+            mutable index components = 3
+            if (path == "rotation")
+            {
+                kind = RotationPath
+                components = 4
+            }
+            else if (path == "scale")
+            {
+                kind = ScalePath
+            }
+            else if (path != "translation")
+            {
+                // Веса морфов — не узлы: пропускаются.
+                continue
+            }
+            let node = IntegerField(target, "node").Or(-1)
+            if (node < 0 || node >= int64.FromWrapping(nodeCount))
+            {
+                return error(ModelError.Damaged)
+            }
+            let sampler = match (ItemOf(samplers, IntegerField(channel, "sampler").Or(-1)))
+            {
+                Some(sampler) => sampler
+                None => return error(ModelError.Damaged)
+            }
+            let times = try ReadAccessor(
+                frame,
+                root,
+                binary.count,
+                IntegerField(sampler, "input").Or(-1),
+                1
+            )
+            let values = try ReadAccessor(
+                frame,
+                root,
+                binary.count,
+                IntegerField(sampler, "output").Or(-1),
+                components
+            )
+            mutable uint32 interpolation = LinearKeys
+            match (TextField(sampler, "interpolation", frame))
+            {
+                Some(found) =>
+                {
+                    if (found == "STEP")
+                    {
+                        interpolation = StepKeys
+                    }
+                    else if (found == "CUBICSPLINE")
+                    {
+                        interpolation = CubicKeys
+                    }
+                }
+                None => {}
+            }
+            mutable index perKey = 1
+            if (interpolation == CubicKeys)
+            {
+                perKey = 3
+            }
+            if (times.componentType != Float ||
+                times.count == 0 ||
+                values.count != times.count * perKey)
+            {
+                return error(ModelError.Damaged)
+            }
+            let last = ReadComponent(binary, times, times.count - 1, 0)
+            if (last > duration)
+            {
+                duration = last
+            }
+            if (filled >= channels.count)
+            {
+                return error(ModelError.Damaged)
+            }
+            channels[filled] = ModelChannel{
+                node: index.FromWrapping(node),
+                path: kind,
+                interpolation: interpolation,
+                times: times,
+                values: values
+            }
+            filled = filled + 1
+        }
+        animations[number] = ModelAnimation{
+            firstChannel: first,
+            channelCount: filled - first,
+            duration: duration
+        }
+    }
+    return ok(animations)
 }
 
 // ----- Чтение JSON -----
