@@ -61,6 +61,10 @@ pub struct GpuProgram {
     pub words: Vec<u32>,
     pub kernels: Vec<KernelInterface>,
     pub shaders: Vec<ShaderInterface>,
+    /// Константы рисунка: значения вершинных шейдеров — в байтах `0..shader_push_split`,
+    /// пиксельных — в `shader_push_split..shader_push_end`.
+    pub shader_push_split: u32,
+    pub shader_push_end: u32,
 }
 
 /// Что шейдер берёт и отдаёт.
@@ -78,7 +82,7 @@ pub struct ShaderInterface {
     pub textures: Vec<TextureBinding>,
     pub arrays: Vec<ArrayBinding>,
     /// Константы рисунка (остальные параметры): конец блока и смещения значений. Значения
-    /// вершинного шейдера — в байтах 0…63, пиксельного — в 64…127 (`SHADER_PUSH_HALF`).
+    /// вершинного шейдера — с байта 0, пиксельного — с `GpuProgram::shader_push_split`.
     pub push_constant_size: u32,
     pub value_offsets: Vec<u32>,
     /// Размер структуры входа в раскладке процессора — шаг массива вершин.
@@ -90,8 +94,9 @@ pub struct ShaderInterface {
     pub instance_stride: u32,
 }
 
-/// Граница констант рисунка: вершинный шейдер — до неё, пиксельный — после.
-pub const SHADER_PUSH_HALF: u64 = 64;
+/// Больше байтов констант рисунка (вершинный и пиксельный вместе) не бывает ни у одной
+/// видеокарты ПК; у конкретной — `maxPushConstantsSize` (не меньше 128).
+pub const SHADER_PUSH_LIMIT: u64 = 256;
 
 /// Текстуры и массивы шейдеров в одном наборе 0 конвейера: пиксельного — привязки 0…15,
 /// вершинного — 16…31, чтобы они не делили привязки.

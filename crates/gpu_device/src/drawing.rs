@@ -9,7 +9,7 @@
 use std::ffi::CString;
 
 use gpu_code::simulator::{GpuTrap, ImageSize};
-use gpu_code::{GpuProgram, SHADER_PUSH_HALF, ShaderInterface};
+use gpu_code::{GpuProgram, ShaderInterface};
 use intermediate_representation::{IntegerType, IrType, ShaderStage};
 
 use crate::vulkan::{self, NonDispatchable, structure};
@@ -69,6 +69,12 @@ impl GpuDevice {
     /// Рисует треугольники на видеокарте. Ответ — ловушка шейдера, если была.
     pub fn draw(&self, program: &GpuProgram, call: DrawCall) -> Result<Option<GpuTrap>, String> {
         self.check_float_rules()?;
+        if program.shader_push_end > self.push_constant_limit {
+            return Err(format!(
+                "the values of the shaders take {} bytes, but {} gives only {}",
+                program.shader_push_end, self.name, self.push_constant_limit
+            ));
+        }
         if let Some(missing) = &self.missing_shader_writes {
             return Err(format!(
                 "the video card cannot record traps in shaders ({missing} is not supported)"
@@ -568,17 +574,17 @@ impl Run<'_> {
                 let textures_layout = self.set_layout(&bindings, shader_stages)?;
                 let traps_layout = self.storage_set_layout(&[0], shader_stages)?;
                 let set_layouts = [textures_layout, traps_layout];
-                let half = SHADER_PUSH_HALF as u32;
+                let split = program.shader_push_split;
                 let push_ranges = [
                     vulkan::PushConstantRange {
                         stageFlags: vulkan::STAGE_VERTEX,
                         offset: 0,
-                        size: half,
+                        size: split,
                     },
                     vulkan::PushConstantRange {
                         stageFlags: vulkan::STAGE_FRAGMENT,
-                        offset: half,
-                        size: half,
+                        offset: split,
+                        size: program.shader_push_end - split,
                     },
                 ];
                 let layout_info = vulkan::PipelineLayoutCreateInfo {
@@ -807,7 +813,8 @@ impl Run<'_> {
         };
         let (set_layouts, pipeline_layout, pipeline) =
             (cached.set_layouts, cached.layout, cached.pipeline);
-        let half = SHADER_PUSH_HALF as u32;
+        let split = program.shader_push_split;
+        let push_end = program.shader_push_end;
 
         // Наборы: текстуры и ловушки.
         let sets = self.descriptor_sets(&set_layouts, &bindings)?;
@@ -841,7 +848,7 @@ impl Run<'_> {
 
         // Команды.
         let mut push_bytes = call.push_constants.to_vec();
-        push_bytes.resize(2 * half as usize, 0);
+        push_bytes.resize(push_end as usize, 0);
         let command_buffer = self.command_buffer()?;
         self.upload_textures(
             command_buffer,
@@ -918,16 +925,16 @@ impl Run<'_> {
                 pipeline_layout,
                 vulkan::STAGE_VERTEX,
                 0,
-                half,
+                split,
                 push_bytes.as_ptr().cast(),
             );
             (functions.CmdPushConstants)(
                 command_buffer,
                 pipeline_layout,
                 vulkan::STAGE_FRAGMENT,
-                half,
-                half,
-                push_bytes[half as usize..].as_ptr().cast(),
+                split,
+                push_end - split,
+                push_bytes[split as usize..].as_ptr().cast(),
             );
             let mut vertex_buffers = vec![vertex_place.0];
             let mut vertex_offsets = vec![vertex_place.1];

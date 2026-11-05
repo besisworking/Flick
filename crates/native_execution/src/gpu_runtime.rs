@@ -652,9 +652,9 @@ impl GpuRunner {
         } else {
             None
         };
-        // Значения шейдеров: константы (вершинный — 0…63, пиксельный — 64…127) и текстуры
+        // Значения шейдеров: константы (вершинный — с 0, пиксельный — с `shader_push_split`) и текстуры
         // пиксельного шейдера.
-        let mut push = vec![0u8; 128];
+        let mut push = vec![0u8; self.program.shader_push_end.max(4) as usize];
         let mut textures = vec![Vec::new(); fragment_plan.binding_end.max(vertex_plan.binding_end)];
         let mut images = Vec::new();
         for plan in [vertex_plan, fragment_plan] {

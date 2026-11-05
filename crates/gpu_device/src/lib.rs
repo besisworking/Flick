@@ -33,6 +33,9 @@ pub struct GpuDevice {
     queue_family: u32,
     memory: vulkan::PhysicalDeviceMemoryProperties,
     name: String,
+    /// Сколько байтов констант запуска и рисунка даёт видеокарта (`maxPushConstantsSize`,
+    /// Vulkan обещает не меньше 128).
+    push_constant_limit: u32,
     /// Чего не хватает видеокарте, чтобы шейдеры записывали ловушки (`None` — всё есть).
     missing_shader_writes: Option<String>,
     /// Умеет ли видеокарта считать дробные строго (`±0`, NaN, бесконечности):
@@ -218,6 +221,7 @@ impl GpuDevice {
                 memoryHeaps: [vulkan::MemoryHeap::default(); 16],
             },
             name: String::new(),
+            push_constant_limit: 128,
             missing_shader_writes: None,
             keeps_float_rules: false,
             shared: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -282,6 +286,10 @@ impl GpuDevice {
                 .position(|&byte| byte == 0)
                 .unwrap_or(name_bytes.len());
             let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
+            // Ограничения (`VkPhysicalDeviceLimits`) — с байта 296; `maxPushConstantsSize` —
+            // девятое число в них.
+            let push_limit =
+                u32::from_le_bytes([bytes[328], bytes[329], bytes[330], bytes[331]]).max(128);
             let mut family_count = 0;
             unsafe {
                 (functions.GetPhysicalDeviceQueueFamilyProperties)(
@@ -306,7 +314,14 @@ impl GpuDevice {
             }) else {
                 continue;
             };
-            candidates.push((number, physical, device_type, name, family as u32));
+            candidates.push((
+                number,
+                physical,
+                device_type,
+                name,
+                family as u32,
+                push_limit,
+            ));
         }
         let chosen = match wanted {
             Some(number) => candidates.iter().find(|candidate| candidate.0 == number),
@@ -317,7 +332,7 @@ impl GpuDevice {
                 .or_else(|| candidates.iter().find(|candidate| candidate.2 == 1))
                 .or_else(|| candidates.first()),
         };
-        let Some((_, physical, device_type, name, family)) = chosen.cloned() else {
+        let Some((_, physical, device_type, name, family, push_limit)) = chosen.cloned() else {
             return Err("there is no video card with a graphics and compute queue".to_string());
         };
         let kind = vulkan::DEVICE_TYPE_NAMES
@@ -325,6 +340,7 @@ impl GpuDevice {
             .copied()
             .unwrap_or("unknown");
         self.name = format!("{name} ({kind})");
+        self.push_constant_limit = push_limit;
         unsafe { (functions.GetPhysicalDeviceMemoryProperties)(physical, &mut self.memory) };
         // Запись в буферы из вершинных и пиксельных шейдеров (ловушки) — возможности,
         // которые включаются при создании устройства.

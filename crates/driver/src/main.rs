@@ -711,21 +711,32 @@ fn attach_video_card(
         }
         return Ok(());
     };
-    let refuse = |reason: String| {
+    // Без `--gpu` программа идёт дальше на процессоре, но об этом говорится: рисование на
+    // процессоре в десятки раз медленнее, и молча это выглядело бы как медленный язык.
+    // Нет видеокарты вовсе (проверки без окна) — только с `--time`.
+    let refuse = |reason: String, always: bool| {
         if required {
             eprintln!("error: `--gpu`: {reason}");
             Err(ExitCode::from(2))
         } else {
+            if always || options.show_time {
+                eprintln!("warning: kernels and drawing run on the processor: {reason}");
+            }
             Ok(())
         }
     };
     let program = match program {
         Ok(program) => program,
-        Err(error) => return refuse(format!("the kernels cannot run on a video card: {error}")),
+        Err(error) => {
+            return refuse(
+                format!("the kernels cannot run on a video card: {error}"),
+                true,
+            );
+        }
     };
     let device = match gpu_device::GpuDevice::open() {
         Ok(device) => device,
-        Err(error) => return refuse(format!("no video card: {error}")),
+        Err(error) => return refuse(format!("no video card: {error}"), false),
     };
     match native_execution::GpuRunner::new(device, program, module, &settings) {
         Ok(runner) => {
@@ -735,7 +746,7 @@ fn attach_video_card(
             native_execution::attach_gpu(runner);
             Ok(())
         }
-        Err(error) => refuse(error),
+        Err(error) => refuse(error, true),
     }
 }
 

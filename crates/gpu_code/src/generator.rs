@@ -11,7 +11,7 @@ use intermediate_representation::{
 
 use crate::spirv::{built_in, decoration, glsl, image, instruction, op, storage, string_words};
 use crate::{
-    ArrayBinding, GpuProgram, KernelInterface, SHADER_PUSH_HALF, Sampling, ShaderInterface,
+    ArrayBinding, GpuProgram, KernelInterface, SHADER_PUSH_LIMIT, Sampling, ShaderInterface,
     ShaderSlot, TextureBinding, trap_codes,
 };
 
@@ -215,6 +215,9 @@ pub(crate) struct Generator<'m> {
     textures: Vec<TextureVariable>,
     /// Функция точного остатка `float32` (`remainder_function`), если уже построена.
     remainder: Option<u32>,
+    /// Где в константах рисунка начинаются значения пиксельных шейдеров: сразу за самым
+    /// большим блоком вершинного шейдера программы (выравнивание 16).
+    fragment_push_start: u64,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -256,6 +259,7 @@ impl<'m> Generator<'m> {
             null_constants: HashMap::new(),
             textures: Vec::new(),
             remainder: None,
+            fragment_push_start: SHADER_PUSH_LIMIT,
         };
         // Shader; модель памяти Logical GLSL450; набор математики GLSL.std.450.
         instruction(&mut generator.capabilities, op::CAPABILITY, &[1]);
@@ -311,15 +315,33 @@ impl<'m> Generator<'m> {
         for (index, (kernel, group_size)) in kernels.iter().enumerate() {
             interfaces.push(self.emit_kernel(index, *kernel, *group_size)?);
         }
-        let mut shader_interfaces = Vec::new();
+        // Сначала вершинные шейдеры: их самый большой блок значений решает, где начнутся
+        // значения пиксельных.
+        let mut emitted: Vec<Option<ShaderInterface>> = vec![None; shaders.len()];
+        let mut vertex_end = 0;
         for (index, (shader, stage, instanced)) in shaders.iter().enumerate() {
-            shader_interfaces.push(self.emit_shader(
-                kernels.len() + index,
-                *shader,
-                *stage,
-                *instanced,
-            )?);
+            if *stage == ShaderStage::Vertex {
+                let interface =
+                    self.emit_shader(kernels.len() + index, *shader, *stage, *instanced)?;
+                vertex_end = vertex_end.max(u64::from(interface.push_constant_size));
+                emitted[index] = Some(interface);
+            }
         }
+        self.fragment_push_start = vertex_end.max(16).next_multiple_of(16);
+        for (index, (shader, stage, instanced)) in shaders.iter().enumerate() {
+            if *stage != ShaderStage::Vertex {
+                emitted[index] =
+                    Some(self.emit_shader(kernels.len() + index, *shader, *stage, *instanced)?);
+            }
+        }
+        let mut shader_interfaces: Vec<ShaderInterface> = emitted.into_iter().flatten().collect();
+        let shader_push_split = self.fragment_push_start as u32;
+        let shader_push_end = shader_interfaces
+            .iter()
+            .map(|interface| interface.push_constant_size)
+            .max()
+            .unwrap_or(0)
+            .max(shader_push_split + 4);
         while let Some(function) = self.pending.pop() {
             if self.emitted.insert(function) {
                 self.emit_function(function)?;
@@ -378,6 +400,8 @@ impl<'m> Generator<'m> {
             words,
             kernels: interfaces,
             shaders: shader_interfaces,
+            shader_push_split,
+            shader_push_end,
         })
     }
 
@@ -1400,18 +1424,20 @@ impl<'m> Generator<'m> {
         if !textures.is_empty() || !arrays.is_empty() {
             self.segment_bindings.insert(shader, (bindings, buffers));
         }
-        // Константы рисунка: вершинного шейдера — байты 0…63, пиксельного — 64…127, чтобы
-        // оба жили в одном конвейере (128 байтов Vulkan гарантирует на любой видеокарте).
+        // Константы рисунка: вершинного шейдера — с байта 0, пиксельного — сразу за самым
+        // большим блоком вершинных (оба живут в одном конвейере). Vulkan гарантирует 128
+        // байтов на обоих вместе, видеокарты ПК дают 256; сколько у этой — проверяет
+        // среда выполнения.
         let start = match stage {
             ShaderStage::Vertex => 0,
-            ShaderStage::Fragment => SHADER_PUSH_HALF,
+            ShaderStage::Fragment => self.fragment_push_start,
         };
         let (push_variable, value_offsets, end) =
             self.push_block(block_index, &[], start, &values, &name)?;
-        if end > start + SHADER_PUSH_HALF {
+        if end > SHADER_PUSH_LIMIT {
             return Err(format!(
-                "`{name}`: the values of a shader take {} bytes, more than {SHADER_PUSH_HALF}",
-                end - start
+                "`{name}`: the values of the shaders take {end} bytes, more than {SHADER_PUSH_LIMIT} \
+                 (pass large data in a `GpuArray`)"
             ));
         }
 
