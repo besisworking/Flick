@@ -380,6 +380,23 @@ may_block function Result<uint32, GpuError> Scene()
     far.Write(1, At(-1.6, 1.0, 0.4, 1.0, green))
     far.Write(2, At(1.0, -1.6, 0.4, 1.0, blue))
     try Gpu.DrawWithDepth(Pass, Fill, far, frame, depth, 0.1)
+    // Процессор между рисованиями: картинки живут у видеокарты, а процессор пишет точку
+    // цели, заливает глубину и читает её — каждый раз с точками, которые нарисованы.
+    frame.Write(0, 0, vector4_float32{x: 1.0, y: 1.0, z: 1.0, w: 1.0})
+    depth.Clear()
+    try Gpu.DrawWithDepth(Pass, Fill, far, frame, depth, 0.1)
+    mutable uint32 covered = 0
+    for (let y in 0..height)
+    {
+        for (let x in 0..width)
+        {
+            if (depth.Read(x, y) < 1.0)
+            {
+                covered = covered + 1
+            }
+        }
+    }
+    Console.PrintLine(covered)
     var glass = try Gpu.NewArray(3, At(-0.5, -0.5, 0.1, 1.0, vector4_float32{x: 1.0, y: 1.0, z: 1.0, w: 0.6}))
     glass.Write(1, At(0.8, -0.2, 0.1, 1.0, vector4_float32{x: 0.0, y: 1.0, z: 1.0, w: 0.3}))
     glass.Write(2, At(0.1, 0.9, 0.1, 1.0, vector4_float32{x: 1.0, y: 0.0, z: 1.0, w: 0.9}))

@@ -780,6 +780,11 @@ extern "C" fn flick_runtime_screen_show(
     height: u32,
     srgb: i8,
 ) -> i8 {
+    if let Some(shown) = gpu_runtime::present_frame(address, width, height, srgb != 0) {
+        return screen_status(shown);
+    }
+    // Кадр, нарисованный видеокартой, — сначала в память программы.
+    gpu_runtime::read_points(address as *const u8, count * 4);
     let texels: &[u32] = if count == 0 {
         &[]
     } else {
@@ -787,9 +792,6 @@ extern "C" fn flick_runtime_screen_show(
         // (регион выравнивает элементы); срез живёт только во время вызова.
         unsafe { std::slice::from_raw_parts(address as *const u32, count as usize) }
     };
-    if let Some(shown) = gpu_runtime::present_frame(address, width, height, srgb != 0) {
-        return screen_status(shown);
-    }
     screen_status(screen::show(texels, width, height, srgb != 0))
 }
 
@@ -1409,6 +1411,10 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     builder.symbol(
         machine_code::GPU_DRAW_NAME,
         gpu_runtime::flick_runtime_gpu_draw as *const u8,
+    );
+    builder.symbol(
+        machine_code::GPU_HOST_ACCESS_NAME,
+        gpu_runtime::flick_runtime_gpu_host_access as *const u8,
     );
     builder.symbol(
         PAUSE_PROCESSOR_NAME,

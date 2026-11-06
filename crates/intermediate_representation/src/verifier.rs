@@ -979,6 +979,15 @@ impl FunctionVerifier<'_> {
                 }
                 self.expect_result(&result_type, &IrType::Boolean);
             }
+            Operation::GpuHostAccess { texels, .. } => {
+                if !matches!(self.value_type(*texels), IrType::Array(_)) {
+                    self.error(format!(
+                        "`gpu_host_access` of v{}, which is not an array",
+                        texels.0
+                    ));
+                }
+                self.expect_result(&result_type, &IrType::Boolean);
+            }
             Operation::ClockSleep { microseconds } => {
                 self.expect_type(
                     *microseconds,

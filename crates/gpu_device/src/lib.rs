@@ -10,6 +10,7 @@
 mod drawing;
 mod library;
 mod present;
+mod resident;
 mod textures;
 pub mod vulkan;
 
@@ -23,6 +24,7 @@ use gpu_code::{GpuProgram, KernelInterface};
 use vulkan::{Functions, Handle, NonDispatchable, structure};
 
 pub use present::{PresentOutcome, Presenter};
+pub use resident::{ResidentState, resident_generation, residents_exist};
 
 /// Открытая видеокарта: экземпляр Vulkan, устройство и очередь вычислений.
 pub struct GpuDevice {
@@ -52,6 +54,8 @@ pub struct GpuDevice {
     /// миллисекунды, а игра рисует каждый кадр).
     spare_buffers: std::sync::Mutex<Vec<Buffer>>,
     spare_images: std::sync::Mutex<Vec<drawing::Image>>,
+    /// Картинки текстур и буферов глубины, живущие в памяти видеокарты (`resident`).
+    residents: std::sync::Mutex<resident::Residents>,
     /// Выбранная видеокарта (для вывода на экран).
     physical: Handle,
     /// Функции вывода на экран: `None` — драйвер не умеет выводить в окно (нет расширений).
@@ -103,6 +107,8 @@ pub(crate) fn program_hash(words: &[u32]) -> u64 {
 struct SharedAllocation {
     buffer: NonDispatchable,
     memory: NonDispatchable,
+    /// Где память видна процессору.
+    address: usize,
 }
 
 /// Общая память: процессор пишет и читает её по `address`, видеокарта получает её как
@@ -229,6 +235,7 @@ impl GpuDevice {
             pipelines: std::sync::Mutex::new(std::collections::HashMap::new()),
             spare_buffers: std::sync::Mutex::new(Vec::new()),
             spare_images: std::sync::Mutex::new(Vec::new()),
+            residents: std::sync::Mutex::new(std::collections::HashMap::new()),
             physical: std::ptr::null_mut(),
             present_functions,
         };
@@ -542,7 +549,14 @@ impl GpuDevice {
         self.shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, SharedAllocation { buffer, memory });
+            .insert(
+                id,
+                SharedAllocation {
+                    buffer,
+                    memory,
+                    address: mapped as usize,
+                },
+            );
         Ok(SharedMemory {
             id,
             address: mapped.cast(),
@@ -552,6 +566,7 @@ impl GpuDevice {
 
     /// Возвращает общую память (её адрес больше не годен).
     pub fn release_shared(&self, id: u64) {
+        self.forget_residents_of(id);
         let allocation = self
             .shared
             .lock()
@@ -612,6 +627,7 @@ impl Drop for GpuDevice {
         unsafe {
             if !self.device.is_null() {
                 (self.functions.DeviceWaitIdle)(self.device);
+                self.forget_all_residents();
                 let shared = std::mem::take(
                     &mut *self
                         .shared
@@ -703,6 +719,10 @@ struct Run<'d> {
     command_pools: Vec<NonDispatchable>,
     fences: Vec<NonDispatchable>,
     images: Vec<drawing::Image>,
+    /// Картинки в памяти видеокарты, с которыми работает запуск (`resident`).
+    resident_uses: Vec<resident::ResidentUse>,
+    /// Заменённые картинки: уничтожаются после работы.
+    retired: Vec<resident::Resident>,
     /// Сэмплеры по способам чтения (создаются при первой нужде).
     samplers: Vec<(gpu_code::Sampling, NonDispatchable)>,
     render_passes: Vec<NonDispatchable>,
@@ -722,6 +742,8 @@ impl<'d> Run<'d> {
             command_pools: Vec::new(),
             fences: Vec::new(),
             images: Vec::new(),
+            resident_uses: Vec::new(),
+            retired: Vec::new(),
             samplers: Vec::new(),
             render_passes: Vec::new(),
             framebuffers: Vec::new(),
@@ -1166,6 +1188,7 @@ impl<'d> Run<'d> {
             })
             .collect();
         let command_buffer = self.command_buffer()?;
+        self.prepare_residents(command_buffer);
         self.upload_textures(
             command_buffer,
             &textures,
@@ -1200,6 +1223,7 @@ impl<'d> Run<'d> {
         );
         self.barrier_before_reading(command_buffer);
         self.submit_and_wait(command_buffer)?;
+        self.commit_residents();
 
         // Ответ: массивы и записанные картинки — обратно в байты запуска, ловушка — из её
         // буфера.
@@ -1429,6 +1453,10 @@ impl Drop for Run<'_> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for image in self.images.drain(..) {
+                // Картинки памяти видеокарты живут дольше запуска.
+                if image.borrowed {
+                    continue;
+                }
                 if image.view != 0 && spare_images.len() < SPARE_IMAGES {
                     spare_images.push(image);
                     continue;
@@ -1440,6 +1468,7 @@ impl Drop for Run<'_> {
                 (functions.FreeMemory)(device, image.memory, std::ptr::null());
             }
             drop(spare_images);
+            self.destroy_retired();
             for &pipeline in &self.pipelines {
                 (functions.DestroyPipeline)(device, pipeline, std::ptr::null());
             }

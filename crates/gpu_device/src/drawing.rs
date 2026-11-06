@@ -12,6 +12,7 @@ use gpu_code::simulator::{GpuTrap, ImageSize};
 use gpu_code::{GpuProgram, ShaderInterface};
 use intermediate_representation::{IntegerType, IrType, ShaderStage};
 
+use crate::resident::{ResidentKind, ViewKind, transition};
 use crate::vulkan::{self, NonDispatchable, structure};
 use crate::{CachedPipeline, GpuDevice, PipelineKey, Run, SharedDrawing, check, program_hash};
 
@@ -168,6 +169,8 @@ pub(crate) struct Image {
     /// Как создана: формат, назначение, часть, ширина, высота, уровни, уровни вида — по
     /// этому картинка из запаса подходит новому запуску.
     pub(crate) kind: [u32; 7],
+    /// Картинка памяти видеокарты (`resident`): запуск её не уничтожает.
+    pub(crate) borrowed: bool,
 }
 
 impl Run<'_> {
@@ -259,6 +262,7 @@ impl Run<'_> {
             memory,
             view: 0,
             kind,
+            borrowed: false,
         });
         let index = self.images.len() - 1;
         check(
@@ -303,8 +307,6 @@ impl Run<'_> {
         let device = self.device.device;
         let (width, height) = (call.width, call.height);
         let has_depth = call.depth.is_some() || call.shared.depth.is_some();
-        let pixel_bytes = u64::from(width) * u64::from(height) * 4;
-        let target_bytes = pixel_bytes * if call.float_target { 4 } else { 1 };
         let target_format = crate::textures::texture_format(call.float_target, call.srgb_target);
 
         // Буферы: вершины, точки цели, глубина, ловушки — общая память как есть, остальное —
@@ -327,52 +329,74 @@ impl Run<'_> {
                 }
             })
         };
-        let (color_place, color_copy) = match call.shared.target {
-            Some(span) => (self.shared_place(span, target_bytes)?, None),
+        let transfer =
+            vulkan::IMAGE_USAGE_TRANSFER_SOURCE | vulkan::IMAGE_USAGE_TRANSFER_DESTINATION;
+        // Цель и глубина: в общей памяти — картинки памяти видеокарты (`resident`), иначе —
+        // картинки запуска, в которые процессорные байты копируются через буферы (`copied`:
+        // номер картинки, буфер, часть).
+        let mut copied: Vec<(usize, usize, u32)> = Vec::new();
+        let color_image = match call.shared.target {
+            Some(span) => self.use_resident(
+                span,
+                ResidentKind::Color {
+                    float: call.float_target,
+                    srgb: call.srgb_target,
+                    width,
+                    height,
+                    levels: 1,
+                },
+                ViewKind::Attachment,
+                true,
+                vulkan::LAYOUT_COLOR_ATTACHMENT,
+            )?,
             None => {
                 let buffer = self.buffer(call.target)?;
-                ((self.buffers[buffer].buffer, 0), Some(buffer))
+                let image = self.image(
+                    target_format,
+                    transfer | vulkan::IMAGE_USAGE_COLOR_ATTACHMENT,
+                    vulkan::ASPECT_COLOR,
+                    width,
+                    height,
+                    (1, 1),
+                )?;
+                copied.push((image, buffer, vulkan::ASPECT_COLOR));
+                image
             }
         };
-        let (depth_place, depth_copy) = match (call.shared.depth, &call.depth) {
-            (Some(span), _) => (Some(self.shared_place(span, pixel_bytes)?), None),
+        let depth_image = match (call.shared.depth, &call.depth) {
+            (Some(span), _) => Some(self.use_resident(
+                span,
+                ResidentKind::Depth { width, height },
+                ViewKind::Depth,
+                true,
+                vulkan::LAYOUT_DEPTH_ATTACHMENT,
+            )?),
             (None, Some(depth)) => {
                 let bytes: Vec<u8> = depth.iter().flat_map(|value| value.to_le_bytes()).collect();
                 let buffer = self.buffer(&bytes)?;
-                (Some((self.buffers[buffer].buffer, 0)), Some(buffer))
+                let image = self.image(
+                    vulkan::FORMAT_D32_FLOAT,
+                    transfer | vulkan::IMAGE_USAGE_DEPTH_ATTACHMENT,
+                    vulkan::ASPECT_DEPTH,
+                    width,
+                    height,
+                    (1, 1),
+                )?;
+                copied.push((image, buffer, vulkan::ASPECT_DEPTH));
+                Some(image)
             }
-            (None, None) => (None, None),
+            (None, None) => None,
         };
         let trap_buffer = self.buffer(&gpu_code::NO_TRAP)?;
 
-        // Картинки: цель и глубина.
-        let transfer =
-            vulkan::IMAGE_USAGE_TRANSFER_SOURCE | vulkan::IMAGE_USAGE_TRANSFER_DESTINATION;
-        let color_image = self.image(
-            target_format,
-            transfer | vulkan::IMAGE_USAGE_COLOR_ATTACHMENT,
-            vulkan::ASPECT_COLOR,
-            width,
-            height,
-            (1, 1),
-        )?;
-        let depth_image = if has_depth {
-            Some(self.image(
-                vulkan::FORMAT_D32_FLOAT,
-                transfer | vulkan::IMAGE_USAGE_DEPTH_ATTACHMENT,
-                vulkan::ASPECT_DEPTH,
-                width,
-                height,
-                (1, 1),
-            )?)
-        } else {
-            None
-        };
-
-        // Проход: цель (и глубина) загружаются и сохраняются.
-        let mut attachments = vec![attachment(target_format)];
+        // Проход: цель (и глубина) загружаются и сохраняются; раскладки до и после прохода
+        // ставят барьеры (`prepare_residents` и копирования).
+        let mut attachments = vec![attachment(target_format, vulkan::LAYOUT_COLOR_ATTACHMENT)];
         if has_depth {
-            attachments.push(attachment(vulkan::FORMAT_D32_FLOAT));
+            attachments.push(attachment(
+                vulkan::FORMAT_D32_FLOAT,
+                vulkan::LAYOUT_DEPTH_ATTACHMENT,
+            ));
         }
         let color_reference = vulkan::AttachmentReference {
             attachment: 0,
@@ -409,9 +433,9 @@ impl Run<'_> {
             vulkan::SubpassDependency {
                 srcSubpass: vulkan::SUBPASS_EXTERNAL,
                 dstSubpass: 0,
-                srcStageMask: vulkan::PIPELINE_STAGE_TRANSFER,
+                srcStageMask: vulkan::PIPELINE_STAGE_ALL_COMMANDS,
                 dstStageMask: attachment_stages,
-                srcAccessMask: vulkan::ACCESS_TRANSFER_WRITE,
+                srcAccessMask: vulkan::ACCESS_MEMORY_WRITE,
                 dstAccessMask: attachment_access,
                 dependencyFlags: 0,
             },
@@ -419,9 +443,9 @@ impl Run<'_> {
                 srcSubpass: 0,
                 dstSubpass: vulkan::SUBPASS_EXTERNAL,
                 srcStageMask: attachment_stages,
-                dstStageMask: vulkan::PIPELINE_STAGE_TRANSFER,
+                dstStageMask: vulkan::PIPELINE_STAGE_ALL_COMMANDS,
                 srcAccessMask: vulkan::ACCESS_COLOR_WRITE | vulkan::ACCESS_DEPTH_WRITE,
-                dstAccessMask: vulkan::ACCESS_TRANSFER_READ,
+                dstAccessMask: vulkan::ACCESS_MEMORY_READ | vulkan::ACCESS_MEMORY_WRITE,
                 dependencyFlags: 0,
             },
         ];
@@ -855,43 +879,42 @@ impl Run<'_> {
             &textures,
             vulkan::PIPELINE_STAGE_VERTEX_SHADER | vulkan::PIPELINE_STAGE_FRAGMENT_SHADER,
         );
-        let mut targets = vec![(color_image, color_place, vulkan::ASPECT_COLOR)];
-        if let (Some(image), Some(place)) = (depth_image, depth_place) {
-            targets.push((image, place, vulkan::ASPECT_DEPTH));
-        }
+        self.prepare_residents(command_buffer);
+        let attachment_layout = |aspect: u32| {
+            if aspect == vulkan::ASPECT_DEPTH {
+                vulkan::LAYOUT_DEPTH_ATTACHMENT
+            } else {
+                vulkan::LAYOUT_COLOR_ATTACHMENT
+            }
+        };
         unsafe {
-            // Байты процессора → картинки.
-            for &(image, _, aspect) in &targets {
-                let barrier = image_barrier(
-                    self.images[image].image,
-                    aspect,
-                    0,
-                    vulkan::ACCESS_TRANSFER_WRITE,
+            // Байты процессора → картинки запуска.
+            for &(image, buffer, aspect) in &copied {
+                let image = self.images[image].image;
+                transition(
+                    functions,
+                    command_buffer,
+                    image,
+                    whole(aspect),
                     vulkan::LAYOUT_UNDEFINED,
                     vulkan::LAYOUT_TRANSFER_DESTINATION,
                 );
-                (functions.CmdPipelineBarrier)(
-                    command_buffer,
-                    vulkan::PIPELINE_STAGE_TOP_OF_PIPE,
-                    vulkan::PIPELINE_STAGE_TRANSFER,
-                    0,
-                    0,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                    1,
-                    &barrier,
-                );
-            }
-            for &(image, (buffer, offset), aspect) in &targets {
-                let region = copy_region(aspect, width, height, offset);
+                let region = copy_region(aspect, width, height, 0);
                 (functions.CmdCopyBufferToImage)(
                     command_buffer,
-                    buffer,
-                    self.images[image].image,
+                    self.buffers[buffer].buffer,
+                    image,
                     vulkan::LAYOUT_TRANSFER_DESTINATION,
                     1,
                     &region,
+                );
+                transition(
+                    functions,
+                    command_buffer,
+                    image,
+                    whole(aspect),
+                    vulkan::LAYOUT_TRANSFER_DESTINATION,
+                    attachment_layout(aspect),
                 );
             }
             let begin = vulkan::RenderPassBeginInfo {
@@ -954,14 +977,23 @@ impl Run<'_> {
                 (functions.CmdDraw)(command_buffer, vertex_count, call.instance_count, 0, 0);
             }
             (functions.CmdEndRenderPass)(command_buffer);
-            // Картинки → байты процессора.
-            for &(image, (buffer, offset), aspect) in &targets {
-                let region = copy_region(aspect, width, height, offset);
+            // Картинки запуска → байты процессора.
+            for &(image, buffer, aspect) in &copied {
+                let image = self.images[image].image;
+                transition(
+                    functions,
+                    command_buffer,
+                    image,
+                    whole(aspect),
+                    attachment_layout(aspect),
+                    vulkan::LAYOUT_TRANSFER_SOURCE,
+                );
+                let region = copy_region(aspect, width, height, 0);
                 (functions.CmdCopyImageToBuffer)(
                     command_buffer,
-                    self.images[image].image,
+                    image,
                     vulkan::LAYOUT_TRANSFER_SOURCE,
-                    buffer,
+                    self.buffers[buffer].buffer,
                     1,
                     &region,
                 );
@@ -969,10 +1001,18 @@ impl Run<'_> {
         }
         self.barrier_before_reading(command_buffer);
         self.submit_and_wait(command_buffer)?;
+        self.commit_residents();
 
-        if let Some(buffer) = color_copy {
+        let copy_of = |aspect: u32| {
+            copied
+                .iter()
+                .find(|(_, _, copied_aspect)| *copied_aspect == aspect)
+                .map(|&(_, buffer, _)| buffer)
+        };
+        if let Some(buffer) = copy_of(vulkan::ASPECT_COLOR) {
             self.read_buffer(buffer, call.target)?;
         }
+        let depth_copy = copy_of(vulkan::ASPECT_DEPTH);
         if let (Some(depth), Some(buffer)) = (call.depth, depth_copy) {
             let mut bytes = vec![0u8; depth.len() * 4];
             self.read_buffer(buffer, &mut bytes)?;
@@ -987,7 +1027,7 @@ impl Run<'_> {
 }
 
 /// Вложение прохода: прежнее содержимое загружается, новое сохраняется.
-fn attachment(format: u32) -> vulkan::AttachmentDescription {
+fn attachment(format: u32, layout: u32) -> vulkan::AttachmentDescription {
     vulkan::AttachmentDescription {
         flags: 0,
         format,
@@ -996,8 +1036,8 @@ fn attachment(format: u32) -> vulkan::AttachmentDescription {
         storeOp: vulkan::ATTACHMENT_STORE,
         stencilLoadOp: vulkan::ATTACHMENT_LOAD_DONT_CARE,
         stencilStoreOp: vulkan::ATTACHMENT_STORE_DONT_CARE,
-        initialLayout: vulkan::LAYOUT_TRANSFER_DESTINATION,
-        finalLayout: vulkan::LAYOUT_TRANSFER_SOURCE,
+        initialLayout: layout,
+        finalLayout: layout,
     }
 }
 
@@ -1024,28 +1064,6 @@ fn whole(aspect: u32) -> vulkan::ImageSubresourceRange {
         levelCount: 1,
         baseArrayLayer: 0,
         layerCount: 1,
-    }
-}
-
-fn image_barrier(
-    image: NonDispatchable,
-    aspect: u32,
-    source_access: u32,
-    destination_access: u32,
-    old_layout: u32,
-    new_layout: u32,
-) -> vulkan::ImageMemoryBarrier {
-    vulkan::ImageMemoryBarrier {
-        sType: structure::IMAGE_MEMORY_BARRIER,
-        pNext: std::ptr::null(),
-        srcAccessMask: source_access,
-        dstAccessMask: destination_access,
-        oldLayout: old_layout,
-        newLayout: new_layout,
-        srcQueueFamilyIndex: vulkan::QUEUE_FAMILY_IGNORED,
-        dstQueueFamilyIndex: vulkan::QUEUE_FAMILY_IGNORED,
-        image,
-        subresourceRange: whole(aspect),
     }
 }
 

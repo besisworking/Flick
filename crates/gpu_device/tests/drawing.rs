@@ -793,6 +793,13 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
         assert_eq!(trap, None);
     }
     if let Some(layout) = shared {
+        // Цель и глубина живут картинками в памяти видеокарты: их точки возвращаются в
+        // общую память, только когда о них просят.
+        for offset in [layout.target, layout.depth] {
+            device
+                .download_resident(layout.span(offset, pixels * 4))
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
         target.copy_from_slice(layout.bytes(layout.target, pixels * 4));
         for (value, chunk) in depth
             .iter_mut()

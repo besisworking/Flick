@@ -114,6 +114,12 @@ mod engine {
                 &bindings,
             )?;
             for &(binding, memory, length) in &shared {
+                // Записанные текстуры живут картинками в памяти видеокарты: точки — обратно.
+                device.download_resident(gpu_device::SharedSpan {
+                    memory: memory.id,
+                    offset: 0,
+                    length: length as u64,
+                })?;
                 // SAFETY: те же `length` байтов общей памяти.
                 shared_buffers[binding as usize] =
                     unsafe { std::slice::from_raw_parts(memory.address, length) }.to_vec();

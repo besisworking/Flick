@@ -133,6 +133,29 @@ pub const ACCESS_DEPTH_WRITE: u32 = 0x400;
 pub const ACCESS_TRANSFER_READ: u32 = 0x800;
 pub const ACCESS_TRANSFER_WRITE: u32 = 0x1000;
 pub const ACCESS_HOST_READ: u32 = 0x2000;
+pub const ACCESS_HOST_WRITE: u32 = 0x4000;
+pub const ACCESS_MEMORY_READ: u32 = 0x8000;
+pub const ACCESS_MEMORY_WRITE: u32 = 0x10000;
+/// Картинку можно видеть в другом формате того же размера точки (sRGB ↔ UNORM).
+pub const IMAGE_CREATE_MUTABLE_FORMAT: u32 = 0x8;
+/// Назначения картинки — по любому из её форматов (хранение — у вида UNORM картинки sRGB).
+pub const IMAGE_CREATE_EXTENDED_USAGE: u32 = 0x100;
+/// `VkImageViewUsageCreateInfo` (Vulkan 1.1): назначения одного вида картинки.
+pub const STRUCTURE_IMAGE_VIEW_USAGE_CREATE_INFO: u32 = 1_000_117_002;
+
+#[repr(C)]
+pub struct ImageViewUsageCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub usage: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ClearDepthStencilValue {
+    pub depth: f32,
+    pub stencil: u32,
+}
 
 pub const SUBPASS_EXTERNAL: u32 = !0;
 pub const QUEUE_FAMILY_IGNORED: u32 = !0;
@@ -922,6 +945,7 @@ vulkan_functions! {
     CmdPipelineBarrier: fn(Handle, u32, u32, u32, u32, *const MemoryBarrier, u32, *const c_void, u32, *const ImageMemoryBarrier);
     CmdBlitImage: fn(Handle, NonDispatchable, u32, NonDispatchable, u32, u32, *const ImageBlit, u32);
     CmdClearColorImage: fn(Handle, NonDispatchable, u32, *const [f32; 4], u32, *const ImageSubresourceRange);
+    CmdClearDepthStencilImage: fn(Handle, NonDispatchable, u32, *const ClearDepthStencilValue, u32, *const ImageSubresourceRange);
     ResetFences: fn(Handle, u32, *const NonDispatchable) -> VkResult;
     CreateSemaphore: fn(Handle, *const SemaphoreCreateInfo, *const c_void, *mut NonDispatchable) -> VkResult;
     DestroySemaphore: fn(Handle, NonDispatchable, *const c_void);

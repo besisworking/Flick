@@ -488,6 +488,9 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
                 .to_string()
         }
         Operation::ClockSleep { microseconds } => format!("clock_sleep v{}", microseconds.0),
+        Operation::GpuHostAccess { texels, mode } => {
+            format!("gpu_host_access {} v{}", mode.name(), texels.0)
+        }
         Operation::GpuDraw {
             vertex,
             fragment,

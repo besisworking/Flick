@@ -58,6 +58,8 @@ struct ExternalFunctions {
     /// `Gpu.Run` и `Gpu.Draw` на видеокарте (`GPU_RUN_NAME`, `GPU_DRAW_NAME`).
     gpu_run: Option<FuncRef>,
     gpu_draw: Option<FuncRef>,
+    /// Обращение процессора к точкам текстуры (`GPU_HOST_ACCESS_NAME`).
+    gpu_host_access: Option<FuncRef>,
     /// Порядок двух текстов (−1, 0, 1) и текст из байтов в регионе.
     text_order: Option<FuncRef>,
     text_from_bytes: Option<FuncRef>,
@@ -650,6 +652,21 @@ fn declare_external_functions<M: CodeModule>(
     } else {
         None
     };
+    let gpu_host_access = if uses(|operation| matches!(operation, Operation::GpuHostAccess { .. }))
+    {
+        let pointer = target.target_config().pointer_type();
+        let mut signature = target.make_signature();
+        for parameter in [pointer, types::I64, types::I32] {
+            signature.params.push(AbiParam::new(parameter));
+        }
+        signature.returns.push(AbiParam::new(types::I8));
+        let id = target
+            .declare_function(crate::GPU_HOST_ACCESS_NAME, Linkage::Import, &signature)
+            .map_err(|error| error.to_string())?;
+        Some(target.declare_func_in_func(id, &mut context.func))
+    } else {
+        None
+    };
     let keep_value = if uses(|operation| matches!(operation, Operation::KeepValue { .. })) {
         let mut signature = target.make_signature();
         signature.params.push(AbiParam::new(types::I64));
@@ -767,6 +784,7 @@ fn declare_external_functions<M: CodeModule>(
         keep_value,
         gpu_run,
         gpu_draw,
+        gpu_host_access,
         region_partition,
         dma_allocate,
         dma_release,
@@ -1551,6 +1569,24 @@ impl Translator<'_, '_> {
                     .builder
                     .ins()
                     .call(gpu_draw, &[vertex, fragment, has_depth, table_address]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Operation::GpuHostAccess { texels, mode } => {
+                let access = self
+                    .external
+                    .gpu_host_access
+                    .ok_or("`gpu_host_access` is not declared")?;
+                let IrType::Array(element_type) = self.ir_type(*texels).clone() else {
+                    return Err("`gpu_host_access` of a value that is not an array".to_string());
+                };
+                let (element_size, _) = self.size_and_alignment(&element_type);
+                let (data, count) = self.array_parts_of(*texels)?;
+                let length = self.builder.ins().imul_imm_u(count, element_size as i64);
+                let mode = self
+                    .builder
+                    .ins()
+                    .iconst(types::I32, i64::from(mode.number()));
+                let call = self.builder.ins().call(access, &[data, length, mode]);
                 Some(self.builder.inst_results(call)[0])
             }
             Operation::ClockSleep { microseconds } => {

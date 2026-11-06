@@ -1,14 +1,15 @@
 //! Текстуры `GpuTexture` на видеокарте: картинки `R8G8B8A8_UNORM` в наборе 0.
 //!
 //! `shared`-текстура — картинка со сэмплером (билинейный, `repeat`), `exclusive` — картинка
-//! хранения (`gpu-v1.md`, «Текстуры»). Точки (по 4 байта на точку, строками сверху вниз)
-//! копируются в картинку перед работой, а записанные картинки — обратно после неё. Точки
-//! в общей памяти копирует сама видеокарта; остальные сначала копируются в промежуточный
-//! буфер процессором.
+//! хранения (`gpu-v1.md`, «Текстуры»). Текстура в общей памяти живёт картинкой в памяти
+//! видеокарты (`resident`): точки копируются, только когда они новее в другой памяти.
+//! Остальные (по 4 байта на точку, строками сверху вниз) процессор копирует в промежуточный
+//! буфер, оттуда — в картинку перед работой, а записанные картинки — обратно после неё.
 
 use gpu_code::simulator::ImageSize;
 use gpu_code::{Sampling, TextureBinding};
 
+use crate::resident::{ResidentKind, ViewKind};
 use crate::vulkan::{self, Handle, NonDispatchable, structure};
 use crate::{Run, SharedBinding, SharedSpan, check};
 
@@ -16,8 +17,9 @@ use crate::{Run, SharedBinding, SharedSpan, check};
 pub(crate) enum Staging {
     /// Промежуточный буфер запуска (номер в `Run::buffers`): байты копирует процессор.
     Copied(usize),
-    /// Общая память: буфер и смещение.
-    Shared(NonDispatchable, u64),
+    /// Картинка живёт в памяти видеокарты (`resident`): точки копируются, только когда
+    /// они новее в другой памяти.
+    Resident,
 }
 
 /// Текстура запуска: где её картинка и откуда её точки.
@@ -95,8 +97,31 @@ impl Run<'_> {
                         offset: binding.offset,
                         length: binding.length,
                     };
-                    let (buffer, offset) = self.shared_place(span, expected as u64)?;
-                    Staging::Shared(buffer, offset)
+                    let kind = ResidentKind::Color {
+                        float: texture.is_float,
+                        srgb: size.srgb,
+                        width: size.width,
+                        height: size.height,
+                        levels,
+                    };
+                    let (view, layout) = if texture.is_written {
+                        (ViewKind::Storage, vulkan::LAYOUT_GENERAL)
+                    } else {
+                        (ViewKind::Sampled, vulkan::LAYOUT_SHADER_READ_ONLY)
+                    };
+                    let image = self.use_resident(span, kind, view, texture.is_written, layout)?;
+                    result.push(DeviceTexture {
+                        binding: texture.binding,
+                        is_written: texture.is_written,
+                        sampling: texture.sampling,
+                        image,
+                        staging: Staging::Resident,
+                        width: size.width,
+                        height: size.height,
+                        levels,
+                        point_bytes: point_bytes as u64,
+                    });
+                    continue;
                 }
                 None => {
                     let Some(points) = bytes.get(texture.binding as usize) else {
@@ -241,6 +266,9 @@ impl Run<'_> {
     ) {
         let functions = self.functions();
         for texture in textures {
+            if matches!(texture.staging, Staging::Resident) {
+                continue;
+            }
             let image = self.images[texture.image].image;
             let (staging, offset) = self.staging_place(&texture.staging);
             let regions = texture.copy_regions(offset);
@@ -306,7 +334,10 @@ impl Run<'_> {
         stages: u32,
     ) {
         let functions = self.functions();
-        for texture in textures.iter().filter(|texture| texture.is_written) {
+        for texture in textures
+            .iter()
+            .filter(|texture| texture.is_written && !matches!(texture.staging, Staging::Resident))
+        {
             let image = self.images[texture.image].image;
             let (staging, offset) = self.staging_place(&texture.staging);
             let regions = texture.copy_regions(offset);
@@ -362,7 +393,7 @@ impl Run<'_> {
     fn staging_place(&self, staging: &Staging) -> (NonDispatchable, u64) {
         match *staging {
             Staging::Copied(index) => (self.buffers[index].buffer, 0),
-            Staging::Shared(buffer, offset) => (buffer, offset),
+            Staging::Resident => (0, 0),
         }
     }
 }

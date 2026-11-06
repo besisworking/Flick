@@ -1087,7 +1087,9 @@ impl<'module> Machine<'module> {
             } => self.audio(*request, arguments, *result, values),
             Operation::Network { request, arguments } => self.network(*request, arguments, values),
             // Интерпретатор — эталон на процессоре: ядро всегда выполняется циклами.
-            Operation::GpuRun { .. } | Operation::GpuDraw { .. } => Ok(Value::Boolean(false)),
+            Operation::GpuRun { .. }
+            | Operation::GpuDraw { .. }
+            | Operation::GpuHostAccess { .. } => Ok(Value::Boolean(false)),
             Operation::ClockSleep { microseconds } => {
                 let Value::Integer(microseconds) = get(values, *microseconds)? else {
                     return Err(Trap::MalformedProgram(

@@ -10,8 +10,8 @@
 
 use intermediate_representation::{
     ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, EnumId, FunctionBuilder,
-    FunctionId, IntegerType, IrType, MathFunction, Operation, StructId, StructLayout, Terminator,
-    TrapCode, ValueId, srgb, texture_functions,
+    FunctionId, HostAccess, IntegerType, IrType, MathFunction, Operation, StructId, StructLayout,
+    Terminator, TrapCode, ValueId, srgb, texture_functions,
 };
 use syntax_tree::{Argument, Expression, ExpressionKind};
 use type_checking::Type;
@@ -599,6 +599,7 @@ fn build_float_read(texture_type: IrType) -> intermediate_representation::Functi
         COLOR,
     );
     let (texture, x, y) = (emit.parameter(0), emit.parameter(1), emit.parameter(2));
+    emit.host_access(texture, COLOR, HostAccess::Read);
     let address = emit.texel_address(texture, x, y, COLOR);
     let color = emit.op(Operation::Load { pointer: address }, COLOR);
     emit.builder.terminate(Terminator::Return(Some(color)));
@@ -886,6 +887,7 @@ fn build_depth_read(buffer_type: IrType) -> intermediate_representation::Functio
         IrType::Float32,
     );
     let (buffer, x, y) = (emit.parameter(0), emit.parameter(1), emit.parameter(2));
+    emit.host_access(buffer, IrType::Float32, HostAccess::Read);
     let address = emit.texel_address(buffer, x, y, IrType::Float32);
     let depth = emit.op(Operation::Load { pointer: address }, IrType::Float32);
     emit.builder.terminate(Terminator::Return(Some(depth)));
@@ -906,6 +908,7 @@ fn build_depth_test(buffer_type: IrType) -> intermediate_representation::Functio
         emit.parameter(2),
         emit.parameter(3),
     );
+    emit.host_access(buffer, IrType::Float32, HostAccess::Write);
     let address = emit.texel_address(buffer, x, y, IrType::Float32);
     let stored = emit.op(Operation::Load { pointer: address }, IrType::Float32);
     let nearer = emit.compare(Comparison::Less, depth, stored);
@@ -930,6 +933,14 @@ fn build_depth_test(buffer_type: IrType) -> intermediate_representation::Functio
 fn build_depth_clear(buffer_type: IrType) -> intermediate_representation::Function {
     let mut emit = Emit::new(depth_functions::CLEAR, vec![buffer_type], IrType::Unit);
     let buffer = emit.parameter(0);
+    // Буфер живёт в памяти видеокарты — заливает она сама, перед следующим рисованием.
+    let cleared = emit.host_access(buffer, IrType::Float32, HostAccess::ClearDepth);
+    let fill = emit.builder.create_block();
+    let done = emit.builder.create_block();
+    emit.builder.branch(cleared, done, fill, fill);
+    emit.builder.switch_to(done);
+    emit.builder.terminate(Terminator::Return(None));
+    emit.builder.switch_to(fill);
     let depths = emit.op(
         Operation::ExtractField {
             value: buffer,
@@ -1213,6 +1224,20 @@ impl Emit {
         )
     }
 
+    /// Процессор обращается к точкам (`element` — тип точки): если картинка живёт в памяти
+    /// видеокарты, её точки сначала возвращаются в память программы. Ответ — `bool`
+    /// (`HostAccess::ClearDepth`: заливку сделает видеокарта).
+    fn host_access(&mut self, texture: ValueId, element: IrType, mode: HostAccess) -> ValueId {
+        let texels = self.op(
+            Operation::ExtractField {
+                value: texture,
+                field: 3,
+            },
+            IrType::Array(Box::new(element)),
+        );
+        self.op(Operation::GpuHostAccess { texels, mode }, IrType::Boolean)
+    }
+
     fn finish(self) -> intermediate_representation::Function {
         self.builder.finish()
     }
@@ -1258,6 +1283,7 @@ fn build_read(texture_type: IrType, decode: FunctionId) -> intermediate_represen
         COLOR,
     );
     let (texture, x, y) = (emit.parameter(0), emit.parameter(1), emit.parameter(2));
+    emit.host_access(texture, UINT32, HostAccess::Read);
     let address = emit.texel_address(texture, x, y, UINT32);
     let texel = emit.op(Operation::Load { pointer: address }, UINT32);
     let mut lanes = Vec::new();
@@ -1384,6 +1410,7 @@ fn build_write_pixels(texture_type: IrType) -> intermediate_representation::Func
         IrType::Boolean,
     );
     let (texture, pixels) = (emit.parameter(0), emit.parameter(1));
+    emit.host_access(texture, UINT32, HostAccess::Write);
     let texels = emit.op(
         Operation::ExtractField {
             value: texture,
@@ -1506,6 +1533,7 @@ fn build_write(
         emit.parameter(3),
     );
     let element = if pack.is_some() { UINT32 } else { COLOR };
+    emit.host_access(texture, element.clone(), HostAccess::Write);
     let address = emit.texel_address(texture, x, y, element.clone());
     let packed = match pack {
         Some((pack, encode)) => {
@@ -1821,6 +1849,7 @@ fn build_read_level(
         emit.parameter(3),
     );
     let element = if decode.is_some() { UINT32 } else { COLOR };
+    emit.host_access(texture, element.clone(), HostAccess::Read);
     let address = level_texel_address(&mut emit, texture, offset, level, (x, y), element.clone());
     let texel = emit.op(Operation::Load { pointer: address }, element);
     let color = match decode {
@@ -1865,6 +1894,7 @@ fn build_write_level(
         emit.parameter(4),
     );
     let element = if pack.is_some() { UINT32 } else { COLOR };
+    emit.host_access(texture, element.clone(), HostAccess::Write);
     let address = level_texel_address(&mut emit, texture, offset, level, (x, y), element);
     let value = match pack {
         Some((pack, encode)) => {

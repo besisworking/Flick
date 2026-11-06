@@ -130,6 +130,10 @@ pub const GPU_REGION_CREATE_NAME: &str = "flick_runtime_gpu_region_create";
 /// глубина, адреса аргументов)` → `i8` (как `GPU_RUN_NAME`; аргументы — вершины, цель,
 /// буфер глубины, значения шейдеров).
 pub const GPU_DRAW_NAME: &str = "flick_runtime_gpu_draw";
+/// Процессор обращается к точкам текстуры: `flick_runtime_gpu_host_access(адрес, байтов,
+/// зачем)` → `i8` (`HostAccess`: 0 — чтение, 1 — запись, 2 — заливка глубины; ответ 1 —
+/// заливку сделает видеокарта).
+pub const GPU_HOST_ACCESS_NAME: &str = "flick_runtime_gpu_host_access";
 /// `Benchmark.Keep(value)`: пустая функция, через которую значение «уходит» из кода.
 pub const KEEP_VALUE_NAME: &str = "flick_runtime_keep_value";
 pub const TIMESTAMP_COUNTER_FREQUENCY_NAME: &str = "flick_runtime_timestamp_counter_frequency";

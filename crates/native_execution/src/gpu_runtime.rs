@@ -10,13 +10,15 @@
 //! строкой, и все ядра дальше идут на процессоре: до конца запуска видеокарта не меняла
 //! память программы, поэтому повтор на процессоре даёт тот же ответ.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use gpu_code::GpuProgram;
 use gpu_code::simulator::{Dispatch, GpuTrap, ImageSize};
 use gpu_device::{
-    Blending, DrawCall, Faces, GpuDevice, Presenter, SharedBinding, SharedDrawing, SharedSpan,
+    Blending, DrawCall, Faces, GpuDevice, Presenter, ResidentState, SharedBinding, SharedDrawing,
+    SharedSpan,
 };
 use intermediate_representation::{DataLayout, IrType, Module};
 use machine_code::RuntimeTrap;
@@ -928,9 +930,118 @@ pub(crate) fn forget_presenter() {
     }
 }
 
-/// Отключает видеокарту: ядра снова идут на процессоре.
+/// Отключает видеокарту: ядра снова идут на процессоре (точки картинок, живущих у неё, —
+/// обратно в память программы).
 pub fn detach_gpu() {
-    *runner().lock().unwrap_or_else(PoisonError::into_inner) = None;
+    let mut guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(gpu) = guard.as_ref() {
+        gpu.device.flush_residents();
+    }
+    *guard = None;
+}
+
+impl GpuRunner {
+    /// Видеокарта отказала: точки её картинок — обратно в память программы (что удастся),
+    /// дальше всё делает процессор.
+    fn fail(&mut self) {
+        self.failed = true;
+        self.device.flush_residents();
+    }
+}
+
+// ----- Точки картинок, живущих в памяти видеокарты -----
+
+/// Последнее обращение потока к точкам: те же точки обычно читаются и пишутся подряд
+/// много раз, и ответ о них известен без замков.
+struct LastAccess {
+    data: usize,
+    length: u64,
+    /// Картинка этих точек; `None` — её не было, пока не создано новых картинок
+    /// (`resident_generation`).
+    state: Option<Arc<ResidentState>>,
+    generation: u64,
+}
+
+thread_local! {
+    static LAST_ACCESS: RefCell<Option<LastAccess>> = const { RefCell::new(None) };
+}
+
+/// Что знает о точках флаг картинки без замков: `Some(ответ)` — делать больше нечего.
+fn quick_answer(state: &ResidentState, mode: i32) -> Option<i8> {
+    let flags = state.flags();
+    if flags & ResidentState::GONE != 0 {
+        return None;
+    }
+    if mode == HOST_ACCESS_CLEAR_DEPTH {
+        state.mark_cleared();
+        return Some(1);
+    }
+    if flags & (ResidentState::DEVICE_NEWER | ResidentState::CLEAR_PENDING) != 0 {
+        return None;
+    }
+    if mode == HOST_ACCESS_WRITE && flags & ResidentState::HOST_NEWER == 0 {
+        state.mark_host_newer();
+    }
+    Some(0)
+}
+
+const HOST_ACCESS_WRITE: i32 = 1;
+const HOST_ACCESS_CLEAR_DEPTH: i32 = 2;
+
+/// Процессор обращается к `length` байтам точек по адресу `data`
+/// (`machine_code::GPU_HOST_ACCESS_NAME`, `HostAccess`: 0 — чтение, 1 — запись, 2 — заливка
+/// глубины). Если точки живут картинкой в памяти видеокарты и там новее, они сначала
+/// копируются в память программы; запись отмечает, что новее теперь память. Ответ 1 — только
+/// у заливки: её сделает видеокарта.
+pub(crate) extern "C" fn flick_runtime_gpu_host_access(
+    data: *const u8,
+    length: u64,
+    mode: i32,
+) -> i8 {
+    if !gpu_device::residents_exist() {
+        return 0;
+    }
+    let address = data as usize;
+    let known = LAST_ACCESS.with_borrow(|last| {
+        let last = last
+            .as_ref()
+            .filter(|last| last.data == address && last.length == length)?;
+        match &last.state {
+            Some(state) => quick_answer(state, mode),
+            None => (last.generation == gpu_device::resident_generation()).then_some(0),
+        }
+    });
+    if let Some(answer) = known {
+        return answer;
+    }
+    let generation = gpu_device::resident_generation();
+    let state = shared_span_of(data, length as usize).and_then(|span| {
+        let guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
+        let gpu = guard.as_ref()?;
+        let state = gpu.device.resident_state(span)?;
+        if mode != HOST_ACCESS_CLEAR_DEPTH
+            && let Err(error) = gpu.device.download_resident(span)
+        {
+            eprintln!("warning: the points of a picture stayed on the video card ({error})");
+        }
+        Some(state)
+    });
+    let answer = state
+        .as_deref()
+        .and_then(|state| quick_answer(state, mode))
+        .unwrap_or(0);
+    LAST_ACCESS.set(Some(LastAccess {
+        data: address,
+        length,
+        state,
+        generation,
+    }));
+    answer
+}
+
+/// Точки кадра — в памяти программы перед тем, как их покажет окно.
+pub(crate) fn read_points(data: *const u8, length: u64) {
+    flick_runtime_gpu_host_access(data, length, 0);
 }
 
 /// Код ловушки видеокарты → остановка программы с той же причиной, что на процессоре.
@@ -977,7 +1088,7 @@ pub(crate) extern "C" fn flick_runtime_gpu_run(
             eprintln!(
                 "warning: the video card failed ({error}); kernels run on the processor from now on"
             );
-            gpu.failed = true;
+            gpu.fail();
             0
         }
     }
@@ -1017,7 +1128,7 @@ pub(crate) extern "C" fn flick_runtime_gpu_draw(
             eprintln!(
                 "warning: the video card failed ({error}); kernels and drawing run on the processor from now on"
             );
-            gpu.failed = true;
+            gpu.fail();
             0
         }
     }

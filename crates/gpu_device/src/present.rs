@@ -512,7 +512,13 @@ impl GpuDevice {
         if presenter.stale && !self.build_swapchain(presenter, window_size)? {
             return Ok(PresentOutcome::Skipped);
         }
-        let source_image = self.source_image(presenter, width, height, srgb)?;
+        // Кадр, который живёт в памяти видеокарты (его нарисовала она), растягивается прямо
+        // оттуда; иначе его точки копируются из общей памяти в картинку кадра.
+        let resident = self.resident_frame(source, width, height, srgb);
+        let source_image = match resident {
+            Some((image, ..)) => image,
+            None => self.source_image(presenter, width, height, srgb)?,
+        };
         let mut index = 0;
         // SAFETY: цепочка и семафор живы; ожидание — без предела (FIFO отдаёт картинку с
         // обновлением экрана).
@@ -592,34 +598,46 @@ impl GpuDevice {
         };
         // SAFETY: буфер команд начат; картинки и буфер живы до конца кадра.
         unsafe {
-            self.layout_barrier(
-                command_buffer,
-                source_image,
-                (
-                    vulkan::LAYOUT_UNDEFINED,
-                    vulkan::LAYOUT_TRANSFER_DESTINATION,
-                ),
-                (0, vulkan::ACCESS_TRANSFER_WRITE),
-                vulkan::PIPELINE_STAGE_TOP_OF_PIPE,
-            );
-            (functions.CmdCopyBufferToImage)(
-                command_buffer,
-                buffer,
-                source_image,
-                vulkan::LAYOUT_TRANSFER_DESTINATION,
-                1,
-                &copy,
-            );
-            self.layout_barrier(
-                command_buffer,
-                source_image,
-                (
-                    vulkan::LAYOUT_TRANSFER_DESTINATION,
+            match resident {
+                Some((image, layout, range)) => crate::resident::transition(
+                    functions,
+                    command_buffer,
+                    image,
+                    range,
+                    layout,
                     vulkan::LAYOUT_TRANSFER_SOURCE,
                 ),
-                (vulkan::ACCESS_TRANSFER_WRITE, vulkan::ACCESS_TRANSFER_READ),
-                vulkan::PIPELINE_STAGE_TRANSFER,
-            );
+                None => {
+                    self.layout_barrier(
+                        command_buffer,
+                        source_image,
+                        (
+                            vulkan::LAYOUT_UNDEFINED,
+                            vulkan::LAYOUT_TRANSFER_DESTINATION,
+                        ),
+                        (0, vulkan::ACCESS_TRANSFER_WRITE),
+                        vulkan::PIPELINE_STAGE_TOP_OF_PIPE,
+                    );
+                    (functions.CmdCopyBufferToImage)(
+                        command_buffer,
+                        buffer,
+                        source_image,
+                        vulkan::LAYOUT_TRANSFER_DESTINATION,
+                        1,
+                        &copy,
+                    );
+                    self.layout_barrier(
+                        command_buffer,
+                        source_image,
+                        (
+                            vulkan::LAYOUT_TRANSFER_DESTINATION,
+                            vulkan::LAYOUT_TRANSFER_SOURCE,
+                        ),
+                        (vulkan::ACCESS_TRANSFER_WRITE, vulkan::ACCESS_TRANSFER_READ),
+                        vulkan::PIPELINE_STAGE_TRANSFER,
+                    );
+                }
+            }
             self.layout_barrier(
                 command_buffer,
                 target,
@@ -725,6 +743,9 @@ impl GpuDevice {
             "vkResetFences",
         )?;
         waited?;
+        if resident.is_some() {
+            self.presented(source);
+        }
         if shown == vulkan::ERROR_OUT_OF_DATE || shown == vulkan::SUBOPTIMAL {
             presenter.stale = true;
         } else {

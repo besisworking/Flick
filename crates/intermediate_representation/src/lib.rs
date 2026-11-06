@@ -689,6 +689,37 @@ impl NetworkRequest {
     }
 }
 
+/// Зачем процессор обращается к точкам картинки видеокарты (`Operation::GpuHostAccess`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostAccess {
+    /// Прочитать: точки, которые новее на видеокарте, сначала возвращаются в память.
+    Read,
+    /// Прочитать и изменить: дальше видеокарта берёт точки из памяти.
+    Write,
+    /// Залить буфер глубины единицами. `true` — заливку сделает видеокарта (картинка живёт
+    /// у неё), процессору заливать не нужно.
+    ClearDepth,
+}
+
+impl HostAccess {
+    /// Имя для печати IR и номер для машинного кода.
+    pub fn name(self) -> &'static str {
+        match self {
+            HostAccess::Read => "read",
+            HostAccess::Write => "write",
+            HostAccess::ClearDepth => "clear_depth",
+        }
+    }
+
+    pub fn number(self) -> i32 {
+        match self {
+            HostAccess::Read => 0,
+            HostAccess::Write => 1,
+            HostAccess::ClearDepth => 2,
+        }
+    }
+}
+
 /// Что спрашивают у экрана (`Operation::Screen`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenRequest {
@@ -966,6 +997,14 @@ pub enum Operation {
         has_depth: bool,
         float_target: bool,
         arguments: Vec<ValueId>,
+    },
+    /// Процессор обращается к точкам текстуры или буфера глубины (`texels` — их массив):
+    /// картинка может жить в памяти видеокарты, и тогда её точки сначала возвращаются в
+    /// память программы (`HostAccess`). `bool` — только у `ClearDepth`: заливку сделает
+    /// видеокарта. Интерпретатор всегда отвечает `false` (видеокарты у него нет).
+    GpuHostAccess {
+        texels: ValueId,
+        mode: HostAccess,
     },
     /// Возвращает память устройства системе.
     DmaRelease {
@@ -1321,6 +1360,7 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::FileExists { path } | Operation::FileDelete { path, .. } => visit(path),
         Operation::ClockNanoseconds => {}
         Operation::ClockSleep { microseconds } => visit(microseconds),
+        Operation::GpuHostAccess { texels, .. } => visit(texels),
         Operation::Screen { arguments, .. }
         | Operation::Audio { arguments, .. }
         | Operation::Network { arguments, .. } => {
