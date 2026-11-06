@@ -211,11 +211,13 @@ impl Run<'_> {
             pSignalSemaphores: std::ptr::null(),
         };
         check(
-            unsafe { (functions.QueueSubmit)(self.device.queue, 1, &submit, fence) },
+            crate::waits::measure(crate::waits::Spent::Submits, || unsafe {
+                (functions.QueueSubmit)(self.device.queue, 1, &submit, fence)
+            }),
             "vkQueueSubmit",
         )?;
         self.contexts[position].submitted = true;
-        crate::waits::measure(crate::waits::Wait::Run, || {
+        crate::waits::measure(crate::waits::Spent::SingleRuns, || {
             check(
                 unsafe { (functions.WaitForFences)(device, 1, &fence, 1, 20_000_000_000) },
                 "vkWaitForFences",

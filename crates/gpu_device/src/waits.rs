@@ -1,51 +1,77 @@
-//! Сколько процессор ждал видеокарту и чего именно (для `flick run --time`): по этим числам
-//! видно, куда уходит время кадра, когда сама видеокарта успевает больше.
+//! Куда уходит время кадра у видеокарты (для `flick run --time`): сколько процессор ждал её
+//! и сколько стоили сами вызовы. По этим числам видно, что держит частоту кадров.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-/// Чего ждал процессор.
+/// На что ушло время.
 #[derive(Clone, Copy)]
-pub(crate) enum Wait {
-    /// Показ кадра того же черёда (`Presenter`).
-    Present,
+pub enum Spent {
+    /// Ожидание показа того же черёда (`Presenter`).
+    EarlierFrames,
     /// Картинка окна (`vkAcquireNextImageKHR`).
-    Acquire,
-    /// Пачки без ожидания (`finish_work`, самая старая пачка).
-    Batch,
-    /// Запуск с ожиданием и копии точек картинок процессору.
-    Run,
+    WindowPictures,
+    /// Ожидание пачек (`finish_work`, самая старая пачка).
+    Batches,
+    /// Ожидание запуска с ожиданием и копий точек картинок процессору.
+    SingleRuns,
+    /// `vkQueueSubmit` (отправка списков команд).
+    Submits,
+    /// `vkQueuePresentKHR`.
+    Presents,
+    /// `Gpu.Run` целиком (запись или запуск).
+    Kernels,
+    /// `Gpu.Draw` целиком.
+    Draws,
+    /// `Screen.Show` видеокартой целиком.
+    Shows,
+    /// Обращения процессора к памяти видеокарты, которые не решились без замков.
+    HostAccess,
 }
 
-static NANOSECONDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const KINDS: usize = 10;
+const NAMES: [&str; KINDS] = [
+    "waiting for earlier frames",
+    "waiting for window pictures",
+    "waiting for batches",
+    "waiting for single runs",
+    "vkQueueSubmit",
+    "vkQueuePresentKHR",
+    "Gpu.Run",
+    "Gpu.Draw",
+    "Screen.Show",
+    "slow host access",
+];
 
-/// Засекает ожидание: `measure(Wait::Run, || ...)`.
-pub(crate) fn measure<T>(wait: Wait, action: impl FnOnce() -> T) -> T {
+static NANOSECONDS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+
+/// Засекает `action`: `measure(Spent::Kernels, || ...)`.
+pub fn measure<T>(spent: Spent, action: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let result = action();
-    let spent = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    NANOSECONDS[wait as usize].fetch_add(spent, Ordering::Relaxed);
-    COUNTS[wait as usize].fetch_add(1, Ordering::Relaxed);
+    let nanoseconds = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    NANOSECONDS[spent as usize].fetch_add(nanoseconds, Ordering::Relaxed);
+    COUNTS[spent as usize].fetch_add(1, Ordering::Relaxed);
     result
 }
 
-/// Строка для `--time` (`None` — видеокарту не ждали ни разу).
+/// Строки для `--time` (пусто — видеокарта не работала).
 pub fn wait_report() -> Option<String> {
-    let part = |wait: Wait, name: &str| {
-        let count = COUNTS[wait as usize].load(Ordering::Relaxed);
-        let milliseconds = NANOSECONDS[wait as usize].load(Ordering::Relaxed) as f64 / 1e6;
-        (count > 0).then(|| format!("{name} {milliseconds:.1} ms ({count} times)"))
-    };
-    let parts: Vec<String> = [
-        part(Wait::Present, "earlier frames"),
-        part(Wait::Acquire, "window pictures"),
-        part(Wait::Batch, "batches"),
-        part(Wait::Run, "single runs"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    (!parts.is_empty())
-        .then(|| format!("video card: the processor waited for {}", parts.join(", ")))
+    let lines: Vec<String> = NAMES
+        .iter()
+        .enumerate()
+        .filter_map(|(kind, name)| {
+            let count = COUNTS[kind].load(Ordering::Relaxed);
+            let nanoseconds = NANOSECONDS[kind].load(Ordering::Relaxed);
+            (count > 0).then(|| {
+                format!(
+                    "  {name}: {:.1} ms, {count} times, {:.1} µs each",
+                    nanoseconds as f64 / 1e6,
+                    nanoseconds as f64 / 1e3 / count as f64
+                )
+            })
+        })
+        .collect();
+    (!lines.is_empty()).then(|| format!("video card time:\n{}", lines.join("\n")))
 }

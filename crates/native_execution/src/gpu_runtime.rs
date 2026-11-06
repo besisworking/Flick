@@ -884,6 +884,19 @@ pub(crate) fn present_frame(
         return None;
     }
     let (module, window) = screen::window_handles()?;
+    gpu_device::measure(gpu_device::Spent::Shows, || {
+        present_measured(address, width, height, srgb, module, window)
+    })
+}
+
+fn present_measured(
+    address: u64,
+    width: u32,
+    height: u32,
+    srgb: bool,
+    module: usize,
+    window: usize,
+) -> Option<Result<(), screen::ScreenError>> {
     let mut guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
     let gpu = guard
         .as_mut()
@@ -1048,6 +1061,14 @@ pub(crate) extern "C" fn flick_runtime_gpu_host_access(
     if let Some(answer) = known {
         return answer;
     }
+    gpu_device::measure(gpu_device::Spent::HostAccess, || {
+        slow_host_access(data, length, mode, need)
+    })
+}
+
+/// `flick_runtime_gpu_host_access`, когда ответа нет без замков.
+fn slow_host_access(data: *const u8, length: u64, mode: i32, need: u8) -> i8 {
+    let address = data as usize;
     let generation = gpu_device::resident_generation();
     let state = shared_span_of(data, length as usize).and_then(|span| {
         let guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
@@ -1126,6 +1147,19 @@ pub(crate) extern "C" fn flick_runtime_gpu_run(
     count_z: i32,
     addresses: *const *const u8,
 ) -> i8 {
+    gpu_device::measure(gpu_device::Spent::Kernels, || {
+        run_kernel_measured(kernel, count_x, count_y, count_z, addresses)
+    })
+}
+
+#[allow(unsafe_code)]
+fn run_kernel_measured(
+    kernel: i64,
+    count_x: i32,
+    count_y: i32,
+    count_z: i32,
+    addresses: *const *const u8,
+) -> i8 {
     let mut guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
     let Some(gpu) = guard.as_mut().filter(|gpu| !gpu.failed) else {
         return 0;
@@ -1164,6 +1198,13 @@ pub(crate) extern "C" fn flick_runtime_gpu_draw(
     settings: i8,
     addresses: *const *const u8,
 ) -> i8 {
+    gpu_device::measure(gpu_device::Spent::Draws, || {
+        draw_measured(vertex, fragment, settings, addresses)
+    })
+}
+
+#[allow(unsafe_code)]
+fn draw_measured(vertex: i64, fragment: i64, settings: i8, addresses: *const *const u8) -> i8 {
     let mut guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
     let Some(gpu) = guard.as_mut().filter(|gpu| !gpu.failed) else {
         return 0;

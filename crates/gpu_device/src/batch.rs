@@ -133,7 +133,9 @@ impl GpuDevice {
                 pSignalSemaphores: std::ptr::null(),
             };
             check(
-                unsafe { (functions.QueueSubmit)(self.queue, 1, &submit, batch.context.fence) },
+                crate::waits::measure(crate::waits::Spent::Submits, || unsafe {
+                    (functions.QueueSubmit)(self.queue, 1, &submit, batch.context.fence)
+                }),
                 "vkQueueSubmit",
             )
         });
@@ -150,7 +152,7 @@ impl GpuDevice {
                 (batches.submitted.len() > BATCHES_IN_FLIGHT).then(|| batches.submitted.remove(0))
             };
             if let Some(mut oldest) = oldest {
-                let waited = crate::waits::measure(crate::waits::Wait::Batch, || {
+                let waited = crate::waits::measure(crate::waits::Spent::Batches, || {
                     check(
                         unsafe {
                             (self.functions.WaitForFences)(
@@ -184,7 +186,7 @@ impl GpuDevice {
         let mut result = submitted;
         for mut batch in batches {
             if batch.context.submitted {
-                let waited = crate::waits::measure(crate::waits::Wait::Batch, || {
+                let waited = crate::waits::measure(crate::waits::Spent::Batches, || {
                     check(
                         unsafe {
                             (self.functions.WaitForFences)(

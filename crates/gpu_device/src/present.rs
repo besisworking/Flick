@@ -516,7 +516,7 @@ impl GpuDevice {
         let slot = presenter.slot;
         let fence = presenter.fence[slot];
         if presenter.in_flight[slot] {
-            let waited = crate::waits::measure(crate::waits::Wait::Present, || {
+            let waited = crate::waits::measure(crate::waits::Spent::EarlierFrames, || {
                 check(
                     unsafe { (functions.WaitForFences)(self.device, 1, &fence, 1, 20_000_000_000) },
                     "vkWaitForFences",
@@ -559,7 +559,7 @@ impl GpuDevice {
         let mut index = 0;
         // SAFETY: цепочка и семафор живы; ожидание — без предела (FIFO отдаёт картинку с
         // обновлением экрана).
-        let acquired = crate::waits::measure(crate::waits::Wait::Acquire, || unsafe {
+        let acquired = crate::waits::measure(crate::waits::Spent::WindowPictures, || unsafe {
             (present.AcquireNextImageKHR)(
                 self.device,
                 presenter.swapchain,
@@ -754,7 +754,9 @@ impl GpuDevice {
         };
         // SAFETY: всё живо; ограда не сигнальна (сброшена после прошлого кадра).
         check(
-            unsafe { (functions.QueueSubmit)(self.queue, 1, &submit, fence) },
+            crate::waits::measure(crate::waits::Spent::Submits, || unsafe {
+                (functions.QueueSubmit)(self.queue, 1, &submit, fence)
+            }),
             "vkQueueSubmit",
         )?;
         presenter.slot = (slot + 1) % FRAMES_IN_FLIGHT;
@@ -768,7 +770,9 @@ impl GpuDevice {
             pImageIndices: &index,
             pResults: std::ptr::null_mut(),
         };
-        let shown = unsafe { (present.QueuePresentKHR)(self.queue, &present_info) };
+        let shown = crate::waits::measure(crate::waits::Spent::Presents, || unsafe {
+            (present.QueuePresentKHR)(self.queue, &present_info)
+        });
         if resident.is_some() {
             // Кадр живёт у видеокарты: процессор его точек не касается (а если коснётся —
             // `download_resident` встанет в очередь после этого показа), ждать незачем.
@@ -785,7 +789,7 @@ impl GpuDevice {
             return Ok(PresentOutcome::Shown);
         }
         // Точки текстуры скопированы — после этого программа может их менять.
-        let waited = crate::waits::measure(crate::waits::Wait::Run, || {
+        let waited = crate::waits::measure(crate::waits::Spent::SingleRuns, || {
             check(
                 unsafe { (functions.WaitForFences)(self.device, 1, &fence, 1, 20_000_000_000) },
                 "vkWaitForFences",

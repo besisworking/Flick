@@ -29,7 +29,7 @@ use vulkan::{Functions, Handle, NonDispatchable, structure};
 pub use batch::{memory_in_use, memory_use_generation};
 pub use present::{PresentOutcome, Presenter};
 pub use resident::{ResidentState, resident_generation, residents_exist};
-pub use waits::wait_report;
+pub use waits::{Spent, measure, wait_report};
 
 /// Открытая видеокарта: экземпляр Vulkan, устройство и очередь вычислений.
 pub struct GpuDevice {
