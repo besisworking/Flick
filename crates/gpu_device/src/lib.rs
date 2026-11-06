@@ -15,6 +15,7 @@ mod resident;
 mod reuse;
 mod textures;
 pub mod vulkan;
+mod waits;
 
 pub use drawing::{Blending, DrawCall, Faces};
 
@@ -28,6 +29,7 @@ use vulkan::{Functions, Handle, NonDispatchable, structure};
 pub use batch::{memory_in_use, memory_use_generation};
 pub use present::{PresentOutcome, Presenter};
 pub use resident::{ResidentState, resident_generation, residents_exist};
+pub use waits::wait_report;
 
 /// Открытая видеокарта: экземпляр Vulkan, устройство и очередь вычислений.
 pub struct GpuDevice {

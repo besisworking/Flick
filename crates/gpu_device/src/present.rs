@@ -20,19 +20,27 @@ pub struct Presenter {
     extent: Extent2D,
     /// Картинка готова к показу — по семафору на картинку цепочки.
     rendered: Vec<NonDispatchable>,
-    /// Картинка цепочки получена.
-    acquired: NonDispatchable,
-    fence: NonDispatchable,
+    /// Кадры в пути (`FRAMES_IN_FLIGHT`): у каждого свой семафор «картинка цепочки
+    /// получена», ограда и список команд. Пока видеокарта показывает один, процессор
+    /// готовит следующий и не ждёт её.
+    acquired: [NonDispatchable; FRAMES_IN_FLIGHT],
+    fence: [NonDispatchable; FRAMES_IN_FLIGHT],
     pool: NonDispatchable,
-    command_buffer: Handle,
+    command_buffer: [Handle; FRAMES_IN_FLIGHT],
+    /// Чей теперь черёд.
+    slot: usize,
     /// Картинка кадра на видеокарте: точки текстуры копируются в неё.
     source: Option<SourceImage>,
     /// Цепочку нужно пересобрать (окно изменило размер).
     stale: bool,
-    /// Прошлый кадр отправлен без ожидания (он растягивался из картинки, живущей у
-    /// видеокарты): его ограду ждёт следующий показ.
-    in_flight: bool,
+    /// Кадр отправлен без ожидания (он растягивался из картинки, живущей у видеокарты): его
+    /// ограду ждёт показ, которому достанется тот же черёд.
+    in_flight: [bool; FRAMES_IN_FLIGHT],
 }
+
+/// Сколько показов может быть в пути. Ждать прошлый показ сразу — значит ждать и компоновщик
+/// окон (картинка цепочки отдаётся с задержкой): процессор ждёт позапрошлый.
+const FRAMES_IN_FLIGHT: usize = 2;
 
 struct SourceImage {
     image: NonDispatchable,
@@ -93,13 +101,14 @@ impl GpuDevice {
             format: 0,
             extent: Extent2D::default(),
             rendered: Vec::new(),
-            acquired: 0,
-            fence: 0,
+            acquired: [0; FRAMES_IN_FLIGHT],
+            fence: [0; FRAMES_IN_FLIGHT],
             pool: 0,
-            command_buffer: std::ptr::null_mut(),
+            command_buffer: [std::ptr::null_mut(); FRAMES_IN_FLIGHT],
+            slot: 0,
             source: None,
             stale: true,
-            in_flight: false,
+            in_flight: [false; FRAMES_IN_FLIGHT],
         };
         let result = self.prepare_presenter(&mut presenter);
         if let Err(error) = result {
@@ -137,35 +146,37 @@ impl GpuDevice {
             pNext: std::ptr::null(),
             flags: 0,
         };
-        // SAFETY: структуры заполнены по спецификации; описатели кладутся в вывод и
-        // уничтожаются `destroy_presenter`.
-        check(
-            unsafe {
-                (functions.CreateSemaphore)(
-                    self.device,
-                    &semaphore_info,
-                    std::ptr::null(),
-                    &mut presenter.acquired,
-                )
-            },
-            "vkCreateSemaphore",
-        )?;
         let fence_info = vulkan::FenceCreateInfo {
             sType: structure::FENCE_CREATE_INFO,
             pNext: std::ptr::null(),
             flags: 0,
         };
-        check(
-            unsafe {
-                (functions.CreateFence)(
-                    self.device,
-                    &fence_info,
-                    std::ptr::null(),
-                    &mut presenter.fence,
-                )
-            },
-            "vkCreateFence",
-        )?;
+        // SAFETY: структуры заполнены по спецификации; описатели кладутся в вывод и
+        // уничтожаются `destroy_presenter`.
+        for slot in 0..FRAMES_IN_FLIGHT {
+            check(
+                unsafe {
+                    (functions.CreateSemaphore)(
+                        self.device,
+                        &semaphore_info,
+                        std::ptr::null(),
+                        &mut presenter.acquired[slot],
+                    )
+                },
+                "vkCreateSemaphore",
+            )?;
+            check(
+                unsafe {
+                    (functions.CreateFence)(
+                        self.device,
+                        &fence_info,
+                        std::ptr::null(),
+                        &mut presenter.fence[slot],
+                    )
+                },
+                "vkCreateFence",
+            )?;
+        }
         let pool_info = vulkan::CommandPoolCreateInfo {
             sType: structure::COMMAND_POOL_CREATE_INFO,
             pNext: std::ptr::null(),
@@ -188,14 +199,14 @@ impl GpuDevice {
             pNext: std::ptr::null(),
             commandPool: presenter.pool,
             level: vulkan::COMMAND_BUFFER_PRIMARY,
-            commandBufferCount: 1,
+            commandBufferCount: FRAMES_IN_FLIGHT as u32,
         };
         check(
             unsafe {
                 (functions.AllocateCommandBuffers)(
                     self.device,
                     &allocate_info,
-                    &mut presenter.command_buffer,
+                    presenter.command_buffer.as_mut_ptr(),
                 )
             },
             "vkAllocateCommandBuffers",
@@ -502,18 +513,20 @@ impl GpuDevice {
         let functions = &self.functions;
         // Список команд, ограда и семафор получения картинки свободны, только когда прошлый
         // кадр сделан.
-        if presenter.in_flight {
-            let waited = check(
-                unsafe {
-                    (functions.WaitForFences)(self.device, 1, &presenter.fence, 1, 20_000_000_000)
-                },
-                "vkWaitForFences",
-            );
+        let slot = presenter.slot;
+        let fence = presenter.fence[slot];
+        if presenter.in_flight[slot] {
+            let waited = crate::waits::measure(crate::waits::Wait::Present, || {
+                check(
+                    unsafe { (functions.WaitForFences)(self.device, 1, &fence, 1, 20_000_000_000) },
+                    "vkWaitForFences",
+                )
+            });
             check(
-                unsafe { (functions.ResetFences)(self.device, 1, &presenter.fence) },
+                unsafe { (functions.ResetFences)(self.device, 1, &fence) },
                 "vkResetFences",
             )?;
-            presenter.in_flight = false;
+            presenter.in_flight[slot] = false;
             waited?;
         }
         // Пачки, сделанные к этому кадру, освобождаются; записанное с прошлого показа —
@@ -546,16 +559,16 @@ impl GpuDevice {
         let mut index = 0;
         // SAFETY: цепочка и семафор живы; ожидание — без предела (FIFO отдаёт картинку с
         // обновлением экрана).
-        let acquired = unsafe {
+        let acquired = crate::waits::measure(crate::waits::Wait::Acquire, || unsafe {
             (present.AcquireNextImageKHR)(
                 self.device,
                 presenter.swapchain,
                 u64::MAX,
-                presenter.acquired,
+                presenter.acquired[slot],
                 0,
                 &mut index,
             )
-        };
+        });
         if acquired == vulkan::ERROR_OUT_OF_DATE {
             presenter.stale = true;
             return Ok(PresentOutcome::Skipped);
@@ -564,7 +577,7 @@ impl GpuDevice {
             check(acquired, "vkAcquireNextImageKHR")?;
         }
         let target = presenter.images[index as usize];
-        let command_buffer = presenter.command_buffer;
+        let command_buffer = presenter.command_buffer[slot];
         let begin_info = vulkan::CommandBufferBeginInfo {
             sType: structure::COMMAND_BUFFER_BEGIN_INFO,
             pNext: std::ptr::null(),
@@ -732,7 +745,7 @@ impl GpuDevice {
             sType: structure::SUBMIT_INFO,
             pNext: std::ptr::null(),
             waitSemaphoreCount: 1,
-            pWaitSemaphores: &presenter.acquired,
+            pWaitSemaphores: &presenter.acquired[slot],
             pWaitDstStageMask: &wait_stage,
             commandBufferCount: 1,
             pCommandBuffers: &command_buffer,
@@ -741,9 +754,10 @@ impl GpuDevice {
         };
         // SAFETY: всё живо; ограда не сигнальна (сброшена после прошлого кадра).
         check(
-            unsafe { (functions.QueueSubmit)(self.queue, 1, &submit, presenter.fence) },
+            unsafe { (functions.QueueSubmit)(self.queue, 1, &submit, fence) },
             "vkQueueSubmit",
         )?;
+        presenter.slot = (slot + 1) % FRAMES_IN_FLIGHT;
         let present_info = vulkan::PresentInfo {
             sType: vulkan::STRUCTURE_PRESENT_INFO,
             pNext: std::ptr::null(),
@@ -759,7 +773,7 @@ impl GpuDevice {
             // Кадр живёт у видеокарты: процессор его точек не касается (а если коснётся —
             // `download_resident` встанет в очередь после этого показа), ждать незачем.
             self.presented(source);
-            presenter.in_flight = true;
+            presenter.in_flight[slot] = true;
             if shown == vulkan::ERROR_OUT_OF_DATE || shown == vulkan::SUBOPTIMAL {
                 presenter.stale = true;
             } else {
@@ -771,14 +785,14 @@ impl GpuDevice {
             return Ok(PresentOutcome::Shown);
         }
         // Точки текстуры скопированы — после этого программа может их менять.
-        let waited = check(
-            unsafe {
-                (functions.WaitForFences)(self.device, 1, &presenter.fence, 1, 20_000_000_000)
-            },
-            "vkWaitForFences",
-        );
+        let waited = crate::waits::measure(crate::waits::Wait::Run, || {
+            check(
+                unsafe { (functions.WaitForFences)(self.device, 1, &fence, 1, 20_000_000_000) },
+                "vkWaitForFences",
+            )
+        });
         check(
-            unsafe { (functions.ResetFences)(self.device, 1, &presenter.fence) },
+            unsafe { (functions.ResetFences)(self.device, 1, &fence) },
             "vkResetFences",
         )?;
         waited?;
@@ -858,11 +872,15 @@ impl GpuDevice {
             for semaphore in presenter.rendered {
                 (functions.DestroySemaphore)(self.device, semaphore, std::ptr::null());
             }
-            if presenter.acquired != 0 {
-                (functions.DestroySemaphore)(self.device, presenter.acquired, std::ptr::null());
+            for semaphore in presenter.acquired {
+                if semaphore != 0 {
+                    (functions.DestroySemaphore)(self.device, semaphore, std::ptr::null());
+                }
             }
-            if presenter.fence != 0 {
-                (functions.DestroyFence)(self.device, presenter.fence, std::ptr::null());
+            for fence in presenter.fence {
+                if fence != 0 {
+                    (functions.DestroyFence)(self.device, fence, std::ptr::null());
+                }
             }
             if presenter.pool != 0 {
                 (functions.DestroyCommandPool)(self.device, presenter.pool, std::ptr::null());

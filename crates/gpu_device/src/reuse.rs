@@ -215,10 +215,12 @@ impl Run<'_> {
             "vkQueueSubmit",
         )?;
         self.contexts[position].submitted = true;
-        check(
-            unsafe { (functions.WaitForFences)(device, 1, &fence, 1, 20_000_000_000) },
-            "vkWaitForFences",
-        )?;
+        crate::waits::measure(crate::waits::Wait::Run, || {
+            check(
+                unsafe { (functions.WaitForFences)(device, 1, &fence, 1, 20_000_000_000) },
+                "vkWaitForFences",
+            )
+        })?;
         self.contexts[position].waited = true;
         Ok(())
     }

@@ -926,6 +926,9 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
                 "screen: {by_video_card} frames shown by the video card (Vulkan), {by_window} by the window (GDI), {without_window} without a window"
             );
         }
+        if let Some(report) = gpu_device::wait_report() {
+            eprintln!("{report}");
+        }
     }
     entry_exit_code.unwrap_or(exit_code)
 }

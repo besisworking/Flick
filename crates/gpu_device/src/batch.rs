@@ -150,18 +150,20 @@ impl GpuDevice {
                 (batches.submitted.len() > BATCHES_IN_FLIGHT).then(|| batches.submitted.remove(0))
             };
             if let Some(mut oldest) = oldest {
-                let waited = check(
-                    unsafe {
-                        (self.functions.WaitForFences)(
-                            self.device,
-                            1,
-                            &oldest.context.fence,
-                            1,
-                            20_000_000_000,
-                        )
-                    },
-                    "vkWaitForFences",
-                );
+                let waited = crate::waits::measure(crate::waits::Wait::Batch, || {
+                    check(
+                        unsafe {
+                            (self.functions.WaitForFences)(
+                                self.device,
+                                1,
+                                &oldest.context.fence,
+                                1,
+                                20_000_000_000,
+                            )
+                        },
+                        "vkWaitForFences",
+                    )
+                });
                 oldest.context.waited = waited.is_ok();
                 self.complete(oldest);
                 waited?;
@@ -182,18 +184,20 @@ impl GpuDevice {
         let mut result = submitted;
         for mut batch in batches {
             if batch.context.submitted {
-                let waited = check(
-                    unsafe {
-                        (self.functions.WaitForFences)(
-                            self.device,
-                            1,
-                            &batch.context.fence,
-                            1,
-                            20_000_000_000,
-                        )
-                    },
-                    "vkWaitForFences",
-                );
+                let waited = crate::waits::measure(crate::waits::Wait::Batch, || {
+                    check(
+                        unsafe {
+                            (self.functions.WaitForFences)(
+                                self.device,
+                                1,
+                                &batch.context.fence,
+                                1,
+                                20_000_000_000,
+                            )
+                        },
+                        "vkWaitForFences",
+                    )
+                });
                 batch.context.waited = waited.is_ok();
                 if let Err(error) = waited
                     && result.is_ok()
