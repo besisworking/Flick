@@ -923,7 +923,36 @@ impl Run<'_> {
         // Команды.
         let mut push_bytes = call.push_constants.to_vec();
         push_bytes.resize(push_end as usize, 0);
-        let command_buffer = self.command_buffer()?;
+        // Без ожидания — если цель и глубина живут у видеокарты (`batch`).
+        let deferred = self.device.is_deferred() && copied.is_empty();
+        let command_buffer = if deferred {
+            self.batch_command_buffer()?
+        } else {
+            self.before_immediate()?;
+            self.command_buffer()?
+        };
+        let mut memory_uses = self.resident_memory_uses();
+        memory_uses.extend(call.shared.vertices.map(|span| (span, false)));
+        if vertex.instance_stride > 0 {
+            memory_uses.extend(call.shared.instances.map(|span| (span, false)));
+        }
+        for array in fragment.arrays.iter().chain(&vertex.arrays) {
+            if let Some(binding) = call
+                .shared
+                .bindings
+                .iter()
+                .find(|binding| binding.binding == array.binding)
+            {
+                memory_uses.push((
+                    crate::SharedSpan {
+                        memory: binding.memory,
+                        offset: binding.offset,
+                        length: binding.length,
+                    },
+                    false,
+                ));
+            }
+        }
         self.upload_textures(
             command_buffer,
             &textures,
@@ -1048,6 +1077,11 @@ impl Run<'_> {
                     &region,
                 );
             }
+        }
+        if deferred {
+            self.commit_residents();
+            self.defer(trap_buffer, &memory_uses);
+            return Ok(None);
         }
         self.barrier_before_reading(command_buffer);
         self.submit_and_wait(command_buffer)?;

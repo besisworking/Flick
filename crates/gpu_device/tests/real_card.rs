@@ -302,3 +302,92 @@ fn kernels_change_shared_memory_in_place() {
     }
     device.release_shared(memory.id);
 }
+
+/// Без ожидания: три запуска подряд копятся в одной пачке, пока процессору не понадобится
+/// ответ; видеокарта отвечает, что работает с памятью, ответ после `finish_work` — как у
+/// трёх запусков с ожиданием. Остановка видеокарты находится, когда пачка сделана.
+#[test]
+fn deferred_kernels_wait_only_when_asked() {
+    let Ok(device) = gpu_device::GpuDevice::open() else {
+        assert!(std::env::var("FLICK_REQUIRE_GPU").as_deref() != Ok("1"));
+        return;
+    };
+    let lines = [
+        "kernel(64) function void Twice(GpuThread thread, exclusive GpuArray<uint32> values, uint32 add)",
+        "{",
+        "    values[thread.index] = values[thread.index] * 2 + add",
+        "}",
+        "kernel(64) function void Divide(GpuThread thread, exclusive GpuArray<uint32> values, uint32 by)",
+        "{",
+        "    values[thread.index] = values[thread.index] / by",
+        "}",
+    ];
+    let (_, program, _) = compile(&lines);
+    let count = 1000usize;
+    let memory = device
+        .allocate_shared((count * 4) as u64)
+        .unwrap_or_else(|error| panic!("{error}"));
+    // SAFETY: общая память на `count` чисел, отображённая для процессора.
+    let numbers = unsafe { std::slice::from_raw_parts_mut(memory.address.cast::<u32>(), count) };
+    for (index, number) in numbers.iter_mut().enumerate() {
+        *number = index as u32;
+    }
+    let span = gpu_device::SharedSpan {
+        memory: memory.id,
+        offset: 0,
+        length: (count * 4) as u64,
+    };
+    let binding = [gpu_device::SharedBinding {
+        binding: 0,
+        memory: memory.id,
+        offset: 0,
+        length: (count * 4) as u64,
+    }];
+    device
+        .set_deferred(true)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let run = |kernel: &str, value: u32| {
+        let push = launch(&program, kernel, [count as u32, 1, 1], &[value]);
+        let mut buffers = vec![Vec::new()];
+        device
+            .run_kernel_sharing(
+                &program,
+                Dispatch {
+                    kernel,
+                    threads: [count as u32, 1, 1],
+                    buffers: &mut buffers,
+                    images: &[],
+                    push_constants: &push,
+                },
+                &binding,
+            )
+            .unwrap_or_else(|error| panic!("{error}"))
+    };
+    for _ in 0..3 {
+        assert_eq!(run("game.Twice", 7), None);
+    }
+    assert!(gpu_device::memory_in_use());
+    assert!(device.memory_conflict(span, false));
+    device
+        .finish_work()
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(!device.memory_conflict(span, true));
+    assert_eq!(device.take_trap(), None);
+    for (index, number) in numbers.iter().enumerate() {
+        assert_eq!(*number, ((index as u32 * 2 + 7) * 2 + 7) * 2 + 7);
+    }
+    // Деление на ноль: запуск отвечает «без остановки», остановка — после ожидания.
+    assert_eq!(run("game.Divide", 0), None);
+    device
+        .finish_work()
+        .unwrap_or_else(|error| panic!("{error}"));
+    let trap = device.take_trap();
+    assert_eq!(
+        trap.map(|trap| trap.code),
+        Some(gpu_code::trap_codes::DIVISION_BY_ZERO)
+    );
+    device
+        .set_deferred(false)
+        .unwrap_or_else(|error| panic!("{error}"));
+    device.release_shared(memory.id);
+}

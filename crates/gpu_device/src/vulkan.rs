@@ -948,6 +948,7 @@ vulkan_functions! {
     CmdClearDepthStencilImage: fn(Handle, NonDispatchable, u32, *const ClearDepthStencilValue, u32, *const ImageSubresourceRange);
     ResetFences: fn(Handle, u32, *const NonDispatchable) -> VkResult;
     ResetCommandPool: fn(Handle, NonDispatchable, u32) -> VkResult;
+    GetFenceStatus: fn(Handle, NonDispatchable) -> VkResult;
     ResetDescriptorPool: fn(Handle, NonDispatchable, u32) -> VkResult;
     CreateSemaphore: fn(Handle, *const SemaphoreCreateInfo, *const c_void, *mut NonDispatchable) -> VkResult;
     DestroySemaphore: fn(Handle, NonDispatchable, *const c_void);

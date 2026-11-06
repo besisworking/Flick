@@ -6,8 +6,8 @@
 //! `GpuThread`. Свой генератор SPIR-V переводит те же функции ядер для видеокарты.
 
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, IntegerType, IrType,
-    Operation, StructId, StructLayout, ValueId,
+    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, HostAccess, IntegerType,
+    IrType, Operation, StructId, StructLayout, ValueId,
 };
 use name_resolution::Location;
 use source_files::Span;
@@ -73,6 +73,25 @@ impl Lowerer<'_> {
             },
             items_type,
         )
+    }
+
+    /// Процессор обращается к элементам массива видеокарты: если видеокарта ещё работает
+    /// с ними (запуск в пути), сначала дожидается её (`Operation::GpuHostAccess`).
+    pub(crate) fn gpu_host_access(
+        &mut self,
+        state: &mut FunctionState,
+        gpu_array: ValueId,
+        mode: HostAccess,
+    ) {
+        let items = self.gpu_items(state, gpu_array);
+        self.append(
+            state,
+            Operation::GpuHostAccess {
+                texels: items,
+                mode,
+            },
+            IrType::Boolean,
+        );
     }
 
     /// Адрес элемента `array[index]` массива видеокарты (с проверкой границ).
@@ -197,6 +216,7 @@ impl Lowerer<'_> {
                         };
                         let gpu_array = self.lower_expression(state, object)?;
                         let index = self.lower_expression(state, &index.value)?;
+                        self.gpu_host_access(state, gpu_array, HostAccess::Read);
                         let pointer =
                             self.gpu_element_address(state, gpu_array, index, result_type.clone());
                         Ok(self.append(state, Operation::Load { pointer }, result_type))
@@ -223,6 +243,7 @@ impl Lowerer<'_> {
                         let index = self.lower_expression(state, &index.value)?;
                         let value = self.lower_expression(state, &value.value)?;
                         let element_type = state.builder.value_type(value).clone();
+                        self.gpu_host_access(state, gpu_array, HostAccess::Write);
                         let pointer =
                             self.gpu_element_address(state, gpu_array, index, element_type);
                         self.append(state, Operation::Store { pointer, value }, IrType::Unit);
@@ -290,6 +311,12 @@ impl Lowerer<'_> {
         let Some((&index, values)) = values.split_first() else {
             return unsupported(expression.span, format!("`{name}` without an index"));
         };
+        let access = if name == "Load" {
+            HostAccess::Read
+        } else {
+            HostAccess::Write
+        };
+        self.gpu_host_access(state, gpu_array, access);
         let pointer = self.gpu_element_address(state, gpu_array, index, element);
         let ordering = MemoryOrdering::SequentiallyConsistent;
         let operation = match (name, values) {

@@ -7,6 +7,7 @@
 //! Запуск ядра — те же `Dispatch` и ответ, что у `gpu_code::simulator`: проверки сравнивают
 //! видеокарту с исполнителем и с процессором одной и той же записью.
 
+mod batch;
 mod drawing;
 mod library;
 mod present;
@@ -24,6 +25,7 @@ use gpu_code::{GpuProgram, KernelInterface};
 
 use vulkan::{Functions, Handle, NonDispatchable, structure};
 
+pub use batch::{memory_in_use, memory_use_generation};
 pub use present::{PresentOutcome, Presenter};
 pub use resident::{ResidentState, resident_generation, residents_exist};
 
@@ -59,6 +61,8 @@ pub struct GpuDevice {
     residents: std::sync::Mutex<resident::Residents>,
     /// Списки команд, пулы наборов, сэмплеры, проходы — между запусками (`reuse`).
     reused: std::sync::Mutex<reuse::Reused>,
+    /// Работа без ожидания после каждого вызова (`batch`).
+    batches: std::sync::Mutex<batch::Batches>,
     /// Выбранная видеокарта (для вывода на экран).
     physical: Handle,
     /// Функции вывода на экран: `None` — драйвер не умеет выводить в окно (нет расширений).
@@ -240,6 +244,7 @@ impl GpuDevice {
             spare_images: std::sync::Mutex::new(Vec::new()),
             residents: std::sync::Mutex::new(std::collections::HashMap::new()),
             reused: std::sync::Mutex::new(reuse::Reused::default()),
+            batches: std::sync::Mutex::new(batch::Batches::default()),
             physical: std::ptr::null_mut(),
             present_functions,
         };
@@ -570,6 +575,9 @@ impl GpuDevice {
 
     /// Возвращает общую память (её адрес больше не годен).
     pub fn release_shared(&self, id: u64) {
+        // Видеокарта, может быть, ещё работает с этой памятью (остановку, если была, отдаст
+        // `take_trap`).
+        let _ = self.finish_work();
         self.forget_residents_of(id);
         let allocation = self
             .shared
@@ -630,6 +638,7 @@ impl Drop for GpuDevice {
         // SAFETY: устройство и экземпляр созданы этим объектом и больше не используются.
         unsafe {
             if !self.device.is_null() {
+                let _ = self.finish_work();
                 (self.functions.DeviceWaitIdle)(self.device);
                 self.forget_all_residents();
                 self.destroy_reused();
@@ -1185,7 +1194,37 @@ impl<'d> Run<'d> {
                     .max(1)
             })
             .collect();
-        let command_buffer = self.command_buffer()?;
+        // Без ожидания — если ответ весь в общей памяти и картинках видеокарты (`batch`).
+        let deferred = self.device.is_deferred()
+            && array_buffers.is_empty()
+            && !textures
+                .iter()
+                .any(textures::DeviceTexture::needs_reading_back);
+        let command_buffer = if deferred {
+            self.batch_command_buffer()?
+        } else {
+            self.before_immediate()?;
+            self.command_buffer()?
+        };
+        let mut memory_uses = self.resident_memory_uses();
+        for &(binding, _, offset, length) in &shared_arrays {
+            let written = kernel
+                .arrays
+                .iter()
+                .any(|array| array.binding == binding && array.is_written);
+            let memory = shared
+                .iter()
+                .find(|shared| shared.binding == binding)
+                .map_or(0, |shared| shared.memory);
+            memory_uses.push((
+                SharedSpan {
+                    memory,
+                    offset,
+                    length,
+                },
+                written,
+            ));
+        }
         self.prepare_residents(command_buffer);
         self.upload_textures(
             command_buffer,
@@ -1213,6 +1252,11 @@ impl<'d> Run<'d> {
                 push_bytes.as_ptr().cast(),
             );
             (functions.CmdDispatch)(command_buffer, groups[0], groups[1], groups[2]);
+        }
+        if deferred {
+            self.commit_residents();
+            self.defer(trap_buffer, &memory_uses);
+            return Ok(None);
         }
         self.download_textures(
             command_buffer,

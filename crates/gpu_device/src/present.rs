@@ -516,6 +516,10 @@ impl GpuDevice {
             presenter.in_flight = false;
             waited?;
         }
+        // Пачки, сделанные к этому кадру, освобождаются; записанное с прошлого показа —
+        // видеокарте сразу (пока ждём картинку окна, она уже работает).
+        self.collect_finished_work();
+        self.submit_work()?;
         if source.length < u64::from(width) * u64::from(height) * 4 {
             return Err("the frame has fewer points than its size".to_string());
         }

@@ -859,6 +859,13 @@ fn runner() -> &'static Mutex<Option<GpuRunner>> {
 
 /// Подключает видеокарту к машинному коду программы: дальше `Gpu.Run` выполняется на ней.
 pub fn attach_gpu(gpu: GpuRunner) {
+    // Запуски — без ожидания после каждого (`gpu_device::batch`); `FLICK_GPU_WAIT=1` — ждать
+    // каждый (для сравнения и поиска ошибок).
+    if std::env::var("FLICK_GPU_WAIT").is_ok_and(|value| value == "1") {
+        let _ = gpu.device.set_deferred(false);
+    } else if let Err(error) = gpu.device.set_deferred(true) {
+        eprintln!("warning: the video card cannot work without waiting ({error})");
+    }
     *runner().lock().unwrap_or_else(PoisonError::into_inner) = Some(gpu);
 }
 
@@ -916,6 +923,7 @@ pub(crate) fn present_frame(
         eprintln!("screen: the video card stopped showing frames ({error}); the window shows them");
         return None;
     }
+    stop_if_trapped(gpu);
     drop(guard);
     Some(screen::frame_shown_elsewhere(width, height))
 }
@@ -935,6 +943,10 @@ pub(crate) fn forget_presenter() {
 pub fn detach_gpu() {
     let mut guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(gpu) = guard.as_ref() {
+        if let Err(error) = gpu.device.finish_work() {
+            eprintln!("warning: the video card failed at the end ({error})");
+        }
+        stop_if_trapped(gpu);
         gpu.device.flush_residents();
     }
     *guard = None;
@@ -960,6 +972,10 @@ struct LastAccess {
     /// (`resident_generation`).
     state: Option<Arc<ResidentState>>,
     generation: u64,
+    /// Видеокарта не мешала процессору (читать — 1, писать — 2), пока не занято новых
+    /// участков общей памяти (`memory_use_generation`).
+    memory_clear: u8,
+    memory_generation: u64,
 }
 
 thread_local! {
@@ -988,24 +1004,42 @@ fn quick_answer(state: &ResidentState, mode: i32) -> Option<i8> {
 const HOST_ACCESS_WRITE: i32 = 1;
 const HOST_ACCESS_CLEAR_DEPTH: i32 = 2;
 
-/// Процессор обращается к `length` байтам точек по адресу `data`
-/// (`machine_code::GPU_HOST_ACCESS_NAME`, `HostAccess`: 0 — чтение, 1 — запись, 2 — заливка
-/// глубины). Если точки живут картинкой в памяти видеокарты и там новее, они сначала
-/// копируются в память программы; запись отмечает, что новее теперь память. Ответ 1 — только
-/// у заливки: её сделает видеокарта.
+/// Чего процессору нужно от участка: 1 — читать, 2 — писать (заливка глубины — тоже
+/// запись: если картинки нет, заливает процессор).
+fn memory_need(mode: i32) -> u8 {
+    if mode == 0 { 1 } else { 2 }
+}
+
+/// Процессор обращается к `length` байтам по адресу `data`: к точкам текстуры или буфера
+/// глубины, к элементам `GpuArray` (`machine_code::GPU_HOST_ACCESS_NAME`, `HostAccess`:
+/// 0 — чтение, 1 — запись, 2 — заливка глубины).
+/// - Если видеокарта ещё работает с этой памятью (пачка в пути читает то, что процессор
+///   хочет писать, или пишет то, что он хочет прочитать), процессор её дожидается.
+/// - Если точки живут картинкой в памяти видеокарты и там новее, они сначала копируются в
+///   память программы; запись отмечает, что новее теперь память.
+///
+/// Ответ 1 — только у заливки: её сделает видеокарта.
 pub(crate) extern "C" fn flick_runtime_gpu_host_access(
     data: *const u8,
     length: u64,
     mode: i32,
 ) -> i8 {
-    if !gpu_device::residents_exist() {
+    let memory_busy = gpu_device::memory_in_use();
+    if !gpu_device::residents_exist() && !memory_busy {
         return 0;
     }
     let address = data as usize;
+    let need = memory_need(mode);
     let known = LAST_ACCESS.with_borrow(|last| {
         let last = last
             .as_ref()
             .filter(|last| last.data == address && last.length == length)?;
+        if memory_busy
+            && (last.memory_clear < need
+                || last.memory_generation != gpu_device::memory_use_generation())
+        {
+            return None;
+        }
         match &last.state {
             Some(state) => quick_answer(state, mode),
             None => (last.generation == gpu_device::resident_generation()).then_some(0),
@@ -1018,11 +1052,18 @@ pub(crate) extern "C" fn flick_runtime_gpu_host_access(
     let state = shared_span_of(data, length as usize).and_then(|span| {
         let guard = runner().lock().unwrap_or_else(PoisonError::into_inner);
         let gpu = guard.as_ref()?;
+        if gpu.device.memory_conflict(span, need == 2) {
+            if let Err(error) = gpu.device.finish_work() {
+                eprintln!("warning: the video card failed while the processor waited ({error})");
+            }
+            stop_if_trapped(gpu);
+        }
         let state = gpu.device.resident_state(span)?;
-        if mode != HOST_ACCESS_CLEAR_DEPTH
-            && let Err(error) = gpu.device.download_resident(span)
-        {
-            eprintln!("warning: the points of a picture stayed on the video card ({error})");
+        if mode != HOST_ACCESS_CLEAR_DEPTH {
+            if let Err(error) = gpu.device.download_resident(span) {
+                eprintln!("warning: the points of a picture stayed on the video card ({error})");
+            }
+            stop_if_trapped(gpu);
         }
         Some(state)
     });
@@ -1030,13 +1071,31 @@ pub(crate) extern "C" fn flick_runtime_gpu_host_access(
         .as_deref()
         .and_then(|state| quick_answer(state, mode))
         .unwrap_or(0);
+    // Поколение — после ожидания: занятое раньше уже свободно.
+    let memory_generation = gpu_device::memory_use_generation();
     LAST_ACCESS.set(Some(LastAccess {
         data: address,
         length,
         state,
         generation,
+        memory_clear: need,
+        memory_generation,
     }));
     answer
+}
+
+/// Видеокарта остановилась (ловушка шейдера в сделанной пачке): программа останавливается
+/// с той же причиной, что на процессоре.
+fn stop_if_trapped(gpu: &GpuRunner) {
+    if let Some(trap) = gpu.device.take_trap() {
+        let reason = runtime_trap(trap);
+        eprintln!(
+            "the program stopped: {} (on the video card, thread {})",
+            reason.message(),
+            trap.thread
+        );
+        std::process::exit(crate::TRAP_EXIT_CODE)
+    }
 }
 
 /// Точки кадра — в памяти программы перед тем, как их покажет окно.
@@ -1074,7 +1133,10 @@ pub(crate) extern "C" fn flick_runtime_gpu_run(
     let counts = [count_x as u32, count_y as u32, count_z as u32];
     // SAFETY: машинный код кладёт таблицу адресов аргументов ядра (`GPU_RUN_NAME`).
     match unsafe { gpu.run(kernel as usize, counts, addresses) } {
-        Ok(None) => 1,
+        Ok(None) => {
+            stop_if_trapped(gpu);
+            1
+        }
         Ok(Some(trap)) => {
             let reason = runtime_trap(trap);
             eprintln!(
@@ -1115,7 +1177,10 @@ pub(crate) extern "C" fn flick_runtime_gpu_draw(
             addresses,
         )
     } {
-        Ok(None) => 1,
+        Ok(None) => {
+            stop_if_trapped(gpu);
+            1
+        }
         Ok(Some(trap)) => {
             let reason = runtime_trap(trap);
             eprintln!(

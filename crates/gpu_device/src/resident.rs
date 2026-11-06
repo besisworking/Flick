@@ -247,6 +247,11 @@ impl GpuDevice {
     /// Точки картинки у `span` — обратно в общую память, если видеокарта их меняла (ждёт
     /// конца копирования); буфер глубины с отложенной заливкой заливается в памяти.
     pub fn download_resident(&self, span: SharedSpan) -> Result<(), String> {
+        if self.resident_state(span).is_none() {
+            return Ok(());
+        }
+        // Работа, записанная раньше, — сначала (остановку, если была, отдаст `take_trap`).
+        self.finish_work()?;
         let mut residents = self.residents();
         let Some(resident) = residents.get_mut(&(span.memory, span.offset)) else {
             return Ok(());
@@ -702,6 +707,25 @@ impl Run<'_> {
         }
     }
 
+    /// Участки общей памяти, которые читают (копирование в картинку) и пишут (точки
+    /// заменённой картинки) команды `prepare_residents`.
+    pub(crate) fn resident_memory_uses(&self) -> Vec<(SharedSpan, bool)> {
+        let mut uses = Vec::new();
+        for used in &self.resident_uses {
+            let span = SharedSpan {
+                memory: used.key.0,
+                offset: used.key.1,
+                length: kind_bytes(used.kind),
+            };
+            if used.replaced.is_some() {
+                uses.push((span, true));
+            } else if used.upload {
+                uses.push((span, false));
+            }
+        }
+        uses
+    }
+
     /// Работа выполнена: раскладки и флаги картинок — как после неё.
     pub(crate) fn commit_residents(&mut self) {
         let mut residents = self.device.residents();
@@ -822,7 +846,7 @@ pub(crate) unsafe fn transition(
 ///
 /// # Safety
 /// Буфер команд начат.
-unsafe fn memory_barrier(
+pub(crate) unsafe fn memory_barrier(
     functions: &vulkan::Functions,
     command_buffer: Handle,
     source_access: u32,

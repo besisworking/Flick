@@ -2652,6 +2652,8 @@ impl<'m> Generator<'m> {
         let name = state.function.name.clone();
         match operation {
             Operation::Constant(constant) => self.emit_constant(constant, &result_type),
+            // Обращение процессора к памяти видеокарты: в коде самой видеокарты — ничего.
+            Operation::GpuHostAccess { .. } => Ok(Value::Id(self.bool_constant(false))),
             Operation::Unary { operator, operand } => {
                 let operand_type = state.function.value_type(*operand).clone();
                 let value = self.id(state, *operand)?;

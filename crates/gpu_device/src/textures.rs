@@ -37,6 +37,11 @@ pub(crate) struct DeviceTexture {
 }
 
 impl DeviceTexture {
+    /// Ответ запуска копируется процессору: текстура записывается, а живёт не у видеокарты.
+    pub(crate) fn needs_reading_back(&self) -> bool {
+        self.is_written && !matches!(self.staging, Staging::Resident)
+    }
+
     /// Вид дескриптора в наборе 0.
     pub(crate) fn descriptor_type(&self) -> u32 {
         if self.is_written {
