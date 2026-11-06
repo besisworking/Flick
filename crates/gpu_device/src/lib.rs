@@ -11,6 +11,7 @@ mod drawing;
 mod library;
 mod present;
 mod resident;
+mod reuse;
 mod textures;
 pub mod vulkan;
 
@@ -56,6 +57,8 @@ pub struct GpuDevice {
     spare_images: std::sync::Mutex<Vec<drawing::Image>>,
     /// Картинки текстур и буферов глубины, живущие в памяти видеокарты (`resident`).
     residents: std::sync::Mutex<resident::Residents>,
+    /// Списки команд, пулы наборов, сэмплеры, проходы — между запусками (`reuse`).
+    reused: std::sync::Mutex<reuse::Reused>,
     /// Выбранная видеокарта (для вывода на экран).
     physical: Handle,
     /// Функции вывода на экран: `None` — драйвер не умеет выводить в окно (нет расширений).
@@ -236,6 +239,7 @@ impl GpuDevice {
             spare_buffers: std::sync::Mutex::new(Vec::new()),
             spare_images: std::sync::Mutex::new(Vec::new()),
             residents: std::sync::Mutex::new(std::collections::HashMap::new()),
+            reused: std::sync::Mutex::new(reuse::Reused::default()),
             physical: std::ptr::null_mut(),
             present_functions,
         };
@@ -628,6 +632,7 @@ impl Drop for GpuDevice {
             if !self.device.is_null() {
                 (self.functions.DeviceWaitIdle)(self.device);
                 self.forget_all_residents();
+                self.destroy_reused();
                 let shared = std::mem::take(
                     &mut *self
                         .shared
@@ -715,18 +720,15 @@ struct Run<'d> {
     set_layouts: Vec<NonDispatchable>,
     pipeline_layouts: Vec<NonDispatchable>,
     pipelines: Vec<NonDispatchable>,
-    descriptor_pools: Vec<NonDispatchable>,
-    command_pools: Vec<NonDispatchable>,
-    fences: Vec<NonDispatchable>,
+    /// Пулы наборов привязок (`true` — из общего запаса).
+    descriptor_pools: Vec<(NonDispatchable, bool)>,
+    /// Списки команд запуска (из запаса видеокарты).
+    contexts: Vec<reuse::Context>,
     images: Vec<drawing::Image>,
     /// Картинки в памяти видеокарты, с которыми работает запуск (`resident`).
     resident_uses: Vec<resident::ResidentUse>,
     /// Заменённые картинки: уничтожаются после работы.
     retired: Vec<resident::Resident>,
-    /// Сэмплеры по способам чтения (создаются при первой нужде).
-    samplers: Vec<(gpu_code::Sampling, NonDispatchable)>,
-    render_passes: Vec<NonDispatchable>,
-    framebuffers: Vec<NonDispatchable>,
 }
 
 impl<'d> Run<'d> {
@@ -739,14 +741,10 @@ impl<'d> Run<'d> {
             pipeline_layouts: Vec::new(),
             pipelines: Vec::new(),
             descriptor_pools: Vec::new(),
-            command_pools: Vec::new(),
-            fences: Vec::new(),
+            contexts: Vec::new(),
             images: Vec::new(),
             resident_uses: Vec::new(),
             retired: Vec::new(),
-            samplers: Vec::new(),
-            render_passes: Vec::new(),
-            framebuffers: Vec::new(),
         }
     }
 
@@ -1246,36 +1244,7 @@ impl<'d> Run<'d> {
     ) -> Result<[NonDispatchable; 2], String> {
         let functions = self.functions();
         let device = self.device.device;
-        let mut pool_sizes: Vec<vulkan::DescriptorPoolSize> = Vec::new();
-        let traps = (0, vulkan::DESCRIPTOR_STORAGE_BUFFER);
-        for &(_, descriptor_type) in bindings.iter().chain([&traps]) {
-            match pool_sizes
-                .iter_mut()
-                .find(|size| size.descriptorType == descriptor_type)
-            {
-                Some(size) => size.descriptorCount += 1,
-                None => pool_sizes.push(vulkan::DescriptorPoolSize {
-                    descriptorType: descriptor_type,
-                    descriptorCount: 1,
-                }),
-            }
-        }
-        let pool_info = vulkan::DescriptorPoolCreateInfo {
-            sType: structure::DESCRIPTOR_POOL_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            maxSets: 2,
-            poolSizeCount: pool_sizes.len() as u32,
-            pPoolSizes: pool_sizes.as_ptr(),
-        };
-        let mut pool = 0;
-        check(
-            unsafe {
-                (functions.CreateDescriptorPool)(device, &pool_info, std::ptr::null(), &mut pool)
-            },
-            "vkCreateDescriptorPool",
-        )?;
-        self.descriptor_pools.push(pool);
+        let pool = self.descriptor_pool(bindings)?;
         let allocate_info = vulkan::DescriptorSetAllocateInfo {
             sType: structure::DESCRIPTOR_SET_ALLOCATE_INFO,
             pNext: std::ptr::null(),
@@ -1291,51 +1260,6 @@ impl<'d> Run<'d> {
             "vkAllocateDescriptorSets",
         )?;
         Ok(sets)
-    }
-
-    /// Новый буфер команд, уже начатый.
-    fn command_buffer(&mut self) -> Result<Handle, String> {
-        let functions = self.functions();
-        let device = self.device.device;
-        let pool_info = vulkan::CommandPoolCreateInfo {
-            sType: structure::COMMAND_POOL_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            queueFamilyIndex: self.device.queue_family,
-        };
-        let mut pool = 0;
-        check(
-            unsafe {
-                (functions.CreateCommandPool)(device, &pool_info, std::ptr::null(), &mut pool)
-            },
-            "vkCreateCommandPool",
-        )?;
-        self.command_pools.push(pool);
-        let allocate_info = vulkan::CommandBufferAllocateInfo {
-            sType: structure::COMMAND_BUFFER_ALLOCATE_INFO,
-            pNext: std::ptr::null(),
-            commandPool: pool,
-            level: vulkan::COMMAND_BUFFER_PRIMARY,
-            commandBufferCount: 1,
-        };
-        let mut command_buffer: Handle = std::ptr::null_mut();
-        check(
-            unsafe {
-                (functions.AllocateCommandBuffers)(device, &allocate_info, &mut command_buffer)
-            },
-            "vkAllocateCommandBuffers",
-        )?;
-        let begin_info = vulkan::CommandBufferBeginInfo {
-            sType: structure::COMMAND_BUFFER_BEGIN_INFO,
-            pNext: std::ptr::null(),
-            flags: vulkan::COMMAND_BUFFER_ONE_TIME_SUBMIT,
-            pInheritanceInfo: std::ptr::null(),
-        };
-        check(
-            unsafe { (functions.BeginCommandBuffer)(command_buffer, &begin_info) },
-            "vkBeginCommandBuffer",
-        )?;
-        Ok(command_buffer)
     }
 
     /// Только что собранный конвейер переходит из запуска в запас видеокарты: запуск его
@@ -1379,73 +1303,17 @@ impl<'d> Run<'d> {
             )
         };
     }
-
-    /// Заканчивает буфер команд, отправляет в очередь и ждёт (до 20 секунд).
-    fn submit_and_wait(&mut self, command_buffer: Handle) -> Result<(), String> {
-        let functions = self.functions();
-        let device = self.device.device;
-        check(
-            unsafe { (functions.EndCommandBuffer)(command_buffer) },
-            "vkEndCommandBuffer",
-        )?;
-        let fence_info = vulkan::FenceCreateInfo {
-            sType: structure::FENCE_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-        };
-        let mut fence = 0;
-        check(
-            unsafe { (functions.CreateFence)(device, &fence_info, std::ptr::null(), &mut fence) },
-            "vkCreateFence",
-        )?;
-        self.fences.push(fence);
-        let submit = vulkan::SubmitInfo {
-            sType: structure::SUBMIT_INFO,
-            pNext: std::ptr::null(),
-            waitSemaphoreCount: 0,
-            pWaitSemaphores: std::ptr::null(),
-            pWaitDstStageMask: std::ptr::null(),
-            commandBufferCount: 1,
-            pCommandBuffers: &command_buffer,
-            signalSemaphoreCount: 0,
-            pSignalSemaphores: std::ptr::null(),
-        };
-        check(
-            unsafe { (functions.QueueSubmit)(self.device.queue, 1, &submit, fence) },
-            "vkQueueSubmit",
-        )?;
-        check(
-            unsafe { (functions.WaitForFences)(device, 1, &fence, 1, 20_000_000_000) },
-            "vkWaitForFences",
-        )
-    }
 }
 
 impl Drop for Run<'_> {
     fn drop(&mut self) {
         let functions = self.functions();
         let device = self.device.device;
-        // SAFETY: всё создано этим запуском; сначала ждём конца работы видеокарты.
+        // Отправленное дождано (иначе `return_reused` ждёт видеокарту целиком): всё созданное
+        // запуском ей больше не нужно.
+        self.return_reused();
+        // SAFETY: всё создано этим запуском, и видеокарта им уже не пользуется.
         unsafe {
-            (functions.DeviceWaitIdle)(device);
-            for &fence in &self.fences {
-                (functions.DestroyFence)(device, fence, std::ptr::null());
-            }
-            for &pool in &self.command_pools {
-                (functions.DestroyCommandPool)(device, pool, std::ptr::null());
-            }
-            for &pool in &self.descriptor_pools {
-                (functions.DestroyDescriptorPool)(device, pool, std::ptr::null());
-            }
-            for &(_, sampler) in &self.samplers {
-                (functions.DestroySampler)(device, sampler, std::ptr::null());
-            }
-            for &framebuffer in &self.framebuffers {
-                (functions.DestroyFramebuffer)(device, framebuffer, std::ptr::null());
-            }
-            for &render_pass in &self.render_passes {
-                (functions.DestroyRenderPass)(device, render_pass, std::ptr::null());
-            }
             // Картинки и буферы — в запас (сверх запаса — освободить).
             let mut spare_images = self
                 .device
@@ -1462,6 +1330,7 @@ impl Drop for Run<'_> {
                     continue;
                 }
                 if image.view != 0 {
+                    self.device.forget_views(&[image.view]);
                     (functions.DestroyImageView)(device, image.view, std::ptr::null());
                 }
                 (functions.DestroyImage)(device, image.image, std::ptr::null());

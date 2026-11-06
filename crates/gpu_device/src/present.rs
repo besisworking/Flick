@@ -29,6 +29,9 @@ pub struct Presenter {
     source: Option<SourceImage>,
     /// Цепочку нужно пересобрать (окно изменило размер).
     stale: bool,
+    /// Прошлый кадр отправлен без ожидания (он растягивался из картинки, живущей у
+    /// видеокарты): его ограду ждёт следующий показ.
+    in_flight: bool,
 }
 
 struct SourceImage {
@@ -96,6 +99,7 @@ impl GpuDevice {
             command_buffer: std::ptr::null_mut(),
             source: None,
             stale: true,
+            in_flight: false,
         };
         let result = self.prepare_presenter(&mut presenter);
         if let Err(error) = result {
@@ -496,6 +500,22 @@ impl GpuDevice {
             .as_ref()
             .ok_or("no present functions")?;
         let functions = &self.functions;
+        // Список команд, ограда и семафор получения картинки свободны, только когда прошлый
+        // кадр сделан.
+        if presenter.in_flight {
+            let waited = check(
+                unsafe {
+                    (functions.WaitForFences)(self.device, 1, &presenter.fence, 1, 20_000_000_000)
+                },
+                "vkWaitForFences",
+            );
+            check(
+                unsafe { (functions.ResetFences)(self.device, 1, &presenter.fence) },
+                "vkResetFences",
+            )?;
+            presenter.in_flight = false;
+            waited?;
+        }
         if source.length < u64::from(width) * u64::from(height) * 4 {
             return Err("the frame has fewer points than its size".to_string());
         }
@@ -731,6 +751,21 @@ impl GpuDevice {
             pResults: std::ptr::null_mut(),
         };
         let shown = unsafe { (present.QueuePresentKHR)(self.queue, &present_info) };
+        if resident.is_some() {
+            // Кадр живёт у видеокарты: процессор его точек не касается (а если коснётся —
+            // `download_resident` встанет в очередь после этого показа), ждать незачем.
+            self.presented(source);
+            presenter.in_flight = true;
+            if shown == vulkan::ERROR_OUT_OF_DATE || shown == vulkan::SUBOPTIMAL {
+                presenter.stale = true;
+            } else {
+                check(shown, "vkQueuePresentKHR")?;
+            }
+            if acquired == vulkan::SUBOPTIMAL {
+                presenter.stale = true;
+            }
+            return Ok(PresentOutcome::Shown);
+        }
         // Точки текстуры скопированы — после этого программа может их менять.
         let waited = check(
             unsafe {
@@ -743,9 +778,6 @@ impl GpuDevice {
             "vkResetFences",
         )?;
         waited?;
-        if resident.is_some() {
-            self.presented(source);
-        }
         if shown == vulkan::ERROR_OUT_OF_DATE || shown == vulkan::SUBOPTIMAL {
             presenter.stale = true;
         } else {

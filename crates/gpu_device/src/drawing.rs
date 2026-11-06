@@ -142,6 +142,160 @@ impl GpuDevice {
     }
 }
 
+impl GpuDevice {
+    /// Проход рисования в цель `target_format` (с глубиной или без): один на вид цели за
+    /// всё время жизни видеокарты.
+    pub(crate) fn render_pass(
+        &self,
+        target_format: u32,
+        has_depth: bool,
+    ) -> Result<NonDispatchable, String> {
+        let key = (target_format, has_depth);
+        if let Some(&(_, render_pass)) = self
+            .reused()
+            .render_passes
+            .iter()
+            .find(|(known, _)| *known == key)
+        {
+            return Ok(render_pass);
+        }
+        let functions = &self.functions;
+        let device = self.device;
+        // Проход: цель (и глубина) загружаются и сохраняются; раскладки до и после прохода
+        // ставят барьеры (`prepare_residents` и копирования).
+        let mut attachments = vec![attachment(target_format, vulkan::LAYOUT_COLOR_ATTACHMENT)];
+        if has_depth {
+            attachments.push(attachment(
+                vulkan::FORMAT_D32_FLOAT,
+                vulkan::LAYOUT_DEPTH_ATTACHMENT,
+            ));
+        }
+        let color_reference = vulkan::AttachmentReference {
+            attachment: 0,
+            layout: vulkan::LAYOUT_COLOR_ATTACHMENT,
+        };
+        let depth_reference = vulkan::AttachmentReference {
+            attachment: 1,
+            layout: vulkan::LAYOUT_DEPTH_ATTACHMENT,
+        };
+        let subpass = vulkan::SubpassDescription {
+            flags: 0,
+            pipelineBindPoint: vulkan::BIND_POINT_GRAPHICS,
+            inputAttachmentCount: 0,
+            pInputAttachments: std::ptr::null(),
+            colorAttachmentCount: 1,
+            pColorAttachments: &color_reference,
+            pResolveAttachments: std::ptr::null(),
+            pDepthStencilAttachment: if has_depth {
+                &depth_reference
+            } else {
+                std::ptr::null()
+            },
+            preserveAttachmentCount: 0,
+            pPreserveAttachments: std::ptr::null(),
+        };
+        let attachment_stages = vulkan::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+            | vulkan::PIPELINE_STAGE_EARLY_FRAGMENT_TESTS
+            | vulkan::PIPELINE_STAGE_LATE_FRAGMENT_TESTS;
+        let attachment_access = vulkan::ACCESS_COLOR_READ
+            | vulkan::ACCESS_COLOR_WRITE
+            | vulkan::ACCESS_DEPTH_READ
+            | vulkan::ACCESS_DEPTH_WRITE;
+        let dependencies = [
+            vulkan::SubpassDependency {
+                srcSubpass: vulkan::SUBPASS_EXTERNAL,
+                dstSubpass: 0,
+                srcStageMask: vulkan::PIPELINE_STAGE_ALL_COMMANDS,
+                dstStageMask: attachment_stages,
+                srcAccessMask: vulkan::ACCESS_MEMORY_WRITE,
+                dstAccessMask: attachment_access,
+                dependencyFlags: 0,
+            },
+            vulkan::SubpassDependency {
+                srcSubpass: 0,
+                dstSubpass: vulkan::SUBPASS_EXTERNAL,
+                srcStageMask: attachment_stages,
+                dstStageMask: vulkan::PIPELINE_STAGE_ALL_COMMANDS,
+                srcAccessMask: vulkan::ACCESS_COLOR_WRITE | vulkan::ACCESS_DEPTH_WRITE,
+                dstAccessMask: vulkan::ACCESS_MEMORY_READ | vulkan::ACCESS_MEMORY_WRITE,
+                dependencyFlags: 0,
+            },
+        ];
+        let render_pass_info = vulkan::RenderPassCreateInfo {
+            sType: structure::RENDER_PASS_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            attachmentCount: attachments.len() as u32,
+            pAttachments: attachments.as_ptr(),
+            subpassCount: 1,
+            pSubpasses: &subpass,
+            dependencyCount: dependencies.len() as u32,
+            pDependencies: dependencies.as_ptr(),
+        };
+        let mut render_pass = 0;
+        check(
+            unsafe {
+                (functions.CreateRenderPass)(
+                    device,
+                    &render_pass_info,
+                    std::ptr::null(),
+                    &mut render_pass,
+                )
+            },
+            "vkCreateRenderPass",
+        )?;
+        self.reused().render_passes.push((key, render_pass));
+        Ok(render_pass)
+    }
+
+    /// Набор картинок прохода `render_pass` (виды `views`): тоже один на всё время жизни
+    /// видов (`forget_views`).
+    pub(crate) fn framebuffer(
+        &self,
+        render_pass: NonDispatchable,
+        views: &[NonDispatchable],
+        width: u32,
+        height: u32,
+    ) -> Result<NonDispatchable, String> {
+        let key = (render_pass, views.to_vec(), width, height);
+        if let Some((_, framebuffer)) = self
+            .reused()
+            .framebuffers
+            .iter()
+            .find(|(known, _)| *known == key)
+        {
+            return Ok(*framebuffer);
+        }
+        let functions = &self.functions;
+        let device = self.device;
+        let framebuffer_info = vulkan::FramebufferCreateInfo {
+            sType: structure::FRAMEBUFFER_CREATE_INFO,
+            pNext: std::ptr::null(),
+            flags: 0,
+            renderPass: render_pass,
+            attachmentCount: views.len() as u32,
+            pAttachments: views.as_ptr(),
+            width,
+            height,
+            layers: 1,
+        };
+        let mut framebuffer = 0;
+        check(
+            unsafe {
+                (functions.CreateFramebuffer)(
+                    device,
+                    &framebuffer_info,
+                    std::ptr::null(),
+                    &mut framebuffer,
+                )
+            },
+            "vkCreateFramebuffer",
+        )?;
+        self.reused().framebuffers.push((key, framebuffer));
+        Ok(framebuffer)
+    }
+}
+
 /// Формат вершинного входа по типу поля.
 fn attribute_format(value_type: &IrType) -> Result<u32, String> {
     Ok(match value_type {
@@ -389,118 +543,14 @@ impl Run<'_> {
         };
         let trap_buffer = self.buffer(&gpu_code::NO_TRAP)?;
 
-        // Проход: цель (и глубина) загружаются и сохраняются; раскладки до и после прохода
-        // ставят барьеры (`prepare_residents` и копирования).
-        let mut attachments = vec![attachment(target_format, vulkan::LAYOUT_COLOR_ATTACHMENT)];
-        if has_depth {
-            attachments.push(attachment(
-                vulkan::FORMAT_D32_FLOAT,
-                vulkan::LAYOUT_DEPTH_ATTACHMENT,
-            ));
-        }
-        let color_reference = vulkan::AttachmentReference {
-            attachment: 0,
-            layout: vulkan::LAYOUT_COLOR_ATTACHMENT,
-        };
-        let depth_reference = vulkan::AttachmentReference {
-            attachment: 1,
-            layout: vulkan::LAYOUT_DEPTH_ATTACHMENT,
-        };
-        let subpass = vulkan::SubpassDescription {
-            flags: 0,
-            pipelineBindPoint: vulkan::BIND_POINT_GRAPHICS,
-            inputAttachmentCount: 0,
-            pInputAttachments: std::ptr::null(),
-            colorAttachmentCount: 1,
-            pColorAttachments: &color_reference,
-            pResolveAttachments: std::ptr::null(),
-            pDepthStencilAttachment: if has_depth {
-                &depth_reference
-            } else {
-                std::ptr::null()
-            },
-            preserveAttachmentCount: 0,
-            pPreserveAttachments: std::ptr::null(),
-        };
-        let attachment_stages = vulkan::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
-            | vulkan::PIPELINE_STAGE_EARLY_FRAGMENT_TESTS
-            | vulkan::PIPELINE_STAGE_LATE_FRAGMENT_TESTS;
-        let attachment_access = vulkan::ACCESS_COLOR_READ
-            | vulkan::ACCESS_COLOR_WRITE
-            | vulkan::ACCESS_DEPTH_READ
-            | vulkan::ACCESS_DEPTH_WRITE;
-        let dependencies = [
-            vulkan::SubpassDependency {
-                srcSubpass: vulkan::SUBPASS_EXTERNAL,
-                dstSubpass: 0,
-                srcStageMask: vulkan::PIPELINE_STAGE_ALL_COMMANDS,
-                dstStageMask: attachment_stages,
-                srcAccessMask: vulkan::ACCESS_MEMORY_WRITE,
-                dstAccessMask: attachment_access,
-                dependencyFlags: 0,
-            },
-            vulkan::SubpassDependency {
-                srcSubpass: 0,
-                dstSubpass: vulkan::SUBPASS_EXTERNAL,
-                srcStageMask: attachment_stages,
-                dstStageMask: vulkan::PIPELINE_STAGE_ALL_COMMANDS,
-                srcAccessMask: vulkan::ACCESS_COLOR_WRITE | vulkan::ACCESS_DEPTH_WRITE,
-                dstAccessMask: vulkan::ACCESS_MEMORY_READ | vulkan::ACCESS_MEMORY_WRITE,
-                dependencyFlags: 0,
-            },
-        ];
-        let render_pass_info = vulkan::RenderPassCreateInfo {
-            sType: structure::RENDER_PASS_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            attachmentCount: attachments.len() as u32,
-            pAttachments: attachments.as_ptr(),
-            subpassCount: 1,
-            pSubpasses: &subpass,
-            dependencyCount: dependencies.len() as u32,
-            pDependencies: dependencies.as_ptr(),
-        };
-        let mut render_pass = 0;
-        check(
-            unsafe {
-                (functions.CreateRenderPass)(
-                    device,
-                    &render_pass_info,
-                    std::ptr::null(),
-                    &mut render_pass,
-                )
-            },
-            "vkCreateRenderPass",
-        )?;
-        self.render_passes.push(render_pass);
+        let render_pass = self.device.render_pass(target_format, has_depth)?;
         let mut views = vec![self.images[color_image].view];
         if let Some(depth_image) = depth_image {
             views.push(self.images[depth_image].view);
         }
-        let framebuffer_info = vulkan::FramebufferCreateInfo {
-            sType: structure::FRAMEBUFFER_CREATE_INFO,
-            pNext: std::ptr::null(),
-            flags: 0,
-            renderPass: render_pass,
-            attachmentCount: views.len() as u32,
-            pAttachments: views.as_ptr(),
-            width,
-            height,
-            layers: 1,
-        };
-        let mut framebuffer = 0;
-        check(
-            unsafe {
-                (functions.CreateFramebuffer)(
-                    device,
-                    &framebuffer_info,
-                    std::ptr::null(),
-                    &mut framebuffer,
-                )
-            },
-            "vkCreateFramebuffer",
-        )?;
-        self.framebuffers.push(framebuffer);
+        let framebuffer = self
+            .device
+            .framebuffer(render_pass, &views, width, height)?;
 
         // Раскладка: набор 0 — текстуры обоих шейдеров (пиксельного — привязки с 0,
         // вершинного — с `VERTEX_TEXTURE_FIRST_BINDING`), набор 1 — ловушки.

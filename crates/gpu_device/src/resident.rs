@@ -320,6 +320,10 @@ impl GpuDevice {
                 .filter_map(|key| residents.remove(&key))
                 .collect()
         };
+        if !gone.is_empty() {
+            // Показ кадра может быть ещё в пути (`Presenter::in_flight`).
+            unsafe { (self.functions.DeviceWaitIdle)(self.device) };
+        }
         for resident in gone {
             self.destroy_resident(resident);
         }
@@ -488,6 +492,8 @@ impl GpuDevice {
         resident.state.set(ResidentState::GONE);
         // SAFETY: всё создано `create_resident`; видеокарта им уже не пользуется — каждая
         // работа ждёт своего конца.
+        let views: Vec<NonDispatchable> = resident.views.iter().map(|(_, view)| *view).collect();
+        self.forget_views(&views);
         unsafe {
             for (_, view) in resident.views {
                 (self.functions.DestroyImageView)(self.device, view, std::ptr::null());
@@ -717,6 +723,11 @@ impl Run<'_> {
 
     /// Картинки, заменённые картинками другого вида: прочь после работы.
     pub(crate) fn destroy_retired(&mut self) {
+        if self.retired.is_empty() {
+            return;
+        }
+        // Показ кадра может быть ещё в пути (`Presenter::in_flight`).
+        unsafe { (self.functions().DeviceWaitIdle)(self.device.device) };
         for resident in std::mem::take(&mut self.retired) {
             self.device.destroy_resident(resident);
         }

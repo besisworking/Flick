@@ -181,7 +181,13 @@ impl Run<'_> {
     /// Сэмплер текстур: билинейный или ближайшая точка, `repeat` или край, без уровней
     /// детализации.
     fn sampler(&mut self, sampling: Sampling) -> Result<NonDispatchable, String> {
-        if let Some(&(_, sampler)) = self.samplers.iter().find(|(mode, _)| *mode == sampling) {
+        if let Some(&(_, sampler)) = self
+            .device
+            .reused()
+            .samplers
+            .iter()
+            .find(|(mode, _)| *mode == sampling)
+        {
             return Ok(sampler);
         }
         let filter = if sampling.nearest {
@@ -232,7 +238,7 @@ impl Run<'_> {
             },
             "vkCreateSampler",
         )?;
-        self.samplers.push((sampling, sampler));
+        self.device.reused().samplers.push((sampling, sampler));
         Ok(sampler)
     }
 
