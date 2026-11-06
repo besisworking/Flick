@@ -1269,6 +1269,16 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     flags
         .set("preserve_frame_pointers", "true")
         .map_err(|error| setup(error.to_string()))?;
+    // Пробы стека: кадр больше страницы трогает каждую страницу по порядку. Windows выделяет
+    // стек потока по странице за защитной страницей: кадр, который её перепрыгивает, падает
+    // с `ACCESS_VIOLATION`, хотя место в стеке есть (так падал `examples/model`). Пробы — в
+    // самой функции (`inline`): вызывать ничего не нужно, а в маленьких кадрах их нет.
+    flags
+        .set("enable_probestack", "true")
+        .map_err(|error| setup(error.to_string()))?;
+    flags
+        .set("probestack_strategy", "inline")
+        .map_err(|error| setup(error.to_string()))?;
     let isa = cranelift_native::builder()
         .map_err(|error| setup(format!("this processor is not supported: {error}")))?
         .finish(settings::Flags::new(flags))

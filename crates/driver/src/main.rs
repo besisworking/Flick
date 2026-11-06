@@ -81,6 +81,20 @@ Usage:
                          name: only benchmarks whose full name contains it";
 
 fn main() -> ExitCode {
+    // Всё — на потоке с большим стеком: у главного потока Windows лишь 1 МБ (у Linux — 8),
+    // а программы Flick и рекурсивный интерпретатор берут больше. Окно, ввод и звук живут в
+    // этом потоке целиком, так что им всё равно, какой он.
+    let worker = std::thread::Builder::new()
+        .name("flick".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(main_on_a_large_stack);
+    match worker {
+        Ok(worker) => worker.join().unwrap_or(ExitCode::FAILURE),
+        Err(_) => main_on_a_large_stack(),
+    }
+}
+
+fn main_on_a_large_stack() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.as_slice() {
         [command, path] if command == "tokens" => run_on_file(path, show_tokens),
