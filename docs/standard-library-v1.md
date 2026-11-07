@@ -173,9 +173,11 @@ import standard.math.Clamp
 | Тип | Что умеет |
 |---|---|
 | `Box` (`lowest`, `highest`) — коробка вдоль осей | `Box.Around(center, halfSize)`, `Center()`, `HalfSize()`, `Contains(point)`, `Overlaps(box)`, `Merged(box)`, `Transformed(matrix)` — коробка вокруг повёрнутой и сдвинутой (не меньше точной фигуры) |
-| `Sphere` (`center`, `radius`) | `Contains(point)`, `Overlaps(sphere)`, `OverlapsBox(box)` |
+| `Sphere` (`center`, `radius`) | `Contains(point)`, `Overlaps(sphere)`, `OverlapsBox(box)`, `OverlapsTriangle(triangle)`, `PushOutOfTriangle(triangle)` |
 | `Plane` (`normal` длины 1, `offset`) | `Plane.Through(point, normal)`, `Plane.FromParts(a, b, c, d)`, `DistanceTo(point)` — со знаком |
-| `Ray` (`origin`, `direction`) | `PointAt(t)`, `HitPlane(plane)`, `HitSphere(sphere)`, `HitBox(box)` → `Option<float32>`: первое `t ≥ 0` (в долях `direction`; луч изнутри — точка выхода у шара, 0 у коробки) |
+| `Ray` (`origin`, `direction`) | `PointAt(t)`, `HitPlane(plane)`, `HitSphere(sphere)`, `HitBox(box)`, `HitTriangle(triangle)` (с любой стороны; Мёллер — Трумбор) → `Option<float32>`: первое `t ≥ 0` (в долях `direction`; луч изнутри — точка выхода у шара, 0 у коробки) |
+| `Triangle` (`first`, `second`, `third`; лицо — против часовой стрелки) | `Normal()` (длины 1; у вырожденного — нули), `ClosestPoint(point)` (Эриксон, без корней), `Bounds()` — коробка для `SpatialGrid` |
+| `Capsule` (`start`, `end`, `radius`) — тело персонажа | `ClosestAxisPoint(point)`, `Contains(point)`, `OverlapsSphere(sphere)`, `OverlapsCapsule(capsule)`, `PushOutOfTriangle(triangle)` |
 | `Frustum` — видимая камерой область | `Frustum.FromMatrix(projection * view)` (по правилам Vulkan, глубина 0…1), `MayContainSphere(sphere)`, `MayContainBox(box)` |
 
 ```flick
@@ -191,6 +193,13 @@ for (let model in models.Items())
 
 Проверки видимости осторожные: у угла пирамиды фигура, которая чуть снаружи, может
 получить «да» (её просто нарисуют), но видимая никогда не получит «нет».
+
+**Персонаж и стены.** `PushOutOfTriangle` у шара и капсулы — самый короткий сдвиг, после
+которого фигура только касается треугольника (`None` — не пересекаются); центр в самой
+плоскости выталкивается к лицу. Шаг персонажа: сдвинуть капсулу, взять из `SpatialGrid`
+треугольники рядом и прибавить сдвиги от каждого задетого — персонаж стоит на полу и
+скользит вдоль стен. `ClosestPointOnSegment(start, end, point)` — общая функция. Проверено
+против перебора точек треугольника и отрезков.
 
 ### `SpatialGrid` — поиск соседей
 

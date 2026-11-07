@@ -190,6 +190,10 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/geometry/shapes.flick"),
     },
     LibraryFile {
+        name: "<standard>/geometry/collision.flick",
+        text: include_str!("../../../library/standard/geometry/collision.flick"),
+    },
+    LibraryFile {
         name: "<standard>/compression/inflate.flick",
         text: include_str!("../../../library/standard/compression/inflate.flick"),
     },

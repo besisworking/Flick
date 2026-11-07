@@ -1,0 +1,192 @@
+module standard.geometry
+
+import standard.random.RandomNumbers
+
+function Triangle Floor()
+{
+    // Лицом вверх: против часовой стрелки, если смотреть сверху.
+    return Triangle{
+        first: Point(0.0, 0.0, 0.0),
+        second: Point(0.0, 0.0, 4.0),
+        third: Point(4.0, 0.0, 0.0)
+    }
+}
+
+function vector3_float32 RandomPoint(exclusive RandomNumbers random, float32 size)
+{
+    return Point(
+        (random.NextFloat32() - 0.5) * size,
+        (random.NextFloat32() - 0.5) * size,
+        (random.NextFloat32() - 0.5) * size
+    )
+}
+
+test TrianglesKnowTheirNormalAndClosestPoints
+{
+    let floor = Floor()
+    Test.Expect(NearVector(floor.Normal(), Point(0.0, 1.0, 0.0)))
+    // Над гранью — проекция, за вершиной — вершина, за ребром — точка ребра.
+    Test.Expect(NearVector(floor.ClosestPoint(Point(1.0, 5.0, 1.0)), Point(1.0, 0.0, 1.0)))
+    Test.Expect(NearVector(floor.ClosestPoint(Point(-2.0, 1.0, -3.0)), Point(0.0, 0.0, 0.0)))
+    Test.Expect(NearVector(floor.ClosestPoint(Point(9.0, 0.0, -1.0)), Point(4.0, 0.0, 0.0)))
+    Test.Expect(NearVector(floor.ClosestPoint(Point(2.0, -1.0, -5.0)), Point(2.0, 0.0, 0.0)))
+    Test.Expect(NearVector(floor.ClosestPoint(Point(3.0, 0.0, 3.0)), Point(2.0, 0.0, 2.0)))
+    let flat = Triangle{
+        first: Point(0.0, 0.0, 0.0),
+        second: Point(1.0, 0.0, 0.0),
+        third: Point(2.0, 0.0, 0.0)
+    }
+    Test.Expect(NearVector(flat.Normal(), Point(0.0, 0.0, 0.0)))
+    let bounds = floor.Bounds()
+    Test.Expect(NearVector(bounds.lowest, Point(0.0, 0.0, 0.0)))
+    Test.Expect(NearVector(bounds.highest, Point(4.0, 0.0, 4.0)))
+}
+
+test ClosestPointMatchesASearchOverTheTriangle
+{
+    var random = RandomNumbers.Seeded(7)
+    for (let _ in 0..60)
+    {
+        let triangle = Triangle{
+            first: RandomPoint(random, 4.0),
+            second: RandomPoint(random, 4.0),
+            third: RandomPoint(random, 4.0)
+        }
+        let point = RandomPoint(random, 8.0)
+        let found = triangle.ClosestPoint(point) - point
+        let foundDistance = found.Length()
+        // Перебор по сетке барицентрических координат: найденное не дальше лучшего узла
+        // и не ближе, чем позволяет шаг сетки.
+        mutable float32 best = 1000000.0
+        for (let i in 0..41)
+        {
+            for (let j in 0..41 - i)
+            {
+                let u = float32.FromNearest(i) / 40.0
+                let v = float32.FromNearest(j) / 40.0
+                let sample = triangle.first +
+                    (triangle.second - triangle.first).Scaled(u) +
+                    (triangle.third - triangle.first).Scaled(v)
+                best = best.Minimum((sample - point).Length())
+            }
+        }
+        Test.Expect(foundDistance <= best + 0.0001)
+        Test.Expect(foundDistance >= best - 0.2)
+    }
+}
+
+test RaysHitTrianglesFromBothSides
+{
+    let floor = Floor()
+    let down = Ray{origin: Point(1.0, 3.0, 1.0), direction: Point(0.0, -1.0, 0.0)}
+    Test.Expect(Near(Distance(down.HitTriangle(floor)), 3.0))
+    let up = Ray{origin: Point(1.0, -2.0, 1.0), direction: Point(0.0, 2.0, 0.0)}
+    Test.Expect(Near(Distance(up.HitTriangle(floor)), 1.0))
+    let away = Ray{origin: Point(1.0, 3.0, 1.0), direction: Point(0.0, 1.0, 0.0)}
+    Test.Expect(away.HitTriangle(floor).IsNone())
+    let beside = Ray{origin: Point(3.0, 3.0, 3.0), direction: Point(0.0, -1.0, 0.0)}
+    Test.Expect(beside.HitTriangle(floor).IsNone())
+    let along = Ray{origin: Point(-1.0, 0.0, 1.0), direction: Point(1.0, 0.0, 0.0)}
+    Test.Expect(along.HitTriangle(floor).IsNone())
+}
+
+test SpheresArePushedOutOfTriangles
+{
+    let floor = Floor()
+    let resting = Sphere{center: Point(1.0, 0.4, 1.0), radius: 0.5}
+    Test.Expect(resting.OverlapsTriangle(floor))
+    match (resting.PushOutOfTriangle(floor))
+    {
+        Some(push) => Test.Expect(NearVector(push, Point(0.0, 0.1, 0.0)))
+        None => Test.Expect(false)
+    }
+    // Шар у ребра выталкивается вбок, от ребра.
+    let atEdge = Sphere{center: Point(1.0, 0.0, -0.3), radius: 0.5}
+    match (atEdge.PushOutOfTriangle(floor))
+    {
+        Some(push) => Test.Expect(NearVector(push, Point(0.0, 0.0, -0.2)))
+        None => Test.Expect(false)
+    }
+    // Центр в плоскости — к лицу.
+    let inside = Sphere{center: Point(1.0, 0.0, 1.0), radius: 0.5}
+    match (inside.PushOutOfTriangle(floor))
+    {
+        Some(push) => Test.Expect(NearVector(push, Point(0.0, 0.5, 0.0)))
+        None => Test.Expect(false)
+    }
+    let above = Sphere{center: Point(1.0, 0.6, 1.0), radius: 0.5}
+    Test.Expect(!above.OverlapsTriangle(floor))
+    Test.Expect(above.PushOutOfTriangle(floor).IsNone())
+    // После сдвига шар только касается.
+    var random = RandomNumbers.Seeded(11)
+    for (let _ in 0..200)
+    {
+        let sphere = Sphere{center: RandomPoint(random, 6.0) + Point(2.0, 0.0, 2.0), radius: 1.0}
+        match (sphere.PushOutOfTriangle(floor))
+        {
+            Some(push) =>
+            {
+                let moved = sphere.center + push
+                Test.Expect(Near((floor.ClosestPoint(moved) - moved).Length(), 1.0))
+            }
+            None => Test.Expect(!sphere.OverlapsTriangle(floor))
+        }
+    }
+}
+
+test CapsulesStandOnFloorsAndTouchEachOther
+{
+    let floor = Floor()
+    // Стоячий персонаж ростом 2, радиус 0,5, провалился на 0,25.
+    let body = Capsule{start: Point(1.0, 0.25, 1.0), end: Point(1.0, 1.25, 1.0), radius: 0.5}
+    match (body.PushOutOfTriangle(floor))
+    {
+        Some(push) => Test.Expect(NearVector(push, Point(0.0, 0.25, 0.0)))
+        None => Test.Expect(false)
+    }
+    // Лежачая капсула вдоль пола.
+    let lying = Capsule{start: Point(0.5, 0.3, 1.0), end: Point(2.5, 0.3, 1.0), radius: 0.5}
+    match (lying.PushOutOfTriangle(floor))
+    {
+        Some(push) => Test.Expect(NearVector(push, Point(0.0, 0.2, 0.0)))
+        None => Test.Expect(false)
+    }
+    // Капсула, пронзающая треугольник, выталкивается там, где ось прошла насквозь.
+    let through = Capsule{start: Point(1.0, -1.0, 1.0), end: Point(1.0, 1.0, 1.0), radius: 0.25}
+    Test.Expect(through.PushOutOfTriangle(floor).IsSome())
+    let high = Capsule{start: Point(1.0, 0.6, 1.0), end: Point(1.0, 2.0, 1.0), radius: 0.5}
+    Test.Expect(high.PushOutOfTriangle(floor).IsNone())
+    Test.Expect(body.Contains(Point(1.0, 1.6, 1.0)))
+    Test.Expect(!body.Contains(Point(1.0, 1.8, 1.0)))
+    Test.Expect(body.OverlapsSphere(Sphere{center: Point(2.4, 1.0, 1.0), radius: 1.0}))
+    Test.Expect(!body.OverlapsSphere(Sphere{center: Point(2.6, 1.0, 1.0), radius: 1.0}))
+    // Две капсулы крест-накрест: ближайшие точки осей — середины.
+    let across = Capsule{start: Point(0.0, 0.75, 1.9), end: Point(2.0, 0.75, 1.9), radius: 0.45}
+    Test.Expect(body.OverlapsCapsule(across))
+    let further = Capsule{start: Point(0.0, 0.75, 2.1), end: Point(2.0, 0.75, 2.1), radius: 0.45}
+    Test.Expect(!body.OverlapsCapsule(further))
+    let side = Capsule{start: Point(1.9, 0.0, 1.0), end: Point(1.9, 3.0, 1.0), radius: 0.45}
+    Test.Expect(body.OverlapsCapsule(side))
+}
+
+test SegmentGapsMatchASearch
+{
+    var random = RandomNumbers.Seeded(5)
+    for (let _ in 0..40)
+    {
+        let a = RandomPoint(random, 4.0)
+        let b = RandomPoint(random, 4.0)
+        let c = RandomPoint(random, 4.0)
+        let d = RandomPoint(random, 4.0)
+        let found = SegmentsGap(a, b, c, d).Length()
+        mutable float32 best = 1000000.0
+        for (let i in 0..61)
+        {
+            let first = a + (b - a).Scaled(float32.FromNearest(i) / 60.0)
+            let second = ClosestPointOnSegment(c, d, first)
+            best = best.Minimum((first - second).Length())
+        }
+        Test.Expect(found <= best + 0.0001)
+        Test.Expect(found >= best - 0.1)
+    }
+}

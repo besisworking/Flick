@@ -1,0 +1,307 @@
+module standard.geometry
+
+import standard.math.Cross
+
+/// Треугольник — кусок поверхности уровня или модели. Лицевая сторона — та, откуда
+/// `first → second → third` видны против часовой стрелки (как у `Gpu.Draw`).
+public struct Triangle
+{
+    public vector3_float32 first
+    public vector3_float32 second
+    public vector3_float32 third
+}
+
+/// Капсула — отрезок `start..end`, раздутый на `radius`: тело персонажа. Скользит по ступеням
+/// и углам мягче коробки и проверяется так же дёшево, как шар.
+public struct Capsule
+{
+    public vector3_float32 start
+    public vector3_float32 end
+    public float32 radius
+}
+
+/// Ближайшая к `point` точка отрезка `start..end`.
+public realtime compile_time function vector3_float32 ClosestPointOnSegment(
+    vector3_float32 start,
+    vector3_float32 end,
+    vector3_float32 point
+)
+{
+    let along = end - start
+    let lengthSquared = along.Dot(along)
+    if (lengthSquared == 0.0)
+    {
+        return start
+    }
+    let amount = ((point - start).Dot(along) / lengthSquared).Maximum(0.0).Minimum(1.0)
+    return start + along.Scaled(amount)
+}
+
+extend Triangle
+{
+    /// Нормаль лицевой стороны длины 1; у вырожденного треугольника (точки на одной прямой) —
+    /// нули.
+    public realtime compile_time function vector3_float32 Normal(this)
+    {
+        let perpendicular = Cross(this.second - this.first, this.third - this.first)
+        let length = perpendicular.Length()
+        if (length == 0.0)
+        {
+            return vector3_float32.Filled(0.0)
+        }
+        return perpendicular.Scaled(1.0 / length)
+    }
+
+    /// Ближайшая к `point` точка треугольника (внутри или на краю): по областям Вороного
+    /// вершин, рёбер и грани, без квадратных корней (Кристер Эриксон).
+    public realtime compile_time function vector3_float32 ClosestPoint(this, vector3_float32 point)
+    {
+        let firstToSecond = this.second - this.first
+        let firstToThird = this.third - this.first
+        let firstToPoint = point - this.first
+        let d1 = firstToSecond.Dot(firstToPoint)
+        let d2 = firstToThird.Dot(firstToPoint)
+        if (d1 <= 0.0 && d2 <= 0.0)
+        {
+            return this.first
+        }
+        let secondToPoint = point - this.second
+        let d3 = firstToSecond.Dot(secondToPoint)
+        let d4 = firstToThird.Dot(secondToPoint)
+        if (d3 >= 0.0 && d4 <= d3)
+        {
+            return this.second
+        }
+        let nearThirdEdge = d1 * d4 - d3 * d2
+        if (nearThirdEdge <= 0.0 && d1 >= 0.0 && d3 <= 0.0)
+        {
+            return this.first + firstToSecond.Scaled(d1 / (d1 - d3))
+        }
+        let thirdToPoint = point - this.third
+        let d5 = firstToSecond.Dot(thirdToPoint)
+        let d6 = firstToThird.Dot(thirdToPoint)
+        if (d6 >= 0.0 && d5 <= d6)
+        {
+            return this.third
+        }
+        let nearSecondEdge = d5 * d2 - d1 * d6
+        if (nearSecondEdge <= 0.0 && d2 >= 0.0 && d6 <= 0.0)
+        {
+            return this.first + firstToThird.Scaled(d2 / (d2 - d6))
+        }
+        let nearFirstEdge = d3 * d6 - d5 * d4
+        if (nearFirstEdge <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0)
+        {
+            let amount = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+            return this.second + (this.third - this.second).Scaled(amount)
+        }
+        let scale = 1.0 / (nearFirstEdge + nearSecondEdge + nearThirdEdge)
+        return this.first +
+            firstToSecond.Scaled(nearSecondEdge * scale) +
+            firstToThird.Scaled(nearThirdEdge * scale)
+    }
+
+    /// Рамка вокруг треугольника — для `SpatialGrid`.
+    public realtime compile_time function Box Bounds(this)
+    {
+        return Box{
+            lowest: this.first.Minimum(this.second).Minimum(this.third),
+            highest: this.first.Maximum(this.second).Maximum(this.third)
+        }
+    }
+}
+
+extend Ray
+{
+    /// Где луч попадает в треугольник (с любой стороны): Мёллер — Трумбор. Луч в плоскости
+    /// треугольника не попадает.
+    public realtime compile_time function Option<float32> HitTriangle(this, Triangle triangle)
+    {
+        let firstToSecond = triangle.second - triangle.first
+        let firstToThird = triangle.third - triangle.first
+        let across = Cross(this.direction, firstToThird)
+        let determinant = firstToSecond.Dot(across)
+        if (determinant == 0.0)
+        {
+            return Option.None
+        }
+        let inverse = 1.0 / determinant
+        let fromFirst = this.origin - triangle.first
+        let u = fromFirst.Dot(across) * inverse
+        if (u < 0.0 || u > 1.0)
+        {
+            return Option.None
+        }
+        let up = Cross(fromFirst, firstToSecond)
+        let v = this.direction.Dot(up) * inverse
+        if (v < 0.0 || u + v > 1.0)
+        {
+            return Option.None
+        }
+        let distance = firstToThird.Dot(up) * inverse
+        if (distance < 0.0)
+        {
+            return Option.None
+        }
+        return Option.Some(distance)
+    }
+}
+
+extend Sphere
+{
+    public realtime compile_time function boolean OverlapsTriangle(this, Triangle triangle)
+    {
+        let offset = triangle.ClosestPoint(this.center) - this.center
+        return offset.Dot(offset) <= this.radius * this.radius
+    }
+
+    /// Самый короткий сдвиг шара, после которого он только касается треугольника, или
+    /// `None`, если они не пересекаются. Сдвиг — от ближайшей точки треугольника к центру;
+    /// центр в самой плоскости выталкивается в сторону лица. Так персонаж стоит на полу и
+    /// скользит вдоль стен: сдвиги от всех задетых треугольников складываются.
+    public realtime compile_time function Option<vector3_float32> PushOutOfTriangle(
+        this,
+        Triangle triangle
+    )
+    {
+        return PushOut(this.center, this.radius, triangle)
+    }
+}
+
+extend Capsule
+{
+    /// Ближайшая к `point` точка оси капсулы.
+    public realtime compile_time function vector3_float32 ClosestAxisPoint(
+        this,
+        vector3_float32 point
+    )
+    {
+        return ClosestPointOnSegment(this.start, this.end, point)
+    }
+
+    public realtime compile_time function boolean Contains(this, vector3_float32 point)
+    {
+        let offset = point - this.ClosestAxisPoint(point)
+        return offset.Dot(offset) <= this.radius * this.radius
+    }
+
+    public realtime compile_time function boolean OverlapsSphere(this, Sphere sphere)
+    {
+        let offset = sphere.center - this.ClosestAxisPoint(sphere.center)
+        let reach = this.radius + sphere.radius
+        return offset.Dot(offset) <= reach * reach
+    }
+
+    /// Пересекаются ли капсулы: ближайшие точки двух осей ближе суммы радиусов.
+    public realtime compile_time function boolean OverlapsCapsule(this, Capsule other)
+    {
+        let gap = SegmentsGap(this.start, this.end, other.start, other.end)
+        let reach = this.radius + other.radius
+        return gap.Dot(gap) <= reach * reach
+    }
+
+    /// Самый короткий сдвиг капсулы, после которого она только касается треугольника, или
+    /// `None`. Точка оси, ближайшая к треугольнику, ищется так: где ось (или её продолжение)
+    /// проходит плоскость треугольника — ближайшая к этому месту точка треугольника — и к ней
+    /// ближайшая точка оси; дальше — как у шара.
+    public realtime compile_time function Option<vector3_float32> PushOutOfTriangle(
+        this,
+        Triangle triangle
+    )
+    {
+        let normal = triangle.Normal()
+        let axis = this.end - this.start
+        let across = normal.Dot(axis)
+        mutable vector3_float32 reference = triangle.first
+        if (across.Absolute() > 0.000001)
+        {
+            let amount = normal.Dot(triangle.first - this.start) / across
+            let crossing = this.start + axis.Scaled(amount)
+            reference = triangle.ClosestPoint(crossing)
+        }
+        else
+        {
+            // Ось вдоль плоскости: любая точка оси одинаково далеко от плоскости, берётся
+            // ближайшая к треугольнику.
+            reference = triangle.ClosestPoint(this.start)
+        }
+        let center = this.ClosestAxisPoint(reference)
+        return PushOut(center, this.radius, triangle)
+    }
+}
+
+/// Сдвиг шара `center, radius` из треугольника (общий для шара и капсулы).
+realtime compile_time function Option<vector3_float32> PushOut(
+    vector3_float32 center,
+    float32 radius,
+    Triangle triangle
+)
+{
+    let offset = center - triangle.ClosestPoint(center)
+    let distanceSquared = offset.Dot(offset)
+    if (distanceSquared > radius * radius)
+    {
+        return Option.None
+    }
+    let distance = distanceSquared.SquareRoot()
+    if (distance == 0.0)
+    {
+        return Option.Some(triangle.Normal().Scaled(radius))
+    }
+    return Option.Some(offset.Scaled((radius - distance) / distance))
+}
+
+/// Вектор от ближайшей точки второго отрезка к ближайшей точке первого (Кристер Эриксон).
+realtime compile_time function vector3_float32 SegmentsGap(
+    vector3_float32 firstStart,
+    vector3_float32 firstEnd,
+    vector3_float32 secondStart,
+    vector3_float32 secondEnd
+)
+{
+    let first = firstEnd - firstStart
+    let second = secondEnd - secondStart
+    let between = firstStart - secondStart
+    let firstSquared = first.Dot(first)
+    let secondSquared = second.Dot(second)
+    let secondAlong = second.Dot(between)
+    mutable float32 s = 0.0
+    mutable float32 t = 0.0
+    if (firstSquared == 0.0 && secondSquared == 0.0)
+    {
+        return firstStart - secondStart
+    }
+    if (firstSquared == 0.0)
+    {
+        t = (secondAlong / secondSquared).Maximum(0.0).Minimum(1.0)
+    }
+    else
+    {
+        let firstAlong = first.Dot(between)
+        if (secondSquared == 0.0)
+        {
+            s = (-firstAlong / firstSquared).Maximum(0.0).Minimum(1.0)
+        }
+        else
+        {
+            let both = first.Dot(second)
+            let denominator = firstSquared * secondSquared - both * both
+            if (denominator != 0.0)
+            {
+                s = ((both * secondAlong - firstAlong * secondSquared) / denominator).Maximum(0.0).Minimum(1.0)
+            }
+            t = (both * s + secondAlong) / secondSquared
+            if (t < 0.0)
+            {
+                t = 0.0
+                s = (-firstAlong / firstSquared).Maximum(0.0).Minimum(1.0)
+            }
+            else if (t > 1.0)
+            {
+                t = 1.0
+                s = ((both - firstAlong) / firstSquared).Maximum(0.0).Minimum(1.0)
+            }
+        }
+    }
+    return (firstStart + first.Scaled(s)) - (secondStart + second.Scaled(t))
+}
