@@ -12,8 +12,8 @@ import standard.text.TableArea
 may_block function int32 Main()
 {
     let names = ["Танк", "Вертолёт", "Пехота", "Артиллерия"]
-    let speeds = [12.5, 150.0, 4.25, 8.0]
-    let prices = [300, 1200, 50, 450]
+    let speeds = [12.5, 150.0, 5.0, 9.0]
+    let pricesPerSpeed = [24.0, 8.0, 10.0, 50.0]
     region frame capacity 64 * 1024
     {
         match (Table.Create(frame, 16, 2048))
@@ -21,23 +21,26 @@ may_block function int32 Main()
             Ok(created) =>
             {
                 var units = created
-                units.AddRow("Отряд | Скорость, км/ч | Цена | Цена за км/ч")
-                mutable int32 total = 0
+                units.AddRow("Отряд | Скорость, км/ч | Цена за км/ч | Цена")
+                mutable float32 total = 0.0
                 for (let place in 0..names.count)
                 {
-                    let perSpeed = float32.FromNearest(prices[place]) / speeds[place]
-                    units.AddRow($"{names[place]} | {speeds[place]:1} | {prices[place]} | {perSpeed:2}")
-                    total = total + prices[place]
+                    let price = speeds[place] * pricesPerSpeed[place]
+                    units.AddRow($"{names[place]} | {speeds[place]:1} | {pricesPerSpeed[place]:2} | {price:0}")
+                    total = total + price
                 }
                 units.AddLine()
-                units.AddRow($"Итого | | {total} |")
+                units.AddRow($"Итого | {total:0}")
+                let totalRow = units.RowCount() - 1
+                // «Итого» — на три столбца, сумма — под ценами.
+                units.MergeCells(TableArea.Row(totalRow).InColumns(0, 2))
                 // Рамка, заголовок, столбец цен, одна ячейка и строка итога.
                 units.SetBorderColor(ColorDarkGray)
                 units.SetTextColor(TableArea.Row(0), ColorYellow)
-                units.SetTextColor(TableArea.RowsFrom(1).InColumn(2), ColorCyan)
-                units.SetTextColor(TableArea.Cell(2, 3), ColorGreen)
-                units.SetTextColor(TableArea.Row(names.count + 1), ColorRed)
-                units.SetBackgroundColor(TableArea.Row(names.count + 1), 0x332222)
+                units.SetTextColor(TableArea.RowsFrom(1).InColumn(3), ColorCyan)
+                units.SetTextColor(TableArea.Cell(2, 2), ColorGreen)
+                units.SetTextColor(TableArea.Row(totalRow), ColorRed)
+                units.SetBackgroundColor(TableArea.Row(totalRow), 0x332222)
                 units.Print()
             }
             Error(_) => return 1

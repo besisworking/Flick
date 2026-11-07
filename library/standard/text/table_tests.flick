@@ -36,7 +36,7 @@ test TablesLineUpColumnsOfAnyWidth
                 table.AddRow($"Вертолёт|{150.0:1}|{1200}")
                 table.AddLine()
                 table.AddRow("Итого | | 1500")
-                Test.ExpectEqual(table.RowCount(), 5)
+                Test.ExpectEqual(table.RowCount(), 4)
                 Test.Expect(Shows(
                     table,
                     frame,
@@ -49,7 +49,7 @@ test TablesLineUpColumnsOfAnyWidth
                     "Тип       Скорость  Цена\n--------  --------  ----\nТанк          12.5   300\nВертолёт     150.0  1200\n--------  --------  ----\nИтого               1500\n"
                 ))
                 table.SetStyle(TableStyle.Markdown)
-                table.SetAlignment(0, TableAlignment.Center)
+                table.SetAlignment(TableArea.Column(0), TableAlignment.Center)
                 Test.Expect(Shows(
                     table,
                     frame,
@@ -208,4 +208,51 @@ test TableAreasNameRowsColumnsAndCells
     Test.Expect(TableArea.Column(0).InRow(3).Contains(3, 0))
     Test.Expect(TableArea.ColumnsFrom(2).Contains(0, 9) && TableArea.All().Contains(9, 9))
     Test.Expect(!TableArea.Columns(1, 2).Contains(0, 0))
+}
+
+test MergedCellsSpanColumnsAndWidenThem
+{
+    region frame capacity 64 * 1024
+    {
+        match (Table.Create(frame, 8, 512))
+        {
+            Ok(created) =>
+            {
+                var table = created
+                table.AddRow("Очень длинное название")
+                table.AddRow("a | b")
+                table.AddRow("1 | 2")
+                // Строка 0 целиком — одна ячейка, шире двух столбцов: второй растёт. Под заголовком в
+                // столбце 1 есть текст `b`, поэтому он слева.
+                table.MergeCells(TableArea.Row(0))
+                Test.Expect(Shows(
+                    table,
+                    frame,
+                    "┌────────────────────────┐\n│ Очень длинное название │\n├───┬────────────────────┤\n│ a │ b                  │\n│ 1 │ 2                  │\n└───┴────────────────────┘\n"
+                ))
+                // Итог на два столбца внизу, значения заполняют ячейки по порядку.
+                table.Clear()
+                table.ClearLayout()
+                table.AddRow("x | y | z")
+                table.AddRow("1 | 2 | 3")
+                table.AddLine()
+                table.AddRow("всего | 6")
+                table.MergeCells(TableArea.Row(2).InColumns(0, 1))
+                table.SetAlignment(TableArea.Cell(2, 0), TableAlignment.Center)
+                Test.Expect(Shows(
+                    table,
+                    frame,
+                    "┌───┬───┬───┐\n│ x │ y │ z │\n├───┼───┼───┤\n│ 1 │ 2 │ 3 │\n├───┴───┼───┤\n│ всего │ 6 │\n└───────┴───┘\n"
+                ))
+                // Markdown ячейки не объединяет.
+                table.SetStyle(TableStyle.Markdown)
+                Test.Expect(Shows(
+                    table,
+                    frame,
+                    "| x     |   y |   z |\n|-------|----:|----:|\n| 1     |   2 |   3 |\n| всего |   6 |     |\n"
+                ))
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
 }

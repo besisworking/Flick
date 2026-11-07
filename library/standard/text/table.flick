@@ -26,6 +26,8 @@ public enum TableAlignment
 public constant index TableMostColumns = 32
 /// Правил цвета (`SetTextColor`, `SetBackgroundColor`) не больше; лишние не запоминаются.
 public constant index TableMostColorRules = 64
+/// Правил выравнивания (`SetAlignment`) и объединения (`MergeCells`) не больше.
+public constant index TableMostLayoutRules = 32
 
 /// Цвета для консоли: `0xRRGGBB` — красный, зелёный, синий по байту. Подойдёт любой.
 public constant uint32 ColorBlack = 0x000000
@@ -182,9 +184,18 @@ public struct Table
     Array<boolean> rowIsLine
     index rowCount
     index skippedRowCount
-    Array<TableAlignment> alignments
-    /// Ширины столбцов при выводе.
+    /// Правила выравнивания: часть и как; позднее важнее.
+    Array<TableArea> alignmentAreas
+    Array<TableAlignment> alignmentValues
+    index alignmentCount
+    /// Объединённые ячейки: в каждой строке части её столбцы — одна ячейка.
+    Array<TableArea> mergeAreas
+    index mergeCount
+    /// Ширины столбцов при выводе и выравнивание `Automatic` каждого (считаются перед ним).
     Array<index> widths
+    Array<TableAlignment> automaticAlignments
+    Array<boolean> columnHasNumber
+    Array<boolean> columnHasText
     index columnCount
     TableStyle style
     index headerRowCount
@@ -224,8 +235,13 @@ extend Table
         let bytes = try frame.NewArray(byteCapacity, empty)
         let rowEnds = try frame.NewArray(rowCapacity, zero)
         let rowIsLine = try frame.NewArray(rowCapacity, false)
-        let alignments = try frame.NewArray(TableMostColumns, TableAlignment.Automatic)
+        let alignmentAreas = try frame.NewArray(TableMostLayoutRules, TableArea.All())
+        let alignmentValues = try frame.NewArray(TableMostLayoutRules, TableAlignment.Automatic)
+        let mergeAreas = try frame.NewArray(TableMostLayoutRules, TableArea.All())
         let widths = try frame.NewArray(TableMostColumns, zero)
+        let automaticAlignments = try frame.NewArray(TableMostColumns, TableAlignment.Left)
+        let columnHasNumber = try frame.NewArray(TableMostColumns, false)
+        let columnHasText = try frame.NewArray(TableMostColumns, false)
         let rowNumbers = try frame.NewArray(rowCapacity, zero)
         let ruleAreas = try frame.NewArray(TableMostColorRules, TableArea.All())
         uint32 black = 0
@@ -242,8 +258,15 @@ extend Table
                 rowIsLine: rowIsLine,
                 rowCount: 0,
                 skippedRowCount: 0,
-                alignments: alignments,
+                alignmentAreas: alignmentAreas,
+                alignmentValues: alignmentValues,
+                alignmentCount: 0,
+                mergeAreas: mergeAreas,
+                mergeCount: 0,
                 widths: widths,
+                automaticAlignments: automaticAlignments,
+                columnHasNumber: columnHasNumber,
+                columnHasText: columnHasText,
                 columnCount: 0,
                 style: TableStyle.Lines,
                 headerRowCount: 1,
@@ -475,9 +498,11 @@ extend Table
         this.EndColor(colored)
     }
 
+    /// Сколько строк со значениями (без линий `AddLine`): только что добавленная — номер
+    /// `RowCount() - 1` в `TableArea`.
     public realtime function index RowCount(this)
     {
-        return this.rowCount
+        return this.numberedRowCount
     }
 
     public realtime function void SetStyle(exclusive this, TableStyle style)
@@ -491,17 +516,40 @@ extend Table
         this.headerRowCount = count
     }
 
-    /// Как стоят значения столбца `column` (с 0). Столбец за `TableMostColumns` не меняется.
+    /// Как стоят значения части таблицы: `SetAlignment(TableArea.Column(3), TableAlignment.Center)`.
+    /// Правила складываются, позднее важнее; по умолчанию — `Automatic`.
     public realtime function void SetAlignment(
         exclusive this,
-        index column,
+        TableArea area,
         TableAlignment alignment
     )
     {
-        if (column < TableMostColumns)
+        if (this.alignmentCount < TableMostLayoutRules)
         {
-            this.alignments[column] = alignment
+            this.alignmentAreas[this.alignmentCount] = area
+            this.alignmentValues[this.alignmentCount] = alignment
+            this.alignmentCount = this.alignmentCount + 1
         }
+    }
+
+    /// Объединяет ячейки: в каждой строке части её столбцы становятся одной ячейкой
+    /// (`MergeCells(TableArea.Row(5).InColumns(0, 2))` — «Итого» на три столбца). Значения
+    /// строки заполняют ячейки по порядку: в `"Итого | 2000"` второе значение — уже в
+    /// столбце 3. В Markdown ячейки не объединяются.
+    public realtime function void MergeCells(exclusive this, TableArea area)
+    {
+        if (this.mergeCount < TableMostLayoutRules && area.lastColumn > area.firstColumn)
+        {
+            this.mergeAreas[this.mergeCount] = area
+            this.mergeCount = this.mergeCount + 1
+        }
+    }
+
+    /// Убирает объединения и выравнивания, заданные вручную.
+    public realtime function void ClearLayout(exclusive this)
+    {
+        this.mergeCount = 0
+        this.alignmentCount = 0
     }
 
     /// Чем разделены ячейки в `AddRow` (знак ASCII; обычно `|`). Для значений с `|` внутри —
@@ -569,37 +617,117 @@ extend Table
 
     // ----- Вывод -----
 
-    /// Ширина каждого столбца — самое длинное значение — и выравнивание `Automatic`.
-    realtime function void MeasureColumns(exclusive this)
+    /// Последний столбец ячейки строки номер `number`, которая начинается в столбце
+    /// `column` (объединение — дальше `column`).
+    realtime function index SpanEnd(this, index number, index column)
     {
-        for (let column in 0..this.columnCount)
-        {
-            this.widths[column] = 0
-        }
-        mutable index start = 0
-        for (let row in 0..this.rowCount)
-        {
-            let end = this.rowEnds[row]
-            mutable index column = 0
-            mutable index cellStart = start
-            for (let position in start..end)
-            {
-                if (this.bytes[position] == CellEnd)
-                {
-                    let width = CellCharacterCount(this.bytes, cellStart, position)
-                    this.widths[column] = this.widths[column].Maximum(width)
-                    column = column + 1
-                    cellStart = position + 1
-                }
-            }
-            start = end
-        }
-        // Markdown просит хотя бы три чёрточки под заголовком.
         if (this.style == TableStyle.Markdown)
         {
-            for (let column in 0..this.columnCount)
+            return column
+        }
+        for (let rule in 0..this.mergeCount)
+        {
+            let area = this.mergeAreas[rule]
+            if (area.firstColumn == column && area.Contains(number, column))
+            {
+                return area.lastColumn.Minimum(this.columnCount - 1)
+            }
+        }
+        return column
+    }
+
+    /// Места между значениями в ячейке на несколько столбцов: ` │ ` у рамки, два пробела без.
+    realtime function index ColumnGap(this)
+    {
+        if (this.style == TableStyle.Simple)
+        {
+            return 2
+        }
+        return 3
+    }
+
+    /// Ширина ячейки из столбцов `first..last` (с промежутками между ними).
+    realtime function index SpanWidth(this, index first, index last)
+    {
+        mutable index width = (last - first) * this.ColumnGap()
+        for (let column in first..last + 1)
+        {
+            width = width + this.widths[column]
+        }
+        return width
+    }
+
+    /// Ширина каждого столбца — самое длинное значение; объединённая ячейка, которой мало
+    /// своих столбцов, расширяет последний из них. И выравнивание `Automatic` столбцов.
+    realtime function void MeasureColumns(exclusive this)
+    {
+        for (let column in 0..TableMostColumns)
+        {
+            this.widths[column] = 0
+            this.columnHasNumber[column] = false
+            this.columnHasText[column] = false
+        }
+        // Сначала одиночные ячейки, затем объединённые — по уже известным ширинам.
+        for (let pass in 0..2)
+        {
+            mutable index start = 0
+            for (let row in 0..this.rowCount)
+            {
+                let end = this.rowEnds[row]
+                if (!this.rowIsLine[row])
+                {
+                    let number = this.rowNumbers[row]
+                    mutable index cellStart = start
+                    mutable index column = 0
+                    while (column < this.columnCount) maximum_iterations 32
+                    {
+                        let last = this.SpanEnd(number, column)
+                        let cellEnd = ValueEnd(this.bytes, cellStart, end)
+                        let width = CellCharacterCount(this.bytes, cellStart, cellEnd)
+                        if (pass == 0 && last == column)
+                        {
+                            this.widths[column] = this.widths[column].Maximum(width)
+                            if (row >= this.headerRowCount && cellEnd > cellStart)
+                            {
+                                if (IsNumber(this.bytes, cellStart, cellEnd))
+                                {
+                                    this.columnHasNumber[column] = true
+                                }
+                                else
+                                {
+                                    this.columnHasText[column] = true
+                                }
+                            }
+                        }
+                        if (pass == 1 && last > column)
+                        {
+                            let available = this.SpanWidth(column, last)
+                            if (width > available)
+                            {
+                                this.widths[last] = this.widths[last] + width - available
+                            }
+                        }
+                        cellStart = NextCell(cellEnd, end)
+                        column = last + 1
+                    }
+                }
+                start = end
+            }
+        }
+        for (let column in 0..this.columnCount)
+        {
+            // Markdown просит хотя бы три чёрточки под заголовком.
+            if (this.style == TableStyle.Markdown)
             {
                 this.widths[column] = this.widths[column].Maximum(3)
+            }
+            if (this.columnHasNumber[column] && !this.columnHasText[column])
+            {
+                this.automaticAlignments[column] = TableAlignment.Right
+            }
+            else
+            {
+                this.automaticAlignments[column] = TableAlignment.Left
             }
         }
     }
@@ -652,12 +780,14 @@ extend Table
         {
             if (place == 0)
             {
-                this.RenderBorder(0x250C, 0x252C, 0x2510)
+                let below = this.NextDataRow(0)
+                this.RenderBorder(0x250C, 0x2510, NoRow, below)
                 return
             }
             if (place == this.LineCount() - 1)
             {
-                this.RenderBorder(0x2514, 0x2534, 0x2518)
+                let above = this.PreviousDataRow(this.rowCount)
+                this.RenderBorder(0x2514, 0x2518, above, NoRow)
                 return
             }
             row = place - 1
@@ -676,10 +806,60 @@ extend Table
         }
         if (this.rowIsLine[row])
         {
-            this.RenderInnerLine()
+            this.RenderInnerLine(row)
             return
         }
         this.RenderRow(row)
+    }
+
+    /// Ближайшая строка со значениями с места `from` (или `NoRow`).
+    realtime function index NextDataRow(this, index from)
+    {
+        for (let row in from..this.rowCount)
+        {
+            if (!this.rowIsLine[row])
+            {
+                return row
+            }
+        }
+        return NoRow
+    }
+
+    /// Ближайшая строка со значениями до места `before` (или `NoRow`).
+    realtime function index PreviousDataRow(this, index before)
+    {
+        mutable index row = before
+        while (row > 0) maximum_iterations 1000000
+        {
+            row = row - 1
+            if (!this.rowIsLine[row])
+            {
+                return row
+            }
+        }
+        return NoRow
+    }
+
+    /// Есть ли у строки граница между столбцами `boundary - 1` и `boundary` (нет — внутри
+    /// объединённой ячейки).
+    realtime function boolean HasBoundary(this, index row, index boundary)
+    {
+        if (row == NoRow)
+        {
+            return false
+        }
+        let number = this.rowNumbers[row]
+        mutable index column = 0
+        while (column < this.columnCount) maximum_iterations 32
+        {
+            let last = this.SpanEnd(number, column)
+            if (column < boundary && boundary <= last)
+            {
+                return false
+            }
+            column = last + 1
+        }
+        return true
     }
 
     realtime function void RenderHeaderLine(exclusive this)
@@ -690,7 +870,7 @@ extend Table
             let _ = this.line.Append("|")
             for (let column in 0..this.columnCount)
             {
-                let alignment = this.ColumnAlignment(column)
+                let alignment = this.CellAlignment(this.headerRowCount, column, column)
                 let left = alignment == TableAlignment.Center
                 let right = alignment == TableAlignment.Right || alignment == TableAlignment.Center
                 mutable index dashes = this.widths[column] + 2
@@ -713,15 +893,26 @@ extend Table
             this.EndColor(colored)
             return
         }
-        this.RenderInnerLine()
+        let above = this.PreviousDataRow(this.headerRowCount)
+        let below = this.NextDataRow(this.headerRowCount)
+        this.RenderLineBetween(above, below)
     }
 
-    /// Линия между строками: `├──┼──┤` у рамки, чёрточки без рамки, ничего в Markdown.
-    realtime function void RenderInnerLine(exclusive this)
+    /// Линия на месте `row` (`AddLine`): между соседними строками со значениями.
+    realtime function void RenderInnerLine(exclusive this, index row)
+    {
+        let above = this.PreviousDataRow(row)
+        let below = this.NextDataRow(row)
+        this.RenderLineBetween(above, below)
+    }
+
+    /// Линия между строками `above` и `below`: `├──┼──┤` у рамки, чёрточки без рамки,
+    /// ничего в Markdown.
+    realtime function void RenderLineBetween(exclusive this, index above, index below)
     {
         if (this.style == TableStyle.Lines)
         {
-            this.RenderBorder(0x251C, 0x253C, 0x2524)
+            this.RenderBorder(0x251C, 0x2524, above, below)
         }
         else if (this.style == TableStyle.Simple)
         {
@@ -739,9 +930,16 @@ extend Table
         }
     }
 
-    /// Линия рамки: `left`, по `─` на ширину каждого столбца с полями, `middle` между ними,
-    /// `right`.
-    realtime function void RenderBorder(exclusive this, uint32 left, uint32 middle, uint32 right)
+    /// Линия рамки: `left`, `─` на ширину столбцов с полями, `right`. На границах столбцов —
+    /// `┼`, `┴`, `┬` или `─`: смотря, есть ли граница у строки выше (`above`) и ниже
+    /// (`below`) — внутри объединённой ячейки её нет.
+    realtime function void RenderBorder(
+        exclusive this,
+        uint32 left,
+        uint32 right,
+        index above,
+        index below
+    )
     {
         let colored = this.BeginBorder()
         let _ = this.line.AppendCharacter(left)
@@ -749,7 +947,22 @@ extend Table
         {
             if (column > 0)
             {
-                let _ = this.line.AppendCharacter(middle)
+                let up = this.HasBoundary(above, column)
+                let down = this.HasBoundary(below, column)
+                mutable uint32 joint = 0x2500
+                if (up && down)
+                {
+                    joint = 0x253C
+                }
+                else if (up)
+                {
+                    joint = 0x2534
+                }
+                else if (down)
+                {
+                    joint = 0x252C
+                }
+                let _ = this.line.AppendCharacter(joint)
             }
             let width = this.widths[column] + 2
             this.Repeat(0x2500, width)
@@ -769,20 +982,17 @@ extend Table
         let number = this.rowNumbers[row]
         let framed = this.style != TableStyle.Simple
         mutable index cellStart = start
-        for (let column in 0..this.columnCount)
+        mutable index column = 0
+        while (column < this.columnCount) maximum_iterations 32
         {
-            // Значение столбца: до `CellEnd`; у короткой строки — пусто.
-            mutable index cellEnd = cellStart
-            while (cellEnd < end && this.bytes[cellEnd] != CellEnd) maximum_iterations 1000000
-            {
-                cellEnd = cellEnd + 1
-            }
+            let last = this.SpanEnd(number, column)
+            let cellEnd = ValueEnd(this.bytes, cellStart, end)
             let width = CellCharacterCount(this.bytes, cellStart, cellEnd)
-            let room = this.widths[column] - width
+            let room = this.SpanWidth(column, last) - width
             mutable index before = 0
-            let alignment = this.ColumnAlignment(column)
-            // Заголовок стоит так же, как значения столбца.
-            if (alignment == TableAlignment.Right)
+            let alignment = this.CellAlignment(number, column, last)
+            if (alignment == TableAlignment.Right ||
+                (alignment == TableAlignment.Automatic && IsNumber(this.bytes, cellStart, cellEnd)))
             {
                 before = room
             }
@@ -837,14 +1047,8 @@ extend Table
                 this.Repeat(Space, 1)
             }
             this.EndColor(colored)
-            if (cellEnd < end)
-            {
-                cellStart = cellEnd + 1
-            }
-            else
-            {
-                cellStart = end
-            }
+            cellStart = NextCell(cellEnd, end)
+            column = last + 1
         }
         if (this.style == TableStyle.Lines)
         {
@@ -856,49 +1060,27 @@ extend Table
         }
     }
 
-    /// Выравнивание столбца; `Automatic` — справа, если все значения под заголовком — числа.
-    realtime function TableAlignment ColumnAlignment(this, index column)
+    /// Как стоит значение ячейки строки `number` в столбцах `first..last`: правило
+    /// `SetAlignment`, иначе — как у столбца (числовой — справа). У объединённой ячейки без
+    /// правила — `Automatic`: число справа, остальное слева.
+    realtime function TableAlignment CellAlignment(this, index number, index first, index last)
     {
-        let chosen = this.alignments[column]
-        if (chosen != TableAlignment.Automatic)
+        mutable index rule = this.alignmentCount
+        while (rule > 0) maximum_iterations 32
         {
-            return chosen
-        }
-        mutable boolean anyNumber = false
-        mutable index start = 0
-        for (let row in 0..this.rowCount)
-        {
-            let end = this.rowEnds[row]
-            if (row >= this.headerRowCount && !this.rowIsLine[row])
+            rule = rule - 1
+            let chosen = this.alignmentValues[rule]
+            if (chosen != TableAlignment.Automatic &&
+                this.alignmentAreas[rule].Contains(number, first))
             {
-                // Ячейка `column` этой строки.
-                mutable index cell = 0
-                mutable index cellStart = start
-                for (let position in start..end)
-                {
-                    if (this.bytes[position] != CellEnd)
-                    {
-                        continue
-                    }
-                    if (cell == column && position > cellStart)
-                    {
-                        if (!IsNumber(this.bytes, cellStart, position))
-                        {
-                            return TableAlignment.Left
-                        }
-                        anyNumber = true
-                    }
-                    cell = cell + 1
-                    cellStart = position + 1
-                }
+                return chosen
             }
-            start = end
         }
-        if (anyNumber)
+        if (last > first)
         {
-            return TableAlignment.Right
+            return TableAlignment.Automatic
         }
-        return TableAlignment.Left
+        return this.automaticAlignments[first]
     }
 
     /// `count` раз символ `character`.
@@ -909,6 +1091,30 @@ extend Table
             let _ = this.line.AppendCharacter(character)
         }
     }
+}
+
+/// «Строки нет» (над верхней и под нижней линией рамки).
+constant index NoRow = 0xFFFFFFFFFFFFFFFF
+
+/// Конец значения с места `start`: до `CellEnd` или конца строки `end`.
+realtime function index ValueEnd(Array<uint8> bytes, index start, index end)
+{
+    mutable index position = start
+    while (position < end && bytes[position] != CellEnd) maximum_iterations 1000000
+    {
+        position = position + 1
+    }
+    return position
+}
+
+/// Начало следующего значения после конца `cellEnd` (у короткой строки — снова её конец).
+realtime function index NextCell(index cellEnd, index end)
+{
+    if (cellEnd < end)
+    {
+        return cellEnd + 1
+    }
+    return end
 }
 
 /// Первый не пробел в `bytes[start..end]` (или `end`).
