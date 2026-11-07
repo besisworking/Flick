@@ -174,6 +174,15 @@ impl Lowerer<'_> {
             "UdpClose" => NetworkRequest::UdpClose,
             "Resolve" => NetworkRequest::Resolve,
             "ResolvedAddress" => NetworkRequest::ResolvedAddress,
+            "TcpListen" => NetworkRequest::TcpListen,
+            "TcpAccept" => NetworkRequest::TcpAccept,
+            "TcpConnect" => NetworkRequest::TcpConnect,
+            "TcpState" => NetworkRequest::TcpState,
+            "TcpSend" => NetworkRequest::TcpSend,
+            "TcpReceive" => NetworkRequest::TcpReceive,
+            "TcpPort" => NetworkRequest::TcpPort,
+            "TcpPeer" => NetworkRequest::TcpPeer,
+            "TcpClose" => NetworkRequest::TcpClose,
             _ => return unsupported(expression.span, format!("`Network.{name}`")),
         };
         let mut values = Vec::new();

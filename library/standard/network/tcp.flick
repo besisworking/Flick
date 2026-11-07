@@ -1,0 +1,164 @@
+module standard.network
+
+/// Слушатель TCP: принимает соединения на своём порту, не ожидая (сервер). Слушает и IPv4,
+/// и IPv6. Закрывается сам, когда его владелец кончается (`cleanup`).
+///
+/// ```flick
+/// var listener = try TcpListener.Listen(27016)
+/// // каждый кадр — пока приходят:
+/// match (listener.Accept()) { Ok(Some(connection)) => ..., _ => {} }
+/// ```
+public resource struct TcpListener
+{
+    uint64 socket
+}
+
+/// Соединение TCP: надёжный поток байтов в обе стороны — байты доходят все и по порядку
+/// (вход в игру, чат, загрузка файлов; движение — по UDP). Ничто не ждёт: соединение
+/// устанавливается в фоне (`IsReady`), `Send` берёт столько, сколько влезло, `Receive`
+/// отвечает «ничего нет». Сообщения в потоке не разделены: границы задаёт сама программа
+/// (например, длина перед сообщением). Закрывается само, когда владелец кончается.
+///
+/// ```flick
+/// var connection = try TcpConnection.Connect(server)
+/// // каждый кадр:
+/// if (try connection.IsReady()) { let taken = try connection.Send(request) }
+/// match (connection.Receive(buffer)) { Ok(Some(count)) => ..., _ => {} }
+/// ```
+public resource struct TcpConnection
+{
+    uint64 socket
+}
+
+extend TcpListener
+{
+    /// Слушает порт `port`; 0 — любой свободный (его скажет `Port`).
+    public function Result<TcpListener, NetworkError> Listen(uint16 port)
+    {
+        let answer = Network.TcpListen(uint32.From(port))
+        if (answer < 0)
+        {
+            return error(NetworkErrorOf(answer))
+        }
+        return ok(TcpListener{socket: uint64.FromWrapping(answer)})
+    }
+
+    /// Перестаёт слушать (сам — когда владелец кончается). Принятые соединения живут дальше.
+    public cleanup function void Close(owned this)
+    {
+        Network.TcpClose(this.socket)
+    }
+
+    /// Порт — тот, что выбрала система, если слушали 0.
+    public realtime function uint16 Port(this)
+    {
+        let answer = Network.TcpPort(this.socket)
+        if (answer < 0)
+        {
+            return 0
+        }
+        return uint16.FromWrapping(answer)
+    }
+
+    /// Пришедшее соединение, если есть; `None` — никто не пришёл. Каждый кадр принимают,
+    /// пока не `None`.
+    public realtime function Result<Option<TcpConnection>, NetworkError> Accept(this)
+    {
+        let answer = Network.TcpAccept(this.socket)
+        if (answer == -1)
+        {
+            return ok(Option.None)
+        }
+        if (answer < 0)
+        {
+            return error(NetworkErrorOf(answer))
+        }
+        return ok(Option.Some(TcpConnection{socket: uint64.FromWrapping(answer)}))
+    }
+}
+
+extend TcpConnection
+{
+    /// Начинает соединение с `to`; оно устанавливается в фоне — готово, когда `IsReady`
+    /// ответит `true`. Не дождались ответа за 10 секунд — `Unreachable`; никто не слушает
+    /// порт — `Refused`.
+    public function Result<TcpConnection, NetworkError> Connect(NetworkAddress to)
+    {
+        let answer = Network.TcpConnect(to.High(), to.Low(), uint32.From(to.Port()))
+        if (answer < 0)
+        {
+            return error(NetworkErrorOf(answer))
+        }
+        return ok(TcpConnection{socket: uint64.FromWrapping(answer)})
+    }
+
+    /// Закрывает соединение (сам — когда владелец кончается); отправленное уходит до конца.
+    public cleanup function void Close(owned this)
+    {
+        Network.TcpClose(this.socket)
+    }
+
+    /// Готово ли соединение: `false` — ещё устанавливается; ошибка — не удалось или
+    /// оборвалось.
+    public realtime function Result<boolean, NetworkError> IsReady(this)
+    {
+        let answer = Network.TcpState(this.socket)
+        if (answer < 0)
+        {
+            return error(NetworkErrorOf(answer))
+        }
+        return ok(answer == 1)
+    }
+
+    /// Отправляет начало `bytes`, не ожидая: ответ — сколько байтов взято (0 — очередь
+    /// полна или соединение ещё устанавливается). Остальное отправляют в следующем кадре.
+    public realtime function Result<index, NetworkError> Send(this, Array<uint8> bytes)
+    {
+        let answer = Network.TcpSend(this.socket, bytes)
+        if (answer < 0)
+        {
+            return error(NetworkErrorOf(answer))
+        }
+        return ok(index.FromWrapping(answer))
+    }
+
+    /// Принимает пришедшие байты в начало `buffer`: ответ — сколько их; `None` — пока ничего.
+    /// `Closed` — другая сторона закрыла соединение, и всё отправленное ею уже принято.
+    public realtime function Result<Option<index>, NetworkError> Receive(
+        this,
+        exclusive Array<uint8> buffer
+    )
+    {
+        let answer = Network.TcpReceive(this.socket, buffer)
+        if (answer == -1)
+        {
+            return ok(Option.None)
+        }
+        if (answer < 0)
+        {
+            return error(NetworkErrorOf(answer))
+        }
+        return ok(Option.Some(index.FromWrapping(answer)))
+    }
+
+    /// Адрес другой стороны.
+    public realtime function NetworkAddress Peer(this)
+    {
+        return NetworkAddress.Version6(
+            Network.TcpPeer(this.socket, 0),
+            Network.TcpPeer(this.socket, 1),
+            uint16.FromWrapping(Network.TcpPeer(this.socket, 2))
+        )
+    }
+
+    /// Порт своей стороны (0, пока соединение устанавливается).
+    public realtime function uint16 Port(this)
+    {
+        let answer = Network.TcpPort(this.socket)
+        if (answer < 0)
+        {
+            return 0
+        }
+        return uint16.FromWrapping(answer)
+    }
+}

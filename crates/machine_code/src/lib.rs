@@ -113,6 +113,9 @@ pub const NETWORK_UDP_SENDER_NAME: &str = "flick_runtime_network_udp_sender";
 pub const NETWORK_UDP_CLOSE_NAME: &str = "flick_runtime_network_udp_close";
 pub const NETWORK_RESOLVE_NAME: &str = "flick_runtime_network_resolve";
 pub const NETWORK_RESOLVED_ADDRESS_NAME: &str = "flick_runtime_network_resolved_address";
+/// TCP одной функцией: `(просьба: i32, сокет: i64, три числа: i64, адрес байтов, байтов: i64)`
+/// → `i64` (`network::tcp_call`).
+pub const NETWORK_TCP_NAME: &str = "flick_runtime_network_tcp";
 
 /// Функции среды выполнения для `Processor`: счётчик тактов (`u64`) и пауза в цикле
 /// ожидания. В ядре Clutch OS это будут команды `rdtsc` и `pause` прямо в коде.

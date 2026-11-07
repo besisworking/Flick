@@ -716,6 +716,27 @@ extern "C" fn flick_runtime_network_resolved_address(number: u32, part: u32) -> 
     network::resolved(number as usize).map_or(0, |address| address.part(u64::from(part)))
 }
 
+/// TCP для машинного кода (`NETWORK_TCP_NAME`): `network::tcp_call`.
+#[allow(unsafe_code)]
+extern "C" fn flick_runtime_network_tcp(
+    request: u32,
+    handle: u64,
+    first: u64,
+    second: u64,
+    third: u64,
+    bytes: u64,
+    count: u64,
+) -> i64 {
+    let bytes: &mut [u8] = if count == 0 || bytes == 0 {
+        &mut []
+    } else {
+        // SAFETY: массив `uint8` на `count` живых байтов: для приёма он отдан `exclusive`
+        // (других ссылок нет), для отправки только читается; срез живёт во время вызова.
+        unsafe { std::slice::from_raw_parts_mut(bytes as *mut u8, count as usize) }
+    };
+    network::tcp_call(request, handle, [first, second, third], bytes)
+}
+
 /// Вывод звука для машинного кода (`AUDIO_OPEN_NAME`): состояние — как у экрана.
 extern "C" fn flick_runtime_audio_open(sample_rate: u32) -> i8 {
     match audio_output::open(sample_rate) {
@@ -1363,6 +1384,10 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     builder.symbol(
         NETWORK_RESOLVE_NAME,
         flick_runtime_network_resolve as *const u8,
+    );
+    builder.symbol(
+        machine_code::NETWORK_TCP_NAME,
+        flick_runtime_network_tcp as *const u8,
     );
     builder.symbol(
         REGION_PARTITION_NAME,

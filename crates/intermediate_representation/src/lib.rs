@@ -671,6 +671,25 @@ pub enum NetworkRequest {
     /// `[number: u32, part: u32]` → `u64`: найденный потоком адрес — 0: старшая половина,
     /// 1: младшая (нет такого — 0).
     ResolvedAddress,
+    /// TCP (`network::tcp_call`, номера — `network::tcp_requests`). `[port: u32]` → `i64`:
+    /// номер слушателя.
+    TcpListen,
+    /// `[listener: u64]` → `i64`: номер пришедшего соединения, −1 — никого.
+    TcpAccept,
+    /// `[high: u64, low: u64, port: u32]` → `i64`: номер соединения (устанавливается в фоне).
+    TcpConnect,
+    /// `[connection: u64]` → `i64`: 0 — устанавливается, 1 — готово.
+    TcpState,
+    /// `[connection: u64, bytes: Array<u8>]` → `i64`: сколько байтов взяла очередь.
+    TcpSend,
+    /// `[connection: u64, buffer: Array<u8>]` → `i64`: принято байтов, −1 — ничего.
+    TcpReceive,
+    /// `[socket: u64]` → `i64`: порт слушателя или своей стороны соединения.
+    TcpPort,
+    /// `[connection: u64, part: u32]` → `u64`: адрес другой стороны (как `UdpSender`).
+    TcpPeer,
+    /// `[socket: u64]` → `unit`.
+    TcpClose,
 }
 
 impl NetworkRequest {
@@ -685,7 +704,32 @@ impl NetworkRequest {
             NetworkRequest::UdpClose => "udp_close",
             NetworkRequest::Resolve => "resolve",
             NetworkRequest::ResolvedAddress => "resolved_address",
+            NetworkRequest::TcpListen => "tcp_listen",
+            NetworkRequest::TcpAccept => "tcp_accept",
+            NetworkRequest::TcpConnect => "tcp_connect",
+            NetworkRequest::TcpState => "tcp_state",
+            NetworkRequest::TcpSend => "tcp_send",
+            NetworkRequest::TcpReceive => "tcp_receive",
+            NetworkRequest::TcpPort => "tcp_port",
+            NetworkRequest::TcpPeer => "tcp_peer",
+            NetworkRequest::TcpClose => "tcp_close",
         }
+    }
+
+    /// Номер просьбы TCP (`network::tcp_requests`); не TCP — `None`.
+    pub fn tcp_number(self) -> Option<u32> {
+        Some(match self {
+            NetworkRequest::TcpListen => 0,
+            NetworkRequest::TcpAccept => 1,
+            NetworkRequest::TcpConnect => 2,
+            NetworkRequest::TcpState => 3,
+            NetworkRequest::TcpSend => 4,
+            NetworkRequest::TcpReceive => 5,
+            NetworkRequest::TcpPort => 6,
+            NetworkRequest::TcpPeer => 7,
+            NetworkRequest::TcpClose => 8,
+            _ => return None,
+        })
     }
 }
 

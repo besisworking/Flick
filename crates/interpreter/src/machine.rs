@@ -1663,6 +1663,9 @@ impl<'module> Machine<'module> {
         };
         let failure =
             |error: network::NetworkError| Value::Integer(-2 - i128::from(error.number()));
+        if let Some(tcp) = request.tcp_number() {
+            return self.tcp_request(request, tcp, arguments, values);
+        }
         match (request, arguments) {
             (NetworkRequest::UdpOpen, [port]) => {
                 let port = u16::try_from(number(*port)?).unwrap_or(u16::MAX);
@@ -1738,6 +1741,61 @@ impl<'module> Machine<'module> {
                 request.name()
             ))),
         }
+    }
+
+    /// Просьба TCP (`network::tcp_call`): числа — по порядку, массив байтов — что отправить
+    /// или куда принять.
+    fn tcp_request(
+        &mut self,
+        request: NetworkRequest,
+        tcp: u32,
+        arguments: &[ValueId],
+        values: &[Option<Value>],
+    ) -> Result<Value, Trap> {
+        let mut numbers = Vec::new();
+        let mut array = None;
+        for argument in arguments {
+            match get(values, *argument)? {
+                Value::Integer(number) => numbers.push(number as u64),
+                other => array = Some(other),
+            }
+        }
+        let (handle, rest) = match request {
+            NetworkRequest::TcpListen | NetworkRequest::TcpConnect => (0, &numbers[..]),
+            _ => match numbers.split_first() {
+                Some((handle, rest)) => (*handle, rest),
+                None => {
+                    return Err(Trap::MalformedProgram(format!(
+                        "`network {}` without a socket",
+                        request.name()
+                    )));
+                }
+            },
+        };
+        let value = |position: usize| rest.get(position).copied().unwrap_or(0);
+        let mut bytes = match (&array, request) {
+            (Some(array), NetworkRequest::TcpSend) => self.byte_elements(array)?,
+            (Some(array), _) => vec![0u8; self.array_elements(array)?.len()],
+            (None, _) => Vec::new(),
+        };
+        let answer = network::tcp_call(tcp, handle, [value(0), value(1), value(2)], &mut bytes);
+        if request == NetworkRequest::TcpReceive
+            && answer > 0
+            && let Some(array) = &array
+        {
+            let count = (answer as usize).min(bytes.len());
+            self.write_elements(
+                array,
+                bytes[..count]
+                    .iter()
+                    .map(|byte| Value::Integer(i128::from(*byte))),
+            )?;
+        }
+        Ok(match request {
+            NetworkRequest::TcpClose => Value::Unit,
+            NetworkRequest::TcpPeer => Value::Integer(i128::from(answer as u64)),
+            _ => Value::Integer(i128::from(answer)),
+        })
     }
 
     /// Байты массива `uint8`.

@@ -52,7 +52,7 @@ struct ExternalFunctions {
     screen_functions: Option<[FuncRef; 9]>,
     /// Вывод звука: открыть, сколько нужно, отдать, открыт ли, закрыть (`AUDIO_OPEN_NAME`…).
     audio_functions: Option<[FuncRef; 5]>,
-    network_functions: Option<[FuncRef; 8]>,
+    network_functions: Option<[FuncRef; 9]>,
     /// `Benchmark.Keep`: пустая функция среды выполнения, которой отдаётся значение.
     keep_value: Option<FuncRef>,
     /// `Gpu.Run` и `Gpu.Draw` на видеокарте (`GPU_RUN_NAME`, `GPU_DRAW_NAME`).
@@ -584,7 +584,7 @@ fn declare_external_functions<M: CodeModule>(
     let network_functions = if uses(|operation| matches!(operation, Operation::Network { .. })) {
         let pointer = target.target_config().pointer_type();
         let word = types::I64;
-        let signatures: [(&str, Vec<types::Type>, Option<types::Type>); 8] = [
+        let signatures: [(&str, Vec<types::Type>, Option<types::Type>); 9] = [
             (crate::NETWORK_UDP_OPEN_NAME, vec![types::I32], Some(word)),
             (crate::NETWORK_UDP_PORT_NAME, vec![word], Some(word)),
             (
@@ -603,6 +603,11 @@ fn declare_external_functions<M: CodeModule>(
             (
                 crate::NETWORK_RESOLVED_ADDRESS_NAME,
                 vec![types::I32, types::I32],
+                Some(word),
+            ),
+            (
+                crate::NETWORK_TCP_NAME,
+                vec![types::I32, word, word, word, word, pointer, word],
                 Some(word),
             ),
         ];
@@ -2508,10 +2513,14 @@ impl Translator<'_, '_> {
             close,
             resolve,
             resolved,
+            tcp,
         ] = self
             .external
             .network_functions
             .ok_or("the network functions are not declared")?;
+        if let Some(number) = request.tcp_number() {
+            return self.translate_tcp(request, number, tcp, arguments);
+        }
         let call = match (request, arguments) {
             (NetworkRequest::UdpOpen, [port]) => {
                 let port = self.value(*port)?;
@@ -2558,6 +2567,59 @@ impl Translator<'_, '_> {
             }
             _ => return Err(format!("`network {}` with wrong values", request.name())),
         };
+        Ok(Some(self.builder.inst_results(call)[0]))
+    }
+
+    /// TCP: одна функция среды выполнения (`NETWORK_TCP_NAME`) — числа по порядку (сокет
+    /// первым, кроме `TcpListen` и `TcpConnect`), массив байтов — адресом и длиной.
+    fn translate_tcp(
+        &mut self,
+        request: NetworkRequest,
+        number: u32,
+        tcp: FuncRef,
+        arguments: &[ValueId],
+    ) -> TranslationResult<Option<Value>> {
+        let word = types::I64;
+        let pointer = self.pointer;
+        let zero = self.builder.ins().iconst(word, 0);
+        let mut numbers = Vec::new();
+        let mut bytes = (self.builder.ins().iconst(pointer, 0), zero);
+        for argument in arguments {
+            if matches!(self.ir_type(*argument), IrType::Array(_)) {
+                bytes = self.array_parts_of(*argument)?;
+            } else {
+                let value = self.value(*argument)?;
+                let value = match self.builder.func.dfg.value_type(value) {
+                    types::I64 => value,
+                    _ => self.builder.ins().uextend(word, value),
+                };
+                numbers.push(value);
+            }
+        }
+        let (handle, rest) = match request {
+            NetworkRequest::TcpListen | NetworkRequest::TcpConnect => (zero, &numbers[..]),
+            _ => match numbers.split_first() {
+                Some((handle, rest)) => (*handle, rest),
+                None => return Err(format!("`network {}` without a socket", request.name())),
+            },
+        };
+        let value = |position: usize| rest.get(position).copied().unwrap_or(zero);
+        let request_number = self.builder.ins().iconst(types::I32, i64::from(number));
+        let call = self.builder.ins().call(
+            tcp,
+            &[
+                request_number,
+                handle,
+                value(0),
+                value(1),
+                value(2),
+                bytes.0,
+                bytes.1,
+            ],
+        );
+        if request == NetworkRequest::TcpClose {
+            return Ok(None);
+        }
         Ok(Some(self.builder.inst_results(call)[0]))
     }
 

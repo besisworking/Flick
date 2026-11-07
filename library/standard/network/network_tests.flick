@@ -214,3 +214,218 @@ test NamesAreResolved
         Error(problem) => Test.Expect(problem == NetworkError.NotFound)
     }
 }
+
+test TcpBytesGoBothWaysInOrder
+{
+    var listener = match (TcpListener.Listen(0))
+    {
+        Ok(made) => made
+        Error(_) =>
+        {
+            Test.Expect(false)
+            return
+        }
+    }
+    Test.Expect(listener.Port() != 0)
+    // Никто ещё не пришёл — `None` сразу, без ожидания.
+    match (listener.Accept())
+    {
+        Ok(None) => {}
+        _ => Test.Expect(false)
+    }
+    var client = match (TcpConnection.Connect(NetworkAddress.Loopback(listener.Port())))
+    {
+        Ok(made) => made
+        Error(_) =>
+        {
+            Test.Expect(false)
+            return
+        }
+    }
+    var server = match (AcceptSoon(listener))
+    {
+        Some(found) => found
+        None =>
+        {
+            Test.Expect(false)
+            return
+        }
+    }
+    Test.Expect(ReadySoon(client))
+    Test.Expect(client.Peer() == NetworkAddress.Loopback(listener.Port()))
+    Test.Expect(server.Peer().Port() == client.Port())
+    region frame capacity 4096
+    {
+        uint8 zero = 0
+        var buffer = match (frame.NewArray(64, zero))
+        {
+            Ok(made) => made
+            Error(_) => return
+        }
+        let hello = "привет".Bytes()
+        Test.Expect(SendAll(client, hello))
+        Test.Expect(ReceiveExactly(server, buffer, hello.count))
+        mutable boolean same = true
+        for (let place in 0..hello.count)
+        {
+            same = same && buffer[place] == hello[place]
+        }
+        Test.Expect(same)
+        Test.Expect(SendAll(server, "ok".Bytes()))
+        Test.Expect(ReceiveExactly(client, buffer, 2) && buffer[0] == 0x6F && buffer[1] == 0x6B)
+        // Другая сторона закрыла соединение — `Closed` после всего отправленного.
+        client.Close()
+        mutable boolean closed = false
+        for (let _ in 0..500)
+        {
+            match (server.Receive(buffer))
+            {
+                Ok(None) => Clock.Sleep(2000)
+                Ok(Some(_)) => {}
+                Error(problem) =>
+                {
+                    closed = problem == NetworkError.Closed
+                    break
+                }
+            }
+        }
+        Test.Expect(closed)
+    }
+}
+
+test TcpNobodyListeningIsRefused
+{
+    // Порт, который только что слушали: слушателя уже нет.
+    var port = match (TcpListener.Listen(0))
+    {
+        Ok(listener) => listener.Port()
+        Error(_) =>
+        {
+            Test.Expect(false)
+            return
+        }
+    }
+    var client = match (TcpConnection.Connect(NetworkAddress.Loopback(port)))
+    {
+        Ok(made) => made
+        Error(_) =>
+        {
+            Test.Expect(false)
+            return
+        }
+    }
+    mutable boolean refused = false
+    for (let _ in 0..500)
+    {
+        match (client.IsReady())
+        {
+            Ok(false) => Clock.Sleep(2000)
+            Ok(true) => break
+            Error(problem) =>
+            {
+                refused = problem == NetworkError.Refused
+                break
+            }
+        }
+    }
+    Test.Expect(refused)
+}
+
+/// Ждёт соединение до секунды.
+may_block function Option<TcpConnection> AcceptSoon(TcpListener listener)
+{
+    for (let _ in 0..500)
+    {
+        match (listener.Accept())
+        {
+            Ok(Some(connection)) => return Option.Some(connection)
+            Ok(None) => Clock.Sleep(2000)
+            Error(_) => return Option.None
+        }
+    }
+    return Option.None
+}
+
+/// Ждёт, пока соединение установится (до секунды).
+may_block function boolean ReadySoon(TcpConnection connection)
+{
+    for (let _ in 0..500)
+    {
+        match (connection.IsReady())
+        {
+            Ok(true) => return true
+            Ok(false) => Clock.Sleep(2000)
+            Error(_) => return false
+        }
+    }
+    return false
+}
+
+/// Отправляет все байты (по частям, сколько берёт очередь).
+may_block function boolean SendAll(TcpConnection connection, Array<uint8> bytes)
+{
+    for (let _ in 0..500)
+    {
+        match (connection.Send(bytes))
+        {
+            Ok(taken) =>
+            {
+                if (taken == bytes.count)
+                {
+                    return true
+                }
+                if (taken > 0)
+                {
+                    // Короткое сообщение уходит целиком; частичная отправка здесь — сбой.
+                    return false
+                }
+                Clock.Sleep(2000)
+            }
+            Error(_) => return false
+        }
+    }
+    return false
+}
+
+/// Принимает ровно `count` байтов в начало `buffer` (до секунды).
+may_block function boolean ReceiveExactly(
+    TcpConnection connection,
+    exclusive Array<uint8> buffer,
+    index count
+)
+{
+    mutable index received = 0
+    region scratch capacity 1024
+    {
+        uint8 zero = 0
+        var part = match (scratch.NewArray(buffer.count, zero))
+        {
+            Ok(made) => made
+            Error(_) => return false
+        }
+        for (let _ in 0..500)
+        {
+            match (connection.Receive(part))
+            {
+                Ok(Some(taken)) =>
+                {
+                    for (let place in 0..taken)
+                    {
+                        if (received + place < buffer.count)
+                        {
+                            buffer[received + place] = part[place]
+                        }
+                    }
+                    received = received + taken
+                    if (received >= count)
+                    {
+                        return received == count
+                    }
+                }
+                Ok(None) => Clock.Sleep(2000)
+                Error(_) => return false
+            }
+        }
+    }
+    return false
+}

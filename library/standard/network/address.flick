@@ -19,6 +19,10 @@ public enum NetworkError
     NotFound
     /// Система отказала по другой причине.
     Failed
+    /// Никто не слушает этот порт: соединение TCP отклонено.
+    Refused
+    /// Соединение TCP закрыто другой стороной или оборвалось.
+    Closed
 }
 
 /// Ошибка по ответу `Network`: −2 − номер варианта.
@@ -32,6 +36,8 @@ realtime function NetworkError NetworkErrorOf(int64 answer)
         3 => return NetworkError.TooLarge
         4 => return NetworkError.Unreachable
         5 => return NetworkError.NotFound
+        7 => return NetworkError.Refused
+        8 => return NetworkError.Closed
         _ => return NetworkError.Failed
     }
 }

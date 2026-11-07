@@ -1432,6 +1432,29 @@ impl Checker<'_> {
                 ],
                 Type::Primitive(Primitive::UInt64),
             ),
+            "TcpListen" => (vec![number("port", Primitive::UInt32)], answer),
+            "TcpAccept" | "TcpState" | "TcpPort" => (vec![socket()], answer),
+            "TcpConnect" => (
+                vec![
+                    number("high", Primitive::UInt64),
+                    number("low", Primitive::UInt64),
+                    number("port", Primitive::UInt32),
+                ],
+                answer,
+            ),
+            "TcpSend" => (
+                vec![socket(), array("bytes", Primitive::UInt8, false)?],
+                answer,
+            ),
+            "TcpReceive" => (
+                vec![socket(), array("buffer", Primitive::UInt8, true)?],
+                answer,
+            ),
+            "TcpPeer" => (
+                vec![socket(), number("part", Primitive::UInt32)],
+                Type::Primitive(Primitive::UInt64),
+            ),
+            "TcpClose" => (vec![socket()], Type::void()),
             _ => return None,
         };
         Some(Signature {

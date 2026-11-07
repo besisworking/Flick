@@ -245,7 +245,7 @@ pub(crate) const AUDIO_OUTPUT_METHODS: [&str; 5] =
 /// `UdpReceive`); −2 − n — ошибка с номером n (`NetworkError`). Адрес отправителя
 /// последнего принятого пакета (`UdpSender`) и найденные по имени адреса
 /// (`ResolvedAddress`) хранятся у потока: память для них не нужна.
-pub(crate) const NETWORK_METHODS: [&str; 8] = [
+pub(crate) const NETWORK_METHODS: [&str; 17] = [
     "UdpOpen",
     "UdpPort",
     "UdpSend",
@@ -254,6 +254,15 @@ pub(crate) const NETWORK_METHODS: [&str; 8] = [
     "UdpClose",
     "Resolve",
     "ResolvedAddress",
+    "TcpListen",
+    "TcpAccept",
+    "TcpConnect",
+    "TcpState",
+    "TcpSend",
+    "TcpReceive",
+    "TcpPort",
+    "TcpPeer",
+    "TcpClose",
 ];
 
 /// Ошибки вывода звука: выводить некуда, уже открыт, не открыт, система отказала.

@@ -821,6 +821,19 @@ impl FunctionVerifier<'_> {
                     NetworkRequest::UdpClose => (vec![uint64], IrType::Unit),
                     NetworkRequest::Resolve => (vec![IrType::Text], IrType::integer(64, true)),
                     NetworkRequest::ResolvedAddress => (vec![uint32.clone(), uint32], uint64),
+                    NetworkRequest::TcpListen => (vec![uint32], IrType::integer(64, true)),
+                    NetworkRequest::TcpAccept
+                    | NetworkRequest::TcpState
+                    | NetworkRequest::TcpPort => (vec![uint64], IrType::integer(64, true)),
+                    NetworkRequest::TcpConnect => (
+                        vec![uint64.clone(), uint64, uint32],
+                        IrType::integer(64, true),
+                    ),
+                    NetworkRequest::TcpSend | NetworkRequest::TcpReceive => {
+                        (vec![uint64, bytes], IrType::integer(64, true))
+                    }
+                    NetworkRequest::TcpPeer => (vec![uint64.clone(), uint32], uint64),
+                    NetworkRequest::TcpClose => (vec![uint64], IrType::Unit),
                 };
                 if arguments.len() != expected.len() {
                     self.error(format!(

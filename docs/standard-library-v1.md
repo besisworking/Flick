@@ -863,7 +863,8 @@ let _ = AudioOutput.Write(mixed[0..wanted * 2])
 | `address.Port()`, `WithPort(port)`, `IsVersion4()`, `High()`, `Low()` | части адреса |
 
 `NetworkError`: `Unavailable` (сети нет), `PortInUse`, `NotOpen`, `TooLarge`, `Unreachable`
-(нет пути: нет сети этого семейства), `NotFound` (имя не нашлось), `Failed`.
+(нет пути: нет сети этого семейства), `NotFound` (имя не нашлось), `Failed`, `Refused` (никто
+не слушает порт TCP), `Closed` (соединение TCP закрыто другой стороной или оборвалось).
 
 ```flick
 var socket = try UdpSocket.Open(0)
@@ -885,9 +886,28 @@ while (true)
 дробления в сети, доходят пакеты до 1200 байтов. Пример — `examples/network` (эхо-сервер и
 клиент с временем ответа).
 
+**TCP — надёжный поток байтов** (вход в игру, чат, загрузка файлов: байты доходят все и по
+порядку; движение — по UDP). Тоже ничего не ждёт:
+
+| Вызов | Что делает |
+|---|---|
+| `TcpListener.Listen(port)` | `Result<TcpListener, NetworkError>`: слушать порт (0 — любой свободный, `Port()`); IPv4 и IPv6 |
+| `listener.Accept()` | `Result<Option<TcpConnection>, NetworkError>`: пришедшее соединение, `None` — никто не пришёл; `realtime` |
+| `TcpConnection.Connect(to)` | `Result<TcpConnection, NetworkError>`: соединение устанавливается в фоне (до 10 с) |
+| `connection.IsReady()` | `Result<boolean, NetworkError>`: `false` — ещё устанавливается; `Refused`, `Unreachable` — не удалось; `realtime` |
+| `connection.Send(bytes)` | `Result<index, NetworkError>`: сколько байтов взяла очередь системы (0 — полна или ещё устанавливается; остальное — в следующем кадре); `realtime` |
+| `connection.Receive(buffer)` | `Result<Option<index>, NetworkError>`: сколько байтов легло в начало `buffer`; `None` — пока ничего; `Closed` — другая сторона закрыла, всё её отправленное уже принято; `realtime` |
+| `connection.Peer()`, `Port()` | адрес другой стороны, свой порт |
+| `Close()` | закрыть; оба — ресурсы, закрываются сами, когда владелец кончается |
+
+Сообщения в потоке TCP не разделены — границы задаёт программа (например, длина перед
+сообщением). Задержка Нейгла выключена: маленькие сообщения уходят сразу.
+
 **Основа.** Сокет и адрес написаны на Flick поверх встроенных `Network.*`: `UdpOpen(port)`,
 `UdpPort`, `UdpSend(socket, high, low, port, bytes)`, `UdpReceive(socket, buffer)`,
-`UdpSender(part)`, `UdpClose`, `Resolve(name)`, `ResolvedAddress(number, part)`. Они отвечают
+`UdpSender(part)`, `UdpClose`, `Resolve(name)`, `ResolvedAddress(number, part)`, для TCP —
+`TcpListen`, `TcpAccept`, `TcpConnect(high, low, port)`, `TcpState`, `TcpSend`, `TcpReceive`,
+`TcpPort`, `TcpPeer(socket, part)`, `TcpClose`. Они отвечают
 числом (не меньше 0 — успех, −1 — данных нет, −2 − n — ошибка n), а адрес отправителя и
 найденные адреса хранятся у потока — поэтому приём не выделяет память и разрешён в
 `realtime`. Открытие и закрытие сокета — вызовы системы (не `realtime`), `Resolve` —
@@ -897,7 +917,9 @@ while (true)
 семейства раздельны (Windows), сокет IPv4 на том же порту; без IPv6 — только IPv4. Сокеты
 общие для всех задач программы; номер сокета несёт поколение — закрытый не спутать с
 новым. Сообщения Windows «порт закрыт» о прошлых отправках приём пропускает: это не пакеты.
-В Clutch OS сокет станет очередью пакетов прямо в памяти игры, без копий через ядро.
+Соединение TCP устанавливается в своём потоке (`connect` с ожиданием до 10 с), дальше
+работает без ожидания. В Clutch OS сокет станет очередью пакетов прямо в памяти игры, без
+копий через ядро.
 
 ## Как библиотека проверяется памятью
 

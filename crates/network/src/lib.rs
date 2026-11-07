@@ -1,4 +1,5 @@
-//! Сеть программы: сокеты UDP и поиск адреса по имени (`standard.network` во Flick).
+//! Сеть программы: сокеты UDP, соединения TCP (`tcp`) и поиск адреса по имени
+//! (`standard.network` во Flick).
 //!
 //! Сокет открывается на порту и сразу работает с IPv4 и IPv6: внутри — сокет IPv6 и, если
 //! система держит семейства раздельно (Windows), сокет IPv4 на том же порту. Адрес всегда
@@ -8,6 +9,13 @@
 //! спрашивает каждый кадр. Сокеты общие для всех потоков программы (задачи `parallel`
 //! могут отправлять и принимать одним сокетом); номер сокета несёт поколение, поэтому
 //! закрытый сокет не спутать с новым на том же месте.
+
+mod tcp;
+
+pub use tcp::{
+    requests as tcp_requests, tcp_accept, tcp_call, tcp_close, tcp_connect, tcp_listen, tcp_peer,
+    tcp_port, tcp_receive, tcp_send, tcp_state,
+};
 
 use std::cell::RefCell;
 use std::io::ErrorKind;
@@ -40,6 +48,10 @@ pub enum NetworkError {
     NotFound,
     /// Система отказала по другой причине.
     Failed,
+    /// Никто не слушает этот порт (соединение TCP отклонено).
+    Refused,
+    /// Соединение TCP закрыто другой стороной или оборвалось.
+    Closed,
 }
 
 impl NetworkError {
@@ -53,6 +65,8 @@ impl NetworkError {
             NetworkError::Unreachable => 4,
             NetworkError::NotFound => 5,
             NetworkError::Failed => 6,
+            NetworkError::Refused => 7,
+            NetworkError::Closed => 8,
         }
     }
 }
@@ -93,7 +107,7 @@ impl Address {
         }
     }
 
-    fn of(address: SocketAddr) -> Address {
+    pub(crate) fn of(address: SocketAddr) -> Address {
         let octets = match address.ip() {
             IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
             IpAddr::V6(ip) => ip.octets(),
@@ -105,7 +119,7 @@ impl Address {
     }
 
     /// IPv4, если адрес — `::ffff:a.b.c.d`.
-    fn version4(self) -> Option<Ipv4Addr> {
+    pub(crate) fn version4(self) -> Option<Ipv4Addr> {
         Ipv6Addr::from(self.octets).to_ipv4_mapped()
     }
 }
@@ -152,7 +166,7 @@ fn with_socket<T>(
     }
 }
 
-fn error_of(error: &std::io::Error) -> NetworkError {
+pub(crate) fn error_of(error: &std::io::Error) -> NetworkError {
     match error.kind() {
         ErrorKind::AddrInUse => NetworkError::PortInUse,
         ErrorKind::AddrNotAvailable
