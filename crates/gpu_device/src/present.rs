@@ -558,6 +558,21 @@ impl GpuDevice {
         srgb: bool,
         window_size: (u32, u32),
     ) -> Result<PresentOutcome, String> {
+        let outcome = self.present_frame(presenter, source, (width, height, srgb), window_size);
+        // Кадр не показан (окно свёрнуто, ошибка): записанное — видеокарте отдельно.
+        let submitted = self.submit_work();
+        let outcome = outcome?;
+        submitted?;
+        Ok(outcome)
+    }
+
+    fn present_frame(
+        &self,
+        presenter: &mut Presenter,
+        source: SharedSpan,
+        (width, height, srgb): (u32, u32, bool),
+        window_size: (u32, u32),
+    ) -> Result<PresentOutcome, String> {
         let present = self
             .present_functions
             .as_ref()
@@ -574,17 +589,18 @@ impl GpuDevice {
                     "vkWaitForFences",
                 )
             });
+            // Пачки, сделанные к этому кадру, освобождаются — до сброса ограды: пачки,
+            // ушедшие с тем показом, узнают о конце по ней.
+            self.collect_finished_work();
             check(
                 unsafe { (functions.ResetFences)(self.device, 1, &fence) },
                 "vkResetFences",
             )?;
             presenter.in_flight[slot] = false;
             waited?;
+        } else {
+            self.collect_finished_work();
         }
-        // Пачки, сделанные к этому кадру, освобождаются; записанное с прошлого показа —
-        // видеокарте сразу (пока ждём картинку окна, она уже работает).
-        self.collect_finished_work();
-        self.submit_work()?;
         if source.length < u64::from(width) * u64::from(height) * 4 {
             return Err("the frame has fewer points than its size".to_string());
         }
@@ -793,7 +809,24 @@ impl GpuDevice {
         )?;
         let rendered = presenter.rendered[index as usize];
         let wait_stage = vulkan::PIPELINE_STAGE_TRANSFER;
-        let submit = vulkan::SubmitInfo {
+        // Записанное с прошлого показа уходит той же отправкой, перед растяжением кадра.
+        let batch = self.end_open_batch()?;
+        let batch_buffer = batch.as_ref().map(GpuDevice::command_buffer_of);
+        let mut submits = Vec::with_capacity(2);
+        if let Some(batch_buffer) = &batch_buffer {
+            submits.push(vulkan::SubmitInfo {
+                sType: structure::SUBMIT_INFO,
+                pNext: std::ptr::null(),
+                waitSemaphoreCount: 0,
+                pWaitSemaphores: std::ptr::null(),
+                pWaitDstStageMask: std::ptr::null(),
+                commandBufferCount: 1,
+                pCommandBuffers: batch_buffer,
+                signalSemaphoreCount: 0,
+                pSignalSemaphores: std::ptr::null(),
+            });
+        }
+        submits.push(vulkan::SubmitInfo {
             sType: structure::SUBMIT_INFO,
             pNext: std::ptr::null(),
             waitSemaphoreCount: 1,
@@ -803,14 +836,18 @@ impl GpuDevice {
             pCommandBuffers: &command_buffer,
             signalSemaphoreCount: 1,
             pSignalSemaphores: &rendered,
-        };
+        });
         // SAFETY: всё живо; ограда не сигнальна (сброшена после прошлого кадра).
-        check(
+        let submitted = check(
             crate::waits::measure(crate::waits::Spent::Submits, || unsafe {
-                (functions.QueueSubmit)(self.queue, 1, &submit, fence)
+                (functions.QueueSubmit)(self.queue, submits.len() as u32, submits.as_ptr(), fence)
             }),
             "vkQueueSubmit",
-        )?;
+        );
+        if let Some(batch) = batch {
+            self.submitted_with(batch, submitted.is_ok().then_some(fence));
+        }
+        submitted?;
         presenter.slot = (slot + 1) % FRAMES_IN_FLIGHT;
         let present_info = vulkan::PresentInfo {
             sType: vulkan::STRUCTURE_PRESENT_INFO,
@@ -847,6 +884,7 @@ impl GpuDevice {
                 "vkWaitForFences",
             )
         });
+        self.collect_finished_work();
         check(
             unsafe { (functions.ResetFences)(self.device, 1, &fence) },
             "vkResetFences",

@@ -67,10 +67,13 @@ struct MemoryUse {
 }
 
 /// Список команд с запусками.
-struct Batch {
+pub(crate) struct Batch {
     serial: u64,
     context: reuse::Context,
     leftovers: Vec<Leftovers>,
+    /// Чья ограда скажет, что пачка сделана: своя или показа кадра, с которым пачка ушла
+    /// одной отправкой (`end_open_batch`).
+    fence: NonDispatchable,
 }
 
 /// Пачки видеокарты.
@@ -158,7 +161,7 @@ impl GpuDevice {
                             (self.functions.WaitForFences)(
                                 self.device,
                                 1,
-                                &oldest.context.fence,
+                                &oldest.fence,
                                 1,
                                 20_000_000_000,
                             )
@@ -178,6 +181,44 @@ impl GpuDevice {
         submitted
     }
 
+    /// Открытая пачка — законченной, чтобы уйти видеокарте одной отправкой с показом кадра
+    /// (`present`): её список команд. После отправки — `submitted_with`.
+    pub(crate) fn end_open_batch(&self) -> Result<Option<Batch>, String> {
+        let Some(batch) = self.batches().open.take() else {
+            return Ok(None);
+        };
+        let command_buffer = batch.context.command_buffer;
+        let run = Run::new(self);
+        run.barrier_before_reading(command_buffer);
+        drop(run);
+        let ended = check(
+            unsafe { (self.functions.EndCommandBuffer)(command_buffer) },
+            "vkEndCommandBuffer",
+        );
+        if let Err(error) = ended {
+            self.submitted_with(batch, None);
+            return Err(error);
+        }
+        Ok(Some(batch))
+    }
+
+    /// Пачка ушла вместе с другой работой, конец которой скажет ограда `fence` (`None` —
+    /// отправка не удалась: запуски пачки не выполнены).
+    pub(crate) fn submitted_with(&self, mut batch: Batch, fence: Option<NonDispatchable>) {
+        batch.context.submitted = fence.is_some();
+        if let Some(fence) = fence {
+            batch.fence = fence;
+        }
+        self.batches().submitted.push(batch);
+        if fence.is_none() {
+            let _ = self.finish_work();
+        }
+    }
+
+    pub(crate) fn command_buffer_of(batch: &Batch) -> Handle {
+        batch.context.command_buffer
+    }
+
     /// Всё записанное — видеокарте, и ждать её конца. Остановку видеокарты (если была)
     /// отдаёт `take_trap`.
     pub fn finish_work(&self) -> Result<(), String> {
@@ -192,7 +233,7 @@ impl GpuDevice {
                             (self.functions.WaitForFences)(
                                 self.device,
                                 1,
-                                &batch.context.fence,
+                                &batch.fence,
                                 1,
                                 20_000_000_000,
                             )
@@ -218,7 +259,7 @@ impl GpuDevice {
         let mut pending = Vec::new();
         for mut batch in batches {
             let done = batch.context.submitted
-                && unsafe { (self.functions.GetFenceStatus)(self.device, batch.context.fence) }
+                && unsafe { (self.functions.GetFenceStatus)(self.device, batch.fence) }
                     == vulkan::SUCCESS;
             if done {
                 batch.context.waited = true;
@@ -258,6 +299,7 @@ impl GpuDevice {
             serial,
             mut context,
             leftovers,
+            ..
         } = batch;
         if context.submitted && !context.waited {
             unsafe { (self.functions.DeviceWaitIdle)(self.device) };
@@ -319,10 +361,12 @@ impl Run<'_> {
         let mut batches = self.device.batches();
         let serial = batches.next_serial;
         batches.next_serial += 1;
+        let fence = context.fence;
         batches.open = Some(Batch {
             serial,
             context,
             leftovers: Vec::new(),
+            fence,
         });
         drop(batches);
         // И прошлые пачки (уже в очереди) — до этой.
