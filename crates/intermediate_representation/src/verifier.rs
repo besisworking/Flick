@@ -922,6 +922,7 @@ impl FunctionVerifier<'_> {
                 vertex,
                 fragment,
                 has_depth,
+                indexed,
                 arguments,
                 ..
             } => {
@@ -934,6 +935,7 @@ impl FunctionVerifier<'_> {
                 // входа): их даёт само рисование.
                 let expected = 2
                     + usize::from(*has_depth)
+                    + usize::from(*indexed)
                     + vertex.parameters.len().saturating_sub(1)
                     + fragment.parameters.len().saturating_sub(3);
                 if arguments.len() != expected {

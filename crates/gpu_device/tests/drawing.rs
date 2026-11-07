@@ -196,6 +196,8 @@ struct Draw {
     scale: f32,
     /// Копии — у вершинного шейдера `Copied`.
     units: Vec<Unit>,
+    /// Номера вершин (`Gpu.DrawIndexed…`); пусто — вершины по порядку.
+    indices: Vec<u32>,
 }
 
 impl Draw {
@@ -207,6 +209,7 @@ impl Draw {
             shift: [0.0, 0.0],
             scale: 1.0,
             units: Vec::new(),
+            indices: Vec::new(),
         }
     }
 }
@@ -330,10 +333,28 @@ fn program_text(scene: &Scene) -> String {
                 "    var {units} = try Gpu.NewArray(0, Unit{{offset: vector2_float32{{x: 0.0, y: 0.0}}, shade: 0.0, layer: 0}})"
             ));
         }
-        let (call, copies) = if draw.vertex == "Copied" {
+        let (call, mut copies) = if draw.vertex == "Copied" {
             ("DrawInstances", format!(", {units}"))
         } else {
             ("Draw", String::new())
+        };
+        let call = if draw.indices.is_empty() {
+            call.to_string()
+        } else {
+            let indices = format!("indices{number}");
+            for (index, value) in draw.indices.iter().enumerate() {
+                if index == 0 {
+                    lines.push(format!("    uint32 {indices}First = {value}"));
+                    lines.push(format!(
+                        "    var {indices} = try Gpu.NewArray({}, {indices}First)",
+                        draw.indices.len()
+                    ));
+                } else {
+                    lines.push(format!("    {indices}.Write({index}, {value})"));
+                }
+            }
+            copies.push_str(&format!(", {indices}"));
+            format!("{call}Indexed")
         };
         for (index, corner) in draw.corners.iter().enumerate() {
             let value = format!(
@@ -559,6 +580,8 @@ struct SharedLayout {
     vertices: u64,
     /// Копии рисования.
     units: u64,
+    /// Номера вершин рисования.
+    indices: u64,
 }
 
 impl SharedLayout {
@@ -632,8 +655,15 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
             .max()
             .unwrap_or(0);
         let units_at = vertices_at + align(most_vertices);
+        let most_indices = scene
+            .draws
+            .iter()
+            .map(|draw| draw.indices.len() * 4)
+            .max()
+            .unwrap_or(0);
+        let indices_at = units_at + align(most_units);
         let memory = device
-            .allocate_shared(units_at + align(most_units))
+            .allocate_shared(indices_at + align(most_indices))
             .unwrap_or_else(|error| panic!("{error}"));
         let layout = SharedLayout {
             memory,
@@ -643,6 +673,7 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
             arrays: [offsets_at, weights_at],
             vertices: vertices_at,
             units: units_at,
+            indices: indices_at,
         };
         layout.bytes(target_at, pixels * 4).copy_from_slice(&target);
         let depth_bytes: Vec<u8> = depth.iter().flat_map(|value| value.to_le_bytes()).collect();
@@ -680,6 +711,11 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
         };
         let vertices = vertex_bytes(vertex, &draw.corners);
         let units = unit_bytes(vertex, &draw.units);
+        let index_bytes: Vec<u8> = draw
+            .indices
+            .iter()
+            .flat_map(|index| index.to_le_bytes())
+            .collect();
         // Текстуры: `picture` — у пиксельного шейдера, `heights` — у вершинного; привязки —
         // из генератора (у вершинного — свои, с `VERTEX_TEXTURE_FIRST_BINDING`).
         let used = [(0, fragment.textures.first()), (1, vertex.textures.first())];
@@ -744,6 +780,12 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
                     .copy_from_slice(&units);
                 shared_drawing.instances = Some(layout.span(layout.units, units.len()));
             }
+            if !index_bytes.is_empty() {
+                layout
+                    .bytes(layout.indices, index_bytes.len())
+                    .copy_from_slice(&index_bytes);
+                shared_drawing.indices = Some(layout.span(layout.indices, index_bytes.len()));
+            }
             shared_drawing.target = Some(layout.span(layout.target, pixels * 4));
             if scene.with_depth {
                 shared_drawing.depth = Some(layout.span(layout.depth, pixels * 4));
@@ -767,6 +809,12 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
                     } else {
                         1
                     },
+                    indices: (!draw.indices.is_empty()).then(|| {
+                        (
+                            if is_shared { &[][..] } else { &index_bytes[..] },
+                            draw.indices.len() as u32,
+                        )
+                    }),
                     push_constants: &push,
                     blending,
                     faces,
@@ -1326,6 +1374,54 @@ fn copies_match_the_processor() {
             offsets: Vec::new(),
             weights: Vec::new(),
             draws: vec![copies, none],
+        },
+        3,
+        6,
+    );
+}
+
+/// Вершины по номерам: общие вершины четырёхугольников и копий, лишний номер в конце
+/// (не рисуется), — как у процессора.
+#[test]
+fn indexed_drawing_matches_the_processor() {
+    let corners = vec![
+        corner(-0.9, -0.9, 0.4, 1.0, [0.8, 0.6, 0.2, 1.0], 1),
+        corner(0.7, -0.8, 0.6, 1.0, [0.4, 1.0, 0.6, 1.0], 2),
+        corner(0.8, 0.9, 0.5, 1.0, [1.0, 0.2, 0.9, 1.0], 3),
+        corner(-0.8, 0.7, 0.3, 1.0, [0.2, 0.3, 1.0, 1.0], 4),
+        corner(0.0, 0.0, 0.2, 1.0, [1.0, 1.0, 1.0, 1.0], 5),
+    ];
+    let mut square = Draw::new("Describe", corners.clone());
+    square.indices = vec![0, 1, 2, 0, 2, 3, 4];
+    let mut fan = Draw::new("Fill", corners.clone());
+    fan.indices = vec![4, 0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0];
+    fan.shift = [0.1, -0.05];
+    let mut copies = Draw::new("Describe", corners);
+    copies.vertex = "Copied";
+    copies.indices = vec![0, 1, 4, 2, 3, 4];
+    copies.units = vec![
+        Unit {
+            offset: [0.0, 0.0],
+            shade: 1.0,
+            layer: 0,
+        },
+        Unit {
+            offset: [0.3, 0.2],
+            shade: 0.5,
+            layer: 2,
+        },
+    ];
+    check(
+        Scene {
+            width: 32,
+            height: 32,
+            background: BACKGROUND,
+            with_depth: true,
+            picture: None,
+            heights: None,
+            offsets: Vec::new(),
+            weights: Vec::new(),
+            draws: vec![square, fan, copies],
         },
         3,
         6,

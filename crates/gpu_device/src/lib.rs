@@ -17,7 +17,7 @@ mod textures;
 pub mod vulkan;
 mod waits;
 
-pub use drawing::{Blending, DrawCall, Faces};
+pub use drawing::{Blending, DrawCall, Faces, REJECTED_INDICES};
 
 use std::ffi::{CString, c_void};
 
@@ -160,6 +160,8 @@ pub struct SharedDrawing {
     pub vertices: Option<SharedSpan>,
     /// Данные копий (`Gpu.DrawInstances`).
     pub instances: Option<SharedSpan>,
+    /// Номера вершин (`Gpu.DrawIndexed…`).
+    pub indices: Option<SharedSpan>,
     pub target: Option<SharedSpan>,
     pub depth: Option<SharedSpan>,
     /// Текстуры и массивы шейдеров по привязкам набора 0.
@@ -492,6 +494,7 @@ impl GpuDevice {
             size,
             usage: vulkan::BUFFER_USAGE_STORAGE
                 | vulkan::BUFFER_USAGE_VERTEX
+                | vulkan::BUFFER_USAGE_INDEX
                 | vulkan::BUFFER_USAGE_TRANSFER_SOURCE
                 | vulkan::BUFFER_USAGE_TRANSFER_DESTINATION,
             sharingMode: 0,
@@ -573,6 +576,15 @@ impl GpuDevice {
             address: mapped.cast(),
             size,
         })
+    }
+
+    /// Где общая память `id` видна процессору.
+    pub(crate) fn shared_address(&self, id: u64) -> Option<*const u8> {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .map(|allocation| allocation.address as *const u8)
     }
 
     /// Возвращает общую память (её адрес больше не годен).
@@ -810,6 +822,7 @@ impl<'d> Run<'d> {
             size,
             usage: vulkan::BUFFER_USAGE_STORAGE
                 | vulkan::BUFFER_USAGE_VERTEX
+                | vulkan::BUFFER_USAGE_INDEX
                 | vulkan::BUFFER_USAGE_TRANSFER_SOURCE
                 | vulkan::BUFFER_USAGE_TRANSFER_DESTINATION,
             sharingMode: 0,

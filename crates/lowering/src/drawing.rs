@@ -37,6 +37,8 @@ struct VertexContext {
     items: ValueId,
     /// Данные текущей копии (`Gpu.DrawInstances`): второй аргумент вершинного шейдера.
     instance: Option<ValueId>,
+    /// Номера вершин (`Gpu.DrawIndexed…`): элементы массива номеров.
+    indices: Option<ValueId>,
     vertex_values: Vec<ValueId>,
     input_type: IrType,
     varying: intermediate_representation::StructId,
@@ -84,8 +86,9 @@ impl Lowerer<'_> {
         arguments: &[Argument],
         expression: &Expression,
         result_type: IrType,
-        with_depth: bool,
+        kind: type_checking::DrawKind,
     ) -> LoweringResult<ValueId> {
+        let (with_depth, indexed) = (kind.with_depth, kind.indexed);
         let location = Location {
             file: state.file,
             span: expression.span,
@@ -100,7 +103,7 @@ impl Lowerer<'_> {
             return unsupported(expression.span, "`Gpu.Draw` with unknown shaders");
         };
         let instanced = self.is_instanced(vertex);
-        let target_argument = arguments.get(3 + usize::from(instanced));
+        let target_argument = arguments.get(3 + usize::from(instanced) + usize::from(indexed));
         let float_target = target_argument.is_some_and(|target| {
             matches!(
                 self.expression_type(state, &target.value),
@@ -110,7 +113,7 @@ impl Lowerer<'_> {
         let draw = self.draw_function(
             vertex,
             fragment,
-            (with_depth, float_target),
+            (with_depth, float_target, indexed),
             expression.span,
         )?;
         let rest = arguments.get(2..).unwrap_or_default();
@@ -118,6 +121,10 @@ impl Lowerer<'_> {
             [vertices, instances, rest @ ..] if instanced => (vertices, Some(instances), rest),
             [vertices, rest @ ..] => (vertices, None, rest),
             [] => return unsupported(expression.span, "`Gpu.Draw` without vertices"),
+        };
+        let (indices, rest) = match rest {
+            [indices, rest @ ..] if indexed => (Some(indices), rest),
+            _ => (None, rest),
         };
         let [target, values @ ..] = rest else {
             return unsupported(expression.span, "`Gpu.Draw` without a target");
@@ -129,6 +136,9 @@ impl Lowerer<'_> {
         let mut call_arguments = vec![self.lower_expression(state, &vertices.value)?];
         if let Some(instances) = instances {
             call_arguments.push(self.lower_expression(state, &instances.value)?);
+        }
+        if let Some(indices) = indices {
+            call_arguments.push(self.lower_expression(state, &indices.value)?);
         }
         let place = self.lower_place(state, &target.value)?;
         let layout = self.any_texture_layout(float_target);
@@ -165,6 +175,7 @@ impl Lowerer<'_> {
                 fragment: fragment_function,
                 has_depth: with_depth,
                 float_target,
+                indexed,
                 arguments: call_arguments.clone(),
             },
             IrType::Boolean,
@@ -212,12 +223,12 @@ impl Lowerer<'_> {
         &mut self,
         vertex: SymbolId,
         fragment: SymbolId,
-        (with_depth, float_target): (bool, bool),
+        (with_depth, float_target, indexed): (bool, bool, bool),
         span: source_files::Span,
     ) -> LoweringResult<FunctionId> {
-        if let Some(&id) = self
-            .draw_functions
-            .get(&(vertex, fragment, with_depth, float_target))
+        if let Some(&id) =
+            self.draw_functions
+                .get(&(vertex, fragment, with_depth, float_target, indexed))
         {
             return Ok(id);
         }
@@ -262,6 +273,16 @@ impl Lowerer<'_> {
                 span,
             )?);
         }
+        let indices_index = parameter_types.len();
+        if indexed {
+            parameter_types.push(self.lower_type(
+                &Type::Named {
+                    symbol: gpu_array,
+                    arguments: vec![Type::Primitive(Primitive::UInt32)],
+                },
+                span,
+            )?);
+        }
         let texture_index = parameter_types.len();
         parameter_types.push(IrType::Struct(self.any_texture_layout(float_target)));
         if with_depth {
@@ -280,9 +301,10 @@ impl Lowerer<'_> {
             parameter_types.push(passed_type(parameter.passing, lowered));
         }
         let name = format!(
-            "draw{}{}.{}.{}",
+            "draw{}{}{}.{}.{}",
             if with_depth { ".depth" } else { "" },
             if float_target { ".float" } else { "" },
+            if indexed { ".indexed" } else { "" },
             self.program.symbol(vertex).name,
             self.program.symbol(fragment).name
         );
@@ -298,7 +320,7 @@ impl Lowerer<'_> {
                 constructs: Vec::new(),
             });
         self.draw_functions
-            .insert((vertex, fragment, with_depth, float_target), id);
+            .insert((vertex, fragment, with_depth, float_target, indexed), id);
 
         let fragment_types = parameter_types[first_value + vertex_count..].to_vec();
         let settings = self
@@ -320,10 +342,12 @@ impl Lowerer<'_> {
         let parameters = builder.parameters().to_vec();
         let mut state = FunctionState::new(builder, file, Type::Primitive(Primitive::Void));
         let items = self.gpu_items(&mut state, parameters[0]);
+        let indices = indexed.then(|| self.gpu_items(&mut state, parameters[indices_index]));
         let context = VertexContext {
             vertex_function,
             items,
             instance: None,
+            indices,
             vertex_values: parameters[first_value..first_value + vertex_count].to_vec(),
             input_type,
             varying,
@@ -332,8 +356,14 @@ impl Lowerer<'_> {
             depth: with_depth.then(|| parameters[texture_index + 1]),
             fragment_values: parameters[first_value + vertex_count..].to_vec(),
         };
-        // Треугольников — по три вершины (лишние в конце не рисуются).
-        let count = self.append(&mut state, Operation::ArrayCount { array: items }, INDEX);
+        // Треугольников — по три вершины (по три номера; лишние в конце не рисуются).
+        let count = self.append(
+            &mut state,
+            Operation::ArrayCount {
+                array: indices.unwrap_or(items),
+            },
+            INDEX,
+        );
         let three = self.constant(&mut state, Constant::Integer(3), INDEX);
         let whole = self.append(
             &mut state,
@@ -444,7 +474,27 @@ impl Lowerer<'_> {
         let mut positions = Vec::new();
         for corner in 0..3 {
             let offset = self.constant(state, Constant::Integer(corner), INDEX);
-            let index = self.append(state, checked(BinaryOperator::Add, first, offset), INDEX);
+            let mut index = self.append(state, checked(BinaryOperator::Add, first, offset), INDEX);
+            // По номерам: номер вершины — из массива номеров (за концом вершин — остановка).
+            if let Some(indices) = context.indices {
+                let pointer = self.append(
+                    state,
+                    Operation::ArrayElementAddress {
+                        array: indices,
+                        index,
+                    },
+                    IrType::pointer_to(UINT32),
+                );
+                let number = self.append(state, Operation::Load { pointer }, UINT32);
+                index = self.append(
+                    state,
+                    Operation::Convert {
+                        value: number,
+                        mode: ConversionMode::Exact,
+                    },
+                    INDEX,
+                );
+            }
             let pointer = self.append(
                 state,
                 Operation::ArrayElementAddress {

@@ -145,7 +145,8 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) texture_functions: HashMap<&'static str, FunctionId>,
     /// Функции рисования по парам шейдеров (`drawing.rs`).
     /// Функции рисования: шейдеры, есть ли буфер глубины, дробная ли цель.
-    pub(crate) draw_functions: HashMap<(SymbolId, SymbolId, bool, bool), FunctionId>,
+    /// Функции рисования: (вершинный, пиксельный, с глубиной, дробная цель, по номерам).
+    pub(crate) draw_functions: HashMap<(SymbolId, SymbolId, bool, bool, bool), FunctionId>,
     pub(crate) group_values_symbol: Option<SymbolId>,
     pub(crate) gpu_thread_symbol: Option<SymbolId>,
     pub(crate) memory_error_symbol: Option<SymbolId>,

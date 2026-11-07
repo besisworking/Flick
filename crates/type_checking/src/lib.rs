@@ -36,7 +36,7 @@ pub use registers::{BitFieldInfo, RegisterInfo, RegisterOperation, WHOLE_REGISTE
 pub use render::render_types;
 pub use types::{Contract, FunctionEffects, FunctionType, Primitive, Type, TypeParameter};
 
-pub use calls::byte_method;
+pub use calls::{DrawKind, byte_method};
 
 /// Результат проверки типов.
 #[derive(Debug)]

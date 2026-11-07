@@ -996,6 +996,9 @@ pub enum Operation {
         fragment: FunctionId,
         has_depth: bool,
         float_target: bool,
+        /// Вершины — по номерам (`Gpu.DrawIndexed…`): массив номеров — после вершин (и
+        /// копий).
+        indexed: bool,
         arguments: Vec<ValueId>,
     },
     /// Процессор обращается к точкам текстуры или буфера глубины (`texels` — их массив):

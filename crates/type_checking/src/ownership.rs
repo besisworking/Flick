@@ -722,10 +722,9 @@ impl Checker<'_> {
         // Ресурс, уже отданный этому вызову (для проверки `try` в следующих аргументах).
         let mut given: Option<Span> = None;
         let is_gpu_run = target.is_some_and(|target| {
-            matches!(
-                self.symbol_name(target),
-                "Run" | "Draw" | "DrawWithDepth" | "DrawInstances" | "DrawInstancesWithDepth"
-            ) && matches!(self.symbol_kind(target), SymbolKind::Method { owner }
+            (self.symbol_name(target) == "Run"
+                || crate::calls::DrawKind::of(self.symbol_name(target)).is_some())
+                && matches!(self.symbol_kind(target), SymbolKind::Method { owner }
                     if Some(owner) == self.library.gpu)
         });
         // Свои функции — из `functions`, встроенные методы (`buffer.Release()`) — по владельцу.

@@ -503,14 +503,9 @@ impl Checker<'_> {
             return self.gpu_run_call(arguments, expected, span);
         }
         if Some(owner) == self.library.gpu
-            && let Some(with_depth) = match method_name {
-                "Draw" | "DrawInstances" => Some(false),
-                "DrawWithDepth" | "DrawInstancesWithDepth" => Some(true),
-                _ => None,
-            }
+            && let Some(kind) = DrawKind::of(method_name)
         {
-            let instanced = method_name.starts_with("DrawInstances");
-            return self.gpu_draw_call(arguments, expected, span, with_depth, instanced);
+            return self.gpu_draw_call(arguments, expected, span, kind);
         }
         let Some(signature) = self.method_signature(method, owner) else {
             self.check_loose_arguments(arguments);
@@ -1968,15 +1963,15 @@ impl Checker<'_> {
         arguments: &[Argument],
         expected: Option<&Type>,
         span: Span,
-        with_depth: bool,
-        instanced: bool,
+        kind: DrawKind,
     ) -> Type {
-        let call_name = match (instanced, with_depth) {
-            (false, false) => "Gpu.Draw",
-            (false, true) => "Gpu.DrawWithDepth",
-            (true, false) => "Gpu.DrawInstances",
-            (true, true) => "Gpu.DrawInstancesWithDepth",
-        };
+        let DrawKind {
+            with_depth,
+            instanced,
+            indexed,
+        } = kind;
+        let call_name = format!("Gpu.{}", kind.name());
+        let call_name = call_name.as_str();
         let vertex = self.named_shader(arguments.first());
         let fragment = self.named_shader(arguments.get(1));
         let (Some((vertex, ShaderStage::Vertex)), Some((fragment, ShaderStage::Fragment))) =
@@ -1989,8 +1984,9 @@ impl Checker<'_> {
                     "`{call_name}` draws with two shaders: first a `vertex function`, then a `fragment function`"
                 ),
                 Some(format!(
-                    "`{call_name}(Place, Shade, corners{}, frame{})`",
+                    "`{call_name}(Place, Shade, corners{}{}, frame{})`",
                     if instanced { ", units" } else { "" },
+                    if indexed { ", indices" } else { "" },
                     if with_depth { ", depth" } else { "" }
                 )),
             );
@@ -2058,7 +2054,7 @@ impl Checker<'_> {
             return Type::Error;
         };
         // Цель — `GpuTexture` или дробная `GpuTextureFloat` (HDR): вид — по переменной цели.
-        let target_position = 3 + usize::from(is_instanced);
+        let target_position = 3 + usize::from(is_instanced) + usize::from(indexed);
         let target_symbol = arguments
             .get(target_position)
             .and_then(|argument| match &argument.value.kind {
@@ -2099,6 +2095,16 @@ impl Checker<'_> {
                 },
             ));
             vertex_values = 2;
+        }
+        // Номера вершин (`Gpu.DrawIndexed…`): по три на треугольник.
+        if indexed {
+            parameters.push(FieldInfo::new(
+                Some("indices".to_string()),
+                Type::Named {
+                    symbol: gpu_array,
+                    arguments: vec![Type::Primitive(Primitive::UInt32)],
+                },
+            ));
         }
         parameters.push(target);
         if with_depth {
@@ -3055,4 +3061,48 @@ pub(crate) fn order_arguments_of<'e>(
         }
     }
     ordered
+}
+
+/// Какое рисование: с глубиной, с копиями (`DrawInstances…`), по номерам вершин
+/// (`…Indexed…`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawKind {
+    pub with_depth: bool,
+    pub instanced: bool,
+    pub indexed: bool,
+}
+
+impl DrawKind {
+    /// Вид по имени метода `Gpu` (`None` — не рисование).
+    pub fn of(method_name: &str) -> Option<DrawKind> {
+        let rest = method_name.strip_prefix("Draw")?;
+        let (instanced, rest) = match rest.strip_prefix("Instances") {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        let (indexed, rest) = match rest.strip_prefix("Indexed") {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        let with_depth = match rest {
+            "" => false,
+            "WithDepth" => true,
+            _ => return None,
+        };
+        Some(DrawKind {
+            with_depth,
+            instanced,
+            indexed,
+        })
+    }
+
+    /// Имя метода: `Draw`, `DrawInstancesIndexedWithDepth`…
+    pub fn name(self) -> String {
+        format!(
+            "Draw{}{}{}",
+            if self.instanced { "Instances" } else { "" },
+            if self.indexed { "Indexed" } else { "" },
+            if self.with_depth { "WithDepth" } else { "" }
+        )
+    }
 }

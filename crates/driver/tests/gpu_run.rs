@@ -276,6 +276,31 @@ may_block function Result<uint32, GpuError> Fail(uint32 bad)
     return ok(values.Read(0))
 }
 
+/// Номер вершины за концом вершин: программа останавливается, как на процессоре.
+may_block function uint32 BadIndex()
+{
+    return match (DrawBadIndex())
+    {
+        Ok(value) => value
+        Error(_) => 99
+    }
+}
+
+may_block function Result<uint32, GpuError> DrawBadIndex()
+{
+    let red = vector4_float32{x: 1.0, y: 0.0, z: 0.0, w: 1.0}
+    var frame = try Gpu.NewTexture(8, 8, red)
+    var corners = try Gpu.NewArray(3, At(-1.0, -1.0, 0.5, 1.0, red))
+    corners.Write(1, At(1.0, -1.0, 0.5, 1.0, red))
+    corners.Write(2, At(0.0, 1.0, 0.5, 1.0, red))
+    uint32 firstIndex = 0
+    var numbers = try Gpu.NewArray(3, firstIndex)
+    numbers.Write(1, 1)
+    numbers.Write(2, 7)
+    try Gpu.DrawIndexed(Pass, Fill, corners, numbers, frame, 0.0)
+    return ok(0)
+}
+
 may_block function uint32 Stop(uint32 bad)
 {
     return match (Fail(bad))
@@ -397,6 +422,48 @@ may_block function Result<uint32, GpuError> Scene()
         }
     }
     Console.PrintLine(covered)
+    // По номерам: квадрат из четырёх вершин — то же, что шесть вершин подряд.
+    var byIndex = try Gpu.NewTexture(width, height, blue)
+    var byOrder = try Gpu.NewTexture(width, height, blue)
+    var square = try Gpu.NewArray(4, At(-0.8, -0.8, 0.3, 1.0, red))
+    square.Write(1, At(0.6, -0.7, 0.3, 1.0, green))
+    square.Write(2, At(0.7, 0.8, 0.3, 1.0, blue))
+    square.Write(3, At(-0.7, 0.6, 0.3, 1.0, red))
+    uint32 firstIndex = 0
+    var numbers = try Gpu.NewArray(7, firstIndex)
+    numbers.Write(1, 1)
+    numbers.Write(2, 2)
+    numbers.Write(3, 0)
+    numbers.Write(4, 2)
+    numbers.Write(5, 3)
+    numbers.Write(6, 3)
+    uint32 six = 6
+    var ordered = try Gpu.NewArray(6, square.Read(0))
+    for (let i in 0..six)
+    {
+        ordered.Write(i, square.Read(numbers.Read(i)))
+    }
+    try Gpu.DrawIndexed(Pass, Fill, square, numbers, byIndex, 0.0)
+    try Gpu.Draw(Pass, Fill, ordered, byOrder, 0.0)
+    mutable uint32 differences = 0
+    mutable uint32 painted = 0
+    for (let y in 0..height)
+    {
+        for (let x in 0..width)
+        {
+            let color = byIndex.Read(x, y)
+            if (color != byOrder.Read(x, y))
+            {
+                differences = differences + 1
+            }
+            if (color != blue)
+            {
+                painted = painted + 1
+            }
+        }
+    }
+    Console.PrintLine(differences)
+    Console.PrintLine(painted)
     var glass = try Gpu.NewArray(3, At(-0.5, -0.5, 0.1, 1.0, vector4_float32{x: 1.0, y: 1.0, z: 1.0, w: 0.6}))
     glass.Write(1, At(0.8, -0.2, 0.1, 1.0, vector4_float32{x: 0.0, y: 1.0, z: 1.0, w: 0.3}))
     glass.Write(2, At(0.1, 0.9, 0.1, 1.0, vector4_float32{x: 1.0, y: 0.0, z: 1.0, w: 0.9}))
@@ -606,6 +673,17 @@ fn a_kernel_that_stops_stops_the_program() {
     if requires_gpu() {
         assert!(errors.contains("video card, thread 5"), "{errors}");
     }
+}
+
+/// Номер вершины за концом вершин останавливает программу (видеокарта такой рисунок не
+/// рисует: его повторяет процессор и останавливается с местом в коде).
+#[test]
+fn an_index_past_the_vertices_stops_the_program() {
+    let options: &[&str] = if requires_gpu() { &["--gpu"] } else { &[] };
+    let output = run("bad-index", options, "game.BadIndex", &[]);
+    assert_eq!(output.status.code(), Some(101), "{}", text(&output.stderr));
+    let errors = text(&output.stderr);
+    assert!(errors.contains("index"), "{errors}");
 }
 
 /// Рисование на видеокарте совпадает с эталоном на процессоре: цвет — до двух ступеней

@@ -42,6 +42,10 @@ pub struct DrawCall<'a> {
     /// `instance_stride`) и число копий; без копий — пусто и 1.
     pub instances: &'a [u8],
     pub instance_count: u32,
+    /// Номера вершин (`Gpu.DrawIndexed…`): байты (`uint32` по порядку; пусто, если они
+    /// в общей памяти — `shared.indices`) и их число. Каждый номер меньше `vertex_count`
+    /// (проверяет вызывающий: за концом вершин видеокарта читала бы чужую память).
+    pub indices: Option<(&'a [u8], u32)>,
     pub push_constants: &'a [u8],
     pub blending: Blending,
     pub faces: Faces,
@@ -66,7 +70,58 @@ pub struct DrawCall<'a> {
     pub shared: SharedDrawing,
 }
 
+/// Номер «потока» остановки, когда рисунок отклонён до начала: номер вершины за концом
+/// вершин (`DrawCall::indices`).
+pub const REJECTED_INDICES: u32 = u32::MAX >> 4;
+
 impl GpuDevice {
+    /// Все ли `count` номеров вершин меньше `vertex_count`: байты `bytes` или общая память
+    /// `shared` (если видеокарта ещё пишет её, сначала — её конец).
+    fn indices_fit(
+        &self,
+        bytes: &[u8],
+        count: u32,
+        shared: Option<crate::SharedSpan>,
+        vertex_count: u32,
+    ) -> Result<bool, String> {
+        let needed = u64::from(count) * 4;
+        let numbers: &[u8] = match shared {
+            Some(span) => {
+                if span.length < needed {
+                    return Err(format!(
+                        "{needed} bytes of indices are needed, {} given",
+                        span.length
+                    ));
+                }
+                if self.memory_conflict(span, false) {
+                    self.finish_work()?;
+                }
+                let Some(address) = self.shared_address(span.memory) else {
+                    return Err(format!("no shared memory {}", span.memory));
+                };
+                // SAFETY: участок общей памяти отображён для процессора на всё время её жизни;
+                // видеокарта в него сейчас не пишет (дождались выше).
+                unsafe {
+                    std::slice::from_raw_parts(address.add(span.offset as usize), needed as usize)
+                }
+            }
+            None => {
+                if (bytes.len() as u64) < needed {
+                    return Err(format!(
+                        "{needed} bytes of indices are needed, {} given",
+                        bytes.len()
+                    ));
+                }
+                &bytes[..needed as usize]
+            }
+        };
+        let largest = numbers
+            .chunks_exact(4)
+            .map(|number| u32::from_le_bytes([number[0], number[1], number[2], number[3]]))
+            .fold(0, u32::max);
+        Ok(count == 0 || largest < vertex_count)
+    }
+
     /// Рисует треугольники на видеокарте. Ответ — ловушка шейдера, если была.
     pub fn draw(&self, program: &GpuProgram, call: DrawCall) -> Result<Option<GpuTrap>, String> {
         self.check_float_rules()?;
@@ -99,6 +154,16 @@ impl GpuDevice {
             return Err(format!(
                 "{needed} bytes of vertices are needed, {given} given"
             ));
+        }
+        if let Some((bytes, count)) = call.indices
+            && !self.indices_fit(bytes, count, call.shared.indices, call.vertex_count)?
+        {
+            // Номер за концом вершин: видеокарта не рисует (читала бы чужую память) —
+            // рисунок повторяет процессор и останавливается на этом номере с местом в коде.
+            return Ok(Some(GpuTrap {
+                code: gpu_code::trap_codes::INDEX_OUT_OF_BOUNDS,
+                thread: REJECTED_INDICES,
+            }));
         }
         if vertex.instance_stride > 0 {
             let needed = u64::from(call.instance_count) * u64::from(vertex.instance_stride);
@@ -470,6 +535,14 @@ impl Run<'_> {
             None => {
                 let buffer = self.buffer(call.vertices)?;
                 (self.buffers[buffer].buffer, 0)
+            }
+        };
+        let index_place = match (call.indices, call.shared.indices) {
+            (None, _) => None,
+            (Some((_, count)), Some(span)) => Some((self.shared_place(span, span.length)?, count)),
+            (Some((bytes, count)), None) => {
+                let buffer = self.buffer(bytes)?;
+                Some(((self.buffers[buffer].buffer, 0), count))
             }
         };
         let instance_place = if vertex.instance_stride == 0 {
@@ -933,6 +1006,7 @@ impl Run<'_> {
         };
         let mut memory_uses = self.resident_memory_uses();
         memory_uses.extend(call.shared.vertices.map(|span| (span, false)));
+        memory_uses.extend(call.shared.indices.map(|span| (span, false)));
         if vertex.instance_stride > 0 {
             memory_uses.extend(call.shared.instances.map(|span| (span, false)));
         }
@@ -1051,9 +1125,38 @@ impl Run<'_> {
                 vertex_buffers.as_ptr(),
                 vertex_offsets.as_ptr(),
             );
-            let vertex_count = call.vertex_count / 3 * 3;
-            if vertex_count > 0 {
-                (functions.CmdDraw)(command_buffer, vertex_count, call.instance_count, 0, 0);
+            match index_place {
+                Some(((buffer, offset), count)) => {
+                    let index_count = count / 3 * 3;
+                    if index_count > 0 {
+                        (functions.CmdBindIndexBuffer)(
+                            command_buffer,
+                            buffer,
+                            offset,
+                            vulkan::INDEX_TYPE_UINT32,
+                        );
+                        (functions.CmdDrawIndexed)(
+                            command_buffer,
+                            index_count,
+                            call.instance_count,
+                            0,
+                            0,
+                            0,
+                        );
+                    }
+                }
+                None => {
+                    let vertex_count = call.vertex_count / 3 * 3;
+                    if vertex_count > 0 {
+                        (functions.CmdDraw)(
+                            command_buffer,
+                            vertex_count,
+                            call.instance_count,
+                            0,
+                            0,
+                        );
+                    }
+                }
             }
             (functions.CmdEndRenderPass)(command_buffer);
             // Картинки запуска → байты процессора.

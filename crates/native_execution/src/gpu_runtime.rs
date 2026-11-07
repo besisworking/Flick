@@ -556,7 +556,7 @@ impl GpuRunner {
         &self,
         vertex: usize,
         fragment: usize,
-        (has_depth, float_target): (bool, bool),
+        (has_depth, float_target, indexed): (bool, bool, bool),
         addresses: *const *const u8,
     ) -> Result<Option<GpuTrap>, String> {
         let (Some(vertex_plan), Some(fragment_plan)) =
@@ -608,7 +608,26 @@ impl GpuRunner {
         } else {
             (&[][..], 1)
         };
-        let target_position = 1 + usize::from(instanced);
+        // Номера вершин (`Gpu.DrawIndexed…`): массив после вершин и копий.
+        let index_position = 1 + usize::from(instanced);
+        let indices = if indexed {
+            // SAFETY: `GpuArray<uint32>` в памяти программы (раскладка та же, что у вершин).
+            let (data, count) = unsafe {
+                array_parts(address(index_position).add(vertex_plan.items_offset as usize))
+            };
+            let bytes = count as usize * 4;
+            shared.indices = shared_span_of(data, bytes);
+            let numbers: &[u8] = if shared.indices.is_some() || bytes == 0 {
+                &[]
+            } else {
+                // SAFETY: элементы массива номеров — `bytes` байтов.
+                unsafe { std::slice::from_raw_parts(data, bytes) }
+            };
+            Some((numbers, count as u32))
+        } else {
+            None
+        };
+        let target_position = index_position + usize::from(indexed);
         // Цель.
         // SAFETY: поля `GpuTexture` по смещениям раскладки.
         let (width, height, target_data, target_count) =
@@ -748,6 +767,7 @@ impl GpuRunner {
                 vertex_count: vertex_count as u32,
                 instances,
                 instance_count,
+                indices,
                 push_constants: &push,
                 blending: fragment_plan.blending,
                 faces: fragment_plan.faces,
@@ -1214,7 +1234,7 @@ fn draw_measured(vertex: i64, fragment: i64, settings: i8, addresses: *const *co
         gpu.draw(
             vertex as usize,
             fragment as usize,
-            (settings & 1 != 0, settings & 2 != 0),
+            (settings & 1 != 0, settings & 2 != 0, settings & 4 != 0),
             addresses,
         )
     } {
@@ -1222,6 +1242,9 @@ fn draw_measured(vertex: i64, fragment: i64, settings: i8, addresses: *const *co
             stop_if_trapped(gpu);
             1
         }
+        // Номер вершины за концом вершин: рисует процессор — и останавливается на нём с
+        // местом в коде.
+        Ok(Some(trap)) if trap.thread == gpu_device::REJECTED_INDICES => 0,
         Ok(Some(trap)) => {
             let reason = runtime_trap(trap);
             eprintln!(

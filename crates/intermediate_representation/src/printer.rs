@@ -496,6 +496,7 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
             fragment,
             has_depth,
             float_target,
+            indexed,
             arguments,
         } => {
             let name = |function: &crate::FunctionId| {
@@ -505,9 +506,10 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
                     .map_or("?", |function| function.name.as_str())
             };
             format!(
-                "gpu_draw{}{} {}, {}({})",
+                "gpu_draw{}{}{} {}, {}({})",
                 if *has_depth { ".depth" } else { "" },
                 if *float_target { ".float" } else { "" },
+                if *indexed { ".indexed" } else { "" },
                 name(vertex),
                 name(fragment),
                 values(arguments)

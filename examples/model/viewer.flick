@@ -175,8 +175,32 @@ public may_block function int32 Main(Array<Text> arguments)
                 Error(_) => return 4
             }
         }
+        // Номера вершин: у модели — свои, у куба — по порядку.
+        let cornerCount = match (loaded)
+        {
+            Some(model) => model.Indices().count
+            None => corners.count
+        }
         Console.Print("треугольников: ")
-        Console.PrintLine(corners.count / 3)
+        Console.PrintLine(cornerCount / 3)
+        uint32 firstIndex = 0
+        var gpuIndices = match (Gpu.NewArray(
+            uint32.FromWrapping(cornerCount.Maximum(3)),
+            firstIndex
+        ))
+        {
+            Ok(made) => made
+            Error(_) => return 5
+        }
+        for (let place in 0..cornerCount)
+        {
+            let number = match (loaded)
+            {
+                Some(model) => model.Indices()[place]
+                None => uint32.FromWrapping(place)
+            }
+            gpuIndices.Write(uint32.FromWrapping(place), number)
+        }
         var gpuCorners = match (Gpu.NewArray(
             uint32.FromWrapping(corners.count.Maximum(3)),
             NoCorner
@@ -237,6 +261,7 @@ public may_block function int32 Main(Array<Text> arguments)
                         frame,
                         depth,
                         gpuCorners,
+                        gpuIndices,
                         picture,
                         fitting,
                         model,
@@ -247,10 +272,10 @@ public may_block function int32 Main(Array<Text> arguments)
                 }
                 else
                 {
-                    Show(frame, depth, gpuCorners, picture, fitting)
+                    Show(frame, depth, gpuCorners, gpuIndices, picture, fitting)
                 }
             }
-            None => Show(frame, depth, gpuCorners, picture, fitting)
+            None => Show(frame, depth, gpuCorners, gpuIndices, picture, fitting)
         }
         Screen.Close()
     }
@@ -326,7 +351,8 @@ may_block function Option<Array<Corner>> CornersOf(
             None => {}
         }
     }
-    var corners = match (memory.NewArray(model.Indices().count, NoCorner))
+    // Вершина на вершину модели (их делят соседние треугольники: рисуются по номерам).
+    var corners = match (memory.NewArray(model.Vertices().count.Maximum(1), NoCorner))
     {
         Ok(made) => made
         Error(_) => return Option.None
@@ -349,8 +375,8 @@ may_block function Option<Array<Corner>> CornersOf(
         }
         for (let place in index.From(part.firstIndex)..index.From(part.firstIndex + part.indexCount))
         {
-            let vertex = model.Vertices()[index.From(model.Indices()[place])]
-            corners[place] = CornerOf(vertex, color, textured)
+            let number = index.From(model.Indices()[place])
+            corners[number] = CornerOf(model.Vertices()[number], color, textured)
         }
     }
     return Option.Some(corners)
@@ -588,6 +614,7 @@ may_block function void Show(
     exclusive GpuTexture frame,
     exclusive GpuDepthBuffer depth,
     GpuArray<Corner> corners,
+    GpuArray<uint32> indices,
     GpuTexture picture,
     Fitting fitting
 )
@@ -603,10 +630,11 @@ may_block function void Show(
         depth.Clear()
         let model = ModelMatrix(view, fitting)
         let camera = CameraMatrix(view)
-        if (Gpu.DrawWithDepth(
+        if (Gpu.DrawIndexedWithDepth(
             Place,
             Shade,
             corners,
+            indices,
             frame,
             depth,
             model,
@@ -630,6 +658,7 @@ may_block function void ShowAnimated(
     exclusive GpuTexture frame,
     exclusive GpuDepthBuffer depth,
     GpuArray<Corner> corners,
+    GpuArray<uint32> indices,
     GpuTexture picture,
     Fitting fitting,
     Model model,
@@ -656,11 +685,31 @@ may_block function void ShowAnimated(
         mutable boolean drawn = false
         if (even)
         {
-            drawn = DrawSkinned(frame, depth, corners, picture, fitting, view, pose, joints)
+            drawn = DrawSkinned(
+                frame,
+                depth,
+                corners,
+                indices,
+                picture,
+                fitting,
+                view,
+                pose,
+                joints
+            )
         }
         else
         {
-            drawn = DrawSkinned(frame, depth, corners, picture, fitting, view, pose, nextJoints)
+            drawn = DrawSkinned(
+                frame,
+                depth,
+                corners,
+                indices,
+                picture,
+                fitting,
+                view,
+                pose,
+                nextJoints
+            )
         }
         even = !even
         if (!drawn || Screen.Show(frame).IsError())
@@ -675,6 +724,7 @@ may_block function boolean DrawSkinned(
     exclusive GpuTexture frame,
     exclusive GpuDepthBuffer depth,
     GpuArray<Corner> corners,
+    GpuArray<uint32> indices,
     GpuTexture picture,
     Fitting fitting,
     View view,
@@ -688,10 +738,11 @@ may_block function boolean DrawSkinned(
     }
     let placement = ModelMatrix(view, fitting)
     let camera = CameraMatrix(view)
-    return !Gpu.DrawWithDepth(
+    return !Gpu.DrawIndexedWithDepth(
         PlaceSkinned,
         Shade,
         corners,
+        indices,
         frame,
         depth,
         placement,

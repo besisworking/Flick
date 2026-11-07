@@ -69,6 +69,8 @@ pub const BUFFER_USAGE_TRANSFER_SOURCE: u32 = 0x1;
 pub const BUFFER_USAGE_TRANSFER_DESTINATION: u32 = 0x2;
 pub const BUFFER_USAGE_STORAGE: u32 = 0x20;
 pub const BUFFER_USAGE_VERTEX: u32 = 0x80;
+pub const BUFFER_USAGE_INDEX: u32 = 0x40;
+pub const INDEX_TYPE_UINT32: u32 = 1;
 
 pub const DESCRIPTOR_COMBINED_IMAGE_SAMPLER: u32 = 1;
 pub const DESCRIPTOR_STORAGE_IMAGE: u32 = 3;
@@ -941,6 +943,8 @@ vulkan_functions! {
     CmdEndRenderPass: fn(Handle);
     CmdBindVertexBuffers: fn(Handle, u32, u32, *const NonDispatchable, *const u64);
     CmdDraw: fn(Handle, u32, u32, u32, u32);
+    CmdDrawIndexed: fn(Handle, u32, u32, u32, i32, u32);
+    CmdBindIndexBuffer: fn(Handle, NonDispatchable, u64, u32);
     CmdCopyBufferToImage: fn(Handle, NonDispatchable, NonDispatchable, u32, u32, *const BufferImageCopy);
     CmdCopyImageToBuffer: fn(Handle, NonDispatchable, u32, NonDispatchable, u32, *const BufferImageCopy);
     CmdPipelineBarrier: fn(Handle, u32, u32, u32, u32, *const MemoryBarrier, u32, *const c_void, u32, *const ImageMemoryBarrier);

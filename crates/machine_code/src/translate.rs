@@ -1556,14 +1556,18 @@ impl Translator<'_, '_> {
                 fragment,
                 has_depth,
                 float_target,
+                indexed,
                 arguments,
             } => {
                 let gpu_draw = self.external.gpu_draw.ok_or("`gpu_draw` is not declared")?;
                 let table_address = self.argument_table(arguments)?;
                 let vertex = self.builder.ins().iconst(types::I64, vertex.0 as i64);
                 let fragment = self.builder.ins().iconst(types::I64, fragment.0 as i64);
-                // Настройки одним байтом: бит 0 — буфер глубины, бит 1 — дробная цель.
-                let settings = i64::from(*has_depth) | (i64::from(*float_target) << 1);
+                // Настройки одним байтом: бит 0 — буфер глубины, бит 1 — дробная цель, бит 2 —
+                // вершины по номерам.
+                let settings = i64::from(*has_depth)
+                    | (i64::from(*float_target) << 1)
+                    | (i64::from(*indexed) << 2);
                 let has_depth = self.builder.ins().iconst(types::I8, settings);
                 let call = self
                     .builder

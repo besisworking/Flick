@@ -144,6 +144,11 @@ impl Lowerer<'_> {
         expression: &Expression,
         result_type: IrType,
     ) -> LoweringResult<ValueId> {
+        if owner_name == "Gpu"
+            && let Some(kind) = type_checking::DrawKind::of(name)
+        {
+            return self.lower_gpu_draw(state, arguments, expression, result_type, kind);
+        }
         match (owner_name, name) {
             ("Gpu", "NewArray") => {
                 self.lower_gpu_new_array(state, arguments, expression, result_type, false)
@@ -169,18 +174,6 @@ impl Lowerer<'_> {
                 result_type,
             ),
             ("Gpu", "Run") => self.lower_gpu_run(state, arguments, expression, result_type),
-            ("Gpu", "Draw") => {
-                self.lower_gpu_draw(state, arguments, expression, result_type, false)
-            }
-            ("Gpu", "DrawWithDepth") => {
-                self.lower_gpu_draw(state, arguments, expression, result_type, true)
-            }
-            ("Gpu", "DrawInstances") => {
-                self.lower_gpu_draw(state, arguments, expression, result_type, false)
-            }
-            ("Gpu", "DrawInstancesWithDepth") => {
-                self.lower_gpu_draw(state, arguments, expression, result_type, true)
-            }
             ("Gpu", "NewDepthBuffer") => {
                 self.lower_gpu_new_depth_buffer(state, arguments, expression, result_type)
             }
