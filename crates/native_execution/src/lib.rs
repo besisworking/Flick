@@ -926,7 +926,7 @@ extern "C" fn flick_runtime_text_concatenate(
 }
 
 thread_local! {
-    /// Части текста `frame.TextOf("…\(value)…")`, показанные до последней: текст ложится в
+    /// Части текста `frame.TextOf($"…{value}…")`, показанные до последней: текст ложится в
     /// регион один раз, целиком.
     static PENDING_TEXT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }

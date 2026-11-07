@@ -73,7 +73,7 @@ impl Checker<'_> {
                         expression.span,
                         "a text with values needs memory, so it is written only where it goes".to_string(),
                         Some(
-                            "print it with `Console.Print(\"...\")` or make it in a region: `try frame.TextOf(\"...\")`"
+                            "print it with `Console.Print($\"...\")` or make it in a region: `try frame.TextOf($\"...\")`"
                                 .to_string(),
                         ),
                     );

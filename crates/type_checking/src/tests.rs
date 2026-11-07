@@ -727,14 +727,14 @@ fn texts_with_values_go_only_where_they_are_written() {
         "}",
         "may_block function void Show(shared Region frame, int32 score, Point point)",
         "{",
-        "    Console.PrintLine(\"Счёт: \\(score + 1)\")",
-        "    let made = frame.TextOf(\"\\(score) и \\(true)\")",
-        "    let kept = \"Счёт: \\(score)\"",
-        "    Console.Print(\"\\(point)\")",
+        "    Console.PrintLine($\"Счёт: {score + 1}\")",
+        "    let made = frame.TextOf($\"{score} и {true}\")",
+        "    let kept = $\"Счёт: {score}\"",
+        "    Console.Print($\"{point}\")",
         "}",
     ]);
     analysis.assert_type(
-        "frame.TextOf(\"\\(score) и \\(true)\")",
+        "frame.TextOf($\"{score} и {true}\")",
         "Result<Text, MemoryError>",
     );
     assert_eq!(

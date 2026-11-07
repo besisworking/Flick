@@ -5140,15 +5140,15 @@ function index Exercise(index mode)
     uint8 small = 200
     region frame capacity 512
     {
-        match (frame.TextOf("Счёт: \(score), \(time) с, \(name), \(small), \(mode > 0), \(score + (score * 2))!\t\\(x)"))
+        match (frame.TextOf($"Счёт: {score}, {time} с, {name}, {small}, {mode > 0}, {score + (score * 2)}!\t{{x}}"))
         {
             Ok(text) =>
             {
-                if (mode == 2 && text == "Счёт: 42, 1.5 с, Аня, 200, true, 126!\t\\(x)")
+                if (mode == 2 && text == "Счёт: 42, 1.5 с, Аня, 200, true, 126!\t{x}")
                 {
                     return 1000 + text.byteCount
                 }
-                if (mode == 0 && text == "Счёт: 0, 1.5 с, Аня, 200, false, 0!\t\\(x)")
+                if (mode == 0 && text == "Счёт: 0, 1.5 с, Аня, 200, false, 0!\t{x}")
                 {
                     return 2000 + text.byteCount
                 }
@@ -5159,7 +5159,7 @@ function index Exercise(index mode)
     }
     region tiny capacity 8
     {
-        match (tiny.TextOf("слишком длинный текст: \(score)"))
+        match (tiny.TextOf($"слишком длинный текст: {score}"))
         {
             Ok(_) => return 2
             Error(_) => return 3
@@ -5173,7 +5173,7 @@ function index Exercise(index mode)
         Machine::new(&module)
             .call(id, vec![Value::Integer(2)])
             .unwrap(),
-        Value::Integer(1000 + 50)
+        Value::Integer(1000 + 49)
     );
     assert_eq!(
         assert_agreement(&module, "game.Exercise", &integers(&[0, 2])),

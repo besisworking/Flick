@@ -2890,7 +2890,7 @@ impl Translator<'_, '_> {
         Ok(self.builder.ins().select(is_ok, ok_value, error_value))
     }
 
-    /// `frame.TextOf(value)` и `frame.TextOf("…\(value)…")`: каждое значение и его вид —
+    /// `frame.TextOf(value)` и `frame.TextOf($"…{value}…")`: каждое значение и его вид —
     /// функции среды выполнения; она копит части и кладёт текст в регион на последней.
     fn translate_text_format(
         &mut self,

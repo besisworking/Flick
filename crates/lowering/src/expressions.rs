@@ -2120,7 +2120,7 @@ impl Lowerer<'_> {
             && let [argument] = arguments
             && let ExpressionKind::TextTemplate(parts) = &argument.value.kind
         {
-            // `Console.Print("Счёт: \(score)")`: части по очереди, без памяти.
+            // `Console.Print($"Счёт: {score}")`: части по очереди, без памяти.
             let pieces = self.template_pieces(state, parts)?;
             let last = pieces.len().saturating_sub(1);
             for (position, piece) in pieces.into_iter().enumerate() {

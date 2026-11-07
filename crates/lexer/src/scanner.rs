@@ -39,8 +39,8 @@ struct Scanner<'source> {
     position: usize,
     tokens: Vec<Token>,
     diagnostics: Vec<Diagnostic>,
-    /// Значения шаблона текста, внутри которых идёт сканирование (`"…\(` уже прочитано):
-    /// сколько круглых скобок открыто внутри каждого. Закрывающая скобка при нуле продолжает
+    /// Значения шаблона текста, внутри которых идёт сканирование (`$"…{` уже прочитано):
+    /// сколько фигурных скобок открыто внутри каждого. Закрывающая скобка при нуле продолжает
     /// текст.
     open_templates: Vec<usize>,
 }
@@ -55,8 +55,8 @@ impl Scanner<'_> {
                     self.open_templates.clear();
                     self.report_error(
                         Span::new(start, start),
-                        "a value in a text ends with `)` on the same line",
-                        Some("close the value: `\"Счёт: \\(score)\"`"),
+                        "a value in a text ends with `}` on the same line",
+                        Some("close the value: `$\"Счёт: {score}\"`"),
                     );
                 }
                 b'\n' => self.scan_line_feed(),
@@ -65,21 +65,26 @@ impl Scanner<'_> {
                 b'"' => {
                     let start = self.position;
                     self.position += 1; // открывающая кавычка
-                    self.scan_text_part(start, false);
+                    self.scan_text_part(start, false, false);
                 }
-                b'(' if !self.open_templates.is_empty() => {
+                b'$' if self.peek_byte_at(1) == Some(b'"') => {
+                    let start = self.position;
+                    self.position += 2; // `$"`
+                    self.scan_text_part(start, false, true);
+                }
+                b'{' if !self.open_templates.is_empty() => {
                     if let Some(depth) = self.open_templates.last_mut() {
                         *depth += 1;
                     }
                     self.scan_punctuation(byte);
                 }
-                b')' if self.open_templates.last() == Some(&0) => {
+                b'}' if self.open_templates.last() == Some(&0) => {
                     self.open_templates.pop();
                     let start = self.position;
                     self.position += 1; // скобка, закрывающая значение
-                    self.scan_text_part(start, true);
+                    self.scan_text_part(start, true, true);
                 }
-                b')' if !self.open_templates.is_empty() => {
+                b'}' if !self.open_templates.is_empty() => {
                     if let Some(depth) = self.open_templates.last_mut() {
                         *depth -= 1;
                     }
@@ -97,8 +102,8 @@ impl Scanner<'_> {
             self.open_templates.clear();
             self.report_error(
                 Span::new(end_of_file, end_of_file),
-                "a value in a text ends with `)` on the same line",
-                Some("close the value: `\"Счёт: \\(score)\"`"),
+                "a value in a text ends with `}` on the same line",
+                Some("close the value: `$\"Счёт: {score}\"`"),
             );
         }
         self.tokens.push(Token::new(
@@ -384,9 +389,10 @@ impl Scanner<'_> {
 
     // ----- Строки -----
 
-    /// Часть текста от `start` (кавычка или скобка уже прочитаны) до закрывающей кавычки или
-    /// до `\(` — начала значения. `continuation` — часть после значения.
-    fn scan_text_part(&mut self, start: usize, continuation: bool) {
+    /// Часть текста от `start` (кавычка или скобка уже прочитаны) до закрывающей кавычки или,
+    /// в тексте со значениями (`has_values`, `$"…"`), до `{` — начала значения; `{{` и `}}` —
+    /// сами скобки. `continuation` — часть после значения.
+    fn scan_text_part(&mut self, start: usize, continuation: bool, has_values: bool) {
         loop {
             match self.peek_byte() {
                 Some(b'"') => {
@@ -399,8 +405,20 @@ impl Scanner<'_> {
                     self.push_token(kind, start);
                     return;
                 }
-                Some(b'\\') if self.peek_byte_at(1) == Some(b'(') => {
+                Some(b'{' | b'}') if has_values && self.peek_byte_at(1) == self.peek_byte() => {
                     self.position += 2;
+                }
+                Some(b'}') if has_values => {
+                    let brace = self.position;
+                    self.position += 1;
+                    self.report_error(
+                        Span::new(brace, self.position),
+                        "a lone `}` in a text with values",
+                        Some("write `}}` for the brace itself, or open a value with `{`"),
+                    );
+                }
+                Some(b'{') if has_values => {
+                    self.position += 1;
                     let kind = if continuation {
                         TokenKind::TextTemplateMiddle
                     } else {
@@ -439,7 +457,7 @@ impl Scanner<'_> {
                 self.report_error(
                     Span::new(start, self.position),
                     format!("unknown escape sequence `\\{}`", character.escape_debug()),
-                    Some("supported escape sequences: \\n \\r \\t \\\\ \\\" \\0, and \\(value) for a value in the text"),
+                    Some("supported escape sequences: \\n \\r \\t \\\\ \\\" \\0; values go into `$\"…{value}…\"`"),
                 );
             }
             // Конец строки или файла: об этом сообщит ошибка незакрытой строки.
@@ -864,7 +882,7 @@ mod tests {
 
     #[test]
     fn values_split_a_text_into_parts() {
-        let text = r#""Счёт: \(score + (1)) из \(Max(a, b))!""#;
+        let text = r#"$"Счёт: {score + Point{x: 1}.x} из {Max(a, b)}!""#;
         let tokens: Vec<(TokenKind, String)> = tokenize(&SourceFile::new("test.flick", text))
             .tokens
             .iter()
@@ -876,20 +894,25 @@ mod tests {
             })
             .collect();
         let expected = [
-            (TokenKind::TextTemplateStart, r#""Счёт: \("#),
+            (TokenKind::TextTemplateStart, r#"$"Счёт: {"#),
             (TokenKind::Identifier, "score"),
             (TokenKind::Plus, "+"),
-            (TokenKind::LeftParenthesis, "("),
+            (TokenKind::Identifier, "Point"),
+            (TokenKind::LeftBrace, "{"),
+            (TokenKind::Identifier, "x"),
+            (TokenKind::Colon, ":"),
             (TokenKind::IntegerLiteral, "1"),
-            (TokenKind::RightParenthesis, ")"),
-            (TokenKind::TextTemplateMiddle, r#") из \("#),
+            (TokenKind::RightBrace, "}"),
+            (TokenKind::Dot, "."),
+            (TokenKind::Identifier, "x"),
+            (TokenKind::TextTemplateMiddle, "} из {"),
             (TokenKind::Identifier, "Max"),
             (TokenKind::LeftParenthesis, "("),
             (TokenKind::Identifier, "a"),
             (TokenKind::Comma, ","),
             (TokenKind::Identifier, "b"),
             (TokenKind::RightParenthesis, ")"),
-            (TokenKind::TextTemplateEnd, r#")!""#),
+            (TokenKind::TextTemplateEnd, r#"}!""#),
             (TokenKind::EndOfFile, ""),
         ];
         let expected: Vec<(TokenKind, String)> = expected
@@ -897,9 +920,10 @@ mod tests {
             .map(|(kind, text)| (*kind, text.to_string()))
             .collect();
         assert_eq!(tokens, expected);
-        // Текст внутри значения и обратная черта перед скобкой — без значения.
+        // Текст внутри значения; `{{` и `}}` — сами скобки; в обычном тексте скобки — просто
+        // символы.
         assert_eq!(
-            kinds(r#""a\(Name("b"))c" "\\(x)""#),
+            kinds(r#"$"a{Name("b")}c" $"{{x}}" "{x}""#),
             vec![
                 TokenKind::TextTemplateStart,
                 TokenKind::Identifier,
@@ -908,12 +932,17 @@ mod tests {
                 TokenKind::RightParenthesis,
                 TokenKind::TextTemplateEnd,
                 TokenKind::StringLiteral,
+                TokenKind::StringLiteral,
                 TokenKind::EndOfFile,
             ]
         );
         assert_eq!(
-            error_messages("\"a \\(x\nlet y = 1"),
-            vec!["a value in a text ends with `)` on the same line"]
+            error_messages("$\"a {x\nlet y = 1"),
+            vec!["a value in a text ends with `}` on the same line"]
+        );
+        assert_eq!(
+            error_messages(r#"$"a } b""#),
+            vec!["a lone `}` in a text with values"]
         );
     }
 

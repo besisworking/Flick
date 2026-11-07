@@ -140,14 +140,16 @@ pub fn render_expression(expression: &Expression) -> String {
             format!("[{}]", rendered.join(", "))
         }
         ExpressionKind::TextTemplate(parts) => {
-            let mut rendered = String::from("\"");
+            let mut rendered = String::from("$\"");
             for part in parts {
                 match part {
-                    TemplatePart::Text(text) => rendered.push_str(text),
+                    TemplatePart::Text(text) => {
+                        rendered.push_str(&text.replace('{', "{{").replace('}', "}}"));
+                    }
                     TemplatePart::Value(value) => {
-                        rendered.push_str("\\(");
+                        rendered.push('{');
                         rendered.push_str(&render_top_level(value));
-                        rendered.push(')');
+                        rendered.push('}');
                     }
                 }
             }

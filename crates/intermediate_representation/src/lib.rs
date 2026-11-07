@@ -1329,7 +1329,7 @@ pub enum Operation {
         result: EnumId,
     },
     /// Значения текстом подряд — один новый текст в регионе (вид каждого — как у
-    /// `Console.Print`, `text_format`): `frame.TextOf(value)` и `frame.TextOf("…\(value)…")`.
+    /// `Console.Print`, `text_format`): `frame.TextOf(value)` и `frame.TextOf($"…{value}…")`.
     TextFormat {
         region: ValueId,
         values: Vec<ValueId>,

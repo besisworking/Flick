@@ -640,8 +640,8 @@ pub enum ExpressionKind {
     /// `[2, 3, 5, 7]`: постоянная таблица. Элементы известны при компиляции, данные лежат
     /// в программе и не меняются.
     ArrayLiteral(Vec<Expression>),
-    /// `"Счёт: \(score) из \(total)"`: текст со значениями. Куски текста хранятся как
-    /// написаны (с `\n` и другими), между ними — выражения.
+    /// `$"Счёт: {score} из {total}"`: текст со значениями. Куски текста хранятся как
+    /// написаны (с `\n` и другими; `{{` и `}}` — уже одной скобкой), между ними — выражения.
     TextTemplate(Vec<TemplatePart>),
 }
 
@@ -653,7 +653,7 @@ pub enum TemplatePart {
 }
 
 impl ExpressionKind {
-    /// Значения текста со значениями (`score` и `total` в `"\(score) из \(total)"`).
+    /// Значения текста со значениями (`score` и `total` в `$"{score} из {total}"`).
     pub fn template_values(parts: &[TemplatePart]) -> impl Iterator<Item = &Expression> {
         parts.iter().filter_map(|part| match part {
             TemplatePart::Value(value) => Some(value),

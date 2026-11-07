@@ -50,7 +50,7 @@ pub fn format_source(name: &str, text: &str) -> Result<String, String> {
     Ok(formatted)
 }
 
-/// Текст со значениями (`"Счёт: \(score)"`) — один токен, как обычный текст: внутри него
+/// Текст со значениями (`$"Счёт: {score}"`) — один токен, как обычный текст: внутри него
 /// ничего не переносится и не меняется.
 fn whole_templates(tokens: &[Token]) -> Vec<Token> {
     let mut merged = Vec::with_capacity(tokens.len());

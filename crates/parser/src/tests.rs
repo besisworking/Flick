@@ -1143,7 +1143,7 @@ fn texts_hold_values() {
         "module test",
         "function void Show()",
         "{",
-        "    Console.PrintLine(\"Счёт: \\(score + Bonus(1, \"x\")) из \\(total)\\n\")",
+        "    Console.PrintLine($\"Счёт: {score + Bonus(1, \"x\")} из {total}, {{скобки}}\\n\")",
         "}",
         "",
     ]);
@@ -1151,14 +1151,15 @@ fn texts_hold_values() {
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     let rendered = render_tree(&parsed.tree);
     assert!(
-        rendered
-            .contains("Console.PrintLine(\"Счёт: \\(score + Bonus(1, \"x\")) из \\(total)\\n\")"),
+        rendered.contains(
+            "Console.PrintLine($\"Счёт: {score + Bonus(1, \"x\")} из {total}, {{скобки}}\\n\")"
+        ),
         "{rendered}"
     );
     // Незакрытое значение — ошибка, а не падение.
     let broken = parse(&SourceFile::new(
         "broken.flick",
-        "module test\nfunction void Show()\n{\n    Console.PrintLine(\"a \\(1 + \")\n}\n",
+        "module test\nfunction void Show()\n{\n    Console.PrintLine($\"a {1 + \")\n}\n",
     ));
     assert!(!broken.diagnostics.is_empty());
 }

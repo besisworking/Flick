@@ -39,33 +39,52 @@
       ]
     },
     "strings": {
-      "name": "string.quoted.double.flick",
-      "begin": "\"",
-      "end": "\"",
       "patterns": [
         {
-          "name": "meta.interpolation.flick",
-          "begin": "\\\\\\(",
-          "end": "\\)",
-          "beginCaptures": {
-            "0": {
-              "name": "punctuation.section.interpolation.begin.flick"
-            }
-          },
-          "endCaptures": {
-            "0": {
-              "name": "punctuation.section.interpolation.end.flick"
-            }
-          },
+          "name": "string.quoted.double.interpolated.flick",
+          "begin": "\\$\"",
+          "end": "\"",
           "patterns": [
             {
-              "include": "#interpolated"
+              "name": "constant.character.escape.flick",
+              "match": "\\{\\{|\\}\\}"
+            },
+            {
+              "name": "meta.interpolation.flick",
+              "begin": "\\{",
+              "end": "\\}",
+              "beginCaptures": {
+                "0": {
+                  "name": "punctuation.section.interpolation.begin.flick"
+                }
+              },
+              "endCaptures": {
+                "0": {
+                  "name": "punctuation.section.interpolation.end.flick"
+                }
+              },
+              "patterns": [
+                {
+                  "include": "#interpolated"
+                }
+              ]
+            },
+            {
+              "name": "constant.character.escape.flick",
+              "match": "\\\\[nrt\\\\\"0]"
             }
           ]
         },
         {
-          "name": "constant.character.escape.flick",
-          "match": "\\\\[nrt\\\\\"0]"
+          "name": "string.quoted.double.flick",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.flick",
+              "match": "\\\\[nrt\\\\\"0]"
+            }
+          ]
         }
       ]
     },
@@ -173,8 +192,8 @@
     "interpolated": {
       "patterns": [
         {
-          "begin": "\\(",
-          "end": "\\)",
+          "begin": "\\{",
+          "end": "\\}",
           "patterns": [
             {
               "include": "#interpolated"

@@ -380,7 +380,12 @@ impl Parser<'_> {
             }
             TokenKind::StringLiteral => {
                 self.advance();
-                ExpressionKind::StringLiteral(self.text_of(token).to_string())
+                let written = self.text_of(token);
+                // `$"…"` без значений — обычный текст, `{{` и `}}` в нём — сами скобки.
+                match written.strip_prefix('$') {
+                    Some(plain) => ExpressionKind::StringLiteral(single_braces(plain)),
+                    None => ExpressionKind::StringLiteral(written.to_string()),
+                }
             }
             TokenKind::TextTemplateStart => self.parse_text_template()?,
             TokenKind::Keyword(Keyword::True) => {
@@ -454,15 +459,16 @@ impl Parser<'_> {
         })
     }
 
-    /// `"Счёт: \(score) из \(total)"`: части текста и выражения между ними (лексер уже
+    /// `$"Счёт: {score} из {total}"`: части текста и выражения между ними (лексер уже
     /// разрезал литерал на `TextTemplateStart`, `TextTemplateMiddle` и `TextTemplateEnd`).
+    /// В частях `{{` и `}}` становятся самими скобками.
     fn parse_text_template(&mut self) -> ParseResult<ExpressionKind> {
         let start = self.advance();
         let written = self.text_of(start);
-        // `"…\(`: без кавычки и `\(`.
-        let mut parts = vec![TemplatePart::Text(
-            written[1..written.len() - 2].to_string(),
-        )];
+        // `$"…{`: без `$"` и `{`.
+        let mut parts = vec![TemplatePart::Text(single_braces(
+            &written[2..written.len() - 1],
+        ))];
         loop {
             parts.push(TemplatePart::Value(self.parse_expression()?));
             let token = self.current();
@@ -470,19 +476,19 @@ impl Parser<'_> {
                 TokenKind::TextTemplateMiddle => {
                     self.advance();
                     let written = self.text_of(token);
-                    parts.push(TemplatePart::Text(
-                        written[1..written.len() - 2].to_string(),
-                    ));
+                    parts.push(TemplatePart::Text(single_braces(
+                        &written[1..written.len() - 1],
+                    )));
                 }
                 TokenKind::TextTemplateEnd => {
                     self.advance();
                     let written = self.text_of(token);
-                    parts.push(TemplatePart::Text(
-                        written[1..written.len() - 1].to_string(),
-                    ));
+                    parts.push(TemplatePart::Text(single_braces(
+                        &written[1..written.len() - 1],
+                    )));
                     return Ok(ExpressionKind::TextTemplate(parts));
                 }
-                _ => return Err(self.error_expected("`)` to end the value in the text")),
+                _ => return Err(self.error_expected("`}` to end the value in the text")),
             }
         }
     }
@@ -722,4 +728,9 @@ fn single_statement_block(kind: syntax_tree::StatementKind, start: usize, end: u
         statements: vec![Statement { kind, span }],
         span,
     }
+}
+
+/// `{{` и `}}` текста со значениями — сами скобки.
+fn single_braces(written: &str) -> String {
+    written.replace("{{", "{").replace("}}", "}")
 }
