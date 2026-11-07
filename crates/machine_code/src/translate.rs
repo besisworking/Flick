@@ -268,6 +268,7 @@ fn declare_external_functions<M: CodeModule>(
                     types::F64,
                     types::F64,
                     pointer,
+                    types::I8,
                 ],
             ),
             (
@@ -1786,9 +1787,9 @@ impl Translator<'_, '_> {
             }
             Operation::TextFormat {
                 region,
-                value,
+                values,
                 result,
-            } => Some(self.translate_text_format(*region, *value, *result)?),
+            } => Some(self.translate_text_format(*region, values, *result)?),
             Operation::TextParse { text, result } => {
                 Some(self.translate_text_parse(*text, *result)?)
             }
@@ -2889,11 +2890,12 @@ impl Translator<'_, '_> {
         Ok(self.builder.ins().select(is_ok, ok_value, error_value))
     }
 
-    /// `frame.TextOf(value)`: значение и его вид — функции среды выполнения.
+    /// `frame.TextOf(value)` и `frame.TextOf("…\(value)…")`: каждое значение и его вид —
+    /// функции среды выполнения; она копит части и кладёт текст в регион на последней.
     fn translate_text_format(
         &mut self,
         region: ValueId,
-        value: ValueId,
+        values: &[ValueId],
         result: EnumId,
     ) -> TranslationResult<Value> {
         let [_, format, _] = self
@@ -2901,6 +2903,28 @@ impl Translator<'_, '_> {
             .text_functions
             .ok_or("the text functions are not declared")?;
         let region = self.value(region)?;
+        let new_text = self.new_slot(&IrType::Text);
+        let mut succeeded = None;
+        for (position, value) in values.iter().enumerate() {
+            let is_last = position + 1 == values.len();
+            let (kind, extra, integer, floats) = self.text_format_piece(*value)?;
+            let is_last = self.builder.ins().iconst(types::I8, i64::from(is_last));
+            let arguments = [
+                region, kind, extra, integer, floats[0], floats[1], floats[2], floats[3], new_text,
+                is_last,
+            ];
+            let call = self.builder.ins().call(format, &arguments);
+            succeeded = Some(self.builder.inst_results(call)[0]);
+        }
+        let succeeded = succeeded.ok_or("a text without values")?;
+        self.text_result(result, succeeded, new_text)
+    }
+
+    /// Вид значения для `flick_runtime_text_format`: номер вида, добавка, целое и дробные.
+    fn text_format_piece(
+        &mut self,
+        value: ValueId,
+    ) -> TranslationResult<(Value, Value, Value, [Value; 4])> {
         let value_type = self.ir_type(value).clone();
         let machine_value = self.value(value)?;
         let zero_integer = self.integer_constant(types::I64, 0);
@@ -2915,17 +2939,21 @@ impl Translator<'_, '_> {
                 } else {
                     self.builder.ins().uextend(types::I64, machine_value)
                 };
-                (if integer_type.is_signed { 0 } else { 1 }, 0, wide)
+                (if integer_type.is_signed { 0 } else { 1 }, None, wide)
             }
             IrType::Float32 => {
                 floats[0] = self.builder.ins().fpromote(types::F64, machine_value);
-                (2, 0, zero_integer)
+                (2, None, zero_integer)
             }
             IrType::Float64 => {
                 floats[0] = machine_value;
-                (3, 0, zero_integer)
+                (3, None, zero_integer)
             }
-            IrType::Boolean => (4, 0, self.builder.ins().uextend(types::I64, machine_value)),
+            IrType::Boolean => (
+                4,
+                None,
+                self.builder.ins().uextend(types::I64, machine_value),
+            ),
             IrType::Text => {
                 let address = self
                     .builder
@@ -2935,41 +2963,24 @@ impl Translator<'_, '_> {
                     .builder
                     .ins()
                     .load(types::I64, memory_flags(), machine_value, 8);
-                let kind = self.integer_constant(types::I64, 5);
-                return self.call_text_format(format, region, kind, count, address, floats, result);
+                (5, Some(count), address)
             }
             IrType::Vector(lanes) => {
                 for (lane, slot) in floats.iter_mut().enumerate() {
                     let number = self.builder.ins().extractlane(machine_value, lane as u8);
                     *slot = self.builder.ins().fpromote(types::F64, number);
                 }
-                (6, i128::from(*lanes), zero_integer)
+                let lanes = self.integer_constant(types::I64, i128::from(*lanes));
+                (6, Some(lanes), zero_integer)
             }
             other => return Err(format!("showing `{other:?}` as text")),
         };
         let kind = self.integer_constant(types::I64, kind);
-        let extra = self.integer_constant(types::I64, extra);
-        self.call_text_format(format, region, kind, extra, integer, floats, result)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn call_text_format(
-        &mut self,
-        format: FuncRef,
-        region: Value,
-        kind: Value,
-        extra: Value,
-        integer: Value,
-        floats: [Value; 4],
-        result: EnumId,
-    ) -> TranslationResult<Value> {
-        let new_text = self.new_slot(&IrType::Text);
-        let arguments = [
-            region, kind, extra, integer, floats[0], floats[1], floats[2], floats[3], new_text,
-        ];
-        let call = self.builder.ins().call(format, &arguments);
-        let succeeded = self.builder.inst_results(call)[0];
-        self.text_result(result, succeeded, new_text)
+        let extra = match extra {
+            Some(extra) => extra,
+            None => self.integer_constant(types::I64, 0),
+        };
+        Ok((kind, extra, integer, floats))
     }
 
     /// `int32.Parse(text)`: функция среды выполнения пишет число в место памяти функции.

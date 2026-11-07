@@ -139,6 +139,21 @@ pub fn render_expression(expression: &Expression) -> String {
             let rendered: Vec<String> = elements.iter().map(render_top_level).collect();
             format!("[{}]", rendered.join(", "))
         }
+        ExpressionKind::TextTemplate(parts) => {
+            let mut rendered = String::from("\"");
+            for part in parts {
+                match part {
+                    TemplatePart::Text(text) => rendered.push_str(text),
+                    TemplatePart::Value(value) => {
+                        rendered.push_str("\\(");
+                        rendered.push_str(&render_top_level(value));
+                        rendered.push(')');
+                    }
+                }
+            }
+            rendered.push('"');
+            rendered
+        }
     }
 }
 

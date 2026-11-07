@@ -310,6 +310,9 @@ impl Checker<'_> {
             | ExpressionKind::FloatLiteral(_)
             | ExpressionKind::BooleanLiteral(_)
             | ExpressionKind::StringLiteral(_) => true,
+            ExpressionKind::TextTemplate(parts) => {
+                ExpressionKind::template_values(parts).all(|value| self.is_uniform(value, scope))
+            }
             ExpressionKind::Name(name) => match self.symbol_at(name.span) {
                 Some(symbol) => {
                     scope.uniform.contains(&symbol)

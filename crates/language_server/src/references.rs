@@ -299,6 +299,11 @@ impl Walker<'_> {
                     self.expression(element);
                 }
             }
+            ExpressionKind::TextTemplate(parts) => {
+                for value in ExpressionKind::template_values(parts) {
+                    self.expression(value);
+                }
+            }
             ExpressionKind::Match(match_expression) => {
                 for scrutinee in &match_expression.scrutinees {
                     self.expression(scrutinee);

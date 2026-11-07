@@ -8,7 +8,8 @@ use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
     Argument, BinaryOperator, Block, Expression, ExpressionKind, MatchArm, MatchArmBody,
-    MatchExpression, Path, Pattern, PatternKind, Statement, TypeReference, UnaryOperator,
+    MatchExpression, Path, Pattern, PatternKind, Statement, TemplatePart, TypeReference,
+    UnaryOperator,
 };
 
 use crate::parser::{Abort, ParseResult, Parser};
@@ -381,6 +382,7 @@ impl Parser<'_> {
                 self.advance();
                 ExpressionKind::StringLiteral(self.text_of(token).to_string())
             }
+            TokenKind::TextTemplateStart => self.parse_text_template()?,
             TokenKind::Keyword(Keyword::True) => {
                 self.advance();
                 ExpressionKind::BooleanLiteral(true)
@@ -450,6 +452,39 @@ impl Parser<'_> {
             kind,
             span: Span::new(token.span.start, self.previous_end()),
         })
+    }
+
+    /// `"Счёт: \(score) из \(total)"`: части текста и выражения между ними (лексер уже
+    /// разрезал литерал на `TextTemplateStart`, `TextTemplateMiddle` и `TextTemplateEnd`).
+    fn parse_text_template(&mut self) -> ParseResult<ExpressionKind> {
+        let start = self.advance();
+        let written = self.text_of(start);
+        // `"…\(`: без кавычки и `\(`.
+        let mut parts = vec![TemplatePart::Text(
+            written[1..written.len() - 2].to_string(),
+        )];
+        loop {
+            parts.push(TemplatePart::Value(self.parse_expression()?));
+            let token = self.current();
+            match token.kind {
+                TokenKind::TextTemplateMiddle => {
+                    self.advance();
+                    let written = self.text_of(token);
+                    parts.push(TemplatePart::Text(
+                        written[1..written.len() - 2].to_string(),
+                    ));
+                }
+                TokenKind::TextTemplateEnd => {
+                    self.advance();
+                    let written = self.text_of(token);
+                    parts.push(TemplatePart::Text(
+                        written[1..written.len() - 1].to_string(),
+                    ));
+                    return Ok(ExpressionKind::TextTemplate(parts));
+                }
+                _ => return Err(self.error_expected("`)` to end the value in the text")),
+            }
+        }
     }
 
     // ----- match -----

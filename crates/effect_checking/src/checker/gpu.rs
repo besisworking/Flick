@@ -510,6 +510,11 @@ impl EffectChecker<'_> {
                     self.gpu_expression(file, element, walk, name, found);
                 }
             }
+            ExpressionKind::TextTemplate(parts) => {
+                for value in ExpressionKind::template_values(parts) {
+                    self.gpu_expression(file, value, walk, name, found);
+                }
+            }
             ExpressionKind::Match(match_expression) => {
                 for scrutinee in &match_expression.scrutinees {
                     self.gpu_expression(file, scrutinee, walk, name, found);

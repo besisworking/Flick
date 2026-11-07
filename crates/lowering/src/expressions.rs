@@ -9,7 +9,7 @@ use name_resolution::{Location, Resolution, SymbolId, SymbolKind};
 use source_files::Span;
 use syntax_tree::{
     Argument, BinaryOperator as SourceBinaryOperator, Expression, ExpressionKind, Name,
-    PassingMode, UnaryOperator as SourceUnaryOperator,
+    PassingMode, TemplatePart, UnaryOperator as SourceUnaryOperator,
 };
 use type_checking::{Primitive, Type};
 
@@ -77,6 +77,11 @@ impl Lowerer<'_> {
             }
             ExpressionKind::StringLiteral(text) => {
                 Ok(self.constant(state, Constant::Text(unescape(text)), IrType::Text))
+            }
+            // Проверка типов пускает текст со значениями только в `Console.Print` и
+            // `frame.TextOf`: их перевод разбирает его сам (`template_pieces`).
+            ExpressionKind::TextTemplate(_) => {
+                unsupported(span, "a text with values outside `Print` and `TextOf`")
             }
             ExpressionKind::BooleanLiteral(value) => {
                 Ok(self.constant(state, Constant::Boolean(*value), IrType::Boolean))
@@ -2066,6 +2071,21 @@ impl Lowerer<'_> {
                 return unsupported(expression.span, format!("`{name}` without a `Result`"));
             };
             let region = self.lower_expression(state, object)?;
+            if name == "TextOf"
+                && let [argument] = arguments
+                && let ExpressionKind::TextTemplate(parts) = &argument.value.kind
+            {
+                let values = self.template_pieces(state, parts)?;
+                return Ok(self.append(
+                    state,
+                    Operation::TextFormat {
+                        region,
+                        values,
+                        result,
+                    },
+                    result_type,
+                ));
+            }
             let mut values = Vec::new();
             for argument in arguments {
                 values.push(self.lower_expression(state, &argument.value)?);
@@ -2079,7 +2099,7 @@ impl Lowerer<'_> {
                 },
                 ("TextOf", [value]) => Operation::TextFormat {
                     region,
-                    value: *value,
+                    values: vec![*value],
                     result,
                 },
                 _ => return unsupported(expression.span, format!("`{name}` with wrong values")),
@@ -2095,6 +2115,25 @@ impl Lowerer<'_> {
             };
             let text = self.lower_expression(state, &argument.value)?;
             return Ok(self.append(state, Operation::TextParse { text, result }, result_type));
+        }
+        if (name == "Print" || name == "PrintLine")
+            && let [argument] = arguments
+            && let ExpressionKind::TextTemplate(parts) = &argument.value.kind
+        {
+            // `Console.Print("Счёт: \(score)")`: части по очереди, без памяти.
+            let pieces = self.template_pieces(state, parts)?;
+            let last = pieces.len().saturating_sub(1);
+            for (position, piece) in pieces.into_iter().enumerate() {
+                self.append(
+                    state,
+                    Operation::Print {
+                        value: Some(piece),
+                        newline: name == "PrintLine" && position == last,
+                    },
+                    IrType::Unit,
+                );
+            }
+            return Ok(self.constant(state, Constant::Unit, IrType::Unit));
         }
         if name == "Print" || name == "PrintLine" {
             let value = match arguments.first() {
@@ -2486,6 +2525,30 @@ pub(crate) fn order_arguments<'e>(
         }
     }
     ordered
+}
+
+impl Lowerer<'_> {
+    /// Части текста со значениями по порядку: непустые куски текста — постоянными, значения
+    /// — вычисленными (`Console.Print` и `frame.TextOf` показывают каждое как обычно).
+    fn template_pieces(
+        &mut self,
+        state: &mut FunctionState,
+        parts: &[TemplatePart],
+    ) -> LoweringResult<Vec<ValueId>> {
+        let mut pieces = Vec::new();
+        for part in parts {
+            match part {
+                TemplatePart::Text(written) => {
+                    let text = unescape(written);
+                    if !text.is_empty() {
+                        pieces.push(self.constant(state, Constant::Text(text), IrType::Text));
+                    }
+                }
+                TemplatePart::Value(value) => pieces.push(self.lower_expression(state, value)?),
+            }
+        }
+        Ok(pieces)
+    }
 }
 
 /// Текст строки без кавычек и с разобранными `\n`, `\t` и другими.

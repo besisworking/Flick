@@ -57,6 +57,29 @@ impl Checker<'_> {
                 self.float_literal(text, false, expected, expression.span)
             }
             ExpressionKind::StringLiteral(_) => self.text_type(),
+            ExpressionKind::TextTemplate(parts) => {
+                for value in ExpressionKind::template_values(parts) {
+                    let value_type = self.check_expression(value, None);
+                    if !self.is_printable(&value_type) {
+                        let message = format!(
+                            "a text shows numbers, `boolean`, `Text` and vectors, found `{}`",
+                            self.describe(&value_type)
+                        );
+                        self.error(value.span, message, None);
+                    }
+                }
+                if self.template_allowed_at != Some(expression.span) {
+                    self.error(
+                        expression.span,
+                        "a text with values needs memory, so it is written only where it goes".to_string(),
+                        Some(
+                            "print it with `Console.Print(\"...\")` or make it in a region: `try frame.TextOf(\"...\")`"
+                                .to_string(),
+                        ),
+                    );
+                }
+                self.text_type()
+            }
             ExpressionKind::BooleanLiteral(_) => Type::boolean(),
             ExpressionKind::Name(name) => self.named_value(name, expected),
             ExpressionKind::Member { object, member } => self.member(object, member, expected),
@@ -258,6 +281,7 @@ impl Checker<'_> {
             | ExpressionKind::FloatLiteral(_)
             | ExpressionKind::StringLiteral(_)
             | ExpressionKind::BooleanLiteral(_) => true,
+            ExpressionKind::TextTemplate(_) => false,
             ExpressionKind::Name(name) => is_constant_name(name.span),
             ExpressionKind::Member { member, .. } => is_constant_name(member.span),
             ExpressionKind::Parenthesized(inner) => self.is_known_at_compile_time(inner),

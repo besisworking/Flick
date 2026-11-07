@@ -1138,6 +1138,32 @@ fn broken_method_does_not_swallow_the_next_one() {
 }
 
 #[test]
+fn texts_hold_values() {
+    let text = lines(&[
+        "module test",
+        "function void Show()",
+        "{",
+        "    Console.PrintLine(\"Счёт: \\(score + Bonus(1, \"x\")) из \\(total)\\n\")",
+        "}",
+        "",
+    ]);
+    let parsed = parse(&SourceFile::new("test.flick", &text));
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let rendered = render_tree(&parsed.tree);
+    assert!(
+        rendered
+            .contains("Console.PrintLine(\"Счёт: \\(score + Bonus(1, \"x\")) из \\(total)\\n\")"),
+        "{rendered}"
+    );
+    // Незакрытое значение — ошибка, а не падение.
+    let broken = parse(&SourceFile::new(
+        "broken.flick",
+        "module test\nfunction void Show()\n{\n    Console.PrintLine(\"a \\(1 + \")\n}\n",
+    ));
+    assert!(!broken.diagnostics.is_empty());
+}
+
+#[test]
 fn type_parameters_may_have_a_contract() {
     let text = lines(&[
         "module test",

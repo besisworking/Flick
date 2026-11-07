@@ -1346,11 +1346,14 @@ impl<'module> Machine<'module> {
             }
             Operation::TextFormat {
                 region,
-                value,
+                values: parts,
                 result,
             } => {
-                let value_type = function.value_type(*value).clone();
-                let shown = show_value(get(values, *value)?, &value_type)?;
+                let mut shown = String::new();
+                for part in parts {
+                    let part_type = function.value_type(*part).clone();
+                    shown.push_str(&show_value(get(values, *part)?, &part_type)?);
+                }
                 self.text_in_region(&get(values, *region)?, shown, *result)
             }
             Operation::TextParse { text, result } => {

@@ -187,6 +187,9 @@ pub(crate) struct Checker<'a> {
     pub(crate) type_parameter_names: HashMap<TypeParameter, String>,
     /// Контракты параметров типа: `Comparable` у `T` в `Max<Comparable T>`.
     pub(crate) type_parameter_contracts: HashMap<TypeParameter, Vec<Contract>>,
+    /// Где сейчас можно написать текст со значениями (`Console.Print("\(x)")`,
+    /// `frame.TextOf("\(x)")`): диапазон этого аргумента.
+    pub(crate) template_allowed_at: Option<Span>,
     pub(crate) library: LibraryTypes,
     /// Типы локальных имён: параметров, переменных, переменных циклов и шаблонов.
     pub(crate) local_types: HashMap<SymbolId, Type>,
@@ -258,6 +261,7 @@ impl<'a> Checker<'a> {
             type_parameters: HashMap::new(),
             type_parameter_names: HashMap::new(),
             type_parameter_contracts: HashMap::new(),
+            template_allowed_at: None,
             library: LibraryTypes::default(),
             local_types: HashMap::new(),
             local_access: HashMap::new(),

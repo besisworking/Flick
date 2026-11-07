@@ -2572,6 +2572,7 @@ impl Checker<'_> {
                         None,
                     );
                 }
+                self.template_allowed_at = Some(argument.value.span);
                 let value_type = self.check_expression(&argument.value, None);
                 if !self.is_printable(&value_type) {
                     let message = format!(
@@ -2716,6 +2717,7 @@ impl Checker<'_> {
             self.check_loose_arguments(arguments);
             return;
         };
+        self.template_allowed_at = Some(argument.value.span);
         let value_type = self.check_expression(&argument.value, None);
         if !self.is_printable(&value_type) {
             let message = format!(

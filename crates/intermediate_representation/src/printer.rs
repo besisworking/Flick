@@ -372,8 +372,9 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
             "text_concatenate v{} in v{}, v{}",
             first.0, region.0, second.0
         ),
-        Operation::TextFormat { region, value, .. } => {
-            format!("text_format v{} in v{}", value.0, region.0)
+        Operation::TextFormat { region, values, .. } => {
+            let values: Vec<String> = values.iter().map(|value| format!("v{}", value.0)).collect();
+            format!("text_format {} in v{}", values.join(", "), region.0)
         }
         Operation::TextParse { text, .. } => format!("text_parse v{}", text.0),
         Operation::Print { value, newline } => {

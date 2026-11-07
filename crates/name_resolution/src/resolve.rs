@@ -475,6 +475,11 @@ impl Resolver<'_> {
                     self.resolve_expression(element);
                 }
             }
+            ExpressionKind::TextTemplate(parts) => {
+                for value in ExpressionKind::template_values(parts) {
+                    self.resolve_expression(value);
+                }
+            }
             ExpressionKind::Match(match_expression) => self.resolve_match(match_expression),
             ExpressionKind::This => self.resolve_this(expression.span),
         }

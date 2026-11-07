@@ -719,6 +719,34 @@ fn a_type_parameter_may_have_several_contracts() {
 }
 
 #[test]
+fn texts_with_values_go_only_where_they_are_written() {
+    let analysis = analyze_one(&[
+        "struct Point",
+        "{",
+        "    int32 x",
+        "}",
+        "may_block function void Show(shared Region frame, int32 score, Point point)",
+        "{",
+        "    Console.PrintLine(\"Счёт: \\(score + 1)\")",
+        "    let made = frame.TextOf(\"\\(score) и \\(true)\")",
+        "    let kept = \"Счёт: \\(score)\"",
+        "    Console.Print(\"\\(point)\")",
+        "}",
+    ]);
+    analysis.assert_type(
+        "frame.TextOf(\"\\(score) и \\(true)\")",
+        "Result<Text, MemoryError>",
+    );
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: a text with values needs memory, so it is written only where it goes",
+            "error: a text shows numbers, `boolean`, `Text` and vectors, found `Point`",
+        ]
+    );
+}
+
+#[test]
 fn small_whole_numbers_become_the_number_parameter() {
     let analysis = analyze_one(&[
         "function T Next<Number T>(T value)",

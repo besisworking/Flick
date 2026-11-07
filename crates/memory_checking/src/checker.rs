@@ -969,6 +969,14 @@ impl<'a> FunctionChecker<'a> {
                 }
                 BTreeSet::from([Origin::Frozen])
             }
+            // Текст со значениями сам памяти не держит: его пишет `Console.Print` или
+            // `frame.TextOf` — в регион вызова.
+            ExpressionKind::TextTemplate(parts) => {
+                for value in ExpressionKind::template_values(parts) {
+                    self.origins_of(value, regions);
+                }
+                BTreeSet::new()
+            }
         }
     }
 

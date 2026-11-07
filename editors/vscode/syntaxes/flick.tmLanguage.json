@@ -44,6 +44,26 @@
       "end": "\"",
       "patterns": [
         {
+          "name": "meta.interpolation.flick",
+          "begin": "\\\\\\(",
+          "end": "\\)",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.section.interpolation.begin.flick"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.interpolation.end.flick"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#interpolated"
+            }
+          ]
+        },
+        {
           "name": "constant.character.escape.flick",
           "match": "\\\\[nrt\\\\\"0]"
         }
@@ -147,6 +167,22 @@
         {
           "name": "entity.name.function.call.flick",
           "match": "\\b[A-Z][A-Za-z0-9_]*(?=\\s*[(<])"
+        }
+      ]
+    },
+    "interpolated": {
+      "patterns": [
+        {
+          "begin": "\\(",
+          "end": "\\)",
+          "patterns": [
+            {
+              "include": "#interpolated"
+            }
+          ]
+        },
+        {
+          "include": "$self"
         }
       ]
     }

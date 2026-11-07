@@ -5127,3 +5127,56 @@ function int64 Exercise(int32 value)\n\
         Value::Integer(84 * 1000000 + 25 * 10000 + 364 + 255)
     );
 }
+
+#[test]
+fn values_in_texts_are_shown_like_print_shows_them() {
+    let source = r#"module game
+
+function index Exercise(index mode)
+{
+    let score = int32.FromWrapping(mode) * 21
+    float32 time = 1.5
+    let name = "Аня"
+    uint8 small = 200
+    region frame capacity 512
+    {
+        match (frame.TextOf("Счёт: \(score), \(time) с, \(name), \(small), \(mode > 0), \(score + (score * 2))!\t\\(x)"))
+        {
+            Ok(text) =>
+            {
+                if (mode == 2 && text == "Счёт: 42, 1.5 с, Аня, 200, true, 126!\t\\(x)")
+                {
+                    return 1000 + text.byteCount
+                }
+                if (mode == 0 && text == "Счёт: 0, 1.5 с, Аня, 200, false, 0!\t\\(x)")
+                {
+                    return 2000 + text.byteCount
+                }
+                return text.byteCount
+            }
+            Error(_) => return 1
+        }
+    }
+    region tiny capacity 8
+    {
+        match (tiny.TextOf("слишком длинный текст: \(score)"))
+        {
+            Ok(_) => return 2
+            Error(_) => return 3
+        }
+    }
+}
+"#;
+    let module = compile(&[("main.flick", source)]);
+    let id = module.function_by_name("game.Exercise").unwrap();
+    assert_eq!(
+        Machine::new(&module)
+            .call(id, vec![Value::Integer(2)])
+            .unwrap(),
+        Value::Integer(1000 + 50)
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.Exercise", &integers(&[0, 2])),
+        2
+    );
+}

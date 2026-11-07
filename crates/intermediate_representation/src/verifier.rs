@@ -1267,20 +1267,22 @@ impl FunctionVerifier<'_> {
             }
             Operation::TextFormat {
                 region,
-                value,
+                values,
                 result,
             } => {
                 self.expect_type(*region, &IrType::Region, "the region");
-                if !matches!(
-                    self.value_type(*value),
-                    IrType::Boolean
-                        | IrType::Integer(_)
-                        | IrType::Float32
-                        | IrType::Float64
-                        | IrType::Text
-                        | IrType::Vector(_)
-                ) {
-                    self.error(format!("v{} cannot be shown as text", value.0));
+                for value in values {
+                    if !matches!(
+                        self.value_type(*value),
+                        IrType::Boolean
+                            | IrType::Integer(_)
+                            | IrType::Float32
+                            | IrType::Float64
+                            | IrType::Text
+                            | IrType::Vector(_)
+                    ) {
+                        self.error(format!("v{} cannot be shown as text", value.0));
+                    }
                 }
                 self.expect_result(&result_type, &IrType::Enum(*result));
             }

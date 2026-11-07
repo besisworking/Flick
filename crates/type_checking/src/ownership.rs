@@ -683,6 +683,11 @@ impl Checker<'_> {
                 }
             }
             ExpressionKind::Failure(value) => self.walk_expression(walk, value, true),
+            ExpressionKind::TextTemplate(parts) => {
+                for value in ExpressionKind::template_values(parts) {
+                    self.walk_expression(walk, value, false);
+                }
+            }
             ExpressionKind::ArrayLiteral(elements) => {
                 for element in elements {
                     self.walk_expression(walk, element, true);

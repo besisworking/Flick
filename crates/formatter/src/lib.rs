@@ -21,7 +21,7 @@
 //! Перед ответом форматер проверяет себя: дерево программы до и после одинаковое.
 
 use lexer::{Keyword, Token, TokenKind};
-use source_files::SourceFile;
+use source_files::{SourceFile, Span};
 use syntax_tree::render_tree;
 
 /// Отформатированный текст файла. Ошибка — если в файле есть ошибки разбора (такой файл
@@ -35,7 +35,8 @@ pub fn format_source(name: &str, text: &str) -> Result<String, String> {
         ));
     }
     let lexed = lexer::tokenize(&source_file);
-    let formatted = format_tokens(source_file.text(), &lexed.tokens);
+    let tokens = whole_templates(&lexed.tokens);
+    let formatted = format_tokens(source_file.text(), &tokens);
 
     let formatted_file = SourceFile::new(name, formatted.as_str());
     let reparsed = parser::parse(&formatted_file);
@@ -47,6 +48,36 @@ pub fn format_source(name: &str, text: &str) -> Result<String, String> {
         ));
     }
     Ok(formatted)
+}
+
+/// Текст со значениями (`"Счёт: \(score)"`) — один токен, как обычный текст: внутри него
+/// ничего не переносится и не меняется.
+fn whole_templates(tokens: &[Token]) -> Vec<Token> {
+    let mut merged = Vec::with_capacity(tokens.len());
+    let mut open = 0;
+    let mut start = 0;
+    for token in tokens {
+        match token.kind {
+            TokenKind::TextTemplateStart => {
+                if open == 0 {
+                    start = token.span.start;
+                }
+                open += 1;
+            }
+            TokenKind::TextTemplateEnd if open > 0 => {
+                open -= 1;
+                if open == 0 {
+                    merged.push(Token::new(
+                        TokenKind::StringLiteral,
+                        Span::new(start, token.span.end),
+                    ));
+                }
+            }
+            _ if open > 0 => {}
+            _ => merged.push(*token),
+        }
+    }
+    merged
 }
 
 /// Строка исходного текста: её токены (без перевода строки) и сколько пустых строк

@@ -1328,10 +1328,11 @@ pub enum Operation {
         second: ValueId,
         result: EnumId,
     },
-    /// Значение текстом в регионе (вид — как у `Console.Print`, `text_format`).
+    /// Значения текстом подряд — один новый текст в регионе (вид каждого — как у
+    /// `Console.Print`, `text_format`): `frame.TextOf(value)` и `frame.TextOf("…\(value)…")`.
     TextFormat {
         region: ValueId,
-        value: ValueId,
+        values: Vec<ValueId>,
         result: EnumId,
     },
     /// Число из текста: `Option` с раскладкой `result`, `None`, если не число или не
@@ -1473,9 +1474,9 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
             visit(first);
             visit(second);
         }
-        Operation::TextFormat { region, value, .. } => {
+        Operation::TextFormat { region, values, .. } => {
             visit(region);
-            visit(value);
+            values.iter_mut().for_each(visit);
         }
         Operation::Parallel { calls } => calls
             .iter_mut()

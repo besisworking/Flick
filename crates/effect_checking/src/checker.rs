@@ -516,6 +516,11 @@ impl<'a> EffectChecker<'a> {
             | ExpressionKind::StringLiteral(_)
             | ExpressionKind::BooleanLiteral(_)
             | ExpressionKind::This => {}
+            ExpressionKind::TextTemplate(parts) => {
+                for value in ExpressionKind::template_values(parts) {
+                    self.walk_expression(value, context);
+                }
+            }
             ExpressionKind::Name(name) => self.note_function_value(name.span),
             ExpressionKind::Member { object, member } => {
                 self.note_function_value(member.span);

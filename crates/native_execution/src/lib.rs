@@ -925,6 +925,15 @@ extern "C" fn flick_runtime_text_concatenate(
     place_text_in_region(header, &joined, out)
 }
 
+thread_local! {
+    /// Части текста `frame.TextOf("…\(value)…")`, показанные до последней: текст ложится в
+    /// регион один раз, целиком.
+    static PENDING_TEXT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Одно значение текстом (`kind`: 0 — целое со знаком, 1 — без знака, 2 — `float32`,
+/// 3 — `float64`, 4 — `boolean`, 5 — текст по адресу `integer` длины `extra`, 6 — вектор из
+/// `extra` чисел). Части копятся; у последней (`is_last`) весь текст кладётся в регион.
 #[allow(clippy::too_many_arguments)]
 extern "C" fn flick_runtime_text_format(
     header: *mut u64,
@@ -936,20 +945,33 @@ extern "C" fn flick_runtime_text_format(
     z: f64,
     w: f64,
     out: *mut u64,
+    is_last: i8,
 ) -> i8 {
-    let text = match kind {
-        0 => text_format::format_integer(i128::from(integer)),
-        1 => text_format::format_integer(i128::from(integer as u64)),
-        2 => text_format::format_float(x, true),
-        3 => text_format::format_float(x, false),
-        4 => text_format::format_boolean(integer != 0),
-        5 => return place_text_in_region(header, text_bytes(integer as u64, extra), out),
-        _ => {
-            let count = usize::try_from(extra).unwrap_or(4).min(4);
-            text_format::format_vector(&[x, y, z, w][..count])
+    PENDING_TEXT.with_borrow_mut(|pending| {
+        match kind {
+            0 => pending
+                .extend_from_slice(text_format::format_integer(i128::from(integer)).as_bytes()),
+            1 => pending.extend_from_slice(
+                text_format::format_integer(i128::from(integer as u64)).as_bytes(),
+            ),
+            2 => pending.extend_from_slice(text_format::format_float(x, true).as_bytes()),
+            3 => pending.extend_from_slice(text_format::format_float(x, false).as_bytes()),
+            4 => pending.extend_from_slice(text_format::format_boolean(integer != 0).as_bytes()),
+            5 => pending.extend_from_slice(text_bytes(integer as u64, extra)),
+            _ => {
+                let count = usize::try_from(extra).unwrap_or(4).min(4);
+                pending.extend_from_slice(
+                    text_format::format_vector(&[x, y, z, w][..count]).as_bytes(),
+                );
+            }
         }
-    };
-    place_text_in_region(header, text.as_bytes(), out)
+        if is_last == 0 {
+            return 1;
+        }
+        let status = place_text_in_region(header, pending, out);
+        pending.clear();
+        status
+    })
 }
 
 #[allow(unsafe_code)]
