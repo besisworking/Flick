@@ -211,7 +211,17 @@ public may_block function int32 Main(Array<Text> arguments)
                         Ok(made) => made
                         Error(_) => return 8
                     }
+                    // Два массива костей по очереди: пока видеокарта рисует кадр с одним,
+                    // процессор пишет другой и не ждёт её.
                     var joints = match (Gpu.NewArray(
+                        uint32.FromWrapping(model.JointCount()),
+                        Matrix4.Identity()
+                    ))
+                    {
+                        Ok(made) => made
+                        Error(_) => return 9
+                    }
+                    var nextJoints = match (Gpu.NewArray(
                         uint32.FromWrapping(model.JointCount()),
                         Matrix4.Identity()
                     ))
@@ -223,7 +233,17 @@ public may_block function int32 Main(Array<Text> arguments)
                     Console.Print(model.JointCount())
                     Console.Print(", анимаций: ")
                     Console.PrintLine(model.AnimationCount())
-                    ShowAnimated(frame, depth, gpuCorners, picture, fitting, model, pose, joints)
+                    ShowAnimated(
+                        frame,
+                        depth,
+                        gpuCorners,
+                        picture,
+                        fitting,
+                        model,
+                        pose,
+                        joints,
+                        nextJoints
+                    )
                 }
                 else
                 {
@@ -614,12 +634,13 @@ may_block function void ShowAnimated(
     Fitting fitting,
     Model model,
     exclusive ModelPose pose,
-    exclusive GpuArray<Matrix4> joints
+    exclusive GpuArray<Matrix4> joints,
+    exclusive GpuArray<Matrix4> nextJoints
 )
 {
     var view = StartView
-    let light = Light()
     let duration = model.AnimationDuration(0)
+    mutable boolean even = true
     while (Step(view))
     {
         if (model.AnimationCount() > 0 && duration > 0.0)
@@ -627,35 +648,56 @@ may_block function void ShowAnimated(
             let moment = view.time - (view.time / duration).Floor() * duration
             pose.Update(model, 0, moment)
         }
-        for (let joint in 0..pose.Joints().count)
-        {
-            joints.Write(uint32.FromWrapping(joint), pose.Joints()[joint])
-        }
         if (Gpu.Run(Background, Width, Height, frame).IsError())
         {
             return
         }
         depth.Clear()
-        let placement = ModelMatrix(view, fitting)
-        let camera = CameraMatrix(view)
-        if (Gpu.DrawWithDepth(
-            PlaceSkinned,
-            Shade,
-            corners,
-            frame,
-            depth,
-            placement,
-            camera,
-            joints,
-            picture,
-            light
-        ).IsError())
+        mutable boolean drawn = false
+        if (even)
         {
-            return
+            drawn = DrawSkinned(frame, depth, corners, picture, fitting, view, pose, joints)
         }
-        if (Screen.Show(frame).IsError())
+        else
+        {
+            drawn = DrawSkinned(frame, depth, corners, picture, fitting, view, pose, nextJoints)
+        }
+        even = !even
+        if (!drawn || Screen.Show(frame).IsError())
         {
             return
         }
     }
+}
+
+/// Кости позы — в `joints`, и модель рисуется с ними. `false` — видеокарта отказала.
+may_block function boolean DrawSkinned(
+    exclusive GpuTexture frame,
+    exclusive GpuDepthBuffer depth,
+    GpuArray<Corner> corners,
+    GpuTexture picture,
+    Fitting fitting,
+    View view,
+    ModelPose pose,
+    exclusive GpuArray<Matrix4> joints
+)
+{
+    for (let joint in 0..pose.Joints().count)
+    {
+        joints.Write(uint32.FromWrapping(joint), pose.Joints()[joint])
+    }
+    let placement = ModelMatrix(view, fitting)
+    let camera = CameraMatrix(view)
+    return !Gpu.DrawWithDepth(
+        PlaceSkinned,
+        Shade,
+        corners,
+        frame,
+        depth,
+        placement,
+        camera,
+        joints,
+        picture,
+        Light()
+    ).IsError()
 }
