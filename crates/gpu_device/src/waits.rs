@@ -1,7 +1,7 @@
 //! Куда уходит время кадра у видеокарты (для `flick run --time`): сколько процессор ждал её
 //! и сколько стоили сами вызовы. По этим числам видно, что держит частоту кадров.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 /// На что ушло время.
@@ -43,6 +43,9 @@ const NAMES: [&str; KINDS] = [
     "slow host access",
 ];
 
+/// Режим показа окна (`vulkan::PRESENT_MODE_…`; `u32::MAX` — окна не было).
+pub(crate) static PRESENT_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+
 static NANOSECONDS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
@@ -58,7 +61,7 @@ pub fn measure<T>(spent: Spent, action: impl FnOnce() -> T) -> T {
 
 /// Строки для `--time` (пусто — видеокарта не работала).
 pub fn wait_report() -> Option<String> {
-    let lines: Vec<String> = NAMES
+    let mut lines: Vec<String> = NAMES
         .iter()
         .enumerate()
         .filter_map(|(kind, name)| {
@@ -73,5 +76,14 @@ pub fn wait_report() -> Option<String> {
             })
         })
         .collect();
+    let mode = match PRESENT_MODE.load(Ordering::Relaxed) {
+        crate::vulkan::PRESENT_MODE_MAILBOX => Some("mailbox (no waiting for the screen)"),
+        crate::vulkan::PRESENT_MODE_IMMEDIATE => Some("immediate (no waiting, may tear)"),
+        crate::vulkan::PRESENT_MODE_FIFO => Some("fifo (waits for the screen)"),
+        _ => None,
+    };
+    if let Some(mode) = mode {
+        lines.push(format!("  window: {mode}"));
+    }
     (!lines.is_empty()).then(|| format!("video card time:\n{}", lines.join("\n")))
 }

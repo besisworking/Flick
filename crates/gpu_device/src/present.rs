@@ -213,6 +213,50 @@ impl GpuDevice {
         )
     }
 
+    /// Как окно показывает кадры. Без ожидания обновления экрана — так частоту кадров держит
+    /// сама программа, а не экран и компоновщик окон (`vkQueuePresentKHR` в режиме FIFO
+    /// стоил ~415 мкс на кадр на RTX 5060): «почтовый ящик» (новый кадр заменяет ждущий,
+    /// без разрывов), иначе — сразу (возможны разрывы). `FLICK_SCREEN_VSYNC=1` — ждать
+    /// обновления экрана (FIFO; есть всегда).
+    fn present_mode(&self, surface: NonDispatchable) -> u32 {
+        if std::env::var("FLICK_SCREEN_VSYNC").is_ok_and(|value| value == "1") {
+            return vulkan::PRESENT_MODE_FIFO;
+        }
+        let Some(present) = &self.present_functions else {
+            return vulkan::PRESENT_MODE_FIFO;
+        };
+        let mut count = 0;
+        // SAFETY: поверхность жива; сначала число режимов, потом сами режимы.
+        let counted = unsafe {
+            (present.GetPhysicalDeviceSurfacePresentModesKHR)(
+                self.physical,
+                surface,
+                &mut count,
+                std::ptr::null_mut(),
+            )
+        };
+        if counted != vulkan::SUCCESS {
+            return vulkan::PRESENT_MODE_FIFO;
+        }
+        let mut modes = vec![0u32; count as usize];
+        let listed = unsafe {
+            (present.GetPhysicalDeviceSurfacePresentModesKHR)(
+                self.physical,
+                surface,
+                &mut count,
+                modes.as_mut_ptr(),
+            )
+        };
+        if listed != vulkan::SUCCESS && listed != vulkan::INCOMPLETE {
+            return vulkan::PRESENT_MODE_FIFO;
+        }
+        modes.truncate(count as usize);
+        [vulkan::PRESENT_MODE_MAILBOX, vulkan::PRESENT_MODE_IMMEDIATE]
+            .into_iter()
+            .find(|mode| modes.contains(mode))
+            .unwrap_or(vulkan::PRESENT_MODE_FIFO)
+    }
+
     /// (Пере)собирает цепочку кадров под нынешний размер окна. `false` — окно свёрнуто.
     fn build_swapchain(
         &self,
@@ -293,7 +337,15 @@ impl GpuDevice {
             .or_else(|| formats.first())
             .copied()
             .ok_or("the window offers no image formats")?;
-        let mut image_count = capabilities.minImageCount + 1;
+        let present_mode = self.present_mode(presenter.surface);
+        crate::waits::PRESENT_MODE.store(present_mode, std::sync::atomic::Ordering::Relaxed);
+        // Почтовому ящику нужно три картинки: одна на экране, одна ждёт, в третью рисуем.
+        let mut image_count =
+            (capabilities.minImageCount + 1).max(if present_mode == vulkan::PRESENT_MODE_MAILBOX {
+                3
+            } else {
+                0
+            });
         if capabilities.maxImageCount != 0 {
             image_count = image_count.min(capabilities.maxImageCount);
         }
@@ -324,7 +376,7 @@ impl GpuDevice {
             pQueueFamilyIndices: std::ptr::null(),
             preTransform: capabilities.currentTransform,
             compositeAlpha: composite_alpha,
-            presentMode: vulkan::PRESENT_MODE_FIFO,
+            presentMode: present_mode,
             clipped: 1,
             oldSwapchain: old_swapchain,
         };

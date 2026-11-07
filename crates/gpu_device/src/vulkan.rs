@@ -14,6 +14,7 @@ pub type NonDispatchable = u64;
 pub type VkResult = i32;
 
 pub const SUCCESS: VkResult = 0;
+pub const INCOMPLETE: VkResult = 5;
 pub const API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
 pub const WHOLE_SIZE: u64 = !0;
 
@@ -962,6 +963,8 @@ pub const STRUCTURE_PRESENT_INFO: u32 = 1_000_001_001;
 pub const STRUCTURE_WIN32_SURFACE_CREATE_INFO: u32 = 1_000_009_000;
 
 pub const LAYOUT_PRESENT_SOURCE: u32 = 1_000_001_002;
+pub const PRESENT_MODE_IMMEDIATE: u32 = 0;
+pub const PRESENT_MODE_MAILBOX: u32 = 1;
 pub const PRESENT_MODE_FIFO: u32 = 2;
 pub const COMPOSITE_ALPHA_OPAQUE: u32 = 0x1;
 pub const COLOR_SPACE_SRGB_NONLINEAR: u32 = 0;
@@ -1077,6 +1080,8 @@ pub struct PresentFunctions {
         *mut u32,
         *mut SurfaceFormat,
     ) -> VkResult,
+    pub GetPhysicalDeviceSurfacePresentModesKHR:
+        unsafe extern "system" fn(Handle, NonDispatchable, *mut u32, *mut u32) -> VkResult,
     pub CreateSwapchainKHR: unsafe extern "system" fn(
         Handle,
         *const SwapchainCreateInfo,
@@ -1131,6 +1136,9 @@ impl PresentFunctions {
                 "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"
             ),
             GetPhysicalDeviceSurfaceFormatsKHR: take!("vkGetPhysicalDeviceSurfaceFormatsKHR"),
+            GetPhysicalDeviceSurfacePresentModesKHR: take!(
+                "vkGetPhysicalDeviceSurfacePresentModesKHR"
+            ),
             CreateSwapchainKHR: take!("vkCreateSwapchainKHR"),
             DestroySwapchainKHR: take!("vkDestroySwapchainKHR"),
             GetSwapchainImagesKHR: take!("vkGetSwapchainImagesKHR"),

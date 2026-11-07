@@ -907,30 +907,35 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
     };
     let exit_code = print_to_standard_output(&text).unwrap_or(ExitCode::SUCCESS);
     if options.show_time {
-        let runs = if options.repeat > 1 {
-            format!(" (best of {} runs)", options.repeat)
-        } else {
-            String::new()
-        };
-        let run_time = best_run_time.as_secs_f64() * 1000.0;
-        match compile_time {
-            Some(compile_time) => eprintln!(
-                "machine code: compiled in {:.3} ms, ran in {run_time:.3} ms{runs}",
-                compile_time.as_secs_f64() * 1000.0
-            ),
-            None => eprintln!("interpreter: ran in {run_time:.3} ms{runs}"),
-        }
-        let (by_window, by_video_card, without_window) = screen::frame_counts();
-        if by_window + by_video_card + without_window > 0 {
-            eprintln!(
-                "screen: {by_video_card} frames shown by the video card (Vulkan), {by_window} by the window (GDI), {without_window} without a window"
-            );
-        }
-        if let Some(report) = gpu_device::wait_report() {
-            eprintln!("{report}");
-        }
+        print_time_report(options, compile_time, best_run_time);
     }
     entry_exit_code.unwrap_or(exit_code)
+}
+
+/// `--time`: время перевода и выполнения, кадры экрана, время видеокарты.
+fn print_time_report(options: &RunOptions, compile_time: Option<Duration>, run_time: Duration) {
+    let runs = if options.repeat > 1 {
+        format!(" (best of {} runs)", options.repeat)
+    } else {
+        String::new()
+    };
+    let run_time = run_time.as_secs_f64() * 1000.0;
+    match compile_time {
+        Some(compile_time) => eprintln!(
+            "machine code: compiled in {:.3} ms, ran in {run_time:.3} ms{runs}",
+            compile_time.as_secs_f64() * 1000.0
+        ),
+        None => eprintln!("interpreter: ran in {run_time:.3} ms{runs}"),
+    }
+    let (by_window, by_video_card, without_window) = screen::frame_counts();
+    if by_window + by_video_card + without_window > 0 {
+        eprintln!(
+            "screen: {by_video_card} frames shown by the video card (Vulkan), {by_window} by the window (GDI), {without_window} without a window"
+        );
+    }
+    if let Some(report) = gpu_device::wait_report() {
+        eprintln!("{report}");
+    }
 }
 
 /// Точка входа с аргументами командной строки: `Main(Array<Text> arguments)`. Целый
@@ -941,6 +946,8 @@ fn run_with_texts(
     options: &RunOptions,
 ) -> ExitCode {
     let texts = options.arguments.clone();
+    let started = Instant::now();
+    let mut compile_time = None;
     let result = if options.use_interpreter {
         let mut machine = Machine::new(module);
         let arguments = machine.allocate_array(
@@ -968,6 +975,7 @@ fn run_with_texts(
                 return ExitCode::FAILURE;
             }
         };
+        compile_time = Some(started.elapsed());
         match program.run(&[NativeValue::Texts(texts)]) {
             Ok(value) => interpreter_value(value),
             Err(error) => {
@@ -976,6 +984,10 @@ fn run_with_texts(
             }
         }
     };
+    if options.show_time {
+        let run_time = started.elapsed() - compile_time.unwrap_or_default();
+        print_time_report(options, compile_time, run_time);
+    }
     match result {
         Value::Integer(code) => ExitCode::from((code & 0xFF) as u8),
         _ => ExitCode::SUCCESS,
