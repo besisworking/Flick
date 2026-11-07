@@ -1647,6 +1647,7 @@ impl Lowerer<'_> {
                 state,
                 Operation::Print {
                     value: Some(value),
+                    fraction_digits: None,
                     newline: false,
                 },
                 IrType::Unit,
@@ -1665,6 +1666,7 @@ impl Lowerer<'_> {
                     state,
                     Operation::Print {
                         value: Some(expected),
+                        fraction_digits: None,
                         newline: false,
                     },
                     IrType::Unit,
@@ -1674,6 +1676,7 @@ impl Lowerer<'_> {
                     state,
                     Operation::Print {
                         value: Some(actual),
+                        fraction_digits: None,
                         newline: false,
                     },
                     IrType::Unit,
@@ -1684,6 +1687,7 @@ impl Lowerer<'_> {
             state,
             Operation::Print {
                 value: None,
+                fraction_digits: None,
                 newline: true,
             },
             IrType::Unit,
@@ -2075,12 +2079,14 @@ impl Lowerer<'_> {
                 && let [argument] = arguments
                 && let ExpressionKind::TextTemplate(parts) = &argument.value.kind
             {
-                let values = self.template_pieces(state, parts)?;
+                let (values, fraction_digits) =
+                    self.template_pieces(state, parts)?.into_iter().unzip();
                 return Ok(self.append(
                     state,
                     Operation::TextFormat {
                         region,
                         values,
+                        fraction_digits,
                         result,
                     },
                     result_type,
@@ -2100,6 +2106,7 @@ impl Lowerer<'_> {
                 ("TextOf", [value]) => Operation::TextFormat {
                     region,
                     values: vec![*value],
+                    fraction_digits: vec![None],
                     result,
                 },
                 _ => return unsupported(expression.span, format!("`{name}` with wrong values")),
@@ -2123,11 +2130,12 @@ impl Lowerer<'_> {
             // `Console.Print($"Счёт: {score}")`: части по очереди, без памяти.
             let pieces = self.template_pieces(state, parts)?;
             let last = pieces.len().saturating_sub(1);
-            for (position, piece) in pieces.into_iter().enumerate() {
+            for (position, (piece, fraction_digits)) in pieces.into_iter().enumerate() {
                 self.append(
                     state,
                     Operation::Print {
                         value: Some(piece),
+                        fraction_digits,
                         newline: name == "PrintLine" && position == last,
                     },
                     IrType::Unit,
@@ -2144,6 +2152,7 @@ impl Lowerer<'_> {
                 state,
                 Operation::Print {
                     value,
+                    fraction_digits: None,
                     newline: name == "PrintLine",
                 },
                 IrType::Unit,
@@ -2529,22 +2538,32 @@ pub(crate) fn order_arguments<'e>(
 
 impl Lowerer<'_> {
     /// Части текста со значениями по порядку: непустые куски текста — постоянными, значения
-    /// — вычисленными (`Console.Print` и `frame.TextOf` показывают каждое как обычно).
+    /// — вычисленными (`Console.Print` и `frame.TextOf` показывают каждое как обычно), у
+    /// каждой — цифры после точки (`{time:2}`).
     fn template_pieces(
         &mut self,
         state: &mut FunctionState,
         parts: &[TemplatePart],
-    ) -> LoweringResult<Vec<ValueId>> {
+    ) -> LoweringResult<Vec<(ValueId, Option<u8>)>> {
         let mut pieces = Vec::new();
         for part in parts {
             match part {
                 TemplatePart::Text(written) => {
                     let text = unescape(written);
                     if !text.is_empty() {
-                        pieces.push(self.constant(state, Constant::Text(text), IrType::Text));
+                        let constant = self.constant(state, Constant::Text(text), IrType::Text);
+                        pieces.push((constant, None));
                     }
                 }
-                TemplatePart::Value(value) => pieces.push(self.lower_expression(state, value)?),
+                TemplatePart::Value {
+                    value,
+                    fraction_digits,
+                } => {
+                    let digits = fraction_digits
+                        .as_ref()
+                        .and_then(|digits| digits.text.replace('_', "").parse::<u8>().ok());
+                    pieces.push((self.lower_expression(state, value)?, digits));
+                }
             }
         }
         Ok(pieces)

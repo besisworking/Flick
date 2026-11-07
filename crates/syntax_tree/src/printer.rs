@@ -146,9 +146,16 @@ pub fn render_expression(expression: &Expression) -> String {
                     TemplatePart::Text(text) => {
                         rendered.push_str(&text.replace('{', "{{").replace('}', "}}"));
                     }
-                    TemplatePart::Value(value) => {
+                    TemplatePart::Value {
+                        value,
+                        fraction_digits,
+                    } => {
                         rendered.push('{');
                         rendered.push_str(&render_top_level(value));
+                        if let Some(digits) = fraction_digits {
+                            rendered.push(':');
+                            rendered.push_str(&digits.text);
+                        }
                         rendered.push('}');
                     }
                 }

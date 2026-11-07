@@ -1268,9 +1268,13 @@ impl FunctionVerifier<'_> {
             Operation::TextFormat {
                 region,
                 values,
+                fraction_digits,
                 result,
             } => {
                 self.expect_type(*region, &IrType::Region, "the region");
+                if fraction_digits.len() != values.len() || values.is_empty() {
+                    self.error("`text_format` needs digits for each of its values".to_string());
+                }
                 for value in values {
                     if !matches!(
                         self.value_type(*value),
@@ -1297,7 +1301,7 @@ impl FunctionVerifier<'_> {
                 }
                 self.expect_result(&result_type, &IrType::Enum(*result));
             }
-            Operation::Print { value, newline } => {
+            Operation::Print { value, newline, .. } => {
                 match value {
                     Some(value) => {
                         let printable = matches!(

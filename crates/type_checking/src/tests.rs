@@ -731,6 +731,7 @@ fn texts_with_values_go_only_where_they_are_written() {
         "    let made = frame.TextOf($\"{score} и {true}\")",
         "    let kept = $\"Счёт: {score}\"",
         "    Console.Print($\"{point}\")",
+        "    Console.Print($\"{score:2} {1.5:2} {1.5:18}\")",
         "}",
     ]);
     analysis.assert_type(
@@ -742,6 +743,8 @@ fn texts_with_values_go_only_where_they_are_written() {
         vec![
             "error: a text with values needs memory, so it is written only where it goes",
             "error: a text shows numbers, `boolean`, `Text` and vectors, found `Point`",
+            "error: digits after the point are for fractions, but this is `int32`",
+            "error: a text shows at most 17 digits after the point",
         ]
     );
 }

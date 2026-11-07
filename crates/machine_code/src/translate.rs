@@ -1700,8 +1700,12 @@ impl Translator<'_, '_> {
                 self.translate_parallel(calls)?;
                 None
             }
-            Operation::Print { value, newline } => {
-                self.translate_print(*value, *newline)?;
+            Operation::Print {
+                value,
+                fraction_digits,
+                newline,
+            } => {
+                self.translate_print(*value, *fraction_digits, *newline)?;
                 None
             }
             Operation::TextByteCount { text } => {
@@ -1788,8 +1792,9 @@ impl Translator<'_, '_> {
             Operation::TextFormat {
                 region,
                 values,
+                fraction_digits,
                 result,
-            } => Some(self.translate_text_format(*region, values, *result)?),
+            } => Some(self.translate_text_format(*region, values, fraction_digits, *result)?),
             Operation::TextParse { text, result } => {
                 Some(self.translate_text_parse(*text, *result)?)
             }
@@ -2896,6 +2901,7 @@ impl Translator<'_, '_> {
         &mut self,
         region: ValueId,
         values: &[ValueId],
+        fraction_digits: &[Option<u8>],
         result: EnumId,
     ) -> TranslationResult<Value> {
         let [_, format, _] = self
@@ -2907,7 +2913,8 @@ impl Translator<'_, '_> {
         let mut succeeded = None;
         for (position, value) in values.iter().enumerate() {
             let is_last = position + 1 == values.len();
-            let (kind, extra, integer, floats) = self.text_format_piece(*value)?;
+            let digits = fraction_digits.get(position).copied().flatten();
+            let (kind, extra, integer, floats) = self.text_format_piece(*value, digits)?;
             let is_last = self.builder.ins().iconst(types::I8, i64::from(is_last));
             let arguments = [
                 region, kind, extra, integer, floats[0], floats[1], floats[2], floats[3], new_text,
@@ -2921,10 +2928,13 @@ impl Translator<'_, '_> {
     }
 
     /// Вид значения для `flick_runtime_text_format`: номер вида, добавка, целое и дробные.
+    /// Цифры после точки — в добавке: у дробного — цифры + 1, у вектора — с восьмого бита.
     fn text_format_piece(
         &mut self,
         value: ValueId,
+        fraction_digits: Option<u8>,
     ) -> TranslationResult<(Value, Value, Value, [Value; 4])> {
+        let digits_code = fraction_digits.map_or(0, |digits| i128::from(digits) + 1);
         let value_type = self.ir_type(value).clone();
         let machine_value = self.value(value)?;
         let zero_integer = self.integer_constant(types::I64, 0);
@@ -2943,11 +2953,13 @@ impl Translator<'_, '_> {
             }
             IrType::Float32 => {
                 floats[0] = self.builder.ins().fpromote(types::F64, machine_value);
-                (2, None, zero_integer)
+                let digits = self.integer_constant(types::I64, digits_code);
+                (2, Some(digits), zero_integer)
             }
             IrType::Float64 => {
                 floats[0] = machine_value;
-                (3, None, zero_integer)
+                let digits = self.integer_constant(types::I64, digits_code);
+                (3, Some(digits), zero_integer)
             }
             IrType::Boolean => (
                 4,
@@ -2970,7 +2982,8 @@ impl Translator<'_, '_> {
                     let number = self.builder.ins().extractlane(machine_value, lane as u8);
                     *slot = self.builder.ins().fpromote(types::F64, number);
                 }
-                let lanes = self.integer_constant(types::I64, i128::from(*lanes));
+                let lanes =
+                    self.integer_constant(types::I64, i128::from(*lanes) | digits_code << 8);
                 (6, Some(lanes), zero_integer)
             }
             other => return Err(format!("showing `{other:?}` as text")),
@@ -3044,7 +3057,15 @@ impl Translator<'_, '_> {
     }
 
     /// `Console.Print`: вызов функции среды выполнения для вида значения.
-    fn translate_print(&mut self, value: Option<ValueId>, newline: bool) -> TranslationResult<()> {
+    /// Вывод значения; `fraction_digits` дробного — в старших битах признака (`float32` —
+    /// младший бит, цифры + 1 — выше) или числа мест вектора (цифры + 1 — с восьмого бита).
+    fn translate_print(
+        &mut self,
+        value: Option<ValueId>,
+        fraction_digits: Option<u8>,
+        newline: bool,
+    ) -> TranslationResult<()> {
+        let digits_code = fraction_digits.map_or(0, |digits| i64::from(digits) + 1);
         let [integer, float, boolean, text, vector, line] = self
             .external
             .print
@@ -3074,7 +3095,10 @@ impl Translator<'_, '_> {
                     } else {
                         machine_value
                     };
-                    let flag = self.builder.ins().iconst(types::I8, i64::from(is_float32));
+                    let flag = self
+                        .builder
+                        .ins()
+                        .iconst(types::I8, i64::from(is_float32) | digits_code << 1);
                     self.builder.ins().call(float, &[wide, flag]);
                 }
                 IrType::Boolean => {
@@ -3092,7 +3116,10 @@ impl Translator<'_, '_> {
                     self.builder.ins().call(text, &[address, count]);
                 }
                 IrType::Vector(lanes) => {
-                    let mut arguments = vec![self.integer_constant(types::I64, i128::from(*lanes))];
+                    let mut arguments = vec![self.integer_constant(
+                        types::I64,
+                        i128::from(*lanes) | i128::from(digits_code) << 8,
+                    )];
                     for lane in 0..4u8 {
                         let number = self.builder.ins().extractlane(machine_value, lane);
                         arguments.push(self.builder.ins().fpromote(types::F64, number));

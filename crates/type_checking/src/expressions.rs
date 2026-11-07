@@ -8,7 +8,8 @@
 use name_resolution::{Resolution, SymbolId, SymbolKind};
 use source_files::Span;
 use syntax_tree::{
-    Argument, BinaryOperator, Expression, ExpressionKind, Name, TypeReference, UnaryOperator,
+    Argument, BinaryOperator, Expression, ExpressionKind, Name, TemplatePart, TypeReference,
+    UnaryOperator,
 };
 
 use crate::checker::{Checker, FieldInfo};
@@ -18,6 +19,8 @@ use crate::types::{Contract, Inference, Primitive, Type, TypeParameter};
 /// Наибольшее целое, которое `float32` и `float64` хранят без потери точности.
 const LARGEST_EXACT_FLOAT32_INTEGER: u128 = 1 << 24;
 const LARGEST_EXACT_FLOAT64_INTEGER: u128 = 1 << 53;
+/// Сколько цифр после точки можно попросить в `{time:2}`: `float64` точен до 17 значащих.
+const MOST_FRACTION_DIGITS: u128 = 17;
 /// Наибольшее целое, которое помещается в любой числовой тип (`int8`).
 const SMALLEST_NUMBER_MAXIMUM: u128 = 127;
 
@@ -58,7 +61,14 @@ impl Checker<'_> {
             }
             ExpressionKind::StringLiteral(_) => self.text_type(),
             ExpressionKind::TextTemplate(parts) => {
-                for value in ExpressionKind::template_values(parts) {
+                for part in parts {
+                    let TemplatePart::Value {
+                        value,
+                        fraction_digits,
+                    } = part
+                    else {
+                        continue;
+                    };
                     let value_type = self.check_expression(value, None);
                     if !self.is_printable(&value_type) {
                         let message = format!(
@@ -66,6 +76,34 @@ impl Checker<'_> {
                             self.describe(&value_type)
                         );
                         self.error(value.span, message, None);
+                        continue;
+                    }
+                    let Some(digits) = fraction_digits else {
+                        continue;
+                    };
+                    let is_fraction = self
+                        .underlying_primitive(&value_type)
+                        .is_some_and(|primitive| primitive.is_float() || primitive.is_vector());
+                    if !is_fraction {
+                        let message = format!(
+                            "digits after the point are for fractions, but this is `{}`",
+                            self.describe(&value_type)
+                        );
+                        self.error(
+                            digits.span,
+                            message,
+                            Some("remove `:` and the number".to_string()),
+                        );
+                    }
+                    if parse_integer(&digits.text).is_none_or(|count| count > MOST_FRACTION_DIGITS)
+                    {
+                        self.error(
+                            digits.span,
+                            format!(
+                                "a text shows at most {MOST_FRACTION_DIGITS} digits after the point"
+                            ),
+                            None,
+                        );
                     }
                 }
                 if self.template_allowed_at != Some(expression.span) {

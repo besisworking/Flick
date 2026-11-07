@@ -465,8 +465,20 @@ extern "C" fn flick_runtime_print_integer(value: i64, is_signed: i8) {
     write_output(&text_format::format_integer(number));
 }
 
-extern "C" fn flick_runtime_print_float(value: f64, is_float32: i8) {
-    write_output(&text_format::format_float(value, is_float32 != 0));
+/// `flags`: младший бит — `float32`, выше — цифры после точки + 1 (0 — самый короткий вид).
+extern "C" fn flick_runtime_print_float(value: f64, flags: i8) {
+    let flags = flags as u8;
+    write_output(&text_format::format_float_digits(
+        value,
+        flags & 1 != 0,
+        fraction_digits_of(u64::from(flags >> 1)),
+    ));
+}
+
+/// Цифры после точки из кода «цифры + 1» (0 — не заданы).
+fn fraction_digits_of(code: u64) -> Option<u8> {
+    code.checked_sub(1)
+        .and_then(|digits| u8::try_from(digits).ok())
 }
 
 extern "C" fn flick_runtime_print_boolean(value: i8) {
@@ -477,10 +489,14 @@ extern "C" fn flick_runtime_print_text(address: *const u8, count: u64) {
     write_output(&read_returned_text(address as u64, count));
 }
 
+/// `lanes`: число мест, с восьмого бита — цифры после точки + 1.
 extern "C" fn flick_runtime_print_vector(lanes: u64, x: f64, y: f64, z: f64, w: f64) {
     let all = [x, y, z, w];
-    let count = usize::try_from(lanes).unwrap_or(4).min(4);
-    write_output(&text_format::format_vector(&all[..count]));
+    let count = usize::try_from(lanes & 0xFF).unwrap_or(4).min(4);
+    write_output(&text_format::format_vector_digits(
+        &all[..count],
+        fraction_digits_of(lanes >> 8),
+    ));
 }
 
 extern "C" fn flick_runtime_print_newline() {
@@ -954,14 +970,17 @@ extern "C" fn flick_runtime_text_format(
             1 => pending.extend_from_slice(
                 text_format::format_integer(i128::from(integer as u64)).as_bytes(),
             ),
-            2 => pending.extend_from_slice(text_format::format_float(x, true).as_bytes()),
-            3 => pending.extend_from_slice(text_format::format_float(x, false).as_bytes()),
+            2 | 3 => pending.extend_from_slice(
+                text_format::format_float_digits(x, kind == 2, fraction_digits_of(extra))
+                    .as_bytes(),
+            ),
             4 => pending.extend_from_slice(text_format::format_boolean(integer != 0).as_bytes()),
             5 => pending.extend_from_slice(text_bytes(integer as u64, extra)),
             _ => {
-                let count = usize::try_from(extra).unwrap_or(4).min(4);
+                let count = usize::try_from(extra & 0xFF).unwrap_or(4).min(4);
+                let digits = fraction_digits_of(extra >> 8);
                 pending.extend_from_slice(
-                    text_format::format_vector(&[x, y, z, w][..count]).as_bytes(),
+                    text_format::format_vector_digits(&[x, y, z, w][..count], digits).as_bytes(),
                 );
             }
         }

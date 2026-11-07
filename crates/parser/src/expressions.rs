@@ -8,8 +8,8 @@ use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
     Argument, BinaryOperator, Block, Expression, ExpressionKind, MatchArm, MatchArmBody,
-    MatchExpression, Path, Pattern, PatternKind, Statement, TemplatePart, TypeReference,
-    UnaryOperator,
+    MatchExpression, NumberLiteral, Path, Pattern, PatternKind, Statement, TemplatePart,
+    TypeReference, UnaryOperator,
 };
 
 use crate::parser::{Abort, ParseResult, Parser};
@@ -470,7 +470,26 @@ impl Parser<'_> {
             &written[2..written.len() - 1],
         ))];
         loop {
-            parts.push(TemplatePart::Value(self.parse_expression()?));
+            let value = self.parse_expression()?;
+            // `{time:2}`: цифр после точки.
+            let fraction_digits = if self.eat(TokenKind::Colon).is_some() {
+                let digits = self.current();
+                if digits.kind != TokenKind::IntegerLiteral {
+                    return Err(self
+                        .error_expected("the number of digits after the point, like `{time:2}`"));
+                }
+                self.advance();
+                Some(NumberLiteral {
+                    text: self.text_of(digits).to_string(),
+                    span: digits.span,
+                })
+            } else {
+                None
+            };
+            parts.push(TemplatePart::Value {
+                value,
+                fraction_digits,
+            });
             let token = self.current();
             match token.kind {
                 TokenKind::TextTemplateMiddle => {

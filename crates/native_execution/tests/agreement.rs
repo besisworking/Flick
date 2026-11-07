@@ -5180,3 +5180,50 @@ function index Exercise(index mode)
         2
     );
 }
+
+#[test]
+fn fractions_in_texts_take_the_digits_asked_for() {
+    let source = r#"module game
+
+function index Exercise(index mode)
+{
+    float32 time = 1.005
+    float64 pi = 3.14159265358979
+    let place = vector3_float32{x: 1.0, y: -0.125, z: 2.5}
+    let scale = float32.FromNearest(mode)
+    region frame capacity 512
+    {
+        match (frame.TextOf($"{time:2}|{time * scale:3}|{pi:4}|{pi:0}|{place:2}|{time}"))
+        {
+            Ok(text) =>
+            {
+                if (mode == 2 && text == "1.00|2.010|3.1416|3|<1.00, -0.12, 2.50>|1.005")
+                {
+                    return 1
+                }
+                if (mode == 0 && text == "1.00|0.000|3.1416|3|<1.00, -0.12, 2.50>|1.005")
+                {
+                    return 2
+                }
+                return 3 + text.byteCount
+            }
+            Error(_) => return 0
+        }
+    }
+}
+"#;
+    let module = compile(&[("main.flick", source)]);
+    let id = module.function_by_name("game.Exercise").unwrap();
+    for (mode, expected) in [(2, 1), (0, 2)] {
+        assert_eq!(
+            Machine::new(&module)
+                .call(id, vec![Value::Integer(mode)])
+                .unwrap(),
+            Value::Integer(expected)
+        );
+    }
+    assert_eq!(
+        assert_agreement(&module, "game.Exercise", &integers(&[0, 2])),
+        2
+    );
+}

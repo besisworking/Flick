@@ -1347,12 +1347,13 @@ impl<'module> Machine<'module> {
             Operation::TextFormat {
                 region,
                 values: parts,
+                fraction_digits,
                 result,
             } => {
                 let mut shown = String::new();
-                for part in parts {
+                for (part, digits) in parts.iter().zip(fraction_digits) {
                     let part_type = function.value_type(*part).clone();
-                    shown.push_str(&show_value(get(values, *part)?, &part_type)?);
+                    shown.push_str(&show_value_with(get(values, *part)?, &part_type, *digits)?);
                 }
                 self.text_in_region(&get(values, *region)?, shown, *result)
             }
@@ -1368,10 +1369,15 @@ impl<'module> Machine<'module> {
                     None => self.none(*result),
                 }
             }
-            Operation::Print { value, newline } => {
+            Operation::Print {
+                value,
+                fraction_digits,
+                newline,
+            } => {
                 if let Some(value) = value {
                     let value_type = function.value_type(*value).clone();
-                    let shown = show_value(get(values, *value)?, &value_type)?;
+                    let shown =
+                        show_value_with(get(values, *value)?, &value_type, *fraction_digits)?;
                     self.output.push_str(&shown);
                 }
                 if *newline {
@@ -2150,6 +2156,17 @@ fn show_value(value: Value, value_type: &IrType) -> Result<String, Trap> {
         Value::Text(text) => text.to_string(),
         Value::Vector(lanes) => text_format::format_vector(&lanes),
         other => return Err(Trap::MalformedProgram(format!("cannot show {other}"))),
+    })
+}
+
+/// Как `show_value`, но дробные — с `digits` цифрами после точки (`{time:2}`).
+fn show_value_with(value: Value, value_type: &IrType, digits: Option<u8>) -> Result<String, Trap> {
+    Ok(match (value, digits) {
+        (Value::Float(number), Some(_)) => {
+            text_format::format_float_digits(number, *value_type == IrType::Float32, digits)
+        }
+        (Value::Vector(lanes), Some(_)) => text_format::format_vector_digits(&lanes, digits),
+        (value, _) => show_value(value, value_type)?,
     })
 }
 

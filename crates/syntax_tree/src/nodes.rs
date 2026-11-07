@@ -649,14 +649,18 @@ pub enum ExpressionKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplatePart {
     Text(String),
-    Value(Expression),
+    /// `{time}` или `{time:2}` — дробное с двумя цифрами после точки.
+    Value {
+        value: Expression,
+        fraction_digits: Option<NumberLiteral>,
+    },
 }
 
 impl ExpressionKind {
     /// Значения текста со значениями (`score` и `total` в `$"{score} из {total}"`).
     pub fn template_values(parts: &[TemplatePart]) -> impl Iterator<Item = &Expression> {
         parts.iter().filter_map(|part| match part {
-            TemplatePart::Value(value) => Some(value),
+            TemplatePart::Value { value, .. } => Some(value),
             TemplatePart::Text(_) => None,
         })
     }

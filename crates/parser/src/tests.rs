@@ -1143,7 +1143,7 @@ fn texts_hold_values() {
         "module test",
         "function void Show()",
         "{",
-        "    Console.PrintLine($\"Счёт: {score + Bonus(1, \"x\")} из {total}, {{скобки}}\\n\")",
+        "    Console.PrintLine($\"Счёт: {score + Bonus(1, \"x\")} из {total}, {time:2}, {{скобки}}\\n\")",
         "}",
         "",
     ]);
@@ -1152,7 +1152,7 @@ fn texts_hold_values() {
     let rendered = render_tree(&parsed.tree);
     assert!(
         rendered.contains(
-            "Console.PrintLine($\"Счёт: {score + Bonus(1, \"x\")} из {total}, {{скобки}}\\n\")"
+            "Console.PrintLine($\"Счёт: {score + Bonus(1, \"x\")} из {total}, {time:2}, {{скобки}}\\n\")"
         ),
         "{rendered}"
     );

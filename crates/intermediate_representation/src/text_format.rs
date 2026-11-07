@@ -17,6 +17,24 @@ pub fn format_float(value: f64, is_float32: bool) -> String {
     }
 }
 
+/// Дробное с `digits` цифрами после точки, округлённое по его точному значению (`1.005` в
+/// `float32` чуть меньше 1,005 — `1.00`); без цифр — как `format_float`.
+pub fn format_float_digits(value: f64, is_float32: bool, digits: Option<u8>) -> String {
+    match digits {
+        Some(digits) => format!("{value:.*}", usize::from(digits)),
+        None => format_float(value, is_float32),
+    }
+}
+
+/// Вектор с `digits` цифрами после точки у каждого числа.
+pub fn format_vector_digits(lanes: &[f64], digits: Option<u8>) -> String {
+    let lanes: Vec<String> = lanes
+        .iter()
+        .map(|lane| format_float_digits(*lane, true, digits))
+        .collect();
+    format!("<{}>", lanes.join(", "))
+}
+
 pub fn format_boolean(value: bool) -> String {
     value.to_string()
 }

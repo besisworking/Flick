@@ -372,15 +372,32 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
             "text_concatenate v{} in v{}, v{}",
             first.0, region.0, second.0
         ),
-        Operation::TextFormat { region, values, .. } => {
-            let values: Vec<String> = values.iter().map(|value| format!("v{}", value.0)).collect();
+        Operation::TextFormat {
+            region,
+            values,
+            fraction_digits,
+            ..
+        } => {
+            let values: Vec<String> = values
+                .iter()
+                .zip(fraction_digits)
+                .map(|(value, digits)| match digits {
+                    Some(digits) => format!("v{}:{digits}", value.0),
+                    None => format!("v{}", value.0),
+                })
+                .collect();
             format!("text_format {} in v{}", values.join(", "), region.0)
         }
         Operation::TextParse { text, .. } => format!("text_parse v{}", text.0),
-        Operation::Print { value, newline } => {
+        Operation::Print {
+            value,
+            fraction_digits,
+            newline,
+        } => {
             let name = if *newline { "print_line" } else { "print" };
+            let digits = fraction_digits.map_or(String::new(), |digits| format!(":{digits}"));
             match value {
-                Some(value) => format!("{name} v{}", value.0),
+                Some(value) => format!("{name} v{}{digits}", value.0),
                 None => name.to_string(),
             }
         }

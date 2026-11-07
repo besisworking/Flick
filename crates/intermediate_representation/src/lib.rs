@@ -1333,6 +1333,8 @@ pub enum Operation {
     TextFormat {
         region: ValueId,
         values: Vec<ValueId>,
+        /// У каждого значения: сколько цифр после точки (`{time:2}`), `None` — как обычно.
+        fraction_digits: Vec<Option<u8>>,
         result: EnumId,
     },
     /// Число из текста: `Option` с раскладкой `result`, `None`, если не число или не
@@ -1344,6 +1346,8 @@ pub enum Operation {
     /// Вывод на экран: значение (число, `boolean`, текст, вектор) и/или перевод строки.
     Print {
         value: Option<ValueId>,
+        /// Цифр после точки у дробного (`{time:2}`); `None` — самый короткий точный вид.
+        fraction_digits: Option<u8>,
         newline: bool,
     },
     /// Вызовы задач, которые не мешают друг другу (`parallel`): выполняются одновременно
