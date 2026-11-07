@@ -24,6 +24,12 @@ pub(crate) fn show_version() -> ExitCode {
 
 /// Обновляет код в репозитории (`git pull`) и сам `flick` — до последней сборки GitHub.
 pub(crate) fn update() -> ExitCode {
+    if !cfg!(windows) {
+        eprintln!(
+            "error: GitHub builds flick only for Windows; elsewhere build it with `cargo build --release --bin flick`"
+        );
+        return ExitCode::from(2);
+    }
     let Some(repository) = repository() else {
         eprintln!(
             "error: cannot find the Flick repository; run `tools\\install.bat` from it once, or run `flick update` inside it"
@@ -35,7 +41,10 @@ pub(crate) fn update() -> ExitCode {
         eprintln!("error: `git pull` failed; the compiler was not changed");
         return ExitCode::from(1);
     }
-    if !git(&repository, &["fetch", "--quiet", "origin", BUILD_BRANCH]) {
+    // Явная ссылка: в клоне только с master `git fetch origin windows-build` не обновил бы
+    // `origin/windows-build`.
+    let refspec = format!("+{BUILD_BRANCH}:refs/remotes/origin/{BUILD_BRANCH}");
+    if !git(&repository, &["fetch", "--quiet", "origin", &refspec]) {
         eprintln!("error: cannot fetch the `{BUILD_BRANCH}` branch with the built compiler");
         return ExitCode::from(1);
     }

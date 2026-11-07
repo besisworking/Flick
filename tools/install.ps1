@@ -7,7 +7,7 @@ $bin = Join-Path $env:LOCALAPPDATA "Flick\bin"
 New-Item -ItemType Directory -Force $bin | Out-Null
 
 Write-Host "fetching the built compiler..."
-git -C $repository fetch --quiet origin windows-build
+git -C $repository fetch --quiet origin "+windows-build:refs/remotes/origin/windows-build"
 if ($LASTEXITCODE -ne 0) { throw "cannot fetch the windows-build branch (GitHub may still be building it)" }
 $archive = Join-Path $env:TEMP "flick-windows-build.zip"
 git -C $repository archive --format=zip -o $archive origin/windows-build
