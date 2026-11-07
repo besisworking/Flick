@@ -31,8 +31,9 @@ use machine_code::{
     REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap,
     SCREEN_CLOSE_NAME, SCREEN_MOUSE_NAME, SCREEN_OPEN_NAME, SCREEN_QUERY_NAME, SCREEN_SHOW_NAME,
     SCREEN_TYPED_TEXT_NAME, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME,
-    TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME,
-    TRAP_HANDLER_NAME, compile_functions, define_entry_trampoline, reachable_functions,
+    TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME, TEXT_TEMPORARY_MARK_NAME,
+    TEXT_TEMPORARY_RELEASE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME,
+    compile_functions, define_entry_trampoline, reachable_functions,
 };
 
 mod gpu_runtime;
@@ -987,10 +988,94 @@ extern "C" fn flick_runtime_text_format(
         if is_last == 0 {
             return 1;
         }
-        let status = place_text_in_region(header, pending, out);
+        let status = if header.is_null() {
+            place_temporary_text(pending, out);
+            1
+        } else {
+            place_text_in_region(header, pending, out)
+        };
         pending.clear();
         status
     })
+}
+
+/// Временная память текстов со значениями, переданных в параметр `Text`: куски по 64 КиБ,
+/// которые не двигаются (ручки прежних текстов остаются верными). Возврат к месту ничего не
+/// освобождает у системы, поэтому повторные вызовы памяти не берут.
+#[derive(Default)]
+struct TemporaryTexts {
+    chunks: Vec<Box<[u8]>>,
+    /// Кусок, в который сейчас пишется, и сколько в нём занято.
+    current: usize,
+    used: usize,
+}
+
+const TEMPORARY_CHUNK_SIZE: usize = 64 * 1024;
+
+thread_local! {
+    static TEMPORARY_TEXTS: std::cell::RefCell<TemporaryTexts> =
+        std::cell::RefCell::new(TemporaryTexts::default());
+}
+
+/// Кладёт байты во временную память и пишет ручку `[адрес, число байтов]` по адресу `out`.
+#[allow(unsafe_code)]
+fn place_temporary_text(bytes: &[u8], out: *mut u64) {
+    let address = TEMPORARY_TEXTS.with_borrow_mut(|texts| {
+        let fits = |texts: &TemporaryTexts| {
+            texts
+                .chunks
+                .get(texts.current)
+                .is_some_and(|chunk| chunk.len() - texts.used >= bytes.len())
+        };
+        if !fits(texts) {
+            // Следующий кусок (свободный — всё, что после текущего места).
+            if !texts.chunks.is_empty() {
+                texts.current += 1;
+            }
+            texts.used = 0;
+            let size = bytes.len().max(TEMPORARY_CHUNK_SIZE);
+            if texts
+                .chunks
+                .get(texts.current)
+                .is_none_or(|chunk| chunk.len() < size)
+            {
+                let chunk = vec![0u8; size].into_boxed_slice();
+                if texts.current < texts.chunks.len() {
+                    texts.chunks[texts.current] = chunk;
+                } else {
+                    texts.chunks.push(chunk);
+                }
+            }
+        }
+        let start = texts.used;
+        let chunk = &mut texts.chunks[texts.current];
+        chunk[start..start + bytes.len()].copy_from_slice(bytes);
+        texts.used = start + bytes.len();
+        chunk[start..].as_ptr() as u64
+    });
+    // SAFETY: `out` — место для ручки текста (16 байтов, выравнивание 8) в памяти
+    // вызывающей функции, созданное перед вызовом.
+    unsafe {
+        out.write(address);
+        out.add(1).write(bytes.len() as u64);
+    }
+}
+
+/// Место во временной памяти текстов: номер куска в старших 32 битах, занятое — в младших.
+extern "C" fn flick_runtime_text_temporary_mark() -> u64 {
+    TEMPORARY_TEXTS.with_borrow(|texts| ((texts.current as u64) << 32) | texts.used as u64)
+}
+
+/// Возвращает временную память текстов к месту `mark`: тексты после него больше не нужны.
+extern "C" fn flick_runtime_text_temporary_release(mark: u64) {
+    TEMPORARY_TEXTS.with_borrow_mut(|texts| {
+        let current = (mark >> 32) as usize;
+        let used = (mark & 0xFFFF_FFFF) as usize;
+        if current < texts.current || (current == texts.current && used < texts.used) {
+            texts.current = current;
+            texts.used = used;
+        }
+    });
 }
 
 #[allow(unsafe_code)]
@@ -1464,6 +1549,14 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
         flick_runtime_text_concatenate as *const u8,
     );
     builder.symbol(TEXT_FORMAT_NAME, flick_runtime_text_format as *const u8);
+    builder.symbol(
+        TEXT_TEMPORARY_MARK_NAME,
+        flick_runtime_text_temporary_mark as *const u8,
+    );
+    builder.symbol(
+        TEXT_TEMPORARY_RELEASE_NAME,
+        flick_runtime_text_temporary_release as *const u8,
+    );
     builder.symbol(TEXT_PARSE_NAME, flick_runtime_text_parse as *const u8);
     builder.symbol(TEXT_HASH_NAME, flick_runtime_text_hash as *const u8);
     builder.symbol(TEXT_ORDER_NAME, flick_runtime_text_order as *const u8);

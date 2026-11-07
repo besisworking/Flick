@@ -1301,6 +1301,13 @@ impl<'a> FunctionChecker<'a> {
         let mut all_origins = BTreeSet::new();
         let mut checked: Vec<PassedArgument> = Vec::new();
         let mut positions: Vec<Option<usize>> = Vec::new();
+        // Тексты со значениями: номер среди переданных и номер параметра.
+        let templates: Vec<(usize, usize)> = passed
+            .iter()
+            .enumerate()
+            .filter(|(_, (value, _, _))| matches!(value.kind, ExpressionKind::TextTemplate(_)))
+            .filter_map(|(index, (_, _, position))| position.map(|position| (index, position)))
+            .collect();
         for (value, passing, position) in passed {
             positions.push(position);
             let is_region = self.is_region_type(self.expression_type(value));
@@ -1355,6 +1362,35 @@ impl<'a> FunctionChecker<'a> {
                             break 'pairs;
                         }
                     }
+                }
+            }
+        }
+        // Текст со значениями живёт только во время вызова: функция не должна оставлять его
+        // у себя (класть в другой аргумент или возвращать).
+        if self.pass == Pass::Check
+            && let Some(target) = target
+            && self.summaries.declared.contains(&target)
+        {
+            for &(index, position) in &templates {
+                let is_stored =
+                    self.summaries
+                        .requirements
+                        .get(&target)
+                        .is_some_and(|requirements| {
+                            requirements.iter().any(|(from, _)| *from == position)
+                        });
+                let is_returned =
+                    self.summaries.results.get(&target).is_some_and(|results| {
+                        results.contains(&ResultSource::Parameter(position))
+                    });
+                if is_stored || is_returned {
+                    let name = self.program.symbol(target).name.clone();
+                    let what = if is_stored { "keeps" } else { "returns" };
+                    self.error(
+                        checked[index].span,
+                        format!("`{name}` {what} this text, but a text with values lives only while the call runs"),
+                        "make it in a region first: `let line = try frame.TextOf($\"...\")`",
+                    );
                 }
             }
         }

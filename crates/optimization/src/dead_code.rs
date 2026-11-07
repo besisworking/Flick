@@ -139,6 +139,9 @@ pub(crate) fn is_removable(operation: &Operation, value_types: &[IrType]) -> boo
         | Operation::TextConcatenate { .. }
         | Operation::TextFromBytes { .. }
         | Operation::TextFormat { .. }
+        | Operation::TextTemporaryMark
+        | Operation::TextTemporary { .. }
+        | Operation::TextTemporaryRelease { .. }
         | Operation::DeviceRead { .. }
         | Operation::DeviceWrite { .. }
         // Чтение байтов может остановить программу (номер за концом) и читает память.

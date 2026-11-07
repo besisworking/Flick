@@ -389,6 +389,22 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
             format!("text_format {} in v{}", values.join(", "), region.0)
         }
         Operation::TextParse { text, .. } => format!("text_parse v{}", text.0),
+        Operation::TextTemporaryMark => "text_temporary_mark".to_string(),
+        Operation::TextTemporary {
+            values,
+            fraction_digits,
+        } => {
+            let values: Vec<String> = values
+                .iter()
+                .zip(fraction_digits)
+                .map(|(value, digits)| match digits {
+                    Some(digits) => format!("v{}:{digits}", value.0),
+                    None => format!("v{}", value.0),
+                })
+                .collect();
+            format!("text_temporary {}", values.join(", "))
+        }
+        Operation::TextTemporaryRelease { mark } => format!("text_temporary_release v{}", mark.0),
         Operation::Print {
             value,
             fraction_digits,

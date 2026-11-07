@@ -446,8 +446,9 @@ pub(crate) const PROCESSOR_METHODS: [&str; 5] = [
     "MemoryBarrier",
 ];
 
-/// Вывод на экран: `Console.Print(value)`, `Console.PrintLine(value)`, `Console.PrintLine()`.
-pub(crate) const CONSOLE_METHODS: [&str; 2] = ["Print", "PrintLine"];
+/// Вывод на экран: `Console.Print(value)`, `Console.PrintLine(value)`, `Console.PrintLine()`,
+/// `Console.PrintUtf8(bytes)` — байты UTF-8 текстом (без копии в регион).
+pub(crate) const CONSOLE_METHODS: [&str; 3] = ["Print", "PrintLine", "PrintUtf8"];
 
 /// Ожидания проверок (`test`): `Test.Expect(condition)`, `Test.ExpectEqual(actual, expected)`.
 /// Если ожидание не сбылось — сообщение с местом в тексте и остановка.

@@ -1,0 +1,107 @@
+module standard.text
+
+/// Таблица текстом: `AppendTo` в сборщик и копия в регион.
+function boolean Shows(exclusive Table table, shared Region frame, Text expected)
+{
+    match (TextBuilder.Create(frame, 2048))
+    {
+        Ok(created) =>
+        {
+            var builder = created
+            if (!table.AppendTo(builder))
+            {
+                return false
+            }
+            match (builder.ToText(frame))
+            {
+                Ok(text) => return text == expected
+                Error(_) => return false
+            }
+        }
+        Error(_) => return false
+    }
+}
+
+test TablesLineUpColumnsOfAnyWidth
+{
+    region frame capacity 64 * 1024
+    {
+        match (Table.Create(frame, 10, 1024))
+        {
+            Ok(created) =>
+            {
+                var table = created
+                table.AddRow("Тип | Скорость | Цена")
+                table.AddRow($"| Танк | {12.5:1} | {300} |")
+                table.AddRow($"Вертолёт|{150.0:1}|{1200}")
+                table.AddLine()
+                table.AddRow("Итого | | 1500")
+                Test.ExpectEqual(table.RowCount(), 5)
+                Test.Expect(Shows(
+                    table,
+                    frame,
+                    "┌──────────┬──────────┬──────┐\n│ Тип      │ Скорость │ Цена │\n├──────────┼──────────┼──────┤\n│ Танк     │     12.5 │  300 │\n│ Вертолёт │    150.0 │ 1200 │\n├──────────┼──────────┼──────┤\n│ Итого    │          │ 1500 │\n└──────────┴──────────┴──────┘\n"
+                ))
+                table.SetStyle(TableStyle.Simple)
+                Test.Expect(Shows(
+                    table,
+                    frame,
+                    "Тип       Скорость  Цена\n--------  --------  ----\nТанк          12.5   300\nВертолёт     150.0  1200\n--------  --------  ----\nИтого               1500\n"
+                ))
+                table.SetStyle(TableStyle.Markdown)
+                table.SetAlignment(0, TableAlignment.Center)
+                Test.Expect(Shows(
+                    table,
+                    frame,
+                    "|   Тип    | Скорость | Цена |\n|:--------:|---------:|-----:|\n|   Танк   |     12.5 |  300 |\n| Вертолёт |    150.0 | 1200 |\n|  Итого   |          | 1500 |\n"
+                ))
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test TablesWithoutHeaderAndWithOtherSeparators
+{
+    region frame capacity 64 * 1024
+    {
+        match (Table.Create(frame, 4, 256))
+        {
+            Ok(created) =>
+            {
+                var table = created
+                table.SetHeaderRowCount(0)
+                table.SetSeparator(0x09)
+                table.SetStyle(TableStyle.Simple)
+                table.AddRow("a|b\t1")
+                table.AddRow("ccc\t-2.5%")
+                // Короткие строки дополняются пустыми ячейками; числа — справа.
+                table.AddRow("d")
+                Test.Expect(Shows(table, frame, "a|b      1\nccc  -2.5%\nd\n"))
+                // Строк больше нет: лишняя считается, вывод кончается `…`.
+                table.AddRow("e")
+                table.AddRow("f")
+                table.AddLine()
+                Test.ExpectEqual(table.SkippedRowCount(), 1)
+                Test.Expect(Shows(table, frame, "a|b      1\nccc  -2.5%\nd\ne\n…\n"))
+                table.Clear()
+                Test.ExpectEqual(table.RowCount(), 0)
+                Test.Expect(Shows(table, frame, ""))
+            }
+            Error(_) => Test.Expect(false)
+        }
+        match (Table.Create(frame, 4, 8))
+        {
+            Ok(created) =>
+            {
+                var small = created
+                // Байтов не хватило — строка не добавлена.
+                small.AddRow("abc | de")
+                small.AddRow("fgh")
+                Test.ExpectEqual(small.RowCount(), 1)
+                Test.ExpectEqual(small.SkippedRowCount(), 1)
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

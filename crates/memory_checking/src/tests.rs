@@ -695,3 +695,41 @@ fn columns_of_one_value_are_separate_data() {
         ]
     );
 }
+
+#[test]
+fn texts_with_values_live_only_while_the_call_runs() {
+    assert_eq!(
+        messages(&[
+            "struct Keeper",
+            "{",
+            "    Text kept",
+            "}",
+            "extend Keeper",
+            "{",
+            "    function void Keep(exclusive this, Text text)",
+            "    {",
+            "        this.kept = text",
+            "    }",
+            "}",
+            "function index Length(Text text)",
+            "{",
+            "    return text.byteCount",
+            "}",
+            "function Text Same(Text text)",
+            "{",
+            "    return text",
+            "}",
+            "function void Use(int32 score)",
+            "{",
+            "    var keeper = Keeper{kept: \"\"}",
+            "    let length = Length($\"{score}\")",
+            "    keeper.Keep($\"{score}\")",
+            "    let same = Same($\"{score}\")",
+            "}",
+        ]),
+        vec![
+            "26: `Keep` keeps this text, but a text with values lives only while the call runs",
+            "27: `Same` returns this text, but a text with values lives only while the call runs",
+        ]
+    );
+}

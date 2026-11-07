@@ -80,8 +80,27 @@ impl Lowerer<'_> {
             }
             // Проверка типов пускает текст со значениями только в `Console.Print` и
             // `frame.TextOf`: их перевод разбирает его сам (`template_pieces`).
-            ExpressionKind::TextTemplate(_) => {
-                unsupported(span, "a text with values outside `Print` and `TextOf`")
+            // Текст со значениями в параметре `Text`: во временной памяти, до конца вызова
+            // (`lower_call` возвращает её). В `Console.Print` и `frame.TextOf` его разбирает их
+            // перевод (`template_pieces`).
+            ExpressionKind::TextTemplate(parts) => {
+                let location = Location {
+                    file: state.file,
+                    span,
+                };
+                if !self.typed.temporary_texts.contains(&location) {
+                    return unsupported(span, "a text with values outside a call");
+                }
+                let (values, fraction_digits) =
+                    self.template_pieces(state, parts)?.into_iter().unzip();
+                Ok(self.append(
+                    state,
+                    Operation::TextTemporary {
+                        values,
+                        fraction_digits,
+                    },
+                    IrType::Text,
+                ))
             }
             ExpressionKind::BooleanLiteral(value) => {
                 Ok(self.constant(state, Constant::Boolean(*value), IrType::Boolean))
@@ -1077,7 +1096,43 @@ impl Lowerer<'_> {
 
     // ----- Вызовы -----
 
+    /// Вызов. Тексты со значениями в аргументах (`builder.Append($"…{x}…")`) живут во временной
+    /// памяти только во время вызова: перед аргументами запоминается место, после вызова
+    /// память возвращается к нему. Выход из функции посреди аргументов (`try`) возвращает её
+    /// в конце функции (`FunctionState::temporary_mark`).
     fn lower_call(
+        &mut self,
+        state: &mut FunctionState,
+        callee: &Expression,
+        arguments: &[Argument],
+        expression: &Expression,
+    ) -> LoweringResult<ValueId> {
+        let has_temporary = arguments.iter().any(|argument| {
+            self.typed.temporary_texts.contains(&Location {
+                file: state.file,
+                span: argument.value.span,
+            })
+        });
+        if !has_temporary {
+            return self.lower_call_here(state, callee, arguments, expression);
+        }
+        let mark = self.append(
+            state,
+            Operation::TextTemporaryMark,
+            IrType::Integer(IntegerType::INDEX),
+        );
+        let result = self.lower_call_here(state, callee, arguments, expression)?;
+        if !state.builder.is_current_terminated() {
+            self.append(
+                state,
+                Operation::TextTemporaryRelease { mark },
+                IrType::Unit,
+            );
+        }
+        Ok(result)
+    }
+
+    fn lower_call_here(
         &mut self,
         state: &mut FunctionState,
         callee: &Expression,
@@ -2141,6 +2196,21 @@ impl Lowerer<'_> {
                     IrType::Unit,
                 );
             }
+            return Ok(self.constant(state, Constant::Unit, IrType::Unit));
+        }
+        if name == "PrintUtf8"
+            && let [argument] = arguments
+        {
+            let bytes = self.lower_expression(state, &argument.value)?;
+            self.append(
+                state,
+                Operation::Print {
+                    value: Some(bytes),
+                    fraction_digits: None,
+                    newline: false,
+                },
+                IrType::Unit,
+            );
             return Ok(self.constant(state, Constant::Unit, IrType::Unit));
         }
         if name == "Print" || name == "PrintLine" {

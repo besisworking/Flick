@@ -72,6 +72,9 @@ pub(crate) struct FunctionState {
     /// Пиксельный шейдер: скрытые параметры «как меняется вход к соседней точке» (вправо и
     /// вниз) и имя входа — для уровня детализации у `Sample…(pixel.поле)`.
     pub(crate) gradients: Option<FragmentGradients>,
+    /// Место временной памяти текстов в начале функции, если в её вызовах есть тексты со
+    /// значениями: выход посреди аргументов (`return`, `try`) возвращает память к нему.
+    pub(crate) temporary_mark: Option<ValueId>,
 }
 
 /// Скорости изменения входа пиксельного шейдера: значения той же структуры, что вход,
@@ -99,6 +102,7 @@ impl FunctionState {
             in_segment: false,
             context_locals: HashSet::new(),
             gradients: None,
+            temporary_mark: None,
         }
     }
 }
@@ -456,6 +460,7 @@ impl<'a> Lowerer<'a> {
                 in_segment: false,
                 context_locals: HashSet::new(),
                 gradients: None,
+                temporary_mark: None,
             };
             let value = self.lower_expression(&mut state, &declaration.value)?;
             let returned = (return_type != IrType::Unit).then_some(value);
@@ -638,6 +643,7 @@ impl<'a> Lowerer<'a> {
             in_segment: false,
             context_locals: HashSet::new(),
             gradients: None,
+            temporary_mark: None,
         };
 
         let mut next_parameter = parameters.into_iter();
@@ -680,6 +686,26 @@ impl<'a> Lowerer<'a> {
             self.begin_gpu_group(&mut state, kernel, &bound, span)?;
         }
 
+        let has_temporaries = self
+            .typed
+            .temporary_texts
+            .range(
+                Location {
+                    file,
+                    span: Span::new(declaration.body.span.start, declaration.body.span.start),
+                }..=Location {
+                    file,
+                    span: Span::new(declaration.body.span.end, declaration.body.span.end),
+                },
+            )
+            .next()
+            .is_some();
+        if has_temporaries {
+            state.temporary_mark = Some(state.builder.append(
+                intermediate_representation::Operation::TextTemporaryMark,
+                IrType::Integer(intermediate_representation::IntegerType::INDEX),
+            ));
+        }
         self.lower_block(&mut state, &declaration.body)?;
         if !state.builder.is_current_terminated() {
             if *state.builder.return_type() == IrType::Unit {

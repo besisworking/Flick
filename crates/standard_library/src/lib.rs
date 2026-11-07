@@ -22,6 +22,10 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/text/text_builder.flick"),
     },
     LibraryFile {
+        name: "<standard>/text/table.flick",
+        text: include_str!("../../../library/standard/text/table.flick"),
+    },
+    LibraryFile {
         name: "<standard>/text/text_search.flick",
         text: include_str!("../../../library/standard/text/text_search.flick"),
     },

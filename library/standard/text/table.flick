@@ -1,0 +1,668 @@
+module standard.text
+
+/// Как рисуется таблица.
+public enum TableStyle
+{
+    /// Рамка из линий: `┌───┬───┐`, `│ a │ b │`.
+    Lines
+    /// Без рамки: столбцы через два пробела, под заголовком — чёрточки.
+    Simple
+    /// Таблица Markdown: `| a | b |` и `|---|--:|` под заголовком.
+    Markdown
+}
+
+/// Как значения стоят в столбце.
+public enum TableAlignment
+{
+    /// Числа — по правому краю, остальное — по левому (столбец числовой, если все его
+    /// значения под заголовком — числа).
+    Automatic
+    Left
+    Right
+    Center
+}
+
+/// Столбцов в таблице не больше.
+public constant index TableMostColumns = 32
+
+/// Таблица для консоли и файлов: строки добавляются по одной, ширина каждого столбца —
+/// по самому длинному значению, поэтому столбцы ровные, какой бы длины ни были значения.
+/// Ячейки строки разделяет `|`; пробелы вокруг значений и `|` по краям не важны. Первая
+/// строка — заголовок (`SetHeaderRowCount` меняет это).
+///
+/// ```flick
+/// var table = try Table.Create(frame, 100, 4096)
+/// table.AddRow("Тип | Скорость | Цена")
+/// for (let unit in units)
+/// {
+///     table.AddRow($"{unit.name} | {unit.speed:1} | {unit.price}")
+/// }
+/// table.Print()
+/// ```
+///
+/// ```
+/// ┌──────────┬──────────┬──────┐
+/// │ Тип      │ Скорость │ Цена │
+/// ├──────────┼──────────┼──────┤
+/// │ Танк     │     12.5 │  300 │
+/// │ Вертолёт │    150.0 │ 1200 │
+/// └──────────┴──────────┴──────┘
+/// ```
+///
+/// Ширина значения — число символов: широкие символы (иероглифы, эмодзи) займут больше
+/// места на экране.
+public struct Table
+{
+    /// Значения всех строк подряд; ячейки строки разделены байтом `CellEnd`.
+    Array<uint8> bytes
+    index byteCount
+    /// Конец каждой строки в `bytes`.
+    Array<index> rowEnds
+    /// Строка — разделительная линия (`AddLine`).
+    Array<boolean> rowIsLine
+    index rowCount
+    index skippedRowCount
+    Array<TableAlignment> alignments
+    /// Ширины столбцов при выводе.
+    Array<index> widths
+    index columnCount
+    TableStyle style
+    index headerRowCount
+    uint8 separator
+    /// Строка вывода собирается здесь, затем печатается или добавляется целиком.
+    TextBuilder line
+}
+
+/// Конец ячейки в `Table.bytes`: такого байта в обычном тексте не бывает.
+constant uint8 CellEnd = 0x1F
+constant uint32 Space = 0x20
+
+extend Table
+{
+    /// Пустая таблица на `rowCapacity` строк и `byteCapacity` байтов значений (UTF-8) в
+    /// регионе `frame`. Рамка — `TableStyle.Lines`, первая строка — заголовок.
+    public function Result<Table, MemoryError> Create(
+        shared Region frame,
+        index rowCapacity,
+        index byteCapacity
+    )
+    {
+        uint8 empty = 0
+        index zero = 0
+        let bytes = try frame.NewArray(byteCapacity, empty)
+        let rowEnds = try frame.NewArray(rowCapacity, zero)
+        let rowIsLine = try frame.NewArray(rowCapacity, false)
+        let alignments = try frame.NewArray(TableMostColumns, TableAlignment.Automatic)
+        let widths = try frame.NewArray(TableMostColumns, zero)
+        // Строка вывода не длиннее: значения, пробелы до ширины (не больше всех значений) и
+        // линии рамки по 3 байта.
+        let line = try TextBuilder.Create(frame, byteCapacity * 3 + TableMostColumns * 10 + 16)
+        return ok(
+            Table{
+                bytes: bytes,
+                byteCount: 0,
+                rowEnds: rowEnds,
+                rowIsLine: rowIsLine,
+                rowCount: 0,
+                skippedRowCount: 0,
+                alignments: alignments,
+                widths: widths,
+                columnCount: 0,
+                style: TableStyle.Lines,
+                headerRowCount: 1,
+                separator: 0x7C,
+                line: line
+            }
+        )
+    }
+
+    /// Добавляет строку: значения через `|` (`"Танк | 12.5 | 300"`, можно `"| Танк | 12.5 |"`).
+    /// Если строк, байтов или столбцов больше, чем помещается, строка не добавляется, а
+    /// считается (`SkippedRowCount`): вывод кончится строкой `…`.
+    public realtime function void AddRow(exclusive this, Text row)
+    {
+        if (!this.TryAddRow(row))
+        {
+            this.skippedRowCount = this.skippedRowCount + 1
+        }
+    }
+
+    /// Сколько строк не поместилось.
+    public realtime function index SkippedRowCount(this)
+    {
+        return this.skippedRowCount
+    }
+
+    realtime function boolean TryAddRow(exclusive this, Text row)
+    {
+        if (this.rowCount == this.rowEnds.count)
+        {
+            return false
+        }
+        let bytes = row.Bytes()
+        // Без `|` по краям: `| a | b |` — то же, что `a | b`.
+        mutable index first = 0
+        mutable index last = bytes.count
+        first = SkipSpaces(bytes, first, last)
+        if (first < last && bytes[first] == this.separator)
+        {
+            first = first + 1
+        }
+        last = SkipSpacesBack(bytes, first, last)
+        if (last > first && bytes[last - 1] == this.separator)
+        {
+            last = last - 1
+        }
+        let start = this.byteCount
+        mutable index written = start
+        mutable index cells = 0
+        mutable index cellStart = first
+        for (let position in first..last + 1)
+        {
+            if (position < last && bytes[position] != this.separator)
+            {
+                continue
+            }
+            let valueStart = SkipSpaces(bytes, cellStart, position)
+            let valueEnd = SkipSpacesBack(bytes, valueStart, position)
+            if (valueEnd - valueStart + 1 > this.bytes.count - written || cells == TableMostColumns)
+            {
+                return false
+            }
+            for (let place in valueStart..valueEnd)
+            {
+                this.bytes[written] = bytes[place]
+                written = written + 1
+            }
+            this.bytes[written] = CellEnd
+            written = written + 1
+            cells = cells + 1
+            cellStart = position + 1
+        }
+        this.byteCount = written
+        this.rowEnds[this.rowCount] = written
+        this.rowIsLine[this.rowCount] = false
+        this.rowCount = this.rowCount + 1
+        this.columnCount = this.columnCount.Maximum(cells)
+        return true
+    }
+
+    /// Добавляет разделительную линию между строками (в Markdown её нет). Строки кончились —
+    /// линия не добавляется.
+    public realtime function void AddLine(exclusive this)
+    {
+        if (this.rowCount == this.rowEnds.count)
+        {
+            return
+        }
+        this.rowEnds[this.rowCount] = this.byteCount
+        this.rowIsLine[this.rowCount] = true
+        this.rowCount = this.rowCount + 1
+    }
+
+    /// Убирает все строки; настройки остаются.
+    public realtime function void Clear(exclusive this)
+    {
+        this.byteCount = 0
+        this.rowCount = 0
+        this.columnCount = 0
+        this.skippedRowCount = 0
+    }
+
+    public realtime function index RowCount(this)
+    {
+        return this.rowCount
+    }
+
+    public realtime function void SetStyle(exclusive this, TableStyle style)
+    {
+        this.style = style
+    }
+
+    /// Сколько первых строк — заголовок (под ним — линия); 0 — заголовка нет.
+    public realtime function void SetHeaderRowCount(exclusive this, index count)
+    {
+        this.headerRowCount = count
+    }
+
+    /// Как стоят значения столбца `column` (с 0). Столбец за `TableMostColumns` не меняется.
+    public realtime function void SetAlignment(
+        exclusive this,
+        index column,
+        TableAlignment alignment
+    )
+    {
+        if (column < TableMostColumns)
+        {
+            this.alignments[column] = alignment
+        }
+    }
+
+    /// Чем разделены ячейки в `AddRow` (знак ASCII; обычно `|`). Для значений с `|` внутри —
+    /// например, табуляция `0x09`.
+    public realtime function void SetSeparator(exclusive this, uint8 separator)
+    {
+        this.separator = separator
+    }
+
+    /// Выводит таблицу в консоль.
+    public may_block function void Print(exclusive this)
+    {
+        this.MeasureColumns()
+        for (let place in 0..this.LineCount())
+        {
+            if (this.RenderLine(place))
+            {
+                Console.PrintUtf8(this.line.Bytes())
+                Console.PrintLine()
+            }
+        }
+        if (this.skippedRowCount > 0)
+        {
+            Console.PrintLine("…")
+        }
+    }
+
+    /// Добавляет таблицу текстом (строки через `\n`) — например, чтобы записать в файл.
+    /// `false` — не поместилась.
+    public realtime function boolean AppendTo(exclusive this, exclusive TextBuilder builder)
+    {
+        this.MeasureColumns()
+        mutable boolean fits = true
+        for (let place in 0..this.LineCount())
+        {
+            if (this.RenderLine(place))
+            {
+                fits = builder.AppendKnownUtf8(this.line.Bytes()) && fits
+                fits = builder.AppendCharacter(0x0A) && fits
+            }
+        }
+        if (this.skippedRowCount > 0)
+        {
+            fits = builder.Append("…\n") && fits
+        }
+        return fits
+    }
+
+    // ----- Вывод -----
+
+    /// Ширина каждого столбца — самое длинное значение — и выравнивание `Automatic`.
+    realtime function void MeasureColumns(exclusive this)
+    {
+        for (let column in 0..this.columnCount)
+        {
+            this.widths[column] = 0
+        }
+        mutable index start = 0
+        for (let row in 0..this.rowCount)
+        {
+            let end = this.rowEnds[row]
+            mutable index column = 0
+            mutable index cellStart = start
+            for (let position in start..end)
+            {
+                if (this.bytes[position] == CellEnd)
+                {
+                    let width = CellCharacterCount(this.bytes, cellStart, position)
+                    this.widths[column] = this.widths[column].Maximum(width)
+                    column = column + 1
+                    cellStart = position + 1
+                }
+            }
+            start = end
+        }
+        // Markdown просит хотя бы три чёрточки под заголовком.
+        if (this.style == TableStyle.Markdown)
+        {
+            for (let column in 0..this.columnCount)
+            {
+                this.widths[column] = this.widths[column].Maximum(3)
+            }
+        }
+    }
+
+    /// Строк вывода: рамка сверху и снизу, линия под заголовком, сами строки.
+    realtime function index LineCount(this)
+    {
+        if (this.columnCount == 0)
+        {
+            return 0
+        }
+        mutable index count = this.rowCount
+        if (this.HasHeaderLine())
+        {
+            count = count + 1
+        }
+        if (this.style == TableStyle.Lines)
+        {
+            count = count + 2
+        }
+        return count
+    }
+
+    realtime function boolean HasHeaderLine(this)
+    {
+        return this.headerRowCount > 0 && this.headerRowCount < this.rowCount
+    }
+
+    /// Собирает в `line` строку вывода номер `place` (с рамкой и линией под заголовком).
+    /// `false` — у этой строки вывода нет (линия между строками в Markdown).
+    realtime function boolean RenderLine(exclusive this, index place)
+    {
+        this.RenderLineParts(place)
+        if (this.style == TableStyle.Simple)
+        {
+            // Без рамки хвостовые пробелы не нужны (пустые значения в конце строки).
+            while (this.line.EndsWithSpace()) maximum_iterations 1000000
+            {
+                let _ = this.line.RemoveLastCharacter()
+            }
+        }
+        return this.line.ByteCount() > 0
+    }
+
+    realtime function void RenderLineParts(exclusive this, index place)
+    {
+        this.line.Clear()
+        mutable index row = place
+        if (this.style == TableStyle.Lines)
+        {
+            if (place == 0)
+            {
+                this.RenderBorder(0x250C, 0x252C, 0x2510)
+                return
+            }
+            if (place == this.LineCount() - 1)
+            {
+                this.RenderBorder(0x2514, 0x2534, 0x2518)
+                return
+            }
+            row = place - 1
+        }
+        if (this.HasHeaderLine())
+        {
+            if (row == this.headerRowCount)
+            {
+                this.RenderHeaderLine()
+                return
+            }
+            if (row > this.headerRowCount)
+            {
+                row = row - 1
+            }
+        }
+        if (this.rowIsLine[row])
+        {
+            this.RenderInnerLine()
+            return
+        }
+        this.RenderRow(row)
+    }
+
+    realtime function void RenderHeaderLine(exclusive this)
+    {
+        if (this.style == TableStyle.Markdown)
+        {
+            let _ = this.line.Append("|")
+            for (let column in 0..this.columnCount)
+            {
+                let alignment = this.ColumnAlignment(column)
+                let left = alignment == TableAlignment.Center
+                let right = alignment == TableAlignment.Right || alignment == TableAlignment.Center
+                mutable index dashes = this.widths[column] + 2
+                if (left)
+                {
+                    let _ = this.line.Append(":")
+                    dashes = dashes - 1
+                }
+                if (right)
+                {
+                    dashes = dashes - 1
+                }
+                this.Repeat(0x2D, dashes)
+                if (right)
+                {
+                    let _ = this.line.Append(":")
+                }
+                let _ = this.line.Append("|")
+            }
+            return
+        }
+        this.RenderInnerLine()
+    }
+
+    /// Линия между строками: `├──┼──┤` у рамки, чёрточки без рамки, ничего в Markdown.
+    realtime function void RenderInnerLine(exclusive this)
+    {
+        if (this.style == TableStyle.Lines)
+        {
+            this.RenderBorder(0x251C, 0x253C, 0x2524)
+        }
+        else if (this.style == TableStyle.Simple)
+        {
+            for (let column in 0..this.columnCount)
+            {
+                if (column > 0)
+                {
+                    this.Repeat(Space, 2)
+                }
+                let width = this.widths[column]
+                this.Repeat(0x2D, width)
+            }
+        }
+    }
+
+    /// Линия рамки: `left`, по `─` на ширину каждого столбца с полями, `middle` между ними,
+    /// `right`.
+    realtime function void RenderBorder(exclusive this, uint32 left, uint32 middle, uint32 right)
+    {
+        let _ = this.line.AppendCharacter(left)
+        for (let column in 0..this.columnCount)
+        {
+            if (column > 0)
+            {
+                let _ = this.line.AppendCharacter(middle)
+            }
+            let width = this.widths[column] + 2
+            this.Repeat(0x2500, width)
+        }
+        let _ = this.line.AppendCharacter(right)
+    }
+
+    realtime function void RenderRow(exclusive this, index row)
+    {
+        mutable index start = 0
+        if (row > 0)
+        {
+            start = this.rowEnds[row - 1]
+        }
+        let end = this.rowEnds[row]
+        mutable index cellStart = start
+        for (let column in 0..this.columnCount)
+        {
+            // Значение столбца: до `CellEnd`; у короткой строки — пусто.
+            mutable index cellEnd = cellStart
+            while (cellEnd < end && this.bytes[cellEnd] != CellEnd) maximum_iterations 1000000
+            {
+                cellEnd = cellEnd + 1
+            }
+            let width = CellCharacterCount(this.bytes, cellStart, cellEnd)
+            let room = this.widths[column] - width
+            mutable index before = 0
+            let alignment = this.ColumnAlignment(column)
+            // Заголовок стоит так же, как значения столбца.
+            if (alignment == TableAlignment.Right)
+            {
+                before = room
+            }
+            else if (alignment == TableAlignment.Center)
+            {
+                before = room / 2
+            }
+            if (this.style == TableStyle.Lines)
+            {
+                let _ = this.line.Append(PartFor(column, "│ ", " │ "))
+            }
+            else if (this.style == TableStyle.Markdown)
+            {
+                let _ = this.line.Append(PartFor(column, "| ", " | "))
+            }
+            else if (column > 0)
+            {
+                this.Repeat(Space, 2)
+            }
+            this.Repeat(Space, before)
+            let _ = this.line.AppendKnownUtf8(this.bytes[cellStart..cellEnd])
+            this.Repeat(Space, room - before)
+            if (cellEnd < end)
+            {
+                cellStart = cellEnd + 1
+            }
+            else
+            {
+                cellStart = end
+            }
+        }
+        if (this.style == TableStyle.Lines)
+        {
+            let _ = this.line.Append(" │")
+        }
+        else if (this.style == TableStyle.Markdown)
+        {
+            let _ = this.line.Append(" |")
+        }
+    }
+
+    /// Выравнивание столбца; `Automatic` — справа, если все значения под заголовком — числа.
+    realtime function TableAlignment ColumnAlignment(this, index column)
+    {
+        let chosen = this.alignments[column]
+        if (chosen != TableAlignment.Automatic)
+        {
+            return chosen
+        }
+        mutable boolean anyNumber = false
+        mutable index start = 0
+        for (let row in 0..this.rowCount)
+        {
+            let end = this.rowEnds[row]
+            if (row >= this.headerRowCount && !this.rowIsLine[row])
+            {
+                // Ячейка `column` этой строки.
+                mutable index cell = 0
+                mutable index cellStart = start
+                for (let position in start..end)
+                {
+                    if (this.bytes[position] != CellEnd)
+                    {
+                        continue
+                    }
+                    if (cell == column && position > cellStart)
+                    {
+                        if (!IsNumber(this.bytes, cellStart, position))
+                        {
+                            return TableAlignment.Left
+                        }
+                        anyNumber = true
+                    }
+                    cell = cell + 1
+                    cellStart = position + 1
+                }
+            }
+            start = end
+        }
+        if (anyNumber)
+        {
+            return TableAlignment.Right
+        }
+        return TableAlignment.Left
+    }
+
+    /// `count` раз символ `character`.
+    realtime function void Repeat(exclusive this, uint32 character, index count)
+    {
+        for (let _ in 0..count)
+        {
+            let _ = this.line.AppendCharacter(character)
+        }
+    }
+}
+
+/// `first` у первого столбца, `other` у остальных.
+realtime function Text PartFor(index column, Text first, Text other)
+{
+    if (column == 0)
+    {
+        return first
+    }
+    return other
+}
+
+/// Первый не пробел в `bytes[start..end]` (или `end`).
+realtime function index SkipSpaces(Array<uint8> bytes, index start, index end)
+{
+    mutable index position = start
+    while (position < end && (bytes[position] == 0x20 || bytes[position] == 0x09)) maximum_iterations 1000000
+    {
+        position = position + 1
+    }
+    return position
+}
+
+/// Конец `bytes[start..end]` без пробелов в хвосте.
+realtime function index SkipSpacesBack(Array<uint8> bytes, index start, index end)
+{
+    mutable index position = end
+    while (position > start && (bytes[position - 1] == 0x20 || bytes[position - 1] == 0x09)) maximum_iterations 1000000
+    {
+        position = position - 1
+    }
+    return position
+}
+
+/// Символов в `bytes[start..end]` (байты продолжения UTF-8 `10xxxxxx` не считаются).
+realtime function index CellCharacterCount(Array<uint8> bytes, index start, index end)
+{
+    mutable index count = 0
+    for (let position in start..end)
+    {
+        if ((bytes[position] & 0xC0) != 0x80)
+        {
+            count = count + 1
+        }
+    }
+    return count
+}
+
+/// Число ли это: знак, цифры с одной точкой или запятой, `%` в конце.
+realtime function boolean IsNumber(Array<uint8> bytes, index start, index end)
+{
+    mutable index position = start
+    if (position < end && (bytes[position] == 0x2D || bytes[position] == 0x2B))
+    {
+        position = position + 1
+    }
+    mutable boolean hasDigit = false
+    mutable boolean hasPoint = false
+    for (let place in position..end)
+    {
+        let byte = bytes[place]
+        if (byte >= 0x30 && byte <= 0x39)
+        {
+            hasDigit = true
+        }
+        else if ((byte == 0x2E || byte == 0x2C) && !hasPoint)
+        {
+            hasPoint = true
+        }
+        else if (byte == 0x25 && place + 1 == end)
+        {
+            continue
+        }
+        else
+        {
+            return false
+        }
+    }
+    return hasDigit
+}

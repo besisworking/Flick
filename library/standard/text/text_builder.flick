@@ -266,6 +266,34 @@ extend TextBuilder
         return true
     }
 
+    /// Байты, о которых известно, что это UTF-8 (части других текстов). `false` — не
+    /// поместились; тогда ничего не добавлено.
+    realtime function boolean AppendKnownUtf8(exclusive this, Array<uint8> bytes)
+    {
+        if (bytes.count > this.buffer.count - this.count)
+        {
+            return false
+        }
+        for (let byte in bytes)
+        {
+            this.buffer[this.count] = byte
+            this.count = this.count + 1
+        }
+        return true
+    }
+
+    /// Кончается ли собранное пробелом.
+    realtime function boolean EndsWithSpace(this)
+    {
+        return this.count > 0 && this.buffer[this.count - 1] == 0x20
+    }
+
+    /// Собранные байты UTF-8 (часть буфера, без копии): для `Console.PrintUtf8`.
+    public realtime function Array<uint8> Bytes(this)
+    {
+        return this.buffer[0..this.count]
+    }
+
     /// Собранный текст — копия в регионе `frame`; сборщиком можно пользоваться дальше.
     public function Result<Text, TextError> ToText(this, shared Region frame)
     {

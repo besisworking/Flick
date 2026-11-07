@@ -88,6 +88,9 @@ pub struct TypedProgram {
     pub group_plans: HashMap<SymbolId, GroupPlan>,
     /// Шейдеры видеокарты (`vertex function`, `fragment function`).
     pub shaders: HashMap<SymbolId, syntax_tree::ShaderStage>,
+    /// Тексты со значениями, переданные в параметр `Text` (`builder.Append($"…{x}…")`): они
+    /// живут только во время вызова — во временной памяти, без региона.
+    pub temporary_texts: BTreeSet<Location>,
     /// Сообщения для каждого файла: `diagnostics[file.0]`.
     pub diagnostics: Vec<Vec<Diagnostic>>,
 }

@@ -1337,6 +1337,20 @@ pub enum Operation {
         fraction_digits: Vec<Option<u8>>,
         result: EnumId,
     },
+    /// Место во временной памяти текстов (`index`): до него `TextTemporaryRelease` её и
+    /// вернёт.
+    TextTemporaryMark,
+    /// Значения текстом подряд — во временной памяти, без региона: текст со значениями,
+    /// переданный в параметр `Text` (`builder.Append($"…{x}…")`). Живёт до
+    /// `TextTemporaryRelease` после вызова.
+    TextTemporary {
+        values: Vec<ValueId>,
+        fraction_digits: Vec<Option<u8>>,
+    },
+    /// Возвращает временную память текстов к месту `mark`.
+    TextTemporaryRelease {
+        mark: ValueId,
+    },
     /// Число из текста: `Option` с раскладкой `result`, `None`, если не число или не
     /// помещается в тип.
     TextParse {
@@ -1393,6 +1407,7 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
     match operation {
         Operation::Constant(_)
         | Operation::StackSlot { .. }
+        | Operation::TextTemporaryMark
         | Operation::ReadTimestampCounter
         | Operation::TimestampCounterFrequency
         | Operation::ProcessorFeatures
@@ -1482,6 +1497,8 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
             visit(region);
             values.iter_mut().for_each(visit);
         }
+        Operation::TextTemporary { values, .. } => values.iter_mut().for_each(visit),
+        Operation::TextTemporaryRelease { mark } => visit(mark),
         Operation::Parallel { calls } => calls
             .iter_mut()
             .flat_map(|call| call.arguments.iter_mut())

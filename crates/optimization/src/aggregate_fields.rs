@@ -90,6 +90,9 @@ fn may_write_memory(operation: &Operation) -> bool {
             | Operation::Parallel { .. }
             | Operation::TextConcatenate { .. }
             | Operation::TextFormat { .. }
+            | Operation::TextTemporaryMark
+            | Operation::TextTemporary { .. }
+            | Operation::TextTemporaryRelease { .. }
             | Operation::TextFromBytes { .. }
             | Operation::PauseProcessor
             | Operation::MemoryBarrier

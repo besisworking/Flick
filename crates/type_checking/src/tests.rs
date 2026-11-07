@@ -741,7 +741,7 @@ fn texts_with_values_go_only_where_they_are_written() {
     assert_eq!(
         analysis.messages(),
         vec![
-            "error: a text with values needs memory, so it is written only where it goes",
+            "error: a text with values has no memory of its own, so it is written only as an argument",
             "error: a text shows numbers, `boolean`, `Text` and vectors, found `Point`",
             "error: digits after the point are for fractions, but this is `int32`",
             "error: a text shows at most 17 digits after the point",

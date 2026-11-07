@@ -170,6 +170,9 @@ pub const TEXT_FORMAT_NAME: &str = "flick_runtime_text_format";
 /// Число из текста: `parse(адрес, число байтов, вид, бит, out_целое, out_дробное)` → 1 или 0;
 /// вид: 0 целое со знаком, 1 без знака, 2 `float32`, 3 `float64`.
 pub const TEXT_PARSE_NAME: &str = "flick_runtime_text_parse";
+/// Временная память текстов со значениями в аргументах: место и возврат к месту.
+pub const TEXT_TEMPORARY_MARK_NAME: &str = "flick_runtime_text_temporary_mark";
+pub const TEXT_TEMPORARY_RELEASE_NAME: &str = "flick_runtime_text_temporary_release";
 /// Отпечаток текста: `hash(адрес, число байтов) → u64`.
 pub const TEXT_HASH_NAME: &str = "flick_runtime_text_hash";
 pub const TEXT_ORDER_NAME: &str = "flick_runtime_text_order";

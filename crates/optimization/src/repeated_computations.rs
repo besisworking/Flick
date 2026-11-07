@@ -156,6 +156,9 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::TextConcatenate { .. }
         | Operation::TextFromBytes { .. }
         | Operation::TextFormat { .. }
+        | Operation::TextTemporaryMark
+        | Operation::TextTemporary { .. }
+        | Operation::TextTemporaryRelease { .. }
         | Operation::DeviceRead { .. }
         | Operation::DeviceWrite { .. }
         // Чтение байтов может остановить программу (номер за концом) и читает память.

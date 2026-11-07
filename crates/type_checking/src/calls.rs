@@ -2562,6 +2562,27 @@ impl Checker<'_> {
     /// `Console.PrintLine()` — только перевод строки.
     fn console_call(&mut self, method_name: &str, arguments: &[Argument], span: Span) -> Type {
         let callee = format!("Console.{method_name}");
+        // `Console.PrintUtf8(bytes)`: байты, собранные в буфере (`TextBuilder`, таблица), —
+        // текстом, без копии в регион.
+        if method_name == "PrintUtf8" {
+            let Some(array) = self.library.array else {
+                return Type::void();
+            };
+            let bytes = Type::Named {
+                symbol: array,
+                arguments: vec![Type::Primitive(Primitive::UInt8)],
+            };
+            match arguments {
+                [argument] => {
+                    self.check_expression_against(&argument.value, &bytes);
+                }
+                _ => {
+                    self.error(span, format!("`{callee}` takes one `Array<uint8>`"), None);
+                    self.check_loose_arguments(arguments);
+                }
+            }
+            return Type::void();
+        }
         match arguments {
             [] if method_name == "PrintLine" => {}
             [argument] => {
@@ -2962,6 +2983,18 @@ impl Checker<'_> {
                 continue;
             };
             let expected_argument = inference.apply_known(&parameter.field_type);
+            // `builder.Append($"Счёт: {score}")`: текст со значениями в параметр `Text` живёт
+            // во временной памяти, пока идёт вызов (проверка памяти следит, что функция его
+            // не оставляет у себя).
+            if matches!(argument.value.kind, ExpressionKind::TextTemplate(_))
+                && expected_argument
+                    .as_ref()
+                    .is_some_and(|expected| *expected == self.text_type())
+            {
+                self.template_allowed_at = Some(argument.value.span);
+                let location = self.location(argument.value.span);
+                self.temporary_texts.insert(location);
+            }
             let actual = self.check_expression(&argument.value, expected_argument.as_ref());
             if !inference.unify(&parameter.field_type, &actual) {
                 let expected_type = inference

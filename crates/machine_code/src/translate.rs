@@ -37,6 +37,8 @@ struct ExternalFunctions {
     read_timestamp_counter: Option<FuncRef>,
     /// Функции текста: склейка, значение текстом, число из текста.
     text_functions: Option<[FuncRef; 3]>,
+    /// Временная память текстов: место и возврат к месту.
+    text_temporaries: Option<[FuncRef; 2]>,
     /// Отпечаток текста.
     text_hash: Option<FuncRef>,
     /// Раздел региона: функция среды выполнения.
@@ -247,6 +249,7 @@ fn declare_external_functions<M: CodeModule>(
             operation,
             Operation::TextConcatenate { .. }
                 | Operation::TextFormat { .. }
+                | Operation::TextTemporary { .. }
                 | Operation::TextParse { .. }
         )
     }) {
@@ -290,6 +293,30 @@ fn declare_external_functions<M: CodeModule>(
                 signature.params.push(AbiParam::new(parameter));
             }
             signature.returns.push(AbiParam::new(types::I8));
+            let id = target
+                .declare_function(name, Linkage::Import, &signature)
+                .map_err(|error| error.to_string())?;
+            references.push(target.declare_func_in_func(id, &mut context.func));
+        }
+        references.try_into().ok()
+    } else {
+        None
+    };
+    let text_temporaries = if uses(|operation| {
+        matches!(
+            operation,
+            Operation::TextTemporaryMark | Operation::TextTemporaryRelease { .. }
+        )
+    }) {
+        let mut mark = target.make_signature();
+        mark.returns.push(AbiParam::new(types::I64));
+        let mut release = target.make_signature();
+        release.params.push(AbiParam::new(types::I64));
+        let mut references = Vec::new();
+        for (name, signature) in [
+            (crate::TEXT_TEMPORARY_MARK_NAME, mark),
+            (crate::TEXT_TEMPORARY_RELEASE_NAME, release),
+        ] {
             let id = target
                 .declare_function(name, Linkage::Import, &signature)
                 .map_err(|error| error.to_string())?;
@@ -784,6 +811,7 @@ fn declare_external_functions<M: CodeModule>(
         run_parallel,
         print,
         text_functions,
+        text_temporaries,
         text_hash,
         text_order,
         text_from_bytes,
@@ -1795,6 +1823,27 @@ impl Translator<'_, '_> {
                 fraction_digits,
                 result,
             } => Some(self.translate_text_format(*region, values, fraction_digits, *result)?),
+            Operation::TextTemporaryMark => {
+                let [mark, _] = self
+                    .external
+                    .text_temporaries
+                    .ok_or("the temporary texts are not declared")?;
+                let call = self.builder.ins().call(mark, &[]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Operation::TextTemporary {
+                values,
+                fraction_digits,
+            } => Some(self.translate_text_temporary(values, fraction_digits)?),
+            Operation::TextTemporaryRelease { mark } => {
+                let [_, release] = self
+                    .external
+                    .text_temporaries
+                    .ok_or("the temporary texts are not declared")?;
+                let mark = self.value(*mark)?;
+                self.builder.ins().call(release, &[mark]);
+                None
+            }
             Operation::TextParse { text, result } => {
                 Some(self.translate_text_parse(*text, *result)?)
             }
@@ -2927,6 +2976,34 @@ impl Translator<'_, '_> {
         self.text_result(result, succeeded, new_text)
     }
 
+    /// Текст со значениями во временной памяти: те же части, что у `TextFormat`, но без
+    /// региона (пустой указатель) — среда кладёт текст во временную память. Ответ — ручка
+    /// текста.
+    fn translate_text_temporary(
+        &mut self,
+        values: &[ValueId],
+        fraction_digits: &[Option<u8>],
+    ) -> TranslationResult<Value> {
+        let [_, format, _] = self
+            .external
+            .text_functions
+            .ok_or("the text functions are not declared")?;
+        let no_region = self.builder.ins().iconst(self.pointer, 0);
+        let new_text = self.new_slot(&IrType::Text);
+        for (position, value) in values.iter().enumerate() {
+            let is_last = position + 1 == values.len();
+            let digits = fraction_digits.get(position).copied().flatten();
+            let (kind, extra, integer, floats) = self.text_format_piece(*value, digits)?;
+            let is_last = self.builder.ins().iconst(types::I8, i64::from(is_last));
+            let arguments = [
+                no_region, kind, extra, integer, floats[0], floats[1], floats[2], floats[3],
+                new_text, is_last,
+            ];
+            self.builder.ins().call(format, &arguments);
+        }
+        Ok(new_text)
+    }
+
     /// Вид значения для `flick_runtime_text_format`: номер вида, добавка, целое и дробные.
     /// Цифры после точки — в добавке: у дробного — цифры + 1, у вектора — с восьмого бита.
     fn text_format_piece(
@@ -3113,6 +3190,11 @@ impl Translator<'_, '_> {
                         self.builder
                             .ins()
                             .load(types::I64, memory_flags(), machine_value, 8);
+                    self.builder.ins().call(text, &[address, count]);
+                }
+                // `Console.PrintUtf8(bytes)`: ручка массива устроена как ручка текста.
+                IrType::Array(_) => {
+                    let (address, count) = self.array_parts_of(value)?;
                     self.builder.ins().call(text, &[address, count]);
                 }
                 IrType::Vector(lanes) => {

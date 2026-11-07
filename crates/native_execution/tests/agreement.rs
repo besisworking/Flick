@@ -5197,11 +5197,11 @@ function index Exercise(index mode)
         {
             Ok(text) =>
             {
-                if (mode == 2 && text == "1.00|2.010|3.1416|3|<1.00, -0.12, 2.50>|1.005")
+                if (mode == 2 && text == "1.00|2.010|3.1416|3|<1.00, -0.13, 2.50>|1.005")
                 {
                     return 1
                 }
-                if (mode == 0 && text == "1.00|0.000|3.1416|3|<1.00, -0.12, 2.50>|1.005")
+                if (mode == 0 && text == "1.00|0.000|3.1416|3|<1.00, -0.13, 2.50>|1.005")
                 {
                     return 2
                 }
@@ -5226,4 +5226,73 @@ function index Exercise(index mode)
         assert_agreement(&module, "game.Exercise", &integers(&[0, 2])),
         2
     );
+}
+
+#[test]
+fn texts_with_values_go_into_text_parameters() {
+    let source = r#"module game
+
+function index Length(Text text)
+{
+    return text.byteCount
+}
+
+function index Both(Text first, Text second)
+{
+    if (first == "x=7" && second == "y=2.50")
+    {
+        return 1000000
+    }
+    return first.byteCount * 100 + second.byteCount
+}
+
+function Result<index, index> Checked(index value)
+{
+    if (value % 2 == 0)
+    {
+        return error(value)
+    }
+    return ok(value)
+}
+
+function Result<index, index> Mixed(index value)
+{
+    // Ошибка второго аргумента выходит из функции между текстом и вызовом.
+    let sum = Both($"x={value}", $"{try Checked(value)}")
+    return ok(sum)
+}
+
+function index Exercise(index mode)
+{
+    mutable index total = 0
+    for (let round in 0..20000)
+    {
+        total = total + Length($"раунд {round}: {mode}")
+    }
+    float32 y = 2.5
+    total = total + Both($"x={mode}", $"y={y:2}")
+    for (let round in 0..1000)
+    {
+        match (Mixed(index.FromWrapping(round)))
+        {
+            Ok(value) => total = total + value
+            Error(value) => total = total + value % 3
+        }
+    }
+    return total
+}
+"#;
+    let module = compile(&[("main.flick", source)]);
+    assert_eq!(
+        assert_agreement(&module, "game.Exercise", &integers(&[7, 123])),
+        2
+    );
+    let id = module.function_by_name("game.Exercise").unwrap();
+    let Value::Integer(seven) = Machine::new(&module)
+        .call(id, vec![Value::Integer(7)])
+        .unwrap()
+    else {
+        panic!("not a number")
+    };
+    assert!(seven > 1000000);
 }

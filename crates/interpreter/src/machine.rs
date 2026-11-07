@@ -1344,6 +1344,20 @@ impl<'module> Machine<'module> {
                 let joined = format!("{first}{second}");
                 self.text_in_region(&get(values, *region)?, joined, *result)
             }
+            // Временная память текстов в интерпретаторе не нужна: текст — обычное значение.
+            Operation::TextTemporaryMark => Ok(Value::Integer(0)),
+            Operation::TextTemporaryRelease { .. } => Ok(Value::Unit),
+            Operation::TextTemporary {
+                values: parts,
+                fraction_digits,
+            } => {
+                let mut shown = String::new();
+                for (part, digits) in parts.iter().zip(fraction_digits) {
+                    let part_type = function.value_type(*part).clone();
+                    shown.push_str(&show_value_with(get(values, *part)?, &part_type, *digits)?);
+                }
+                Ok(Value::Text(shown.into()))
+            }
             Operation::TextFormat {
                 region,
                 values: parts,
@@ -1374,7 +1388,20 @@ impl<'module> Machine<'module> {
                 fraction_digits,
                 newline,
             } => {
-                if let Some(value) = value {
+                if let Some(value) = value
+                    && let IrType::Array(_) = function.value_type(*value)
+                {
+                    // `Console.PrintUtf8(bytes)`.
+                    let bytes = self
+                        .array_elements(&get(values, *value)?)?
+                        .iter()
+                        .map(|byte| match byte {
+                            Value::Integer(byte) => u8::try_from(*byte).unwrap_or(0),
+                            _ => 0,
+                        })
+                        .collect::<Vec<u8>>();
+                    self.output.push_str(&String::from_utf8_lossy(&bytes));
+                } else if let Some(value) = value {
                     let value_type = function.value_type(*value).clone();
                     let shown =
                         show_value_with(get(values, *value)?, &value_type, *fraction_digits)?;

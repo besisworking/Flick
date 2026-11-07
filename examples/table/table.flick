@@ -1,0 +1,38 @@
+module report
+
+import standard.text.Table
+import standard.text.TableStyle
+
+/// Таблица в консоли: `flick run examples/table`.
+may_block function int32 Main()
+{
+    let names = ["Танк", "Вертолёт", "Пехота", "Артиллерия"]
+    let speeds = [12.5, 150.0, 4.25, 8.0]
+    let prices = [300, 1200, 50, 450]
+    region frame capacity 64 * 1024
+    {
+        match (Table.Create(frame, 16, 2048))
+        {
+            Ok(created) =>
+            {
+                var table = created
+                table.AddRow("Отряд | Скорость, км/ч | Цена | Цена за км/ч")
+                mutable int32 total = 0
+                for (let place in 0..names.count)
+                {
+                    let perSpeed = float32.FromNearest(prices[place]) / speeds[place]
+                    table.AddRow($"{names[place]} | {speeds[place]:1} | {prices[place]} | {perSpeed:2}")
+                    total = total + prices[place]
+                }
+                table.AddLine()
+                table.AddRow($"Итого | | {total} |")
+                table.Print()
+                Console.PrintLine()
+                table.SetStyle(TableStyle.Simple)
+                table.Print()
+            }
+            Error(_) => return 1
+        }
+    }
+    return 0
+}

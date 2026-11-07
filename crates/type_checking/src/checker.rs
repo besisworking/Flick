@@ -1,7 +1,7 @@
 //! Состояние проверки типов и общие части: сведения об объявлениях, сообщения,
 //! названия типов для людей и классификация типов по допустимым операциям.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use diagnostics::Diagnostic;
 use name_resolution::{ModuleId, ProgramFile, Resolution, ResolvedProgram, SymbolId, SymbolKind};
@@ -190,6 +190,8 @@ pub(crate) struct Checker<'a> {
     /// Где сейчас можно написать текст со значениями (`Console.Print($"{x}")`,
     /// `frame.TextOf($"{x}")`): диапазон этого аргумента.
     pub(crate) template_allowed_at: Option<Span>,
+    /// Тексты со значениями в аргументах `Text` (`TypedProgram::temporary_texts`).
+    pub(crate) temporary_texts: BTreeSet<Location>,
     pub(crate) library: LibraryTypes,
     /// Типы локальных имён: параметров, переменных, переменных циклов и шаблонов.
     pub(crate) local_types: HashMap<SymbolId, Type>,
@@ -262,6 +264,7 @@ impl<'a> Checker<'a> {
             type_parameter_names: HashMap::new(),
             type_parameter_contracts: HashMap::new(),
             template_allowed_at: None,
+            temporary_texts: BTreeSet::new(),
             library: LibraryTypes::default(),
             local_types: HashMap::new(),
             local_access: HashMap::new(),
@@ -703,6 +706,7 @@ impl<'a> Checker<'a> {
             gpu_runs: self.gpu_runs,
             gpu_draws: self.gpu_draws,
             shaders: self.shaders,
+            temporary_texts: self.temporary_texts,
             diagnostics: self.diagnostics,
         }
     }

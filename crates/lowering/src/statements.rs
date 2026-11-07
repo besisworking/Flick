@@ -257,6 +257,13 @@ impl Lowerer<'_> {
         if state.builder.is_current_terminated() {
             return;
         }
+        if keep == 0
+            && let Some(mark) = state.temporary_mark
+        {
+            state
+                .builder
+                .append(Operation::TextTemporaryRelease { mark }, IrType::Unit);
+        }
         let to_release: Vec<OpenRegion> = state.regions[keep..].iter().rev().copied().collect();
         for region in to_release {
             close_region(state, region);

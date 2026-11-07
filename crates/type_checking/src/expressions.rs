@@ -109,9 +109,9 @@ impl Checker<'_> {
                 if self.template_allowed_at != Some(expression.span) {
                     self.error(
                         expression.span,
-                        "a text with values needs memory, so it is written only where it goes".to_string(),
+                        "a text with values has no memory of its own, so it is written only as an argument".to_string(),
                         Some(
-                            "print it with `Console.Print($\"...\")` or make it in a region: `try frame.TextOf($\"...\")`"
+                            "pass it to a `Text` parameter (`builder.Append($\"...\")`), print it (`Console.Print($\"...\")`) or make it in a region: `try frame.TextOf($\"...\")`"
                                 .to_string(),
                         ),
                     );

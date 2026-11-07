@@ -1265,6 +1265,26 @@ impl FunctionVerifier<'_> {
                 self.expect_type(*second, &IrType::Text, "the second text");
                 self.expect_result(&result_type, &IrType::Enum(*result));
             }
+            Operation::TextTemporaryMark => {
+                self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
+            }
+            Operation::TextTemporary {
+                values,
+                fraction_digits,
+            } => {
+                if fraction_digits.len() != values.len() || values.is_empty() {
+                    self.error("`text_temporary` needs digits for each of its values".to_string());
+                }
+                self.expect_result(&result_type, &IrType::Text);
+            }
+            Operation::TextTemporaryRelease { mark } => {
+                self.expect_type(
+                    *mark,
+                    &IrType::Integer(crate::IntegerType::INDEX),
+                    "the mark",
+                );
+                self.expect_result(&result_type, &IrType::Unit);
+            }
             Operation::TextFormat {
                 region,
                 values,
@@ -1312,6 +1332,7 @@ impl FunctionVerifier<'_> {
                                 | IrType::Float64
                                 | IrType::Text
                                 | IrType::Vector(_)
+                                | IrType::Array(_)
                         );
                         if !printable {
                             self.error(format!("v{} cannot be printed", value.0));
