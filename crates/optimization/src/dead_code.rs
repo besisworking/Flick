@@ -121,7 +121,7 @@ pub(crate) fn is_removable(operation: &Operation, value_types: &[IrType]) -> boo
         | Operation::FileWrite { .. }
         | Operation::FileExists { .. }
         | Operation::FileChange { .. }
-        | Operation::ClockNanoseconds
+        | Operation::ClockRead { .. }
         | Operation::ClockSleep { .. }
         | Operation::GpuHostAccess { .. }
         | Operation::Screen { .. }

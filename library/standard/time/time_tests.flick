@@ -1,0 +1,202 @@
+module standard.time
+
+import standard.text.TextBuilder
+
+/// Наносекунды момента по UTC: 1970 + `seconds` секунд.
+function int64 AtSecond(int64 seconds)
+{
+    return seconds * 1000000000
+}
+
+test DateTimeOfKnowsFamousMoments
+{
+    let start = DateTimeOf(0, 0)
+    Test.ExpectEqual(start.year, 1970)
+    Test.ExpectEqual(start.month, 1)
+    Test.ExpectEqual(start.day, 1)
+    Test.ExpectEqual(start.hour, 0)
+    Test.Expect(start.weekday == Weekday.Thursday)
+    // 2000-02-29 12:34:56.789 UTC — вторник, високосный день века, делящегося на 400.
+    let leap = DateTimeOf(AtSecond(951827696) + 789000000, 0)
+    Test.ExpectEqual(leap.year, 2000)
+    Test.ExpectEqual(leap.month, 2)
+    Test.ExpectEqual(leap.day, 29)
+    Test.ExpectEqual(leap.hour, 12)
+    Test.ExpectEqual(leap.minute, 34)
+    Test.ExpectEqual(leap.second, 56)
+    Test.ExpectEqual(leap.nanosecond, 789000000)
+    Test.Expect(leap.weekday == Weekday.Tuesday)
+    // За наносекунду до 1970 года — 31 декабря 1969, среда.
+    let before = DateTimeOf(-1, 0)
+    Test.ExpectEqual(before.year, 1969)
+    Test.ExpectEqual(before.month, 12)
+    Test.ExpectEqual(before.day, 31)
+    Test.ExpectEqual(before.second, 59)
+    Test.ExpectEqual(before.nanosecond, 999999999)
+    Test.Expect(before.weekday == Weekday.Wednesday)
+}
+
+/// Сверено с Python `datetime`: века без 29 февраля и края диапазона `int64`.
+test CenturiesFollowTheGregorianRule
+{
+    // 1900 не високосный: за 28 февраля сразу 1 марта, четверг.
+    let march1900 = DateTimeOf(AtSecond(-2203891200), 0)
+    Test.ExpectEqual(march1900.year, 1900)
+    Test.ExpectEqual(march1900.month, 3)
+    Test.ExpectEqual(march1900.day, 1)
+    Test.Expect(march1900.weekday == Weekday.Thursday)
+    let february2100 = DateTimeOf(AtSecond(4107456000) + AtSecond(86399), 0)
+    Test.ExpectEqual(february2100.month, 2)
+    Test.ExpectEqual(february2100.day, 28)
+    Test.ExpectEqual(february2100.hour, 23)
+    Test.Expect(february2100.weekday == Weekday.Sunday)
+    Test.ExpectEqual(DateTimeOf(AtSecond(4107456000) + AtSecond(86400), 0).month, 3)
+    let march1700 = DateTimeOf(AtSecond(-8515238400), 0)
+    Test.ExpectEqual(march1700.year, 1700)
+    Test.ExpectEqual(march1700.month, 3)
+    Test.Expect(march1700.weekday == Weekday.Monday)
+    let last = DateTimeOf(AtSecond(9223286400), 0)
+    Test.ExpectEqual(last.year, 2262)
+    Test.ExpectEqual(last.month, 4)
+    Test.ExpectEqual(last.day, 11)
+    Test.Expect(last.weekday == Weekday.Friday)
+}
+
+test OffsetMovesTheLocalTimeAcrossMidnight
+{
+    // 2026-11-07 21:30 UTC — в Москве (UTC+3) уже воскресенье, 8 ноября, 00:30.
+    let utc = DateTimeOf(AtSecond(1794087000), 0)
+    Test.ExpectEqual(utc.day, 7)
+    Test.ExpectEqual(utc.hour, 21)
+    Test.Expect(utc.weekday == Weekday.Saturday)
+    let moscow = DateTimeOf(AtSecond(1794087000), 10800)
+    Test.ExpectEqual(moscow.day, 8)
+    Test.ExpectEqual(moscow.hour, 0)
+    Test.ExpectEqual(moscow.minute, 30)
+    Test.Expect(moscow.weekday == Weekday.Sunday)
+    // Нью-Йорк зимой (UTC−5): ещё 16:30 субботы.
+    let newYork = DateTimeOf(AtSecond(1794087000), -18000)
+    Test.ExpectEqual(newYork.day, 7)
+    Test.ExpectEqual(newYork.hour, 16)
+}
+
+test UnixNanosecondsOfIsTheInverse
+{
+    // Мелкий шаг (чуть больше 3 суток, 1963–1980) проходит все дни недели и месяцы,
+    // крупный (около 105 суток) — весь диапазон `int64`, 1678–2261, с веками 1700–2200.
+    for (let pass in 0..2)
+    {
+        mutable int64 scale = 263000123456789
+        if (pass == 1)
+        {
+            scale = 9100000000123457
+        }
+        mutable int64 moment = -scale * 1000
+        for (let _ in 0..2000)
+        {
+            moment = moment + scale
+            for (let offset in [0, 10800, -18000, 50400])
+            {
+                let local = DateTimeOf(moment, offset)
+                match (UnixNanosecondsOf(local, offset))
+                {
+                    Some(back) => Test.ExpectEqual(back, moment)
+                    None => Test.Expect(false)
+                }
+            }
+        }
+    }
+}
+
+test UnixNanosecondsOfRejectsImpossibleDates
+{
+    let fine = DateTime{
+        year: 2024,
+        month: 2,
+        day: 29,
+        hour: 23,
+        minute: 59,
+        second: 59,
+        nanosecond: 0,
+        weekday: Weekday.Monday
+    }
+    Test.Expect(UnixNanosecondsOf(fine, 0).IsSome())
+    var wrong = fine
+    wrong.year = 2023
+    Test.Expect(UnixNanosecondsOf(wrong, 0).IsNone())
+    wrong = fine
+    wrong.month = 13
+    Test.Expect(UnixNanosecondsOf(wrong, 0).IsNone())
+    wrong = fine
+    wrong.hour = 24
+    Test.Expect(UnixNanosecondsOf(wrong, 0).IsNone())
+    wrong = fine
+    wrong.nanosecond = 1000000000
+    Test.Expect(UnixNanosecondsOf(wrong, 0).IsNone())
+    // 2263 год уже не помещается в `int64` наносекунд.
+    wrong = fine
+    wrong.year = 2263
+    Test.Expect(UnixNanosecondsOf(wrong, 0).IsNone())
+}
+
+test LeapYearsAndMonthLengths
+{
+    Test.Expect(IsLeapYear(2024))
+    Test.Expect(IsLeapYear(2000))
+    Test.Expect(!IsLeapYear(1900))
+    Test.Expect(!IsLeapYear(2026))
+    Test.ExpectEqual(DaysInMonth(2026, 2), 28)
+    Test.ExpectEqual(DaysInMonth(2024, 2), 29)
+    Test.ExpectEqual(DaysInMonth(2026, 11), 30)
+    Test.ExpectEqual(DaysInMonth(2026, 12), 31)
+    Test.ExpectEqual(DaysInMonth(2026, 0), 0)
+}
+
+test DateTimeIsWrittenAsIso8601
+{
+    region frame capacity 256
+    {
+        match (TextBuilder.Create(frame, 64))
+        {
+            Ok(created) =>
+            {
+                var line = created
+                let moment = DateTimeOf(AtSecond(1794073103), 10800)
+                Test.Expect(moment.AppendTo(line))
+                match (line.ToText(frame))
+                {
+                    Ok(text) => Test.Expect(text == "2026-11-07 20:38:23")
+                    Error(_) => Test.Expect(false)
+                }
+                line.Clear()
+                let early = DateTime{
+                    year: 7,
+                    month: 3,
+                    day: 4,
+                    hour: 5,
+                    minute: 6,
+                    second: 7,
+                    nanosecond: 0,
+                    weekday: Weekday.Monday
+                }
+                Test.Expect(early.AppendDateTo(line))
+                Test.Expect(line.AppendCharacter(0x54))
+                Test.Expect(early.AppendTimeTo(line))
+                match (line.ToText(frame))
+                {
+                    Ok(text) => Test.Expect(text == "0007-03-04T05:06:07")
+                    Error(_) => Test.Expect(false)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test TheClockTellsAPlausibleDate
+{
+    let now = UtcNow()
+    Test.Expect(now.year >= 2026 && now.year < 2200)
+    let offset = Clock.LocalOffsetSeconds()
+    Test.Expect(offset >= -50400 && offset <= 50400)
+}

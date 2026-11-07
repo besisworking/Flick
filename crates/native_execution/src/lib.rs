@@ -20,17 +20,16 @@ use cranelift_module::default_libcall_names;
 use intermediate_representation::{FunctionId, IrType, Module, text_format};
 use machine_code::{
     AUDIO_CLOSE_NAME, AUDIO_FRAMES_WANTED_NAME, AUDIO_IS_OPEN_NAME, AUDIO_OPEN_NAME,
-    AUDIO_WRITE_NAME, CLOCK_NANOSECONDS_NAME, CLOCK_SLEEP_NAME, CodeGenerationError,
-    DMA_ALLOCATE_NAME, DMA_RELEASE_NAME, FILE_CHANGE_NAME, FILE_EXISTS_NAME, FILE_READ_NAME,
-    FILE_WRITE_NAME, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, GAMEPAD_AXIS_NAME,
-    GAMEPAD_QUERY_NAME, GAMEPAD_VIBRATE_NAME, KEEP_VALUE_NAME, NETWORK_RESOLVE_NAME,
-    NETWORK_RESOLVED_ADDRESS_NAME, NETWORK_UDP_CLOSE_NAME, NETWORK_UDP_OPEN_NAME,
-    NETWORK_UDP_PORT_NAME, NETWORK_UDP_RECEIVE_NAME, NETWORK_UDP_SEND_NAME,
-    NETWORK_UDP_SENDER_NAME, PAUSE_PROCESSOR_NAME, PORT_READ_NAME, PORT_WRITE_NAME,
-    PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME,
-    PRINT_VECTOR_NAME, PROCESSOR_FEATURES_NAME, READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME,
-    REGION_PARTITION_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap, SCREEN_CLOSE_NAME,
-    SCREEN_MOUSE_NAME, SCREEN_OPEN_NAME, SCREEN_QUERY_NAME, SCREEN_SHOW_NAME,
+    AUDIO_WRITE_NAME, CLOCK_READ_NAME, CLOCK_SLEEP_NAME, CodeGenerationError, DMA_ALLOCATE_NAME,
+    DMA_RELEASE_NAME, FILE_CHANGE_NAME, FILE_EXISTS_NAME, FILE_READ_NAME, FILE_WRITE_NAME,
+    FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, GAMEPAD_AXIS_NAME, GAMEPAD_QUERY_NAME,
+    GAMEPAD_VIBRATE_NAME, KEEP_VALUE_NAME, NETWORK_RESOLVE_NAME, NETWORK_RESOLVED_ADDRESS_NAME,
+    NETWORK_UDP_CLOSE_NAME, NETWORK_UDP_OPEN_NAME, NETWORK_UDP_PORT_NAME, NETWORK_UDP_RECEIVE_NAME,
+    NETWORK_UDP_SEND_NAME, NETWORK_UDP_SENDER_NAME, PAUSE_PROCESSOR_NAME, PORT_READ_NAME,
+    PORT_WRITE_NAME, PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME,
+    PRINT_TEXT_NAME, PRINT_VECTOR_NAME, PROCESSOR_FEATURES_NAME, READ_TIMESTAMP_COUNTER_NAME,
+    REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap,
+    SCREEN_CLOSE_NAME, SCREEN_MOUSE_NAME, SCREEN_OPEN_NAME, SCREEN_QUERY_NAME, SCREEN_SHOW_NAME,
     SCREEN_TYPED_TEXT_NAME, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME,
     TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME,
     TRAP_HANDLER_NAME, compile_functions, define_entry_trampoline, reachable_functions,
@@ -633,13 +632,9 @@ extern "C" fn flick_runtime_file_change(
     }
 }
 
-/// Монотонные наносекунды от первого обращения к часам.
-extern "C" fn flick_runtime_clock_nanoseconds() -> u64 {
-    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    STARTED
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_nanos() as u64
+/// Показание часов по номеру `ClockReading` (у монотонных — биты `uint64`).
+extern "C" fn flick_runtime_clock_read(reading: u8) -> i64 {
+    system_clock::ClockReading::of_number(reading).map_or(0, system_clock::ClockReading::read)
 }
 
 extern "C" fn flick_runtime_clock_sleep(microseconds: u64) {
@@ -1347,10 +1342,7 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     builder.symbol(FILE_WRITE_NAME, flick_runtime_file_write as *const u8);
     builder.symbol(FILE_EXISTS_NAME, flick_runtime_file_exists as *const u8);
     builder.symbol(FILE_CHANGE_NAME, flick_runtime_file_change as *const u8);
-    builder.symbol(
-        CLOCK_NANOSECONDS_NAME,
-        flick_runtime_clock_nanoseconds as *const u8,
-    );
+    builder.symbol(CLOCK_READ_NAME, flick_runtime_clock_read as *const u8);
     builder.symbol(CLOCK_SLEEP_NAME, flick_runtime_clock_sleep as *const u8);
     builder.symbol(SCREEN_OPEN_NAME, flick_runtime_screen_open as *const u8);
     builder.symbol(SCREEN_SHOW_NAME, flick_runtime_screen_show as *const u8);

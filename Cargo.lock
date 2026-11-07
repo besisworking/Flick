@@ -358,6 +358,9 @@ dependencies = [
 [[package]]
 name = "intermediate_representation"
 version = "0.1.0"
+dependencies = [
+ "system_clock",
+]
 
 [[package]]
 name = "interpreter"
@@ -367,6 +370,7 @@ dependencies = [
  "intermediate_representation",
  "network",
  "screen",
+ "system_clock",
 ]
 
 [[package]]
@@ -498,6 +502,7 @@ dependencies = [
  "parser",
  "screen",
  "source_files",
+ "system_clock",
  "type_checking",
 ]
 
@@ -656,6 +661,10 @@ version = "0.1.0"
 dependencies = [
  "source_files",
 ]
+
+[[package]]
+name = "system_clock"
+version = "0.1.0"
 
 [[package]]
 name = "target-lexicon"

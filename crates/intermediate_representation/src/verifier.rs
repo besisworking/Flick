@@ -943,8 +943,19 @@ impl FunctionVerifier<'_> {
                 };
                 self.expect_result(&result_type, &returned);
             }
-            Operation::ClockNanoseconds => {
-                self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
+            Operation::ClockRead { reading } => {
+                let expected = match reading {
+                    crate::ClockReading::Monotonic => crate::IntegerType::INDEX,
+                    crate::ClockReading::Unix => crate::IntegerType {
+                        bits: 64,
+                        is_signed: true,
+                    },
+                    crate::ClockReading::LocalOffset => crate::IntegerType {
+                        bits: 32,
+                        is_signed: true,
+                    },
+                };
+                self.expect_result(&result_type, &IrType::Integer(expected));
             }
             Operation::GpuDraw {
                 vertex,

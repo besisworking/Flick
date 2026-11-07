@@ -13,6 +13,7 @@ gpu_device = { path = "../gpu_device" }
 screen = { path = "../screen" }
 audio_output = { path = "../audio_output" }
 network = { path = "../network" }
+system_clock = { path = "../system_clock" }
 cranelift-codegen = "0.135"
 cranelift-module = "0.135"
 cranelift-jit = "0.135"

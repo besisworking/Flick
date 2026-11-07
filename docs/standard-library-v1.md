@@ -575,6 +575,28 @@ let level = document.Root().Field("level")
 перекоса). Одно зерно — одна последовательность на любом процессоре (повторы, сетевая
 игра). Не для криптографии.
 
+## `standard.time`
+
+Дата и время по календарю — из часов системы (`Clock.UnixNanoseconds`,
+`Clock.LocalOffsetSeconds`, ниже). Для промежутков (кадр, таймер) — только
+`Clock.Nanoseconds`: часы системы могут перевести.
+
+| Вызов | Что делает |
+|---|---|
+| `DateTimeOf(unixNanoseconds, offsetSeconds)` | `DateTime` момента в поясе со сдвигом от UTC; `realtime`, `compile_time` |
+| `UnixNanosecondsOf(moment, offsetSeconds)` | обратно → `Option<int64>`; `None` — 30 февраля, 13-й месяц или момент вне 1677–2262 |
+| `UtcNow()` | сейчас по UTC; `realtime` |
+| `LocalNow()` | сейчас по местному времени системы (с летним); `may_block` |
+| `IsLeapYear(year)`, `DaysInMonth(year, month)` | правила григорианского календаря |
+| `moment.AppendTo(builder)` | `2026-11-07 20:24:05` в `TextBuilder` (ISO 8601 с пробелом) |
+| `moment.AppendDateTo(builder)`, `AppendTimeTo(builder)` | `2026-11-07` и `20:24:05` по отдельности |
+
+`DateTime`: `year` (`int32`), `month` 1…12, `day` 1…31, `hour`, `minute`, `second`
+(`uint8`), `nanosecond` (`uint32`), `weekday` — `Weekday.Monday` … `Weekday.Sunday` (неделя
+по ISO 8601). Календарь — григорианский и до 1582 года (пролептический); счёт — Говарда
+Хиннанта, без таблиц и циклов. Сверено с Python `datetime` (века 1700, 1900, 2100, край
+2262); туда и обратно — 16 000 моментов на всём диапазоне `int64` в четырёх поясах.
+
 ## `standard.text`
 
 `TextBuilder` собирает текст из частей в буфере постоянной ёмкости: добавление не выделяет
@@ -646,7 +668,7 @@ capacity, filler)`, `sender.Send(value)` → `boolean` (`false` — полон),
 ## Встроенные службы: файлы, время, точка входа
 
 Эти типы встроены в язык (как `Console`): их делает среда выполнения, импорт не нужен.
-Всё, кроме `Clock.Nanoseconds`, ждёт систему, поэтому требует `may_block` и недоступно в
+Всё, кроме `Clock.Nanoseconds` и `Clock.UnixNanoseconds`, ждёт систему, поэтому требует `may_block` и недоступно в
 `realtime`-коде.
 
 | Вызов | Результат |
@@ -663,6 +685,8 @@ capacity, filler)`, `sender.Send(value)` → `boolean` (`false` — полон),
 | `File.DeleteFolder(path)` | `Result<void, FileError>` — удаляет только **пустую** папку: случайно стереть дерево нельзя |
 | `File.Rename(path, newPath)` | `Result<void, FileError>` — переименовывает или переносит файл или папку |
 | `Clock.Nanoseconds()` | `uint64` — монотонное время: только растёт, не зависит от часов системы; `realtime` можно |
+| `Clock.UnixNanoseconds()` | `int64` — наносекунды от 1970-01-01 00:00 UTC (настоящая дата; часы могут перевести — промежутки им не мерить); `realtime` можно |
+| `Clock.LocalOffsetSeconds()` | `int32` — на сколько секунд местное время впереди UTC сейчас, с летним временем (Москва — 10800); 0, если пояс неизвестен |
 | `Clock.Sleep(microseconds)` | `void` — уступает ядро системе |
 
 `FileError`: `NotFound`, `AccessDenied`, `RegionFull` (файл не поместился в регион — память

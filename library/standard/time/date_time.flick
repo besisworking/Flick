@@ -1,0 +1,258 @@
+module standard.time
+
+import standard.text.TextBuilder
+
+/// День недели по ISO 8601: неделя начинается с понедельника.
+public enum Weekday
+{
+    Monday
+    Tuesday
+    Wednesday
+    Thursday
+    Friday
+    Saturday
+    Sunday
+}
+
+/// Дата и время по григорианскому календарю (и до 1582 года — по тем же правилам).
+/// Получается из `Clock.UnixNanoseconds()` функцией `DateTimeOf`; обратно — `UnixNanosecondsOf`.
+///
+/// ```flick
+/// let now = LocalNow()
+/// var line = try TextBuilder.Create(frame, 32)
+/// now.AppendTo(line)
+/// Console.PrintLine(try line.ToText(frame))
+/// ```
+public struct DateTime
+{
+    public int32 year
+    /// 1 — январь, 12 — декабрь.
+    public uint8 month
+    /// 1…31.
+    public uint8 day
+    /// 0…23.
+    public uint8 hour
+    /// 0…59.
+    public uint8 minute
+    /// 0…59 (секунд координации система не показывает).
+    public uint8 second
+    /// 0…999 999 999.
+    public uint32 nanosecond
+    public Weekday weekday
+}
+
+constant int64 NanosecondsPerSecond = 1000000000
+constant int64 SecondsPerDay = 86400
+/// Дней в 400 годах: календарь повторяется с этим шагом.
+constant int64 DaysPerEra = 146097
+/// Дней от 0000-03-01 до 1970-01-01: счёт годов с марта ставит 29 февраля в конец года.
+constant int64 DaysBefore1970 = 719468
+
+/// Дата и время момента `unixNanoseconds` (наносекунды от 1970-01-01 00:00 UTC) в поясе со
+/// сдвигом `offsetSeconds` от UTC (0 — само UTC, Москва — 10800).
+public realtime compile_time function DateTime DateTimeOf(
+    int64 unixNanoseconds,
+    int32 offsetSeconds
+)
+{
+    let utcSeconds = FloorDivide(unixNanoseconds, NanosecondsPerSecond)
+    let nanosecond = unixNanoseconds - utcSeconds * NanosecondsPerSecond
+    let localSeconds = utcSeconds + int64.From(offsetSeconds)
+    let days = FloorDivide(localSeconds, SecondsPerDay)
+    let secondOfDay = localSeconds - days * SecondsPerDay
+    // Счёт Говарда Хиннанта: годы по 400 лет, год — с 1 марта.
+    let shifted = days + DaysBefore1970
+    let era = FloorDivide(shifted, DaysPerEra)
+    let dayOfEra = shifted - era * DaysPerEra
+    let yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365
+    let dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)
+    let monthFromMarch = (5 * dayOfYear + 2) / 153
+    let day = dayOfYear - (153 * monthFromMarch + 2) / 5 + 1
+    mutable int64 month = monthFromMarch + 3
+    mutable int64 year = yearOfEra + era * 400
+    if (monthFromMarch >= 10)
+    {
+        month = monthFromMarch - 9
+        year = year + 1
+    }
+    // 1970-01-01 — четверг (номер 3 от понедельника).
+    let weekdayNumber = days + 3 - FloorDivide(days + 3, 7) * 7
+    return DateTime{
+        year: int32.FromWrapping(year),
+        month: uint8.FromWrapping(month),
+        day: uint8.FromWrapping(day),
+        hour: uint8.FromWrapping(secondOfDay / 3600),
+        minute: uint8.FromWrapping(secondOfDay / 60 % 60),
+        second: uint8.FromWrapping(secondOfDay % 60),
+        nanosecond: uint32.FromWrapping(nanosecond),
+        weekday: WeekdayOfNumber(weekdayNumber)
+    }
+}
+
+/// Момент `moment` в поясе со сдвигом `offsetSeconds` — в наносекундах от 1970 года UTC.
+/// `None`, если поля вне своих границ (13-й месяц, 30 февраля) или момент не помещается в
+/// `int64` (раньше 1677 или позже 2262 года). `weekday` не смотрится.
+public realtime compile_time function Option<int64> UnixNanosecondsOf(
+    DateTime moment,
+    int32 offsetSeconds
+)
+{
+    if (moment.month < 1 || moment.month > 12 || moment.day < 1)
+    {
+        return Option.None
+    }
+    if (moment.day > DaysInMonth(moment.year, moment.month))
+    {
+        return Option.None
+    }
+    if (moment.hour > 23 || moment.minute > 59 || moment.second > 59)
+    {
+        return Option.None
+    }
+    if (int64.From(moment.nanosecond) >= NanosecondsPerSecond)
+    {
+        return Option.None
+    }
+    let month = int64.From(moment.month)
+    mutable int64 year = int64.From(moment.year)
+    mutable int64 monthFromMarch = month - 3
+    if (month <= 2)
+    {
+        year = year - 1
+        monthFromMarch = month + 9
+    }
+    let era = FloorDivide(year, 400)
+    let yearOfEra = year - era * 400
+    let dayOfYear = (153 * monthFromMarch + 2) / 5 + int64.From(moment.day) - 1
+    let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+    let days = era * DaysPerEra + dayOfEra - DaysBefore1970
+    let seconds = days * SecondsPerDay +
+        int64.From(moment.hour) * 3600 +
+        int64.From(moment.minute) * 60 +
+        int64.From(moment.second) -
+        int64.From(offsetSeconds)
+    match (seconds.MultiplyChecked(NanosecondsPerSecond))
+    {
+        Some(whole) => return whole.AddChecked(int64.From(moment.nanosecond))
+        None => return Option.None
+    }
+}
+
+/// Сейчас по UTC.
+public realtime function DateTime UtcNow()
+{
+    return DateTimeOf(Clock.UnixNanoseconds(), 0)
+}
+
+/// Сейчас по местному времени системы (с летним временем, если оно есть).
+public may_block function DateTime LocalNow()
+{
+    return DateTimeOf(Clock.UnixNanoseconds(), Clock.LocalOffsetSeconds())
+}
+
+/// Високосный ли год: делится на 4, кроме веков, которые не делятся на 400.
+public realtime compile_time function boolean IsLeapYear(int32 year)
+{
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// Дней в месяце `month` (1…12) года `year`; у несуществующего месяца — 0.
+public realtime compile_time function uint8 DaysInMonth(int32 year, uint8 month)
+{
+    if (month == 2)
+    {
+        if (IsLeapYear(year))
+        {
+            return 29
+        }
+        return 28
+    }
+    if (month == 4 || month == 6 || month == 9 || month == 11)
+    {
+        return 30
+    }
+    if (month >= 1 && month <= 12)
+    {
+        return 31
+    }
+    return 0
+}
+
+extend DateTime
+{
+    /// Пишет дату и время как ISO 8601 с пробелом: `2026-11-07 20:24:05`. Ответ — всё ли
+    /// поместилось.
+    public realtime function boolean AppendTo(this, exclusive TextBuilder builder)
+    {
+        mutable boolean fits = this.AppendDateTo(builder)
+        fits = builder.AppendCharacter(0x20) && fits
+        return this.AppendTimeTo(builder) && fits
+    }
+
+    /// Только дата: `2026-11-07` (годы до 1000 — с нулями впереди, до нашей эры — с минусом).
+    public realtime function boolean AppendDateTo(this, exclusive TextBuilder builder)
+    {
+        mutable boolean fits = true
+        if (this.year < 0)
+        {
+            fits = builder.AppendCharacter(0x2D)
+        }
+        let year = uint64.FromWrapping(int64.From(this.year).Absolute())
+        fits = AppendDigits(builder, year, 4) && fits
+        fits = builder.AppendCharacter(0x2D) && fits
+        fits = AppendDigits(builder, uint64.From(this.month), 2) && fits
+        fits = builder.AppendCharacter(0x2D) && fits
+        return AppendDigits(builder, uint64.From(this.day), 2) && fits
+    }
+
+    /// Только время: `20:24:05`.
+    public realtime function boolean AppendTimeTo(this, exclusive TextBuilder builder)
+    {
+        mutable boolean fits = AppendDigits(builder, uint64.From(this.hour), 2)
+        fits = builder.AppendCharacter(0x3A) && fits
+        fits = AppendDigits(builder, uint64.From(this.minute), 2) && fits
+        fits = builder.AppendCharacter(0x3A) && fits
+        return AppendDigits(builder, uint64.From(this.second), 2) && fits
+    }
+}
+
+/// Число не короче `width` цифр: недостающие — нули впереди.
+realtime function boolean AppendDigits(exclusive TextBuilder builder, uint64 value, uint32 width)
+{
+    mutable boolean fits = true
+    mutable uint64 limit = 1
+    for (let _ in 1..width)
+    {
+        limit = limit * 10
+        if (value < limit)
+        {
+            fits = builder.AppendCharacter(0x30) && fits
+        }
+    }
+    return builder.AppendUnsigned(value) && fits
+}
+
+/// Деление с округлением вниз: `-1 / 86400` — это день −1, а не 0.
+realtime compile_time function int64 FloorDivide(int64 dividend, int64 divisor)
+{
+    let quotient = dividend / divisor
+    if (dividend % divisor != 0 && (dividend < 0) != (divisor < 0))
+    {
+        return quotient - 1
+    }
+    return quotient
+}
+
+realtime compile_time function Weekday WeekdayOfNumber(int64 number)
+{
+    match (number)
+    {
+        0 => return Weekday.Monday
+        1 => return Weekday.Tuesday
+        2 => return Weekday.Wednesday
+        3 => return Weekday.Thursday
+        4 => return Weekday.Friday
+        5 => return Weekday.Saturday
+        _ => return Weekday.Sunday
+    }
+}

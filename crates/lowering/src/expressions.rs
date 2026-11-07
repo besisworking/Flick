@@ -1,8 +1,9 @@
 //! Перевод выражений, мест в памяти и вызовов.
 
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, FileChange, FileContents,
-    FunctionId, IntegerType, IrType, MathFunction, Operation, Terminator, UnaryOperator, ValueId,
+    ArithmeticMode, BinaryOperator, ClockReading, Comparison, Constant, ConversionMode, FileChange,
+    FileContents, FunctionId, IntegerType, IrType, MathFunction, Operation, Terminator,
+    UnaryOperator, ValueId,
 };
 use name_resolution::{Location, Resolution, SymbolId, SymbolKind};
 use source_files::Span;
@@ -1973,7 +1974,15 @@ impl Lowerer<'_> {
                     other: Some(*other),
                     result,
                 },
-                ("Nanoseconds", [], _) => Operation::ClockNanoseconds,
+                ("Nanoseconds", [], _) => Operation::ClockRead {
+                    reading: ClockReading::Monotonic,
+                },
+                ("UnixNanoseconds", [], _) => Operation::ClockRead {
+                    reading: ClockReading::Unix,
+                },
+                ("LocalOffsetSeconds", [], _) => Operation::ClockRead {
+                    reading: ClockReading::LocalOffset,
+                },
                 ("Sleep", [microseconds], _) => {
                     self.append(
                         state,

@@ -444,7 +444,7 @@ fn declare_external_functions<M: CodeModule>(
                 | Operation::FileWrite { .. }
                 | Operation::FileExists { .. }
                 | Operation::FileChange { .. }
-                | Operation::ClockNanoseconds
+                | Operation::ClockRead { .. }
                 | Operation::ClockSleep { .. }
         )
     }) {
@@ -470,7 +470,7 @@ fn declare_external_functions<M: CodeModule>(
                 vec![types::I8, pointer, types::I64, pointer, types::I64],
                 Some(types::I8),
             ),
-            (crate::CLOCK_NANOSECONDS_NAME, Vec::new(), Some(types::I64)),
+            (crate::CLOCK_READ_NAME, vec![types::I8], Some(types::I64)),
             (crate::CLOCK_SLEEP_NAME, vec![types::I64], None),
         ];
         let mut references = Vec::new();
@@ -1552,10 +1552,21 @@ impl Translator<'_, '_> {
             Operation::Network { request, arguments } => {
                 self.translate_network(*request, arguments)?
             }
-            Operation::ClockNanoseconds => {
-                let [.., nanoseconds, _] = self.system_functions()?;
-                let call = self.builder.ins().call(nanoseconds, &[]);
-                Some(self.builder.inst_results(call)[0])
+            Operation::ClockRead { reading } => {
+                let [.., clock_read, _] = self.system_functions()?;
+                let number = self
+                    .builder
+                    .ins()
+                    .iconst(types::I8, i64::from(reading.number()));
+                let call = self.builder.ins().call(clock_read, &[number]);
+                let reading_value = self.builder.inst_results(call)[0];
+                // Сдвиг местного времени — `int32`; среда отдаёт все показания в 64 битах.
+                Some(match reading {
+                    intermediate_representation::ClockReading::LocalOffset => {
+                        self.builder.ins().ireduce(types::I32, reading_value)
+                    }
+                    _ => reading_value,
+                })
             }
             Operation::GpuRun {
                 kernel,

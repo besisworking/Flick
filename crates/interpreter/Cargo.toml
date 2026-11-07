@@ -8,6 +8,7 @@ intermediate_representation = { path = "../intermediate_representation" }
 screen = { path = "../screen" }
 audio_output = { path = "../audio_output" }
 network = { path = "../network" }
+system_clock = { path = "../system_clock" }
 
 [lints]
 workspace = true

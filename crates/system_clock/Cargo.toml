@@ -1,0 +1,13 @@
+[package]
+name = "system_clock"
+version.workspace = true
+edition.workspace = true
+
+# Часы системы (`Clock` во Flick): монотонное время, время от 1970 года и сдвиг местного
+# времени. Модуль, где разрешён `unsafe`: часовой пояс знает только система (Windows —
+# `GetTimeZoneInformation`, остальные — `localtime_r` библиотеки C).
+[dependencies]
+
+[lints.rust]
+unsafe_code = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(flick_check_windows)'] }

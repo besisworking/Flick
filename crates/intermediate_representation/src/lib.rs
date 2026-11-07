@@ -277,6 +277,7 @@ pub use cleanup::{simplify_control_flow, simplify_module};
 pub use layout::{DataLayout, EnumPlacement, POINTER_SIZE, StructPlacement, TypeLayout};
 pub use printer::{render_module, render_type};
 pub use structure::{Dominators, check_structure, successors};
+pub use system_clock::ClockReading;
 pub use types::{FunctionPointerType, IntegerType, IrType};
 pub use verifier::{VerificationError, verify_function, verify_module};
 
@@ -1118,8 +1119,11 @@ pub enum Operation {
         request: NetworkRequest,
         arguments: Vec<ValueId>,
     },
-    /// Монотонное время в наносекундах (`u64`): только растёт, не зависит от часов системы.
-    ClockNanoseconds,
+    /// Показание часов (`ClockReading`): монотонные наносекунды (`u64`), наносекунды от
+    /// 1970 года (`i64`) или сдвиг местного времени в секундах (`i32`).
+    ClockRead {
+        reading: ClockReading,
+    },
     /// Ждёт `microseconds` микросекунд.
     ClockSleep {
         microseconds: ValueId,
@@ -1514,7 +1518,7 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
                 visit(other);
             }
         }
-        Operation::ClockNanoseconds => {}
+        Operation::ClockRead { .. } => {}
         Operation::ClockSleep { microseconds } => visit(microseconds),
         Operation::GpuHostAccess { texels, .. } => visit(texels),
         Operation::Screen { arguments, .. }

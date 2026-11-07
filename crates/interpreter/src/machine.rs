@@ -8,9 +8,9 @@ use intermediate_representation::arithmetic::{
 };
 use intermediate_representation::text_format;
 use intermediate_representation::{
-    ArithmeticMode, AudioRequest, BinaryOperator, BlockId, Comparison, Constant, ConversionMode,
-    DataLayout, EnumId, Function, FunctionId, IntegerType, IrType, MathFunction, Module,
-    NetworkRequest, Operation, ScreenRequest, Terminator, TrapCode, UnaryOperator, ValueId,
+    ArithmeticMode, AudioRequest, BinaryOperator, BlockId, ClockReading, Comparison, Constant,
+    ConversionMode, DataLayout, EnumId, Function, FunctionId, IntegerType, IrType, MathFunction,
+    Module, NetworkRequest, Operation, ScreenRequest, Terminator, TrapCode, UnaryOperator, ValueId,
 };
 
 use crate::value::{Address, Value};
@@ -1091,9 +1091,10 @@ impl<'module> Machine<'module> {
                 }
             }
             // Время настоящее: файлы и часы — это ввод-вывод, его интерпретатор не подделывает.
-            Operation::ClockNanoseconds => {
-                Ok(Value::Integer(self.started.elapsed().as_nanos() as i128))
-            }
+            Operation::ClockRead { reading } => Ok(Value::Integer(match reading {
+                ClockReading::Monotonic => self.started.elapsed().as_nanos() as i128,
+                other => i128::from(other.read()),
+            })),
             Operation::Screen {
                 request,
                 arguments,

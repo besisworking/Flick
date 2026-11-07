@@ -104,7 +104,7 @@ fn may_write_memory(operation: &Operation) -> bool {
             | Operation::FileWrite { .. }
             | Operation::FileExists { .. }
             | Operation::FileChange { .. }
-            | Operation::ClockNanoseconds
+            | Operation::ClockRead { .. }
             | Operation::ClockSleep { .. }
             | Operation::GpuHostAccess { .. }
             | Operation::Screen { .. }

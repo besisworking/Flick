@@ -409,7 +409,12 @@ pub(crate) const KEY_VARIANTS: [&str; 84] = [
 ];
 
 /// Время: `Clock.Nanoseconds()` — монотонное время, `Clock.Sleep(microseconds)` — ждать.
-pub(crate) const CLOCK_METHODS: [&str; 2] = ["Nanoseconds", "Sleep"];
+pub(crate) const CLOCK_METHODS: [&str; 4] = [
+    "Nanoseconds",
+    "UnixNanoseconds",
+    "LocalOffsetSeconds",
+    "Sleep",
+];
 
 /// Атомарные операции над `Atomic<T>` (ячейка в регионе, общая для задач). Без суффикса —
 /// полный порядок памяти; суффиксы `Acquire`, `Release`, `Relaxed` — ручной порядок,

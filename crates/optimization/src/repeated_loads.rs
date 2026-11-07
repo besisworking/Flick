@@ -177,7 +177,7 @@ pub(crate) fn write_of(operation: &Operation) -> Write {
         | Operation::VectorLane { .. }
         | Operation::ReplaceVectorLane { .. }
         | Operation::Print { .. }
-        | Operation::ClockNanoseconds
+        | Operation::ClockRead { .. }
         // Новая память: прежние адреса не меняются.
         | Operation::RegionCreate { .. }
         | Operation::RegionPartition { .. }

@@ -1276,6 +1276,8 @@ impl Checker<'_> {
         let (parameters, return_type) = if Some(owner) == self.library.clock {
             match self.symbol_name(method) {
                 "Nanoseconds" => (Vec::new(), Type::Primitive(Primitive::UInt64)),
+                "UnixNanoseconds" => (Vec::new(), Type::Primitive(Primitive::Int64)),
+                "LocalOffsetSeconds" => (Vec::new(), Type::Primitive(Primitive::Int32)),
                 "Sleep" => (
                     vec![FieldInfo::new(
                         Some("microseconds".to_string()),

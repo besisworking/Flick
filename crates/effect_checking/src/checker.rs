@@ -680,7 +680,8 @@ impl<'a> EffectChecker<'a> {
             // Файлы и сон — ожидание системы.
             if owner.location.is_none()
                 && (owner.name == "File"
-                    || (owner.name == "Clock" && symbol.name == "Sleep")
+                    || (owner.name == "Clock"
+                        && matches!(symbol.name.as_str(), "Sleep" | "LocalOffsetSeconds"))
                     || (owner.name == "Region"
                         && matches!(
                             symbol.name.as_str(),

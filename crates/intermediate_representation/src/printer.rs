@@ -471,7 +471,7 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
             Some(other) => format!("file_{} v{}, v{}", change.name(), path.0, other.0),
             None => format!("file_{} v{}", change.name(), path.0),
         },
-        Operation::ClockNanoseconds => "clock_nanoseconds".to_string(),
+        Operation::ClockRead { reading } => format!("clock_read.{}", reading.name()),
         Operation::Network { request, arguments } => {
             let values: Vec<String> = arguments
                 .iter()

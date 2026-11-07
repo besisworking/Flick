@@ -86,6 +86,10 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/network/tcp.flick"),
     },
     LibraryFile {
+        name: "<standard>/time/date_time.flick",
+        text: include_str!("../../../library/standard/time/date_time.flick"),
+    },
+    LibraryFile {
         name: "<standard>/audio/wav.flick",
         text: include_str!("../../../library/standard/audio/wav.flick"),
     },

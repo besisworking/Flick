@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+system_clock = { path = "../system_clock" }
 
 [lints]
 workspace = true
