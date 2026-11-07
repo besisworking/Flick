@@ -129,6 +129,13 @@ pub const KEYS: [(&str, u8); 84] = [
 ];
 
 /// Код HID клавиши по номеру варианта `Key`.
+/// Цвета в консоли (`Table` и вывод программ): в Windows их нужно включить, в других
+/// системах консоль понимает их сама.
+pub fn enable_console_colors() {
+    #[cfg(any(windows, flick_check_windows))]
+    windows::enable_console_colors();
+}
+
 pub fn key_code(key: u32) -> u8 {
     KEYS.get(key as usize).map_or(0, |(_, code)| *code)
 }

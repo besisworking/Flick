@@ -153,6 +153,9 @@ unsafe extern "system" {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetStdHandle(which: u32) -> Handle;
+    fn GetConsoleMode(console: Handle, mode: *mut u32) -> i32;
+    fn SetConsoleMode(console: Handle, mode: u32) -> i32;
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn LoadLibraryA(name: *const std::ffi::c_char) -> Handle;
     fn GetProcAddress(module: Handle, name: *const std::ffi::c_char) -> *const c_void;
@@ -884,5 +887,21 @@ fn set_xinput_vibration(player: usize, low: f32, high: f32) {
     // SAFETY: номер гнезда 0…3, вибрация — значение этой функции.
     unsafe {
         set_state(player as u32, &vibration);
+    }
+}
+
+/// Включает в консоли Windows цвета ANSI (`ENABLE_VIRTUAL_TERMINAL_PROCESSING`): без этого
+/// старая консоль показывает `ESC[31m` как есть. Вывод не в консоль — ничего не меняется.
+pub(crate) fn enable_console_colors() {
+    const STANDARD_OUTPUT: u32 = -11i32 as u32;
+    const VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+    // SAFETY: функции консоли получают дескриптор стандартного вывода и место для режима;
+    // неудача (вывод в файл) лишь возвращает 0.
+    unsafe {
+        let console = GetStdHandle(STANDARD_OUTPUT);
+        let mut mode = 0u32;
+        if !console.is_null() && GetConsoleMode(console, &mut mode) != 0 {
+            SetConsoleMode(console, mode | VIRTUAL_TERMINAL_PROCESSING);
+        }
     }
 }

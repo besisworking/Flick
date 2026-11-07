@@ -697,6 +697,7 @@ for (let line in Lines(settings)) maximum_iterations 1000
 
 ```flick
 var table = try Table.Create(frame, 100, 4096)     // строк, байтов значений
+table.SetStyle(TableStyle.Simple)                  // по желанию: рамка — по умолчанию
 table.AddRow("Тип | Скорость | Цена")
 for (let unit in units)
 {
@@ -727,9 +728,36 @@ table.Print()
 | `SetAlignment(column, alignment)` | `TableAlignment.Automatic` (по умолчанию: числовой столбец — справа, остальные — слева), `Left`, `Right`, `Center` |
 | `SetHeaderRowCount(count)` | сколько первых строк — заголовок; 0 — без заголовка |
 | `SetSeparator(byte)` | другой разделитель ячеек (например, табуляция `0x09` — для значений с `|`) |
-| `Print()` | вывод в консоль (`may_block`) |
-| `AppendTo(builder)` | таблица текстом в `TextBuilder` — например, для файла; `realtime` |
+| `Print()` | вывод в консоль, с цветами (`may_block`) |
+| `AppendTo(builder)`, `AppendColoredTo(builder)` | таблица текстом в `TextBuilder` — без цветов (для файла) или с кодами цвета консоли; `realtime` |
+| `SetTextColor(area, color)`, `SetBackgroundColor(area, color)` | цвет текста или фона ячеек части таблицы (фон — вместе с полями у значения); правила складываются, позднее важнее; до 64 правил |
+| `SetBorderColor(color)`, `ClearColors()` | цвет рамки (линии, `│`, чёрточки под заголовком); убрать все цвета |
 | `Clear()`, `RowCount()` | убрать строки (настройки остаются); сколько строк |
+
+**Цвета.** Цвет — `0xRRGGBB` (любой из 16 миллионов) или готовый: `ColorRed`, `ColorGreen`,
+`ColorBlue`, `ColorYellow`, `ColorOrange`, `ColorCyan`, `ColorMagenta`, `ColorWhite`,
+`ColorGray`, `ColorDarkGray`, `ColorBlack`. Часть таблицы — `TableArea`: строки и столбцы с
+0, строка 0 — первая добавленная (обычно заголовок), линии `AddLine` не считаются.
+
+| Часть | Что это |
+|---|---|
+| `TableArea.All()` | вся таблица |
+| `TableArea.Row(row)`, `Rows(first, last)`, `RowsFrom(first)` | строка, строки с `first` по `last`, строки с `first` до конца |
+| `TableArea.Column(column)`, `Columns(first, last)`, `ColumnsFrom(first)` | так же для столбцов |
+| `TableArea.Cell(row, column)` | одна ячейка |
+| `area.InColumn(column)`, `InColumns(first, last)`, `InRow(row)`, `InRows(first, last)` | сузить часть: `TableArea.RowsFrom(1).InColumn(2)` — третий столбец без заголовка |
+
+```flick
+units.SetBorderColor(ColorDarkGray)
+units.SetTextColor(TableArea.Row(0), ColorYellow)                 // заголовок
+units.SetTextColor(TableArea.RowsFrom(1).InColumn(2), ColorCyan)  // цены
+units.SetTextColor(TableArea.Cell(2, 3), ColorGreen)              // одна ячейка
+units.SetBackgroundColor(TableArea.Row(5), 0x332222)              // строка итога
+units.Print()
+```
+
+Цвета — коды ANSI с 24 битами на цвет: их понимают Windows Terminal, консоль Windows 10 и
+новее (компилятор включает её режим цветов сам), терминалы Linux и macOS.
 
 Число — знак, цифры с одной точкой или запятой и, может быть, `%` в конце. Ширина значения —
 число символов: широкие символы (иероглифы, эмодзи) на экране займут больше места.

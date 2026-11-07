@@ -24,6 +24,126 @@ public enum TableAlignment
 
 /// Столбцов в таблице не больше.
 public constant index TableMostColumns = 32
+/// Правил цвета (`SetTextColor`, `SetBackgroundColor`) не больше; лишние не запоминаются.
+public constant index TableMostColorRules = 64
+
+/// Цвета для консоли: `0xRRGGBB` — красный, зелёный, синий по байту. Подойдёт любой.
+public constant uint32 ColorBlack = 0x000000
+public constant uint32 ColorWhite = 0xFFFFFF
+public constant uint32 ColorGray = 0x808080
+public constant uint32 ColorDarkGray = 0x404040
+public constant uint32 ColorRed = 0xFF5555
+public constant uint32 ColorGreen = 0x55DD55
+public constant uint32 ColorBlue = 0x5599FF
+public constant uint32 ColorYellow = 0xFFDD55
+public constant uint32 ColorOrange = 0xFF9933
+public constant uint32 ColorCyan = 0x55DDDD
+public constant uint32 ColorMagenta = 0xDD55DD
+
+/// Часть таблицы для цвета: строки `firstRow..lastRow` и столбцы `firstColumn..lastColumn`
+/// включительно. Строки и столбцы считаются с 0; строка 0 — первая добавленная (обычно
+/// заголовок), линии `AddLine` не считаются.
+///
+/// ```flick
+/// TableArea.Row(0)                        // заголовок
+/// TableArea.Column(2)                     // третий столбец целиком
+/// TableArea.RowsFrom(1).InColumn(2)       // третий столбец без заголовка
+/// TableArea.Rows(1, 3)                    // строки с 1 по 3
+/// TableArea.Cell(4, 1)                    // одна ячейка
+/// TableArea.All()                         // вся таблица
+/// ```
+public struct TableArea
+{
+    public index firstRow
+    public index lastRow
+    public index firstColumn
+    public index lastColumn
+}
+
+/// «До конца»: последняя строка или столбец, сколько бы их ни было.
+constant index ToEnd = 0xFFFFFFFFFFFFFFFF
+
+extend TableArea
+{
+    public realtime compile_time function TableArea All()
+    {
+        return TableArea{firstRow: 0, lastRow: ToEnd, firstColumn: 0, lastColumn: ToEnd}
+    }
+
+    public realtime compile_time function TableArea Row(index row)
+    {
+        return TableArea.Rows(row, row)
+    }
+
+    public realtime compile_time function TableArea Rows(index first, index last)
+    {
+        return TableArea{firstRow: first, lastRow: last, firstColumn: 0, lastColumn: ToEnd}
+    }
+
+    /// Строки с `first` до конца таблицы: `RowsFrom(1)` — всё, кроме заголовка.
+    public realtime compile_time function TableArea RowsFrom(index first)
+    {
+        return TableArea.Rows(first, ToEnd)
+    }
+
+    public realtime compile_time function TableArea Column(index column)
+    {
+        return TableArea.Columns(column, column)
+    }
+
+    public realtime compile_time function TableArea Columns(index first, index last)
+    {
+        return TableArea{firstRow: 0, lastRow: ToEnd, firstColumn: first, lastColumn: last}
+    }
+
+    public realtime compile_time function TableArea ColumnsFrom(index first)
+    {
+        return TableArea.Columns(first, ToEnd)
+    }
+
+    public realtime compile_time function TableArea Cell(index row, index column)
+    {
+        return TableArea{firstRow: row, lastRow: row, firstColumn: column, lastColumn: column}
+    }
+
+    /// Та же часть, но только в столбце `column`: `RowsFrom(1).InColumn(2)`.
+    public realtime compile_time function TableArea InColumn(this, index column)
+    {
+        return this.InColumns(column, column)
+    }
+
+    public realtime compile_time function TableArea InColumns(this, index first, index last)
+    {
+        return TableArea{
+            firstRow: this.firstRow,
+            lastRow: this.lastRow,
+            firstColumn: first,
+            lastColumn: last
+        }
+    }
+
+    /// Та же часть, но только в строке `row`: `Column(0).InRow(3)`.
+    public realtime compile_time function TableArea InRow(this, index row)
+    {
+        return this.InRows(row, row)
+    }
+
+    public realtime compile_time function TableArea InRows(this, index first, index last)
+    {
+        return TableArea{
+            firstRow: first,
+            lastRow: last,
+            firstColumn: this.firstColumn,
+            lastColumn: this.lastColumn
+        }
+    }
+
+    public realtime compile_time function boolean Contains(this, index row, index column)
+    {
+        return row >= this.firstRow && row <= this.lastRow && column >= this.firstColumn &&
+            column <= this.lastColumn
+    }
+}
 
 /// Таблица для консоли и файлов: строки добавляются по одной, ширина каждого столбца —
 /// по самому длинному значению, поэтому столбцы ровные, какой бы длины ни были значения.
@@ -69,6 +189,18 @@ public struct Table
     TableStyle style
     index headerRowCount
     uint8 separator
+    /// Номер каждой строки без линий `AddLine` (для `TableArea`).
+    Array<index> rowNumbers
+    index numberedRowCount
+    /// Правила цвета по порядку: позднее важнее.
+    Array<TableArea> ruleAreas
+    Array<uint32> ruleColors
+    Array<boolean> ruleIsBackground
+    index ruleCount
+    uint32 borderColor
+    boolean hasBorderColor
+    /// Писать ли цвета в строку вывода (`Print` — да, `AppendTo` — нет).
+    boolean isColored
     /// Строка вывода собирается здесь, затем печатается или добавляется целиком.
     TextBuilder line
 }
@@ -94,9 +226,14 @@ extend Table
         let rowIsLine = try frame.NewArray(rowCapacity, false)
         let alignments = try frame.NewArray(TableMostColumns, TableAlignment.Automatic)
         let widths = try frame.NewArray(TableMostColumns, zero)
-        // Строка вывода не длиннее: значения, пробелы до ширины (не больше всех значений) и
-        // линии рамки по 3 байта.
-        let line = try TextBuilder.Create(frame, byteCapacity * 3 + TableMostColumns * 10 + 16)
+        let rowNumbers = try frame.NewArray(rowCapacity, zero)
+        let ruleAreas = try frame.NewArray(TableMostColorRules, TableArea.All())
+        uint32 black = 0
+        let ruleColors = try frame.NewArray(TableMostColorRules, black)
+        let ruleIsBackground = try frame.NewArray(TableMostColorRules, false)
+        // Строка вывода не длиннее: значения, пробелы до ширины (не больше всех значений),
+        // линии рамки по 3 байта и цвета (до 64 байтов на столбец).
+        let line = try TextBuilder.Create(frame, byteCapacity * 3 + TableMostColumns * 80 + 64)
         return ok(
             Table{
                 bytes: bytes,
@@ -111,6 +248,15 @@ extend Table
                 style: TableStyle.Lines,
                 headerRowCount: 1,
                 separator: 0x7C,
+                rowNumbers: rowNumbers,
+                numberedRowCount: 0,
+                ruleAreas: ruleAreas,
+                ruleColors: ruleColors,
+                ruleIsBackground: ruleIsBackground,
+                ruleCount: 0,
+                borderColor: 0,
+                hasBorderColor: false,
+                isColored: false,
                 line: line
             }
         )
@@ -182,6 +328,8 @@ extend Table
         this.byteCount = written
         this.rowEnds[this.rowCount] = written
         this.rowIsLine[this.rowCount] = false
+        this.rowNumbers[this.rowCount] = this.numberedRowCount
+        this.numberedRowCount = this.numberedRowCount + 1
         this.rowCount = this.rowCount + 1
         this.columnCount = this.columnCount.Maximum(cells)
         return true
@@ -207,6 +355,124 @@ extend Table
         this.rowCount = 0
         this.columnCount = 0
         this.skippedRowCount = 0
+        this.numberedRowCount = 0
+    }
+
+    // ----- Цвета (в консоли; `AppendTo` пишет без них) -----
+
+    /// Цвет текста части таблицы: `SetTextColor(TableArea.Row(0), ColorYellow)`. Правила
+    /// складываются, позднее важнее: сначала общее, потом исключения.
+    public realtime function void SetTextColor(exclusive this, TableArea area, uint32 color)
+    {
+        this.AddColorRule(area, color, false)
+    }
+
+    /// Цвет фона ячеек части таблицы (вместе с полями вокруг значения).
+    public realtime function void SetBackgroundColor(exclusive this, TableArea area, uint32 color)
+    {
+        this.AddColorRule(area, color, true)
+    }
+
+    /// Цвет рамки: линий, `│` между ячейками и чёрточек под заголовком.
+    public realtime function void SetBorderColor(exclusive this, uint32 color)
+    {
+        this.borderColor = color
+        this.hasBorderColor = true
+    }
+
+    /// Убирает все цвета.
+    public realtime function void ClearColors(exclusive this)
+    {
+        this.ruleCount = 0
+        this.hasBorderColor = false
+    }
+
+    realtime function void AddColorRule(
+        exclusive this,
+        TableArea area,
+        uint32 color,
+        boolean isBackground
+    )
+    {
+        if (this.ruleCount == TableMostColorRules)
+        {
+            return
+        }
+        this.ruleAreas[this.ruleCount] = area
+        this.ruleColors[this.ruleCount] = color
+        this.ruleIsBackground[this.ruleCount] = isBackground
+        this.ruleCount = this.ruleCount + 1
+    }
+
+    /// Цвет ячейки по правилам (последнее подходящее), если есть.
+    realtime function Option<uint32> CellColor(this, index row, index column, boolean isBackground)
+    {
+        mutable index rule = this.ruleCount
+        while (rule > 0) maximum_iterations 64
+        {
+            rule = rule - 1
+            if (this.ruleIsBackground[rule] == isBackground &&
+                this.ruleAreas[rule].Contains(row, column))
+            {
+                return Option.Some(this.ruleColors[rule])
+            }
+        }
+        return Option.None
+    }
+
+    /// `ESC[38;2;R;G;Bm` (текст) или `ESC[48;2;R;G;Bm` (фон).
+    realtime function void AppendColor(exclusive this, uint32 color, boolean isBackground)
+    {
+        let _ = this.line.AppendCharacter(0x1B)
+        if (isBackground)
+        {
+            let _ = this.line.Append("[48;2;")
+        }
+        else
+        {
+            let _ = this.line.Append("[38;2;")
+        }
+        let _ = this.line.AppendUnsigned(uint64.From(color >> 16 & 0xFF))
+        let _ = this.line.Append(";")
+        let _ = this.line.AppendUnsigned(uint64.From(color >> 8 & 0xFF))
+        let _ = this.line.Append(";")
+        let _ = this.line.AppendUnsigned(uint64.From(color & 0xFF))
+        let _ = this.line.Append("m")
+    }
+
+    /// `ESC[0m`: дальше — цвета консоли.
+    realtime function void AppendColorReset(exclusive this)
+    {
+        let _ = this.line.AppendCharacter(0x1B)
+        let _ = this.line.Append("[0m")
+    }
+
+    /// Начало рамки (её цвет), если цвет задан и строка цветная.
+    realtime function boolean BeginBorder(exclusive this)
+    {
+        if (this.isColored && this.hasBorderColor)
+        {
+            let color = this.borderColor
+            this.AppendColor(color, false)
+            return true
+        }
+        return false
+    }
+
+    realtime function void EndColor(exclusive this, boolean wasColored)
+    {
+        if (wasColored)
+        {
+            this.AppendColorReset()
+        }
+    }
+
+    /// Знак рамки `text` в её цвете.
+    realtime function void AppendBorder(exclusive this, Text text)
+    {
+        let colored = this.BeginBorder()
+        let _ = this.line.Append(text)
+        this.EndColor(colored)
     }
 
     public realtime function index RowCount(this)
@@ -248,6 +514,7 @@ extend Table
     /// Выводит таблицу в консоль.
     public may_block function void Print(exclusive this)
     {
+        this.isColored = this.ruleCount > 0 || this.hasBorderColor
         this.MeasureColumns()
         for (let place in 0..this.LineCount())
         {
@@ -263,10 +530,26 @@ extend Table
         }
     }
 
-    /// Добавляет таблицу текстом (строки через `\n`) — например, чтобы записать в файл.
-    /// `false` — не поместилась.
+    /// Добавляет таблицу текстом (строки через `\n`), без цветов — например, чтобы записать
+    /// в файл. `false` — не поместилась.
     public realtime function boolean AppendTo(exclusive this, exclusive TextBuilder builder)
     {
+        return this.AppendLinesTo(builder, false)
+    }
+
+    /// То же с цветами консоли (коды ANSI) — для вывода, который покажет терминал.
+    public realtime function boolean AppendColoredTo(exclusive this, exclusive TextBuilder builder)
+    {
+        return this.AppendLinesTo(builder, true)
+    }
+
+    realtime function boolean AppendLinesTo(
+        exclusive this,
+        exclusive TextBuilder builder,
+        boolean isColored
+    )
+    {
+        this.isColored = isColored
         this.MeasureColumns()
         mutable boolean fits = true
         for (let place in 0..this.LineCount())
@@ -403,6 +686,7 @@ extend Table
     {
         if (this.style == TableStyle.Markdown)
         {
+            let colored = this.BeginBorder()
             let _ = this.line.Append("|")
             for (let column in 0..this.columnCount)
             {
@@ -426,6 +710,7 @@ extend Table
                 }
                 let _ = this.line.Append("|")
             }
+            this.EndColor(colored)
             return
         }
         this.RenderInnerLine()
@@ -440,6 +725,7 @@ extend Table
         }
         else if (this.style == TableStyle.Simple)
         {
+            let colored = this.BeginBorder()
             for (let column in 0..this.columnCount)
             {
                 if (column > 0)
@@ -449,6 +735,7 @@ extend Table
                 let width = this.widths[column]
                 this.Repeat(0x2D, width)
             }
+            this.EndColor(colored)
         }
     }
 
@@ -456,6 +743,7 @@ extend Table
     /// `right`.
     realtime function void RenderBorder(exclusive this, uint32 left, uint32 middle, uint32 right)
     {
+        let colored = this.BeginBorder()
         let _ = this.line.AppendCharacter(left)
         for (let column in 0..this.columnCount)
         {
@@ -467,6 +755,7 @@ extend Table
             this.Repeat(0x2500, width)
         }
         let _ = this.line.AppendCharacter(right)
+        this.EndColor(colored)
     }
 
     realtime function void RenderRow(exclusive this, index row)
@@ -477,6 +766,8 @@ extend Table
             start = this.rowEnds[row - 1]
         }
         let end = this.rowEnds[row]
+        let number = this.rowNumbers[row]
+        let framed = this.style != TableStyle.Simple
         mutable index cellStart = start
         for (let column in 0..this.columnCount)
         {
@@ -501,19 +792,51 @@ extend Table
             }
             if (this.style == TableStyle.Lines)
             {
-                let _ = this.line.Append(PartFor(column, "│ ", " │ "))
+                this.AppendBorder("│")
             }
             else if (this.style == TableStyle.Markdown)
             {
-                let _ = this.line.Append(PartFor(column, "| ", " | "))
+                this.AppendBorder("|")
             }
             else if (column > 0)
             {
                 this.Repeat(Space, 2)
             }
+            // Ячейка в своих цветах — с полями вокруг значения у таблицы с рамкой.
+            mutable boolean colored = false
+            if (this.isColored)
+            {
+                match (this.CellColor(number, column, true))
+                {
+                    Some(color) =>
+                    {
+                        this.AppendColor(color, true)
+                        colored = true
+                    }
+                    None => {}
+                }
+                match (this.CellColor(number, column, false))
+                {
+                    Some(color) =>
+                    {
+                        this.AppendColor(color, false)
+                        colored = true
+                    }
+                    None => {}
+                }
+            }
+            if (framed)
+            {
+                this.Repeat(Space, 1)
+            }
             this.Repeat(Space, before)
             let _ = this.line.AppendKnownUtf8(this.bytes[cellStart..cellEnd])
             this.Repeat(Space, room - before)
+            if (framed)
+            {
+                this.Repeat(Space, 1)
+            }
+            this.EndColor(colored)
             if (cellEnd < end)
             {
                 cellStart = cellEnd + 1
@@ -525,11 +848,11 @@ extend Table
         }
         if (this.style == TableStyle.Lines)
         {
-            let _ = this.line.Append(" │")
+            this.AppendBorder("│")
         }
         else if (this.style == TableStyle.Markdown)
         {
-            let _ = this.line.Append(" |")
+            this.AppendBorder("|")
         }
     }
 
@@ -586,16 +909,6 @@ extend Table
             let _ = this.line.AppendCharacter(character)
         }
     }
-}
-
-/// `first` у первого столбца, `other` у остальных.
-realtime function Text PartFor(index column, Text first, Text other)
-{
-    if (column == 0)
-    {
-        return first
-    }
-    return other
 }
 
 /// Первый не пробел в `bytes[start..end]` (или `end`).

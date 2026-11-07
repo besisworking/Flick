@@ -105,3 +105,107 @@ test TablesWithoutHeaderAndWithOtherSeparators
         }
     }
 }
+
+/// Цветная таблица текстом; `ESC` кодов цвета показан как `~`.
+function boolean ShowsColored(exclusive Table table, shared Region frame, Text expected)
+{
+    match (TextBuilder.Create(frame, 4096))
+    {
+        Ok(created) =>
+        {
+            var colored = created
+            if (!table.AppendColoredTo(colored))
+            {
+                return false
+            }
+            match (TextBuilder.Create(frame, 4096))
+            {
+                Ok(made) =>
+                {
+                    var visible = made
+                    match (colored.ToText(frame))
+                    {
+                        Ok(text) =>
+                        {
+                            for (let character in text.Characters())
+                            {
+                                if (character == 0x1B)
+                                {
+                                    let _ = visible.AppendCharacter(0x7E)
+                                }
+                                else
+                                {
+                                    let _ = visible.AppendCharacter(character)
+                                }
+                            }
+                        }
+                        Error(_) => return false
+                    }
+                    match (visible.ToText(frame))
+                    {
+                        Ok(text) => return text == expected
+                        Error(_) => return false
+                    }
+                }
+                Error(_) => return false
+            }
+        }
+        Error(_) => return false
+    }
+}
+
+test TableColorsGoToAreasAndLaterRulesWin
+{
+    region frame capacity 64 * 1024
+    {
+        match (Table.Create(frame, 8, 512))
+        {
+            Ok(created) =>
+            {
+                var table = created
+                table.SetStyle(TableStyle.Markdown)
+                table.AddRow("a | b")
+                table.AddLine()
+                table.AddRow("1 | 2")
+                table.AddRow("3 | 4")
+                table.SetTextColor(TableArea.All(), 0x010203)
+                table.SetTextColor(TableArea.RowsFrom(2).InColumn(1), ColorRed)
+                table.SetBackgroundColor(TableArea.Cell(0, 0), 0x0A0B0C)
+                table.SetBorderColor(ColorGray)
+                Test.Expect(ShowsColored(
+                    table,
+                    frame,
+                    "~[38;2;128;128;128m|~[0m~[48;2;10;11;12m~[38;2;1;2;3m   a ~[0m~[38;2;128;128;128m|~[0m~[38;2;1;2;3m   b ~[0m~[38;2;128;128;128m|~[0m\n~[38;2;128;128;128m|----:|----:|~[0m\n~[38;2;128;128;128m|~[0m~[38;2;1;2;3m   1 ~[0m~[38;2;128;128;128m|~[0m~[38;2;1;2;3m   2 ~[0m~[38;2;128;128;128m|~[0m\n~[38;2;128;128;128m|~[0m~[38;2;1;2;3m   3 ~[0m~[38;2;128;128;128m|~[0m~[38;2;255;85;85m   4 ~[0m~[38;2;128;128;128m|~[0m\n"
+                ))
+                // В файл — без цветов.
+                Test.Expect(Shows(
+                    table,
+                    frame,
+                    "|   a |   b |\n|----:|----:|\n|   1 |   2 |\n|   3 |   4 |\n"
+                ))
+                table.ClearColors()
+                Test.Expect(ShowsColored(
+                    table,
+                    frame,
+                    "|   a |   b |\n|----:|----:|\n|   1 |   2 |\n|   3 |   4 |\n"
+                ))
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test TableAreasNameRowsColumnsAndCells
+{
+    let header = TableArea.Row(0)
+    Test.Expect(header.Contains(0, 31) && !header.Contains(1, 0))
+    let body = TableArea.RowsFrom(1).InColumn(2)
+    Test.Expect(body.Contains(1000, 2) && !body.Contains(0, 2) && !body.Contains(5, 3))
+    let block = TableArea.Rows(1, 3).InColumns(0, 1)
+    Test.Expect(block.Contains(3, 1) && !block.Contains(4, 1))
+    let cell = TableArea.Cell(4, 1)
+    Test.Expect(cell.Contains(4, 1) && !cell.Contains(4, 2))
+    Test.Expect(TableArea.Column(0).InRow(3).Contains(3, 0))
+    Test.Expect(TableArea.ColumnsFrom(2).Contains(0, 9) && TableArea.All().Contains(9, 9))
+    Test.Expect(!TableArea.Columns(1, 2).Contains(0, 0))
+}

@@ -1,7 +1,12 @@
 module report
 
+import standard.text.ColorCyan
+import standard.text.ColorDarkGray
+import standard.text.ColorGreen
+import standard.text.ColorRed
+import standard.text.ColorYellow
 import standard.text.Table
-import standard.text.TableStyle
+import standard.text.TableArea
 
 /// Таблица в консоли: `flick run examples/table`.
 may_block function int32 Main()
@@ -15,21 +20,25 @@ may_block function int32 Main()
         {
             Ok(created) =>
             {
-                var table = created
-                table.AddRow("Отряд | Скорость, км/ч | Цена | Цена за км/ч")
+                var units = created
+                units.AddRow("Отряд | Скорость, км/ч | Цена | Цена за км/ч")
                 mutable int32 total = 0
                 for (let place in 0..names.count)
                 {
                     let perSpeed = float32.FromNearest(prices[place]) / speeds[place]
-                    table.AddRow($"{names[place]} | {speeds[place]:1} | {prices[place]} | {perSpeed:2}")
+                    units.AddRow($"{names[place]} | {speeds[place]:1} | {prices[place]} | {perSpeed:2}")
                     total = total + prices[place]
                 }
-                table.AddLine()
-                table.AddRow($"Итого | | {total} |")
-                table.Print()
-                Console.PrintLine()
-                table.SetStyle(TableStyle.Simple)
-                table.Print()
+                units.AddLine()
+                units.AddRow($"Итого | | {total} |")
+                // Рамка, заголовок, столбец цен, одна ячейка и строка итога.
+                units.SetBorderColor(ColorDarkGray)
+                units.SetTextColor(TableArea.Row(0), ColorYellow)
+                units.SetTextColor(TableArea.RowsFrom(1).InColumn(2), ColorCyan)
+                units.SetTextColor(TableArea.Cell(2, 3), ColorGreen)
+                units.SetTextColor(TableArea.Row(names.count + 1), ColorRed)
+                units.SetBackgroundColor(TableArea.Row(names.count + 1), 0x332222)
+                units.Print()
             }
             Error(_) => return 1
         }

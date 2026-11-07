@@ -95,6 +95,7 @@ fn main() -> ExitCode {
 }
 
 fn main_on_a_large_stack() -> ExitCode {
+    screen::enable_console_colors();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.as_slice() {
         [command, path] if command == "tokens" => run_on_file(path, show_tokens),
