@@ -955,6 +955,11 @@ impl GpuDevice {
 
     /// Уничтожает вывод (до того, как закроется окно).
     pub fn destroy_presenter(&self, presenter: Presenter) {
+        // Пачки, ушедшие с показами, узнают о конце по оградам вывода: их — дождаться до того,
+        // как ограды исчезнут (иначе ожидание потом коснулось бы уничтоженной ограды).
+        if let Err(error) = self.finish_work() {
+            eprintln!("warning: the video card failed while the window closed ({error})");
+        }
         let functions = &self.functions;
         // SAFETY: всё создано этим выводом; сначала ждём конца работы видеокарты.
         unsafe {
