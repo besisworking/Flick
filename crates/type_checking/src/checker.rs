@@ -186,7 +186,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) type_parameters: HashMap<SymbolId, TypeParameter>,
     pub(crate) type_parameter_names: HashMap<TypeParameter, String>,
     /// Контракты параметров типа: `Comparable` у `T` в `Max<Comparable T>`.
-    pub(crate) type_parameter_contracts: HashMap<TypeParameter, Contract>,
+    pub(crate) type_parameter_contracts: HashMap<TypeParameter, Vec<Contract>>,
     pub(crate) library: LibraryTypes,
     /// Типы локальных имён: параметров, переменных, переменных циклов и шаблонов.
     pub(crate) local_types: HashMap<SymbolId, Type>,
@@ -882,17 +882,21 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Контракт параметра типа (если значение — параметр типа).
-    pub(crate) fn contract_of(&self, value_type: &Type) -> Option<Contract> {
+    /// Контракты параметра типа (если значение — параметр типа): `<Comparable + Shape T>`.
+    pub(crate) fn contracts_of(&self, value_type: &Type) -> &[Contract] {
         match value_type {
-            Type::Parameter(parameter) => self.type_parameter_contracts.get(parameter).copied(),
-            _ => None,
+            Type::Parameter(parameter) => self
+                .type_parameter_contracts
+                .get(parameter)
+                .map_or(&[], Vec::as_slice),
+            _ => &[],
         }
     }
 
-    fn parameter_has(&self, value_type: &Type, contract: Contract) -> bool {
-        self.contract_of(value_type)
-            .is_some_and(|own| own.includes(contract))
+    pub(crate) fn parameter_has(&self, value_type: &Type, contract: Contract) -> bool {
+        self.contracts_of(value_type)
+            .iter()
+            .any(|own| own.includes(contract))
     }
 
     /// Подходит ли тип под контракт.
@@ -949,12 +953,17 @@ impl<'a> Checker<'a> {
                 );
                 continue;
             }
-            let Some(contract) = self.type_parameter_contracts.get(parameter).copied() else {
+            let contracts = self
+                .type_parameter_contracts
+                .get(parameter)
+                .cloned()
+                .unwrap_or_default();
+            let Some(contract) = contracts
+                .into_iter()
+                .find(|contract| !self.satisfies(value, *contract))
+            else {
                 continue;
             };
-            if self.satisfies(value, contract) {
-                continue;
-            }
             let parameter_name = self
                 .type_parameter_names
                 .get(parameter)

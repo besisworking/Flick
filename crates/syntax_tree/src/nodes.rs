@@ -34,11 +34,11 @@ pub struct NumberLiteral {
     pub span: Span,
 }
 
-/// Параметр типа обобщённого объявления: `T` или `Comparable T` (с контрактом —
-/// требованием к типу, который подставят вместо `T`).
+/// Параметр типа обобщённого объявления: `T`, `Comparable T` (с контрактом — требованием к
+/// типу, который подставят вместо `T`) или `Comparable + Hashable T` (с несколькими).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeParameterDeclaration {
-    pub contract: Option<Name>,
+    pub contracts: Vec<Name>,
     pub name: Name,
 }
 

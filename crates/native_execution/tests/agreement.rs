@@ -5058,3 +5058,72 @@ may_block function index Exercise(index mode)\n\
     );
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn whole_numbers_in_generic_code_take_the_type_of_t() {
+    let source = "module game\n\n\
+contract Named\n\
+{\n\
+    function int64 Code(this)\n\
+}\n\
+struct Tag\n\
+{\n\
+    int64 value\n\
+}\n\
+extend Tag fulfills Named\n\
+{\n\
+    function int64 Code(this)\n\
+    {\n\
+        return this.value * 3\n\
+    }\n\
+}\n\
+function T Polynomial<Number T>(T value)\n\
+{\n\
+    mutable T total = 0\n\
+    total = value * value + 2 * value + 1\n\
+    if (total > 100)\n\
+    {\n\
+        return total / 2\n\
+    }\n\
+    return total\n\
+}\n\
+function int64 CodeOf<Hashable + Named T>(T first, T second)\n\
+{\n\
+    if (first == second)\n\
+    {\n\
+        return 0\n\
+    }\n\
+    return first.Code() + second.Code()\n\
+}\n\
+function int64 Exercise(int32 value)\n\
+{\n\
+    let fraction = float64.From(value) + 0.5\n\
+    let whole = Polynomial(int64.From(value))\n\
+    let byte = int64.From(Polynomial(uint8.FromWrapping(value % 8)))\n\
+    var real = 0\n\
+    if (Polynomial(fraction) == 91.125)\n\
+    {\n\
+        real = 364\n\
+    }\n\
+    if (Polynomial(fraction) == 2.25)\n\
+    {\n\
+        real = 9\n\
+    }\n\
+    let named = CodeOf(Tag{value: whole}, Tag{value: 1})\n\
+    return whole * 1000000 + byte * 10000 + int64.From(real) + named\n\
+}\n";
+    let module = compile(&[("main.flick", source)]);
+    assert_eq!(
+        assert_agreement(&module, "game.Exercise", &integers(&[0, 3, 7, 12])),
+        4
+    );
+    let id = module.function_by_name("game.Exercise").unwrap();
+    // 12: целое 169 → 84; байт 12 % 8 = 4 → 25; дробное 12,5 → 182,25 → 91,125 × 4 = 364;
+    // ярлыки (84 + 1) · 3 = 255.
+    assert_eq!(
+        Machine::new(&module)
+            .call(id, vec![Value::Integer(12)])
+            .unwrap(),
+        Value::Integer(84 * 1000000 + 25 * 10000 + 364 + 255)
+    );
+}

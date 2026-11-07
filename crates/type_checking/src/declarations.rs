@@ -901,37 +901,64 @@ impl<'a> Checker<'a> {
                     .entry(parameter)
                     .or_insert_with(|| declaration.name.text.clone());
             }
-            let contract = declaration.contract.as_ref().and_then(|contract| {
-                let symbol = self.symbol_at(contract.span)?;
-                if self.program.symbol(symbol).location.is_none() {
+            let mut contracts: Vec<Contract> = Vec::new();
+            for written in &declaration.contracts {
+                let Some(symbol) = self.symbol_at(written.span) else {
+                    continue;
+                };
+                let contract = if self.program.symbol(symbol).location.is_none() {
                     Contract::from_name(self.symbol_name(symbol))
                 } else {
                     (self.symbol_kind(symbol) == SymbolKind::Contract)
                         .then_some(Contract::User(symbol))
+                };
+                let Some(contract) = contract else {
+                    continue;
+                };
+                if contracts.contains(&contract) {
+                    self.error(
+                        written.span,
+                        format!("contract `{}` is written twice", written.text),
+                        Some("write each contract once".to_string()),
+                    );
+                    continue;
                 }
-            });
+                contracts.push(contract);
+            }
             if !is_extend {
-                if let Some(contract) = contract {
-                    self.type_parameter_contracts.insert(parameter, contract);
+                if !contracts.is_empty() {
+                    self.type_parameter_contracts.insert(parameter, contracts);
                 }
                 continue;
             }
-            let declared = self.type_parameter_contracts.get(&parameter).copied();
-            if let (Some(written), Some(contract_name)) = (contract, &declaration.contract)
-                && Some(written) != declared
+            let declared = self
+                .type_parameter_contracts
+                .get(&parameter)
+                .cloned()
+                .unwrap_or_default();
+            let same = contracts.len() == declared.len()
+                && contracts.iter().all(|contract| declared.contains(contract));
+            if let Some(first_written) = declaration.contracts.first()
+                && !contracts.is_empty()
+                && !same
             {
                 let type_name = self.symbol_name(owner);
-                let help = match declared {
-                    Some(declared) => format!(
+                let help = if declared.is_empty() {
+                    format!("write just `{}`", declaration.name.text)
+                } else {
+                    let names: Vec<String> = declared
+                        .iter()
+                        .map(|contract| self.contract_name(*contract))
+                        .collect();
+                    format!(
                         "`{type_name}` declares it as `{} {}`; write that or just `{}`",
-                        self.contract_name(declared),
+                        names.join(" + "),
                         declaration.name.text,
                         declaration.name.text
-                    ),
-                    None => format!("write just `{}`", declaration.name.text),
+                    )
                 };
                 self.error(
-                    contract_name.span,
+                    first_written.span,
                     format!(
                         "the contract of a type parameter is set where `{type_name}` is declared"
                     ),

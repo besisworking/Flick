@@ -13,11 +13,13 @@ use syntax_tree::{
 
 use crate::checker::{Checker, FieldInfo};
 use crate::literals::{parse_float32, parse_integer};
-use crate::types::{Inference, Primitive, Type, TypeParameter};
+use crate::types::{Contract, Inference, Primitive, Type, TypeParameter};
 
 /// Наибольшее целое, которое `float32` и `float64` хранят без потери точности.
 const LARGEST_EXACT_FLOAT32_INTEGER: u128 = 1 << 24;
 const LARGEST_EXACT_FLOAT64_INTEGER: u128 = 1 << 53;
+/// Наибольшее целое, которое помещается в любой числовой тип (`int8`).
+const SMALLEST_NUMBER_MAXIMUM: u128 = 127;
 
 impl Checker<'_> {
     /// Тип выражения. Ожидаемый тип только подсказывает (литералам и обобщениям).
@@ -317,6 +319,29 @@ impl Checker<'_> {
             return Type::Error;
         };
 
+        // `first + 1` при `<Number T>`: литерал становится `T`, если помещается в любой
+        // числовой тип (`int8` и `uint8` — самые узкие), то есть от 0 до 127. Проверка одна
+        // на обобщённый код, а не на каждую подстановку.
+        if let Some(parameter) = expected
+            && matches!(parameter, Type::Parameter(_))
+            && self.parameter_has(parameter, Contract::Number)
+        {
+            if is_negative || magnitude > SMALLEST_NUMBER_MAXIMUM {
+                let message = format!(
+                    "`{written}` may not fit in `{}`, which can be any number type",
+                    self.describe(parameter)
+                );
+                self.error(
+                    span,
+                    message,
+                    Some(format!(
+                        "a number in generic code must fit every number type: from 0 to {SMALLEST_NUMBER_MAXIMUM}"
+                    )),
+                );
+            }
+            return parameter.clone();
+        }
+
         // Литерал принимает ожидаемый тип, если это число. Иначе — `int32`.
         let target = expected
             .filter(|expected| self.is_numeric(expected))
@@ -368,6 +393,26 @@ impl Checker<'_> {
         expected: Option<&Type>,
         span: Span,
     ) -> Type {
+        if let Some(parameter) = expected
+            && matches!(parameter, Type::Parameter(_))
+            && self.parameter_has(parameter, Contract::Number)
+        {
+            let written = if is_negative {
+                format!("-{text}")
+            } else {
+                text.to_string()
+            };
+            let message = format!(
+                "`{written}` is a fraction, but `{}` can be an integer type",
+                self.describe(parameter)
+            );
+            self.error(
+                span,
+                message,
+                Some("generic code takes only whole numbers from 0 to 127; pass the fraction as a `T` parameter".to_string()),
+            );
+            return parameter.clone();
+        }
         let target = expected
             .filter(|expected| {
                 self.underlying_primitive(expected)

@@ -133,6 +133,7 @@ import standard.math.Clamp
 |---|---|
 | `Minimum(a, b)`, `Maximum(a, b)` | для любого `Comparable` типа |
 | `Clamp(value, lowest, highest)` | значение в границах (включительно) |
+| `Sum(values)` | сумма массива любого числового типа (`<Number T>`); у пустого — 0 |
 | `Interpolate(from, to, amount)` | точка между `from` и `to` (`float32`) |
 | `Sine(radians)`, `Cosine(radians)` | `float32`, погрешность < 10⁻⁶; только сложения и умножения — ответ одинаков на любом процессоре, можно в константах |
 | `Tangent(radians)`, `TangentInverse(value)`, `TangentInverse2(y, x)`, `SineInverse(value)`, `CosineInverse(value)` | `float32`, погрешность < 10⁻⁶, тоже только сложения, умножения, деления (и корень у `SineInverse`/`CosineInverse`) — одинаково везде; `TangentInverse2` — угол точки от −π до π |

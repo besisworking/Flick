@@ -626,7 +626,7 @@ impl Checker<'_> {
             self.check_loose_arguments(arguments);
             return Type::Error;
         }
-        let mut owner = self.method_owner(&object_type);
+        let mut owner = self.method_owner_named(&object_type, &member.text);
         let mut method = owner.and_then(|owner| {
             self.program
                 .methods
@@ -830,16 +830,47 @@ impl Checker<'_> {
     pub(crate) fn method_owner(&self, value_type: &Type) -> Option<SymbolId> {
         match value_type {
             Type::Named { symbol, .. } => Some(*symbol),
-            // `shape.Area()` при `<Shape T>`: методы ищутся в контракте.
-            Type::Parameter(_) => match self.contract_of(value_type) {
-                Some(crate::types::Contract::User(contract)) => Some(contract),
-                _ => None,
-            },
+            // `shape.Area()` при `<Shape T>`: методы ищутся в контракте (первом своём, если
+            // их несколько; нужный по имени выбирает `method_owner_named`).
+            Type::Parameter(_) => {
+                self.contracts_of(value_type)
+                    .iter()
+                    .find_map(|contract| match contract {
+                        crate::types::Contract::User(contract) => Some(*contract),
+                        _ => None,
+                    })
+            }
             Type::Primitive(primitive) => self.primitive_symbols.get(primitive).copied(),
             // `shape.Area()` у `dynamic Shape`: методы контракта.
             Type::Dynamic(contract) => Some(*contract),
             _ => None,
         }
+    }
+
+    /// Как `method_owner`, но у `<Shape + Named T>` — тот свой контракт, где есть метод
+    /// `name`.
+    pub(crate) fn method_owner_named(&self, value_type: &Type, name: &str) -> Option<SymbolId> {
+        if matches!(value_type, Type::Parameter(_)) {
+            let has_method = |contract: SymbolId| {
+                self.program
+                    .methods
+                    .get(&contract)
+                    .is_some_and(|methods| methods.contains_key(name))
+            };
+            let found = self
+                .contracts_of(value_type)
+                .iter()
+                .find_map(|contract| match contract {
+                    crate::types::Contract::User(contract) if has_method(*contract) => {
+                        Some(*contract)
+                    }
+                    _ => None,
+                });
+            if found.is_some() {
+                return found;
+            }
+        }
+        self.method_owner(value_type)
     }
 
     pub(crate) fn primitive_of_symbol(&self, symbol: SymbolId) -> Option<Primitive> {
@@ -2489,12 +2520,13 @@ impl Checker<'_> {
     }
 
     pub(crate) fn has_method(&self, value_type: &Type, name: &str) -> bool {
-        self.method_owner(value_type).is_some_and(|owner| {
-            self.program
-                .methods
-                .get(&owner)
-                .is_some_and(|methods| methods.contains_key(name))
-        })
+        self.method_owner_named(value_type, name)
+            .is_some_and(|owner| {
+                self.program
+                    .methods
+                    .get(&owner)
+                    .is_some_and(|methods| methods.contains_key(name))
+            })
     }
 
     fn similar_method_hint(&self, owner: SymbolId, name: &str) -> Option<String> {

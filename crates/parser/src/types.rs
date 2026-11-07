@@ -148,20 +148,29 @@ impl Parser<'_> {
         Ok(type_parameters)
     }
 
-    /// `T` или `Comparable T`: контракт, как и тип, пишется перед именем.
+    /// `T`, `Comparable T` или `Comparable + Hashable T`: контракты, как и тип, пишутся
+    /// перед именем.
     fn parse_type_parameter(&mut self) -> ParseResult<TypeParameterDeclaration> {
         let first = self.expect_identifier()?;
+        let mut contracts = vec![first];
+        while self.at(TokenKind::Plus) {
+            self.advance();
+            contracts.push(self.expect_identifier()?);
+        }
         if self.at(TokenKind::Identifier) {
             let name = self.expect_identifier()?;
-            return Ok(TypeParameterDeclaration {
-                contract: Some(first),
-                name,
-            });
+            return Ok(TypeParameterDeclaration { contracts, name });
         }
-        Ok(TypeParameterDeclaration {
-            contract: None,
-            name: first,
-        })
+        if contracts.len() > 1 {
+            let span = contracts[contracts.len() - 1].span;
+            self.report_error(
+                span,
+                "contracts must be followed by the name of the type parameter",
+                Some("`<Comparable + Hashable T>`"),
+            );
+        }
+        let name = contracts.pop().expect("there is the first name");
+        Ok(TypeParameterDeclaration { contracts, name })
     }
 
     /// `<int32, Array<float32>>`. Закрывающие `>` лексер выдаёт по одному,

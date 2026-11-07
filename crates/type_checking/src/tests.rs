@@ -650,6 +650,111 @@ fn a_generic_function_passes_its_contract_on() {
 }
 
 #[test]
+fn a_type_parameter_may_have_several_contracts() {
+    let analysis = analyze_one(&[
+        "contract Named",
+        "{",
+        "    function uint32 Code(this)",
+        "}",
+        "contract Sized",
+        "{",
+        "    function uint32 Size(this)",
+        "}",
+        "struct Tag",
+        "{",
+        "    uint32 value",
+        "}",
+        "extend Tag fulfills Named",
+        "{",
+        "    function uint32 Code(this)",
+        "    {",
+        "        return this.value",
+        "    }",
+        "}",
+        "function uint64 Key<Hashable + Named + Sized T>(T value)",
+        "{",
+        "    return Hash.Of(value) + uint64.From(value.Code() + value.Size())",
+        "}",
+        "function uint64 Short<Hashable + Named T>(T first, T second)",
+        "{",
+        "    if (first == second)",
+        "    {",
+        "        return 0",
+        "    }",
+        "    return Hash.Of(first) + uint64.From(first.Code())",
+        "}",
+        "function void Test()",
+        "{",
+        "    let fine = Short(Tag{1}, Tag{2})",
+        "    let notNamed = Short(5, 6)",
+        "    let notSized = Key(Tag{1})",
+        "}",
+        "function T Twice<Number + Number T>(T value)",
+        "{",
+        "    return value",
+        "}",
+        "struct Sorted<Comparable + Hashable T>",
+        "{",
+        "    T first",
+        "}",
+        "extend Sorted<Hashable + Comparable T>",
+        "{",
+        "}",
+        "extend Sorted<Comparable T>",
+        "{",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages_with_help(),
+        vec![
+            "error: `int32` is not `Named`, which `T` of `Short` requires \
+             (help: add `fulfills Named` to an `extend int32` block and write its methods)",
+            "error: `Tag` is not `Sized`, which `T` of `Key` requires \
+             (help: add `fulfills Sized` to an `extend Tag` block and write its methods)",
+            "error: contract `Number` is written twice (help: write each contract once)",
+            "error: the contract of a type parameter is set where `Sorted` is declared \
+             (help: `Sorted` declares it as `Comparable + Hashable T`; write that or just `T`)",
+        ]
+    );
+}
+
+#[test]
+fn small_whole_numbers_become_the_number_parameter() {
+    let analysis = analyze_one(&[
+        "function T Next<Number T>(T value)",
+        "{",
+        "    mutable T total = 0",
+        "    total = value + 1",
+        "    if (total > 127)",
+        "    {",
+        "        return total",
+        "    }",
+        "    return total * 2",
+        "}",
+        "function T Wrong<Number T>(T value)",
+        "{",
+        "    let big = value + 128",
+        "    let negative = value * -1",
+        "    return value * 0.5",
+        "}",
+        "function T Plain<Comparable T>(T value)",
+        "{",
+        "    return 1",
+        "}",
+    ]);
+    analysis.assert_type("value + 1", "T");
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: `128` may not fit in `T`, which can be any number type",
+            "error: `-1` may not fit in `T`, which can be any number type",
+            "error: `0.5` is a fraction, but `T` can be an integer type",
+            "error: expected `T`, found `int32`",
+        ]
+    );
+}
+
+#[test]
 fn extend_may_repeat_but_not_change_a_contract() {
     assert_eq!(
         analyze_one(&[

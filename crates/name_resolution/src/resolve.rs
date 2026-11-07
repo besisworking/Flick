@@ -216,7 +216,7 @@ impl Resolver<'_> {
 
     fn declare_type_parameters(&mut self, type_parameters: &[TypeParameterDeclaration]) {
         for type_parameter in type_parameters {
-            if let Some(contract) = &type_parameter.contract {
+            for contract in &type_parameter.contracts {
                 self.resolve_contract(contract);
             }
             self.declare_local(&type_parameter.name, SymbolKind::TypeParameter, false);

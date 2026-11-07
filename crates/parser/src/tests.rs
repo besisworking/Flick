@@ -1144,13 +1144,17 @@ fn type_parameters_may_have_a_contract() {
         "function T Max<Comparable T, U>(T first, U second)",
         "{",
         "}",
+        "function T Key<Comparable + Hashable + Shape T>(T value)",
+        "{",
+        "}",
         "",
     ]);
     assert_eq!(
         tree(&text),
         lines(&[
             "module test",
-            "function T Max<Comparable T, U>(T first, U second)"
+            "function T Max<Comparable T, U>(T first, U second)",
+            "function T Key<Comparable + Hashable + Shape T>(T value)"
         ])
         .trim_end()
     );

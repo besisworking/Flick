@@ -20,3 +20,26 @@ test InterpolateGoesFromStartToEnd
     Test.ExpectEqual(Interpolate(10.0, 20.0, 0.5), 15.0)
     Test.ExpectEqual(Interpolate(10.0, 20.0, 1.0), 20.0)
 }
+
+test SumAddsAnyNumberType
+{
+    region frame capacity 256
+    {
+        uint8 seven = 7
+        match (frame.NewArray(3, seven))
+        {
+            Ok(bytes) => Test.ExpectEqual(Sum(bytes), 21)
+            Error(_) => Test.Expect(false)
+        }
+        float32 quarter = 0.25
+        match (frame.NewArray(6, quarter))
+        {
+            Ok(quarters) =>
+            {
+                Test.ExpectEqual(Sum(quarters), 1.5)
+                Test.ExpectEqual(Sum(quarters[0..0]), 0.0)
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

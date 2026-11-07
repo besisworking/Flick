@@ -56,9 +56,16 @@ fn render_type_parameters(type_parameters: &[TypeParameterDeclaration]) -> Strin
     }
     let names: Vec<String> = type_parameters
         .iter()
-        .map(|parameter| match &parameter.contract {
-            Some(contract) => format!("{} {}", contract.text, parameter.name.text),
-            None => parameter.name.text.clone(),
+        .map(|parameter| {
+            let contracts: Vec<&str> = parameter
+                .contracts
+                .iter()
+                .map(|contract| contract.text.as_str())
+                .collect();
+            match contracts.is_empty() {
+                true => parameter.name.text.clone(),
+                false => format!("{} {}", contracts.join(" + "), parameter.name.text),
+            }
         })
         .collect();
     format!("<{}>", names.join(", "))
