@@ -1,0 +1,231 @@
+module standard.bytes
+
+/// Почему значение не прочитано.
+public enum ByteReadError
+{
+    /// Байты кончились раньше значения.
+    TooShort
+    /// Байты не складываются в значение: у `boolean` не 0 и не 1, компактное число длиннее
+    /// 10 байтов или больше `uint64`, текст — не UTF-8.
+    Invalid
+    /// Текст не поместился в регион.
+    RegionFull
+}
+
+/// Читает значения из байтов, записанных `ByteWriter`, по порядку. Каждое чтение проверяет
+/// границы и отвечает `Result`: испорченный пакет или файл — ошибка, а не остановка
+/// программы. При ошибке место чтения не сдвигается.
+///
+/// ```flick
+/// function Result<PlayerState, ByteReadError> ReadPlayer(exclusive ByteReader packet)
+/// {
+///     let x = try packet.ReadFloat32()
+///     let y = try packet.ReadFloat32()
+///     let health = try packet.ReadUInt16()
+///     return ok(PlayerState{x: x, y: y, health: health})
+/// }
+/// ```
+public struct ByteReader
+{
+    Array<uint8> bytes
+    index position
+}
+
+extend ByteReader
+{
+    /// Чтение с начала `bytes` (без копии).
+    public realtime function ByteReader Create(Array<uint8> bytes)
+    {
+        return ByteReader{bytes: bytes, position: 0}
+    }
+
+    /// Сколько байтов уже прочитано.
+    public realtime function index Position(this)
+    {
+        return this.position
+    }
+
+    /// Сколько байтов осталось.
+    public realtime function index RemainingCount(this)
+    {
+        return this.bytes.count - this.position
+    }
+
+    /// Прочитано ли всё: после разбора пакета лишние байты — признак ошибки.
+    public realtime function boolean IsAtEnd(this)
+    {
+        return this.position == this.bytes.count
+    }
+
+    public realtime function Result<uint8, ByteReadError> ReadUInt8(exclusive this)
+    {
+        if (this.position >= this.bytes.count)
+        {
+            return error(ByteReadError.TooShort)
+        }
+        let value = this.bytes[this.position]
+        this.position = this.position + 1
+        return ok(value)
+    }
+
+    public realtime function Result<uint16, ByteReadError> ReadUInt16(exclusive this)
+    {
+        return ok(uint16.FromWrapping(try this.ReadLittleEndian(2)))
+    }
+
+    public realtime function Result<uint32, ByteReadError> ReadUInt32(exclusive this)
+    {
+        return ok(uint32.FromWrapping(try this.ReadLittleEndian(4)))
+    }
+
+    public realtime function Result<uint64, ByteReadError> ReadUInt64(exclusive this)
+    {
+        return this.ReadLittleEndian(8)
+    }
+
+    public realtime function Result<int8, ByteReadError> ReadInt8(exclusive this)
+    {
+        return ok(int8.FromWrapping(try this.ReadLittleEndian(1)))
+    }
+
+    public realtime function Result<int16, ByteReadError> ReadInt16(exclusive this)
+    {
+        return ok(int16.FromWrapping(try this.ReadLittleEndian(2)))
+    }
+
+    public realtime function Result<int32, ByteReadError> ReadInt32(exclusive this)
+    {
+        return ok(int32.FromWrapping(try this.ReadLittleEndian(4)))
+    }
+
+    public realtime function Result<int64, ByteReadError> ReadInt64(exclusive this)
+    {
+        return ok(int64.FromWrapping(try this.ReadLittleEndian(8)))
+    }
+
+    public realtime function Result<float32, ByteReadError> ReadFloat32(exclusive this)
+    {
+        let raw = uint32.FromWrapping(try this.ReadLittleEndian(4))
+        return ok(float32.FromBits(raw))
+    }
+
+    public realtime function Result<float64, ByteReadError> ReadFloat64(exclusive this)
+    {
+        return ok(float64.FromBits(try this.ReadLittleEndian(8)))
+    }
+
+    public realtime function Result<boolean, ByteReadError> ReadBoolean(exclusive this)
+    {
+        if (this.position >= this.bytes.count)
+        {
+            return error(ByteReadError.TooShort)
+        }
+        let value = this.bytes[this.position]
+        if (value > 1)
+        {
+            return error(ByteReadError.Invalid)
+        }
+        this.position = this.position + 1
+        return ok(value == 1)
+    }
+
+    /// Число из `WriteCompactUnsigned`.
+    public realtime function Result<uint64, ByteReadError> ReadCompactUnsigned(exclusive this)
+    {
+        mutable uint64 value = 0
+        for (let place in 0..10)
+        {
+            if (this.position + place >= this.bytes.count)
+            {
+                return error(ByteReadError.TooShort)
+            }
+            let byte = this.bytes[this.position + place]
+            let part = uint64.From(byte & 0x7F)
+            // Десятый байт несёт только старший бит `uint64`.
+            if (place == 9 && part > 1)
+            {
+                return error(ByteReadError.Invalid)
+            }
+            value = value | part << (place * 7)
+            if (byte < 0x80)
+            {
+                this.position = this.position + place + 1
+                return ok(value)
+            }
+        }
+        return error(ByteReadError.Invalid)
+    }
+
+    /// Число из `WriteCompactInteger`.
+    public realtime function Result<int64, ByteReadError> ReadCompactInteger(exclusive this)
+    {
+        let folded = try this.ReadCompactUnsigned()
+        let magnitude = int64.FromWrapping(folded >> 1)
+        if (folded & 1 == 0)
+        {
+            return ok(magnitude)
+        }
+        return ok(-magnitude - 1)
+    }
+
+    /// Следующие `count` байтов — часть тех же байтов, без копии.
+    public realtime function Result<Array<uint8>, ByteReadError> ReadBytes(
+        exclusive this,
+        index count
+    )
+    {
+        if (count > this.bytes.count - this.position)
+        {
+            return error(ByteReadError.TooShort)
+        }
+        let start = this.position
+        this.position = start + count
+        return ok(this.bytes[start..start + count])
+    }
+
+    /// Текст из `WriteText`: проверяется UTF-8 и копируется в регион `frame`.
+    public function Result<Text, ByteReadError> ReadText(exclusive this, shared Region frame)
+    {
+        let start = this.position
+        let length = try this.ReadCompactUnsigned()
+        if (length > uint64.From(this.bytes.count - this.position))
+        {
+            this.position = start
+            return error(ByteReadError.TooShort)
+        }
+        let end = this.position + index.FromWrapping(length)
+        match (frame.TextFromBytes(this.bytes[this.position..end]))
+        {
+            Ok(text) =>
+            {
+                this.position = end
+                return ok(text)
+            }
+            Error(RegionFull) =>
+            {
+                this.position = start
+                return error(ByteReadError.RegionFull)
+            }
+            Error(InvalidUtf8) =>
+            {
+                this.position = start
+                return error(ByteReadError.Invalid)
+            }
+        }
+    }
+
+    realtime function Result<uint64, ByteReadError> ReadLittleEndian(exclusive this, index width)
+    {
+        if (width > this.bytes.count - this.position)
+        {
+            return error(ByteReadError.TooShort)
+        }
+        mutable uint64 value = 0
+        for (let place in 0..width)
+        {
+            value = value | uint64.From(this.bytes[this.position + place]) << (place * 8)
+        }
+        this.position = this.position + width
+        return ok(value)
+    }
+}

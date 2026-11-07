@@ -1,0 +1,288 @@
+module standard.bytes
+
+test EveryValueReadsBackAsWritten
+{
+    region frame capacity 1024
+    {
+        match (ByteWriter.Create(frame, 256))
+        {
+            Ok(created) =>
+            {
+                var writer = created
+                uint8 byte = 0xAB
+                uint16 short = 0xBEEF
+                uint32 word = 0xDEADBEEF
+                uint64 long = 0x0123456789ABCDEF
+                int8 negative = -5
+                int16 small = -30000
+                int32 medium = -2000000000
+                int64 large = -9000000000000000000
+                float32 negativeZero = -0.0
+                writer.WriteUInt8(byte)
+                writer.WriteUInt16(short)
+                writer.WriteUInt32(word)
+                writer.WriteUInt64(long)
+                writer.WriteInt8(negative)
+                writer.WriteInt16(small)
+                writer.WriteInt32(medium)
+                writer.WriteInt64(large)
+                writer.WriteFloat32(1.5)
+                writer.WriteFloat32(negativeZero)
+                writer.WriteFloat64(-0.1)
+                writer.WriteBoolean(true)
+                writer.WriteBoolean(false)
+                writer.WriteText("привет")
+                writer.WriteText("")
+                Test.ExpectEqual(
+                    writer.ByteCount(),
+                    1 + 2 + 4 + 8 + 1 + 2 + 4 + 8 + 4 + 4 + 8 + 2 + 13 + 1
+                )
+                match (writer.Bytes())
+                {
+                    Ok(bytes) =>
+                    {
+                        // Младший байт первым.
+                        Test.ExpectEqual(bytes[1], 0xEF)
+                        Test.ExpectEqual(bytes[2], 0xBE)
+                        var reader = ByteReader.Create(bytes)
+                        Test.Expect(reader.ReadUInt8() == ok(byte))
+                        Test.Expect(reader.ReadUInt16() == ok(short))
+                        Test.Expect(reader.ReadUInt32() == ok(word))
+                        Test.Expect(reader.ReadUInt64() == ok(long))
+                        Test.Expect(reader.ReadInt8() == ok(negative))
+                        Test.Expect(reader.ReadInt16() == ok(small))
+                        Test.Expect(reader.ReadInt32() == ok(medium))
+                        Test.Expect(reader.ReadInt64() == ok(large))
+                        Test.Expect(reader.ReadFloat32() == ok(1.5))
+                        match (reader.ReadFloat32())
+                        {
+                            Ok(zero) => Test.ExpectEqual(zero.Bits(), negativeZero.Bits())
+                            Error(_) => Test.Expect(false)
+                        }
+                        Test.Expect(reader.ReadFloat64() == ok(-0.1))
+                        Test.Expect(reader.ReadBoolean() == ok(true))
+                        Test.Expect(reader.ReadBoolean() == ok(false))
+                        match (reader.ReadText(frame))
+                        {
+                            Ok(text) => Test.Expect(text == "привет")
+                            Error(_) => Test.Expect(false)
+                        }
+                        match (reader.ReadText(frame))
+                        {
+                            Ok(text) => Test.ExpectEqual(text.byteCount, 0)
+                            Error(_) => Test.Expect(false)
+                        }
+                        Test.Expect(reader.IsAtEnd())
+                        Test.Expect(reader.ReadUInt8() == error(ByteReadError.TooShort))
+                    }
+                    Error(_) => Test.Expect(false)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test CompactNumbersAreShortAndExact
+{
+    region frame capacity 1024
+    {
+        match (ByteWriter.Create(frame, 512))
+        {
+            Ok(created) =>
+            {
+                var writer = created
+                writer.WriteCompactUnsigned(0)
+                writer.WriteCompactUnsigned(127)
+                Test.ExpectEqual(writer.ByteCount(), 2)
+                writer.WriteCompactUnsigned(128)
+                Test.ExpectEqual(writer.ByteCount(), 4)
+                writer.WriteCompactUnsigned(0xFFFFFFFFFFFFFFFF)
+                Test.ExpectEqual(writer.ByteCount(), 14)
+                writer.WriteCompactInteger(-1)
+                writer.WriteCompactInteger(63)
+                writer.WriteCompactInteger(-64)
+                Test.ExpectEqual(writer.ByteCount(), 17)
+                writer.WriteCompactInteger(-9223372036854775807 - 1)
+                writer.WriteCompactInteger(9223372036854775807)
+                writer.WriteCompactInteger(-300)
+                match (writer.Bytes())
+                {
+                    Ok(bytes) =>
+                    {
+                        // 128 — два байта: 0x80, 0x01.
+                        Test.ExpectEqual(bytes[2], 0x80)
+                        Test.ExpectEqual(bytes[3], 0x01)
+                        var reader = ByteReader.Create(bytes)
+                        Test.Expect(reader.ReadCompactUnsigned() == ok(0))
+                        Test.Expect(reader.ReadCompactUnsigned() == ok(127))
+                        Test.Expect(reader.ReadCompactUnsigned() == ok(128))
+                        Test.Expect(reader.ReadCompactUnsigned() == ok(0xFFFFFFFFFFFFFFFF))
+                        Test.Expect(reader.ReadCompactInteger() == ok(-1))
+                        Test.Expect(reader.ReadCompactInteger() == ok(63))
+                        Test.Expect(reader.ReadCompactInteger() == ok(-64))
+                        Test.Expect(reader.ReadCompactInteger() == ok(-9223372036854775807 - 1))
+                        Test.Expect(reader.ReadCompactInteger() == ok(9223372036854775807))
+                        Test.Expect(reader.ReadCompactInteger() == ok(-300))
+                        Test.Expect(reader.IsAtEnd())
+                    }
+                    Error(_) => Test.Expect(false)
+                }
+                // Каждое число от −2000 до 2000 и степени двойки — туда и обратно.
+                writer.Clear()
+                for (let step in 0..4001)
+                {
+                    writer.WriteCompactInteger(int64.From(step) - 2000)
+                }
+                for (let power in 0..64)
+                {
+                    uint64 one = 1
+                    writer.WriteCompactUnsigned(one << power)
+                }
+                Test.Expect(writer.IsIncomplete())
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test CompactNumbersRoundTripInBulk
+{
+    region frame capacity 16384
+    {
+        match (ByteWriter.Create(frame, 12000))
+        {
+            Ok(created) =>
+            {
+                var writer = created
+                for (let step in 0..4001)
+                {
+                    writer.WriteCompactInteger(int64.From(step) - 2000)
+                }
+                for (let power in 0..64)
+                {
+                    uint64 one = 1
+                    writer.WriteCompactUnsigned(one << power)
+                    writer.WriteCompactUnsigned((one << power) - 1)
+                }
+                match (writer.Bytes())
+                {
+                    Ok(bytes) =>
+                    {
+                        var reader = ByteReader.Create(bytes)
+                        for (let step in 0..4001)
+                        {
+                            Test.Expect(reader.ReadCompactInteger() == ok(int64.From(step) - 2000))
+                        }
+                        for (let power in 0..64)
+                        {
+                            uint64 one = 1
+                            Test.Expect(reader.ReadCompactUnsigned() == ok(one << power))
+                            Test.Expect(reader.ReadCompactUnsigned() == ok((one << power) - 1))
+                        }
+                        Test.Expect(reader.IsAtEnd())
+                    }
+                    Error(_) => Test.Expect(false)
+                }
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test AFullWriterRefusesToGiveItsBytes
+{
+    region frame capacity 256
+    {
+        match (ByteWriter.Create(frame, 6))
+        {
+            Ok(created) =>
+            {
+                var writer = created
+                writer.WriteUInt32(7)
+                Test.Expect(!writer.IsIncomplete())
+                writer.WriteUInt32(8)
+                Test.Expect(writer.IsIncomplete())
+                // Дальше ничего не пишется, даже то, что поместилось бы.
+                writer.WriteUInt8(9)
+                Test.ExpectEqual(writer.ByteCount(), 4)
+                Test.Expect(writer.Bytes().IsError())
+                writer.Clear()
+                writer.WriteText("ab")
+                Test.ExpectEqual(writer.ByteCount(), 3)
+                // Текст не помещается — не пишется даже его длина.
+                writer.WriteText("abcd")
+                Test.ExpectEqual(writer.ByteCount(), 3)
+                Test.Expect(writer.IsIncomplete())
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}
+
+test BrokenBytesAreErrorsNotStops
+{
+    region frame capacity 256
+    {
+        uint8 zero = 0
+        match (frame.NewArray(12, zero))
+        {
+            Ok(created) =>
+            {
+                var bytes = created
+                // Половина `uint32`.
+                var short = ByteReader.Create(bytes[0..2])
+                Test.Expect(short.ReadUInt32() == error(ByteReadError.TooShort))
+                Test.ExpectEqual(short.Position(), 0)
+                Test.Expect(short.ReadUInt16() == ok(0))
+                // `boolean` — только 0 или 1.
+                bytes[0] = 2
+                var flag = ByteReader.Create(bytes)
+                Test.Expect(flag.ReadBoolean() == error(ByteReadError.Invalid))
+                // Компактное число без конца и длиннее 10 байтов.
+                for (let place in 0..12)
+                {
+                    bytes[place] = 0xFF
+                }
+                var endless = ByteReader.Create(bytes[0..5])
+                Test.Expect(endless.ReadCompactUnsigned() == error(ByteReadError.TooShort))
+                var tooLong = ByteReader.Create(bytes)
+                Test.Expect(tooLong.ReadCompactUnsigned() == error(ByteReadError.Invalid))
+                // Десятый байт больше 1 — число больше `uint64`.
+                bytes[9] = 0x02
+                var tooBig = ByteReader.Create(bytes)
+                Test.Expect(tooBig.ReadCompactUnsigned() == error(ByteReadError.Invalid))
+                // Текст длиннее оставшихся байтов и текст не UTF-8.
+                bytes[0] = 20
+                var cut = ByteReader.Create(bytes)
+                match (cut.ReadText(frame))
+                {
+                    Ok(_) => Test.Expect(false)
+                    Error(TooShort) => Test.ExpectEqual(cut.Position(), 0)
+                    Error(_) => Test.Expect(false)
+                }
+                bytes[0] = 2
+                var broken = ByteReader.Create(bytes)
+                match (broken.ReadText(frame))
+                {
+                    Ok(_) => Test.Expect(false)
+                    Error(Invalid) => Test.ExpectEqual(broken.Position(), 0)
+                    Error(_) => Test.Expect(false)
+                }
+                // Срез без копии.
+                var parts = ByteReader.Create(bytes)
+                match (parts.ReadBytes(3))
+                {
+                    Ok(part) =>
+                    {
+                        Test.ExpectEqual(part.count, 3)
+                        Test.ExpectEqual(parts.RemainingCount(), 9)
+                    }
+                    Error(_) => Test.Expect(false)
+                }
+                Test.Expect(parts.ReadBytes(10).IsError())
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

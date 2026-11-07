@@ -1,0 +1,233 @@
+module standard.bytes
+
+/// Почему записанное нельзя отдать.
+public enum ByteWriteError
+{
+    /// Буфер кончился: часть значений не записана.
+    Full
+}
+
+/// Пишет значения байтами для файлов сохранений и сетевых пакетов: числа — в порядке
+/// «младший байт первым» (как в памяти x86-64 и ARM), без выравнивания. Буфер постоянной
+/// ёмкости в регионе, поэтому запись не выделяет память и разрешена в `realtime`.
+///
+/// Запись не отвечает, поместилось ли значение: если места не хватило, сборщик помнит это,
+/// дальше ничего не пишет, а `Bytes()` вернёт ошибку. Проверка одна — при выдаче байтов, и
+/// её нельзя забыть.
+///
+/// ```flick
+/// var packet = try ByteWriter.Create(frame, 64)
+/// packet.WriteUInt8(MessagePosition)
+/// packet.WriteFloat32(player.x)
+/// packet.WriteText(player.name)
+/// socket.Send(to, try packet.Bytes())
+/// ```
+public struct ByteWriter
+{
+    Array<uint8> buffer
+    index count
+    boolean isIncomplete
+}
+
+extend ByteWriter
+{
+    /// Пустой сборщик на `byteCapacity` байтов в регионе `frame`.
+    public function Result<ByteWriter, MemoryError> Create(shared Region frame, index byteCapacity)
+    {
+        uint8 empty = 0
+        let buffer = try frame.NewArray(byteCapacity, empty)
+        return ok(ByteWriter{buffer: buffer, count: 0, isIncomplete: false})
+    }
+
+    /// Сколько байтов записано.
+    public realtime function index ByteCount(this)
+    {
+        return this.count
+    }
+
+    /// Сколько байтов помещается всего.
+    public realtime function index ByteCapacity(this)
+    {
+        return this.buffer.count
+    }
+
+    /// Не поместилось ли какое-то значение.
+    public realtime function boolean IsIncomplete(this)
+    {
+        return this.isIncomplete
+    }
+
+    /// Начинает заново: ничего не записано, места снова хватает.
+    public realtime function void Clear(exclusive this)
+    {
+        this.count = 0
+        this.isIncomplete = false
+    }
+
+    /// Записанные байты (часть буфера, без копии) или `Full`, если что-то не поместилось.
+    public realtime function Result<Array<uint8>, ByteWriteError> Bytes(this)
+    {
+        if (this.isIncomplete)
+        {
+            return error(ByteWriteError.Full)
+        }
+        return ok(this.buffer[0..this.count])
+    }
+
+    public realtime function void WriteUInt8(exclusive this, uint8 value)
+    {
+        if (this.HasRoom(1))
+        {
+            this.buffer[this.count] = value
+            this.count = this.count + 1
+        }
+    }
+
+    public realtime function void WriteUInt16(exclusive this, uint16 value)
+    {
+        this.WriteLittleEndian(uint64.From(value), 2)
+    }
+
+    public realtime function void WriteUInt32(exclusive this, uint32 value)
+    {
+        this.WriteLittleEndian(uint64.From(value), 4)
+    }
+
+    public realtime function void WriteUInt64(exclusive this, uint64 value)
+    {
+        this.WriteLittleEndian(value, 8)
+    }
+
+    public realtime function void WriteInt8(exclusive this, int8 value)
+    {
+        this.WriteLittleEndian(uint64.FromWrapping(value), 1)
+    }
+
+    public realtime function void WriteInt16(exclusive this, int16 value)
+    {
+        this.WriteLittleEndian(uint64.FromWrapping(value), 2)
+    }
+
+    public realtime function void WriteInt32(exclusive this, int32 value)
+    {
+        this.WriteLittleEndian(uint64.FromWrapping(value), 4)
+    }
+
+    public realtime function void WriteInt64(exclusive this, int64 value)
+    {
+        this.WriteLittleEndian(uint64.FromWrapping(value), 8)
+    }
+
+    /// Дробное — его битами IEEE 754: читается обратно точно, включая `-0.0` и NaN.
+    public realtime function void WriteFloat32(exclusive this, float32 value)
+    {
+        this.WriteLittleEndian(uint64.From(value.Bits()), 4)
+    }
+
+    public realtime function void WriteFloat64(exclusive this, float64 value)
+    {
+        this.WriteLittleEndian(value.Bits(), 8)
+    }
+
+    /// Один байт: 1 — `true`, 0 — `false`.
+    public realtime function void WriteBoolean(exclusive this, boolean value)
+    {
+        if (value)
+        {
+            this.WriteUInt8(1)
+        }
+        else
+        {
+            this.WriteUInt8(0)
+        }
+    }
+
+    /// Целое без знака в 1–10 байтах (LEB128): по 7 бит, старший бит — «дальше ещё». Малые
+    /// числа (счётчики, длины, номера) занимают 1–2 байта вместо 8.
+    public realtime function void WriteCompactUnsigned(exclusive this, uint64 value)
+    {
+        mutable uint64 remaining = value
+        mutable index width = 1
+        while (remaining >= 0x80) maximum_iterations 9
+        {
+            remaining = remaining >> 7
+            width = width + 1
+        }
+        if (!this.HasRoom(width))
+        {
+            return
+        }
+        remaining = value
+        for (let place in 0..width)
+        {
+            mutable uint8 byte = uint8.FromWrapping(remaining & 0x7F)
+            if (place + 1 < width)
+            {
+                byte = byte | 0x80
+            }
+            this.buffer[this.count + place] = byte
+            remaining = remaining >> 7
+        }
+        this.count = this.count + width
+    }
+
+    /// Целое со знаком компактно: знак — в младшем бите (0 → 0, −1 → 1, 1 → 2, −2 → 3…),
+    /// поэтому малые по модулю числа короткие с любым знаком.
+    public realtime function void WriteCompactInteger(exclusive this, int64 value)
+    {
+        let folded = uint64.FromWrapping(value) << 1 ^ uint64.FromWrapping(value >> 63)
+        this.WriteCompactUnsigned(folded)
+    }
+
+    /// Байты как есть, без длины.
+    public realtime function void WriteBytes(exclusive this, Array<uint8> bytes)
+    {
+        if (!this.HasRoom(bytes.count))
+        {
+            return
+        }
+        for (let byte in bytes)
+        {
+            this.buffer[this.count] = byte
+            this.count = this.count + 1
+        }
+    }
+
+    /// Текст: длина в байтах (`WriteCompactUnsigned`), затем байты UTF-8. Текст пишется целиком
+    /// или не пишется совсем.
+    public realtime function void WriteText(exclusive this, Text text)
+    {
+        let bytes = text.Bytes()
+        let before = this.count
+        this.WriteCompactUnsigned(uint64.From(bytes.count))
+        this.WriteBytes(bytes)
+        if (this.isIncomplete)
+        {
+            this.count = before
+        }
+    }
+
+    /// Хватит ли места на `width` байтов; если нет — сборщик больше не пишет.
+    realtime function boolean HasRoom(exclusive this, index width)
+    {
+        if (this.isIncomplete || width > this.buffer.count - this.count)
+        {
+            this.isIncomplete = true
+            return false
+        }
+        return true
+    }
+
+    realtime function void WriteLittleEndian(exclusive this, uint64 value, index width)
+    {
+        if (!this.HasRoom(width))
+        {
+            return
+        }
+        for (let place in 0..width)
+        {
+            this.buffer[this.count + place] = uint8.FromWrapping(value >> (place * 8))
+        }
+        this.count = this.count + width
+    }
+}

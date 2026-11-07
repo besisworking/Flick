@@ -575,6 +575,38 @@ let level = document.Root().Field("level")
 перекоса). Одно зерно — одна последовательность на любом процессоре (повторы, сетевая
 игра). Не для криптографии.
 
+## `standard.bytes`
+
+Значения байтами — для файлов сохранений и сетевых пакетов. Числа — «младший байт
+первым» (как в памяти x86-64 и ARM; «сетевой» порядок старым байтом вперёд — наследие, нам
+не нужен), без выравнивания.
+
+`ByteWriter` — буфер постоянной ёмкости в регионе, запись разрешена в `realtime`:
+`ByteWriter.Create(frame, byteCapacity)`, `WriteUInt8/16/32/64`, `WriteInt8/16/32/64`,
+`WriteFloat32/64` (биты IEEE 754 — `-0.0` и NaN точно), `WriteBoolean` (байт 0/1),
+`WriteCompactUnsigned(uint64)` и `WriteCompactInteger(int64)` (1–10 байтов, LEB128; у
+целых со знаком знак в младшем бите — малые по модулю числа короткие), `WriteBytes(bytes)`
+(как есть), `WriteText(text)` (длина компактно, затем UTF-8). Запись ничего не отвечает:
+если места не хватило, сборщик это помнит и дальше не пишет, а `Bytes()` →
+`Result<Array<uint8>, ByteWriteError>` даёт `Full` — проверка одна, и её не забыть.
+`IsIncomplete()`, `ByteCount()`, `ByteCapacity()`, `Clear()`.
+
+`ByteReader.Create(bytes)` читает по порядку теми же именами (`ReadUInt32`, `ReadFloat32`,
+`ReadCompactInteger`, …), каждое чтение — `Result<T, ByteReadError>`: `TooShort` (байты
+кончились), `Invalid` (у `boolean` не 0/1, компактное число длиннее 10 байтов или больше
+`uint64`, текст — не UTF-8), `RegionFull`. Испорченный пакет — ошибка, а не остановка; при
+ошибке место чтения не сдвигается. `ReadBytes(count)` — срез без копии, `ReadText(frame)` —
+копия в регион. `Position()`, `RemainingCount()`, `IsAtEnd()`.
+
+```flick
+function Result<PlayerState, ByteReadError> ReadPlayer(exclusive ByteReader packet)
+{
+    let x = try packet.ReadFloat32()
+    let health = try packet.ReadUInt16()
+    return ok(PlayerState{x: x, health: health})
+}
+```
+
 ## `standard.time`
 
 Дата и время по календарю — из часов системы (`Clock.UnixNanoseconds`,
