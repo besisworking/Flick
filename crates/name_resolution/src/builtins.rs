@@ -93,11 +93,12 @@ pub(crate) const MEMORY_ERROR_TYPE: &str = "MemoryError";
 pub(crate) const MEMORY_ERROR_VARIANTS: [&str; 1] = ["RegionFull"];
 
 /// Методы региона: `frame.NewArray(count, initial)` — массив в регионе.
-pub(crate) const REGION_METHODS: [&str; 11] = [
+pub(crate) const REGION_METHODS: [&str; 12] = [
     "NewArray",
     "NewColumns",
     "ReadFile",
     "ReadFileText",
+    "ReadFolder",
     "NewPartition",
     "NewDynamic",
     "Concatenate",
@@ -126,9 +127,19 @@ pub(crate) const FILE_ERROR_VARIANTS: [&str; 5] = [
 ];
 
 /// Файлы целиком: `File.Write(path, bytes)`, `File.WriteText(path, text)`,
-/// `File.Exists(path)`, `File.Delete(path)`; чтение — методы региона `frame.ReadFile(path)`
-/// и `frame.ReadFileText(path)` (новые данные — в регионе).
-pub(crate) const FILE_METHODS: [&str; 4] = ["Write", "WriteText", "Exists", "Delete"];
+/// `File.Exists(path)`, `File.Delete(path)`, папки — `File.IsFolder`, `CreateFolder`,
+/// `DeleteFolder`, `File.Rename(from, to)`; чтение — методы региона `frame.ReadFile(path)`,
+/// `frame.ReadFileText(path)` и `frame.ReadFolder(path)` (новые данные — в регионе).
+pub(crate) const FILE_METHODS: [&str; 8] = [
+    "Write",
+    "WriteText",
+    "Exists",
+    "Delete",
+    "IsFolder",
+    "CreateFolder",
+    "DeleteFolder",
+    "Rename",
+];
 
 /// Видеокарта (`gpu-v1.md`): `Gpu.NewArray(count, initial)` — массив в её памяти,
 /// `Gpu.Run(ядро, потоков, аргументы...)` — запуск ядра.

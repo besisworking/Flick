@@ -759,12 +759,27 @@ impl FunctionVerifier<'_> {
                 }
                 self.expect_result(&result_type, &IrType::Enum(*result));
             }
-            Operation::FileExists { path } => {
+            Operation::FileExists { path, .. } => {
                 self.expect_type(*path, &IrType::Text, "the path");
                 self.expect_result(&result_type, &IrType::Boolean);
             }
-            Operation::FileDelete { path, result } => {
+            Operation::FileChange {
+                change,
+                path,
+                other,
+                result,
+            } => {
                 self.expect_type(*path, &IrType::Text, "the path");
+                match (change, other) {
+                    (crate::FileChange::Rename, Some(other)) => {
+                        self.expect_type(*other, &IrType::Text, "the new path");
+                    }
+                    (crate::FileChange::Rename, None) => {
+                        self.error("`file_rename` without a new path".to_string());
+                    }
+                    (_, Some(_)) => self.error(format!("`file_{}` takes one path", change.name())),
+                    (_, None) => {}
+                }
                 self.expect_result(&result_type, &IrType::Enum(*result));
             }
             Operation::Audio {

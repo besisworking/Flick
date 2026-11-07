@@ -443,7 +443,7 @@ fn declare_external_functions<M: CodeModule>(
             Operation::FileRead { .. }
                 | Operation::FileWrite { .. }
                 | Operation::FileExists { .. }
-                | Operation::FileDelete { .. }
+                | Operation::FileChange { .. }
                 | Operation::ClockNanoseconds
                 | Operation::ClockSleep { .. }
         )
@@ -462,12 +462,12 @@ fn declare_external_functions<M: CodeModule>(
             ),
             (
                 crate::FILE_EXISTS_NAME,
-                vec![pointer, types::I64],
+                vec![pointer, types::I64, types::I8],
                 Some(types::I8),
             ),
             (
-                crate::FILE_DELETE_NAME,
-                vec![pointer, types::I64],
+                crate::FILE_CHANGE_NAME,
+                vec![types::I8, pointer, types::I64, pointer, types::I64],
                 Some(types::I8),
             ),
             (crate::CLOCK_NANOSECONDS_NAME, Vec::new(), Some(types::I64)),
@@ -1483,13 +1483,13 @@ impl Translator<'_, '_> {
             Operation::FileRead {
                 region,
                 path,
-                as_text,
+                contents,
                 result,
             } => {
                 let [read, ..] = self.system_functions()?;
                 let region = self.value(*region)?;
                 let (path_address, path_count) = self.array_parts_of(*path)?;
-                let as_text = self.integer_constant(types::I8, i128::from(*as_text));
+                let as_text = self.integer_constant(types::I8, i128::from(contents.number()));
                 let contents = self.new_slot(&IrType::Text);
                 let call = self
                     .builder
@@ -1509,16 +1509,33 @@ impl Translator<'_, '_> {
                 let status = self.builder.inst_results(call)[0];
                 Some(self.file_result(*result, status, None)?)
             }
-            Operation::FileExists { path } => {
+            Operation::FileExists { path, folder } => {
                 let [_, _, exists, ..] = self.system_functions()?;
                 let (path_address, path_count) = self.array_parts_of(*path)?;
-                let call = self.builder.ins().call(exists, &[path_address, path_count]);
+                let folder = self.integer_constant(types::I8, i128::from(*folder));
+                let call = self
+                    .builder
+                    .ins()
+                    .call(exists, &[path_address, path_count, folder]);
                 Some(self.builder.inst_results(call)[0])
             }
-            Operation::FileDelete { path, result } => {
-                let [_, _, _, delete, ..] = self.system_functions()?;
+            Operation::FileChange {
+                change,
+                path,
+                other,
+                result,
+            } => {
+                let [_, _, _, file_change, ..] = self.system_functions()?;
                 let (path_address, path_count) = self.array_parts_of(*path)?;
-                let call = self.builder.ins().call(delete, &[path_address, path_count]);
+                let (other_address, other_count) = match other {
+                    Some(other) => self.array_parts_of(*other)?,
+                    None => (path_address, path_count),
+                };
+                let change = self.integer_constant(types::I8, i128::from(change.number()));
+                let call = self.builder.ins().call(
+                    file_change,
+                    &[change, path_address, path_count, other_address, other_count],
+                );
                 let status = self.builder.inst_results(call)[0];
                 Some(self.file_result(*result, status, None)?)
             }

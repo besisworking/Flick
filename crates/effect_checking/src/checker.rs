@@ -682,7 +682,10 @@ impl<'a> EffectChecker<'a> {
                 && (owner.name == "File"
                     || (owner.name == "Clock" && symbol.name == "Sleep")
                     || (owner.name == "Region"
-                        && matches!(symbol.name.as_str(), "ReadFile" | "ReadFileText")))
+                        && matches!(
+                            symbol.name.as_str(),
+                            "ReadFile" | "ReadFileText" | "ReadFolder"
+                        )))
             {
                 return EffectSet {
                     may_block: true,

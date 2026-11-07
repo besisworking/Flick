@@ -444,17 +444,33 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::FileRead {
             region,
             path,
-            as_text,
+            contents,
             ..
         } => format!(
             "file_read{} v{} in v{}",
-            if *as_text { ".text" } else { "" },
+            match contents {
+                crate::FileContents::Bytes => "",
+                crate::FileContents::Text => ".text",
+                crate::FileContents::Folder => ".folder",
+            },
             path.0,
             region.0
         ),
         Operation::FileWrite { path, data, .. } => format!("file_write v{}, v{}", path.0, data.0),
-        Operation::FileExists { path } => format!("file_exists v{}", path.0),
-        Operation::FileDelete { path, .. } => format!("file_delete v{}", path.0),
+        Operation::FileExists { path, folder } => format!(
+            "file_exists{} v{}",
+            if *folder { ".folder" } else { "" },
+            path.0
+        ),
+        Operation::FileChange {
+            change,
+            path,
+            other,
+            ..
+        } => match other {
+            Some(other) => format!("file_{} v{}, v{}", change.name(), path.0, other.0),
+            None => format!("file_{} v{}", change.name(), path.0),
+        },
         Operation::ClockNanoseconds => "clock_nanoseconds".to_string(),
         Operation::Network { request, arguments } => {
             let values: Vec<String> = arguments

@@ -137,7 +137,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::FileRead { .. }
         | Operation::FileWrite { .. }
         | Operation::FileExists { .. }
-        | Operation::FileDelete { .. }
+        | Operation::FileChange { .. }
         | Operation::ClockNanoseconds
         | Operation::ClockSleep { .. }
         | Operation::GpuHostAccess { .. }

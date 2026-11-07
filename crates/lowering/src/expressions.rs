@@ -1,8 +1,8 @@
 //! Перевод выражений, мест в памяти и вызовов.
 
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, FunctionId, IntegerType,
-    IrType, MathFunction, Operation, Terminator, UnaryOperator, ValueId,
+    ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, FileChange, FileContents,
+    FunctionId, IntegerType, IrType, MathFunction, Operation, Terminator, UnaryOperator, ValueId,
 };
 use name_resolution::{Location, Resolution, SymbolId, SymbolKind};
 use source_files::Span;
@@ -1858,7 +1858,7 @@ impl Lowerer<'_> {
                 result_type,
             ));
         }
-        if name == "ReadFile" || name == "ReadFileText" {
+        if matches!(name.as_str(), "ReadFile" | "ReadFileText" | "ReadFolder") {
             let (ExpressionKind::Member { object, .. }, [path]) = (&callee.kind, arguments) else {
                 return unsupported(callee.span, "reading a file without a region or a path");
             };
@@ -1872,7 +1872,11 @@ impl Lowerer<'_> {
                 Operation::FileRead {
                     region,
                     path,
-                    as_text: name == "ReadFileText",
+                    contents: match name.as_str() {
+                        "ReadFileText" => FileContents::Text,
+                        "ReadFolder" => FileContents::Folder,
+                        _ => FileContents::Bytes,
+                    },
                     result,
                 },
                 result_type,
@@ -1947,9 +1951,26 @@ impl Lowerer<'_> {
                     data: *data,
                     result,
                 },
-                ("Exists", [path], _) => Operation::FileExists { path: *path },
-                ("Delete", [path], Some(result)) => Operation::FileDelete {
+                ("Exists" | "IsFolder", [path], _) => Operation::FileExists {
                     path: *path,
+                    folder: name == "IsFolder",
+                },
+                ("Delete" | "CreateFolder" | "DeleteFolder", [path], Some(result)) => {
+                    Operation::FileChange {
+                        change: match name.as_str() {
+                            "CreateFolder" => FileChange::CreateFolder,
+                            "DeleteFolder" => FileChange::DeleteFolder,
+                            _ => FileChange::Delete,
+                        },
+                        path: *path,
+                        other: None,
+                        result,
+                    }
+                }
+                ("Rename", [path, other], Some(result)) => Operation::FileChange {
+                    change: FileChange::Rename,
+                    path: *path,
+                    other: Some(*other),
                     result,
                 },
                 ("Nanoseconds", [], _) => Operation::ClockNanoseconds,

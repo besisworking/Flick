@@ -733,6 +733,104 @@ impl NetworkRequest {
     }
 }
 
+/// Что читает `Operation::FileRead`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileContents {
+    Bytes,
+    Text,
+    /// Имена в папке — текстом.
+    Folder,
+}
+
+impl FileContents {
+    /// Номер для среды выполнения: 0, 1, 2.
+    pub fn number(self) -> i8 {
+        match self {
+            FileContents::Bytes => 0,
+            FileContents::Text => 1,
+            FileContents::Folder => 2,
+        }
+    }
+}
+
+/// Изменение файлов (`Operation::FileChange`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileChange {
+    /// Удалить файл.
+    Delete,
+    /// Создать папку (и папки над ней); уже есть — успех.
+    CreateFolder,
+    /// Удалить пустую папку.
+    DeleteFolder,
+    /// Переименовать или перенести файл или папку (файл на новом месте заменяется).
+    Rename,
+}
+
+impl FileChange {
+    pub fn name(self) -> &'static str {
+        match self {
+            FileChange::Delete => "delete",
+            FileChange::CreateFolder => "create_folder",
+            FileChange::DeleteFolder => "delete_folder",
+            FileChange::Rename => "rename",
+        }
+    }
+
+    /// Номер для среды выполнения: 0…3.
+    pub fn number(self) -> i8 {
+        match self {
+            FileChange::Delete => 0,
+            FileChange::CreateFolder => 1,
+            FileChange::DeleteFolder => 2,
+            FileChange::Rename => 3,
+        }
+    }
+
+    /// Изменение по номеру (`number`).
+    pub fn of_number(number: i8) -> Option<FileChange> {
+        Some(match number {
+            0 => FileChange::Delete,
+            1 => FileChange::CreateFolder,
+            2 => FileChange::DeleteFolder,
+            3 => FileChange::Rename,
+            _ => return None,
+        })
+    }
+
+    /// Выполняет изменение (интерпретатор и среда выполнения машинного кода — одно и то же).
+    pub fn apply(self, path: &str, other: &str) -> std::io::Result<()> {
+        match self {
+            FileChange::Delete => std::fs::remove_file(path),
+            FileChange::CreateFolder => std::fs::create_dir_all(path),
+            FileChange::DeleteFolder => std::fs::remove_dir(path),
+            FileChange::Rename => std::fs::rename(path, other),
+        }
+    }
+}
+
+/// Имена в папке текстом: имя на строке (после каждого — `\n`), папки — с `/` в конце, по
+/// порядку байтов; имена не в UTF-8 пропускаются.
+pub fn folder_listing(path: &str) -> std::io::Result<String> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let Ok(mut name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            name.push('/');
+        }
+        names.push(name);
+    }
+    names.sort();
+    let mut listing = String::new();
+    for name in names {
+        listing.push_str(&name);
+        listing.push('\n');
+    }
+    Ok(listing)
+}
+
 /// Зачем процессор обращается к точкам картинки видеокарты (`Operation::GpuHostAccess`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostAccess {
@@ -972,12 +1070,13 @@ pub enum Operation {
         port: ValueId,
         value: ValueId,
     },
-    /// Файл целиком в регионе: байты (`Array<u8>`) или текст (проверка UTF-8).
-    /// `Result<…, FileError>` с раскладкой `result`.
+    /// Файл целиком в регионе: байты (`Array<u8>`), текст (проверка UTF-8) или имена в
+    /// папке (`FileContents::Folder`: текст, имя на строке, папки — с `/` в конце, по
+    /// порядку байтов). `Result<…, FileError>` с раскладкой `result`.
     FileRead {
         region: ValueId,
         path: ValueId,
-        as_text: bool,
+        contents: FileContents,
         result: EnumId,
     },
     /// Записывает байты массива или текста в файл (создаёт или заменяет его).
@@ -987,13 +1086,17 @@ pub enum Operation {
         data: ValueId,
         result: EnumId,
     },
-    /// Есть ли файл (`bool`).
+    /// Есть ли файл (`folder` — папка) по пути (`bool`).
     FileExists {
         path: ValueId,
+        folder: bool,
     },
-    /// Удаляет файл: `Result<unit, FileError>`.
-    FileDelete {
+    /// Меняет файлы (`FileChange`): `Result<unit, FileError>`. `other` — новый путь у
+    /// `Rename`.
+    FileChange {
+        change: FileChange,
         path: ValueId,
+        other: Option<ValueId>,
         result: EnumId,
     },
     /// Экран и ввод (`Screen`), см. `ScreenRequest`. `result` — раскладка
@@ -1404,7 +1507,13 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
             visit(path);
             visit(data);
         }
-        Operation::FileExists { path } | Operation::FileDelete { path, .. } => visit(path),
+        Operation::FileExists { path, .. } => visit(path),
+        Operation::FileChange { path, other, .. } => {
+            visit(path);
+            if let Some(other) = other {
+                visit(other);
+            }
+        }
         Operation::ClockNanoseconds => {}
         Operation::ClockSleep { microseconds } => visit(microseconds),
         Operation::GpuHostAccess { texels, .. } => visit(texels),

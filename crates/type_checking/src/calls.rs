@@ -1273,8 +1273,14 @@ impl Checker<'_> {
                     vec![path(), FieldInfo::new(Some("text".to_string()), text())],
                     file_result(Type::void())?,
                 ),
-                "Exists" => (vec![path()], Type::boolean()),
-                "Delete" => (vec![path()], file_result(Type::void())?),
+                "Exists" | "IsFolder" => (vec![path()], Type::boolean()),
+                "Delete" | "CreateFolder" | "DeleteFolder" => {
+                    (vec![path()], file_result(Type::void())?)
+                }
+                "Rename" => (
+                    vec![path(), FieldInfo::new(Some("newPath".to_string()), text())],
+                    file_result(Type::void())?,
+                ),
                 _ => return None,
             }
         };
@@ -1740,8 +1746,9 @@ impl Checker<'_> {
                     },
                 });
             }
-            // `frame.ReadFile(path)`, `frame.ReadFileText(path)`: файл целиком в регионе.
-            "ReadFile" | "ReadFileText" => {
+            // `frame.ReadFile(path)`, `frame.ReadFileText(path)`: файл целиком в регионе;
+            // `frame.ReadFolder(path)` — имена в папке текстом.
+            "ReadFile" | "ReadFileText" | "ReadFolder" => {
                 let value = if self.symbol_name(method) == "ReadFile" {
                     Type::Named {
                         symbol: self.library.array?,

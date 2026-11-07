@@ -1007,16 +1007,23 @@ impl<'module> Machine<'module> {
             Operation::FileRead {
                 region,
                 path,
-                as_text,
+                contents,
                 result,
             } => {
                 let path = text_value(&get(values, *path)?)?;
-                let bytes = match std::fs::read(path.as_ref()) {
+                let as_text = *contents != intermediate_representation::FileContents::Bytes;
+                let read = if *contents == intermediate_representation::FileContents::Folder {
+                    intermediate_representation::folder_listing(path.as_ref())
+                        .map(String::into_bytes)
+                } else {
+                    std::fs::read(path.as_ref())
+                };
+                let bytes = match read {
                     Ok(bytes) => bytes,
                     Err(error) => return self.error_variant(*result, file_error_name(&error)),
                 };
                 let region = get(values, *region)?;
-                if *as_text {
+                if as_text {
                     match String::from_utf8(bytes) {
                         Ok(text) => self.text_in_region(&region, text, *result),
                         Err(_) => self.error_variant(*result, "InvalidUtf8"),
@@ -1055,15 +1062,27 @@ impl<'module> Machine<'module> {
                     Err(error) => self.error_variant(*result, file_error_name(&error)),
                 }
             }
-            Operation::FileExists { path } => {
+            Operation::FileExists { path, folder } => {
                 let path = text_value(&get(values, *path)?)?;
-                Ok(Value::Boolean(
-                    std::path::Path::new(path.as_ref()).is_file(),
-                ))
+                let path = std::path::Path::new(path.as_ref());
+                Ok(Value::Boolean(if *folder {
+                    path.is_dir()
+                } else {
+                    path.is_file()
+                }))
             }
-            Operation::FileDelete { path, result } => {
+            Operation::FileChange {
+                change,
+                path,
+                other,
+                result,
+            } => {
                 let path = text_value(&get(values, *path)?)?;
-                match std::fs::remove_file(path.as_ref()) {
+                let other = match other {
+                    Some(other) => text_value(&get(values, *other)?)?,
+                    None => path.clone(),
+                };
+                match change.apply(path.as_ref(), other.as_ref()) {
                     Ok(()) => Ok(Value::Variant {
                         tag: self.variant_index(*result, "Ok")?,
                         payload: Vec::new(),

@@ -4931,3 +4931,130 @@ fn a_match_inside_a_statement_match_needs_no_value() {
         16
     );
 }
+
+#[test]
+fn folders_are_listed_created_renamed_and_deleted() {
+    let directory = std::env::temp_dir().join(format!("flick-folders-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let base = directory.to_str().unwrap();
+    let source = format!(
+        "module game\n\n\
+may_block function index Exercise(index mode)\n\
+{{\n\
+    let base = \"{base}\"\n\
+    let folder = \"{base}/box\"\n\
+    var score = mode - mode\n\
+    if (File.Exists(folder) || File.IsFolder(folder))\n\
+    {{\n\
+        return 1\n\
+    }}\n\
+    match (File.CreateFolder(folder))\n\
+    {{\n\
+        Ok(_) => {{ score = score + 1 }}\n\
+        Error(_) => {{ return 2 }}\n\
+    }}\n\
+    match (File.CreateFolder(\"{base}/box/sub\"))\n\
+    {{\n\
+        Ok(_) => {{ score = score + 0 }}\n\
+        Error(_) => {{ return 3 }}\n\
+    }}\n\
+    match (File.WriteText(\"{base}/box/b.txt\", \"b\"))\n\
+    {{\n\
+        Ok(_) => {{ score = score + 0 }}\n\
+        Error(_) => {{ return 4 }}\n\
+    }}\n\
+    match (File.WriteText(\"{base}/box/a.txt\", \"a\"))\n\
+    {{\n\
+        Ok(_) => {{ score = score + 0 }}\n\
+        Error(_) => {{ return 5 }}\n\
+    }}\n\
+    if (File.IsFolder(folder) && !File.IsFolder(\"{base}/box/a.txt\") && File.Exists(\"{base}/box/a.txt\"))\n\
+    {{\n\
+        score = score + 10\n\
+    }}\n\
+    region frame capacity 256\n\
+    {{\n\
+        match (frame.ReadFolder(folder))\n\
+        {{\n\
+            Ok(names) =>\n\
+            {{\n\
+                if (names == \"a.txt\\nb.txt\\nsub/\\n\")\n\
+                {{\n\
+                    score = score + 100\n\
+                }}\n\
+            }}\n\
+            Error(_) => {{ return 6 }}\n\
+        }}\n\
+        match (frame.ReadFolder(\"{base}/missing\"))\n\
+        {{\n\
+            Ok(_) => {{ return 7 }}\n\
+            Error(NotFound) => {{ score = score + 1000 }}\n\
+            Error(_) => {{ return 8 }}\n\
+        }}\n\
+    }}\n\
+    match (File.DeleteFolder(folder))\n\
+    {{\n\
+        Ok(_) => {{ return 9 }}\n\
+        Error(_) => {{ score = score + 10000 }}\n\
+    }}\n\
+    match (File.Rename(\"{base}/box/a.txt\", \"{base}/box/sub/c.txt\"))\n\
+    {{\n\
+        Ok(_) => {{ score = score + 0 }}\n\
+        Error(_) => {{ return 10 }}\n\
+    }}\n\
+    if (!File.Exists(\"{base}/box/a.txt\") && File.Exists(\"{base}/box/sub/c.txt\"))\n\
+    {{\n\
+        score = score + 100000\n\
+    }}\n\
+    match (File.Rename(\"{base}/box/a.txt\", \"{base}/box/d.txt\"))\n\
+    {{\n\
+        Ok(_) => {{ return 11 }}\n\
+        Error(NotFound) => {{ score = score + 1000000 }}\n\
+        Error(_) => {{ return 12 }}\n\
+    }}\n\
+    match (File.Delete(\"{base}/box/sub/c.txt\"))\n\
+    {{\n\
+        Ok(_) => {{ score = score + 0 }}\n\
+        Error(_) => {{ return 13 }}\n\
+    }}\n\
+    match (File.Delete(\"{base}/box/b.txt\"))\n\
+    {{\n\
+        Ok(_) => {{ score = score + 0 }}\n\
+        Error(_) => {{ return 14 }}\n\
+    }}\n\
+    match (File.DeleteFolder(\"{base}/box/sub\"))\n\
+    {{\n\
+        Ok(_) => {{ score = score + 0 }}\n\
+        Error(_) => {{ return 15 }}\n\
+    }}\n\
+    match (File.DeleteFolder(folder))\n\
+    {{\n\
+        Ok(_) => {{ score = score + 0 }}\n\
+        Error(_) => {{ return 16 }}\n\
+    }}\n\
+    if (File.Exists(folder))\n\
+    {{\n\
+        return 17\n\
+    }}\n\
+    match (File.DeleteFolder(base))\n\
+    {{\n\
+        Ok(_) => {{ score = score + 0 }}\n\
+        Error(_) => {{ return 18 }}\n\
+    }}\n\
+    return score\n\
+}}\n"
+    );
+    let module = compile(&[("main.flick", &source)]);
+    let id = module.function_by_name("game.Exercise").unwrap();
+    assert_eq!(
+        Machine::new(&module)
+            .call(id, vec![Value::Integer(0)])
+            .unwrap(),
+        Value::Integer(1 + 10 + 100 + 1000 + 10000 + 100000 + 1000000)
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.Exercise", &integers(&[0, 1])),
+        2
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}

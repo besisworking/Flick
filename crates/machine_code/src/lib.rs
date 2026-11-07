@@ -65,7 +65,8 @@ pub const REGION_RELEASE_NAME: &str = "flick_runtime_region_release";
 pub const FILE_READ_NAME: &str = "flick_runtime_file_read";
 pub const FILE_WRITE_NAME: &str = "flick_runtime_file_write";
 pub const FILE_EXISTS_NAME: &str = "flick_runtime_file_exists";
-pub const FILE_DELETE_NAME: &str = "flick_runtime_file_delete";
+/// Изменение файлов: `(FileChange::number, путь, длина, второй путь, длина)` → состояние.
+pub const FILE_CHANGE_NAME: &str = "flick_runtime_file_change";
 pub const CLOCK_NANOSECONDS_NAME: &str = "flick_runtime_clock_nanoseconds";
 pub const CLOCK_SLEEP_NAME: &str = "flick_runtime_clock_sleep";
 

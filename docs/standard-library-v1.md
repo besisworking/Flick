@@ -654,8 +654,13 @@ capacity, filler)`, `sender.Send(value)` → `boolean` (`false` — полон),
 | `frame.ReadFileText(path)` | `Result<Text, FileError>` — то же с проверкой UTF-8 |
 | `File.Write(path, bytes)` | `Result<void, FileError>` — создаёт или заменяет файл |
 | `File.WriteText(path, text)` | `Result<void, FileError>` |
-| `File.Exists(path)` | `boolean` |
-| `File.Delete(path)` | `Result<void, FileError>` |
+| `frame.ReadFolder(path)` | `Result<Text, FileError>` — имена в папке по алфавиту, по одному на строку (`"a.txt\nsub/\n"`); у папок в конце `/` |
+| `File.Exists(path)` | `boolean` — файл или папка есть |
+| `File.IsFolder(path)` | `boolean` — это папка |
+| `File.Delete(path)` | `Result<void, FileError>` — удаляет файл |
+| `File.CreateFolder(path)` | `Result<void, FileError>` — создаёт папку вместе с недостающими родителями; если есть — `Ok` |
+| `File.DeleteFolder(path)` | `Result<void, FileError>` — удаляет только **пустую** папку: случайно стереть дерево нельзя |
+| `File.Rename(path, newPath)` | `Result<void, FileError>` — переименовывает или переносит файл или папку |
 | `Clock.Nanoseconds()` | `uint64` — монотонное время: только растёт, не зависит от часов системы; `realtime` можно |
 | `Clock.Sleep(microseconds)` | `void` — уступает ядро системе |
 

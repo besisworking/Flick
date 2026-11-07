@@ -21,7 +21,7 @@ use intermediate_representation::{FunctionId, IrType, Module, text_format};
 use machine_code::{
     AUDIO_CLOSE_NAME, AUDIO_FRAMES_WANTED_NAME, AUDIO_IS_OPEN_NAME, AUDIO_OPEN_NAME,
     AUDIO_WRITE_NAME, CLOCK_NANOSECONDS_NAME, CLOCK_SLEEP_NAME, CodeGenerationError,
-    DMA_ALLOCATE_NAME, DMA_RELEASE_NAME, FILE_DELETE_NAME, FILE_EXISTS_NAME, FILE_READ_NAME,
+    DMA_ALLOCATE_NAME, DMA_RELEASE_NAME, FILE_CHANGE_NAME, FILE_EXISTS_NAME, FILE_READ_NAME,
     FILE_WRITE_NAME, FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, GAMEPAD_AXIS_NAME,
     GAMEPAD_QUERY_NAME, GAMEPAD_VIBRATE_NAME, KEEP_VALUE_NAME, NETWORK_RESOLVE_NAME,
     NETWORK_RESOLVED_ADDRESS_NAME, NETWORK_UDP_CLOSE_NAME, NETWORK_UDP_OPEN_NAME,
@@ -574,14 +574,21 @@ extern "C" fn flick_runtime_file_read(
     header: *mut u64,
     path_address: u64,
     path_count: u64,
-    as_text: i8,
+    contents: i8,
     out: *mut u64,
 ) -> i8 {
-    let bytes = match std::fs::read(file_path(path_address, path_count)) {
+    let path = file_path(path_address, path_count);
+    // 0 — байты, 1 — текст, 2 — имена в папке (`FileContents::number`).
+    let read = if contents == 2 {
+        intermediate_representation::folder_listing(path).map(String::into_bytes)
+    } else {
+        std::fs::read(path)
+    };
+    let bytes = match read {
         Ok(bytes) => bytes,
         Err(error) => return file_error_status(&error),
     };
-    if as_text != 0 && std::str::from_utf8(&bytes).is_err() {
+    if contents == 1 && std::str::from_utf8(&bytes).is_err() {
         return 2;
     }
     place_text_in_region(header, &bytes, out)
@@ -600,12 +607,27 @@ extern "C" fn flick_runtime_file_write(
     }
 }
 
-extern "C" fn flick_runtime_file_exists(path_address: u64, path_count: u64) -> i8 {
-    i8::from(std::path::Path::new(file_path(path_address, path_count)).is_file())
+extern "C" fn flick_runtime_file_exists(path_address: u64, path_count: u64, folder: i8) -> i8 {
+    let path = std::path::Path::new(file_path(path_address, path_count));
+    i8::from(if folder != 0 {
+        path.is_dir()
+    } else {
+        path.is_file()
+    })
 }
 
-extern "C" fn flick_runtime_file_delete(path_address: u64, path_count: u64) -> i8 {
-    match std::fs::remove_file(file_path(path_address, path_count)) {
+extern "C" fn flick_runtime_file_change(
+    change: i8,
+    path_address: u64,
+    path_count: u64,
+    other_address: u64,
+    other_count: u64,
+) -> i8 {
+    let Some(change) = intermediate_representation::FileChange::of_number(change) else {
+        return 5;
+    };
+    let path = file_path(path_address, path_count);
+    match change.apply(path, file_path(other_address, other_count)) {
         Ok(()) => 1,
         Err(error) => file_error_status(&error),
     }
@@ -1324,7 +1346,7 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
     builder.symbol(FILE_READ_NAME, flick_runtime_file_read as *const u8);
     builder.symbol(FILE_WRITE_NAME, flick_runtime_file_write as *const u8);
     builder.symbol(FILE_EXISTS_NAME, flick_runtime_file_exists as *const u8);
-    builder.symbol(FILE_DELETE_NAME, flick_runtime_file_delete as *const u8);
+    builder.symbol(FILE_CHANGE_NAME, flick_runtime_file_change as *const u8);
     builder.symbol(
         CLOCK_NANOSECONDS_NAME,
         flick_runtime_clock_nanoseconds as *const u8,
