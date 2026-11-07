@@ -61,7 +61,22 @@ examples/program/ программа из нескольких модулей, �
 examples/gpu/     текстуры видеокарты: два ядра и пиксельный шейдер, проверка `flick test`
 ```
 
-## Требования
+## Установка без Rust (Windows)
+
+Готовый `flick.exe` после каждого коммита собирает GitHub (ветка `windows-build`). Один раз
+запустить `tools\install.bat` из папки репозитория: `flick.exe` ляжет в
+`%LOCALAPPDATA%\Flick\bin`, папка — в PATH (открыть новое окно терминала). Дальше:
+
+```
+flick run examples/table      # запустить программу
+flick update                  # git pull и свежий flick.exe с GitHub
+flick version                 # из какого коммита собран flick
+```
+
+Нужны только git (с доступом к репозиторию) и Windows; Rust — только тем, кто меняет сам
+компилятор.
+
+## Требования для сборки компилятора
 
 - Rust (через [rustup](https://rustup.rs)), версия не ниже 1.95 (этого требует Cranelift; обновить — `rustup update`).
 - На Windows для Rust нужны Visual Studio Build Tools с компонентом «Разработка классических

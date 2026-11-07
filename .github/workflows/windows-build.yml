@@ -1,0 +1,63 @@
+# Готовый flick.exe для Windows: после каждого коммита в master GitHub собирает компилятор
+# и кладёт его в ветку `windows-build` (один коммит: flick.exe и commit.txt). `flick update`
+# забирает его через git, поэтому Rust на компьютере не нужен.
+name: windows-build
+
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+  workflow_dispatch:
+
+# Новая сборка отменяет старую, ещё не законченную: нужна только последняя.
+concurrency:
+  group: windows-build
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      # Сборка заново — 5–10 минут; с прошлыми промежуточными файлами — около минуты.
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: flick-target-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            flick-target-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
+            flick-target-${{ runner.os }}-
+
+      - name: Build flick.exe
+        env:
+          FLICK_COMMIT: ${{ github.sha }}
+        run: cargo build --release --bin flick
+
+      - name: Check flick.exe
+        run: |
+          target\release\flick.exe version
+          target\release\flick.exe run examples/hello
+
+      - name: Publish to the windows-build branch
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "windows-build"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item target\release\flick.exe $out
+          Set-Content -NoNewline -Path (Join-Path $out "commit.txt") -Value $env:GITHUB_SHA
+          Set-Content -Path (Join-Path $out "README.md") -Value "flick.exe built from $env:GITHUB_SHA. Update with ``flick update``."
+          Set-Location $out
+          git init --quiet --initial-branch windows-build
+          git -c user.name="flick build" -c user.email="build@flick.invalid" add .
+          git -c user.name="flick build" -c user.email="build@flick.invalid" commit --quiet -m "flick.exe for $env:GITHUB_SHA"
+          git push --force --quiet "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" windows-build

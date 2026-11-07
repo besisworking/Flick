@@ -21,6 +21,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 mod documentation;
+mod update;
 
 use diagnostics::{Diagnostic, Severity, has_errors};
 use intermediate_representation::{IrType, Module, render_module, verify_module};
@@ -72,6 +73,9 @@ Usage:
                          write a reference of the program's public declarations (types,
                          functions, constants, fields, methods) with their `///` comments
                          as one HTML page, for example: flick doc library/standard api.html
+  flick update           update the Flick repository (`git pull`) and flick itself to the
+                         newest build from GitHub; Rust is not needed
+  flick version          the commit flick was built from
   flick lsp              serve an editor (Language Server Protocol over standard input
                          and output): errors while typing, types under the cursor,
                          going to declarations, formatting
@@ -146,6 +150,8 @@ fn main_on_a_large_stack() -> ExitCode {
                 name_filter: Some(filter.clone()),
             },
         ),
+        [command] if command == "update" => update::update(),
+        [command] if command == "version" || command == "--version" => update::show_version(),
         [command] if command == "lsp" => {
             let mut input = std::io::stdin().lock();
             let mut output = std::io::stdout().lock();
