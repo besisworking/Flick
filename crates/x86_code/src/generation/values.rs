@@ -132,10 +132,15 @@ impl FunctionGenerator<'_> {
                     return Err("`field_address` of a pointer that is not to a struct".to_string());
                 };
                 let offset = self.layout.structs[layout.0].field_offsets[*field];
-                self.load(Register::Rax, *pointer)?;
-                self.assembler
-                    .load_address(Register::Rax, Memory::at(Register::Rax, offset as i32));
-                self.store(result, Register::Rax)
+                let base = self.address_register(*pointer, Register::Rax)?;
+                let target = self.register_of(result).unwrap_or(Register::Rax);
+                if offset != 0 {
+                    self.assembler
+                        .load_address(target, Memory::at(base, offset as i32));
+                } else if target != base {
+                    self.assembler.move_register(Width::Quad, target, base);
+                }
+                self.store(result, target)
             }
             Operation::PointerCast { pointer } => {
                 self.load(Register::Rax, *pointer)?;

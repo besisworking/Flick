@@ -98,6 +98,9 @@ fn arithmetic() {
         "or word ptr [rax], cx", "660908", |a| a.arithmetic(Op::Or, Word, Memory::at(Rax, 0), Rcx);
         "add qword ptr [rbp - 8], rax", "480145f8", |a| a.arithmetic(Op::Add, Quad, Memory::at(Rbp, -8), Rax);
         "adc rax, rdx", "4811d0", |a| a.arithmetic(Op::AddWithCarry, Quad, Rax, Rdx);
+        "imul rax, r13, 48", "496bc530", |a| a.multiply_immediate(Quad, Rax, R13, 48);
+        "imul ecx, dword ptr [rbp - 8], -3", "6b4df8fd", |a| a.multiply_immediate(Double, Rcx, Memory::at(Rbp, -8), -3);
+        "imul r9, rbx, 1000", "4c69cbe8030000", |a| a.multiply_immediate(Quad, R9, Rbx, 1000);
         "add rax, qword ptr [rbp - 16]", "480345f0", |a| a.arithmetic_from(Op::Add, Quad, Rax, Memory::at(Rbp, -16));
         "cmp r11b, byte ptr [rsi]", "443a1e", |a| a.arithmetic_from(Op::Compare, Byte, R11, Memory::at(Rsi, 0));
         "add rsp, 16", "4883c410", |a| a.arithmetic_immediate(Op::Add, Quad, Rsp, 16);
@@ -172,6 +175,8 @@ fn floats() {
         "vmovdqu xmm6, xmmword ptr [rsp + 32]", "c5fa6f742420", |a| a.load_vector(x(6), Memory::at(Rsp, 32));
         "vmovdqu xmmword ptr [rbp - 160], xmm15", "c57a7fbd60ffffff", |a| a.store_vector(Memory::at(Rbp, -160), x(15));
         "vmovd xmm0, eax", "c5f96ec0", |a| a.move_to_vector(Double, x(0), Rax);
+        "vinsertps xmm1, xmm2, xmm3, 0x10", "c4e36921cb10", |a| a.insert_float_lane(x(1), x(2), x(3), 0, 1, 0);
+        "vinsertps xmm12, xmm9, xmm14, 0x4e", "c4433121e64e", |a| a.insert_float_lane(x(12), x(9), x(14), 1, 0, 14);
         "vmovq xmm3, r10", "c4c1f96eda", |a| a.move_to_vector(Quad, x(3), R10);
         "vmovd ecx, xmm2", "c5f97ed1", |a| a.move_from_vector(Double, Rcx, x(2));
         "vmovq r8, xmm12", "c441f97ee0", |a| a.move_from_vector(Quad, R8, x(12));

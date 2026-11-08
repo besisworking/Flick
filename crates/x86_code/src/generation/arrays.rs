@@ -332,6 +332,33 @@ impl FunctionGenerator<'_> {
                 .load_address(target, Memory::indexed(target, index_register, scale, 0));
             return self.store(result, target);
         }
+        // Номер в регистре, размер — любой 32-битный: `imul адрес, номер, размер` и
+        // `add адрес, [ручка]`.
+        if let (Some(index_register), Ok(short)) = (self.register_of(index), i32::try_from(size)) {
+            if checked {
+                self.assembler.arithmetic_from(
+                    ArithmeticOperation::Compare,
+                    Width::Quad,
+                    index_register,
+                    Memory::at(handle, 8),
+                );
+                self.trap_if(Condition::AboveOrEqual, RuntimeTrap::IndexOutOfBounds);
+            }
+            // Регистр результата может быть регистром ручки — тогда считать в `rax`.
+            let target = match self.register_of(result) {
+                Some(register) if register != handle => register,
+                _ => Register::Rax,
+            };
+            self.assembler
+                .multiply_immediate(Width::Quad, target, index_register, short);
+            self.assembler.arithmetic_from(
+                ArithmeticOperation::Add,
+                Width::Quad,
+                target,
+                Memory::at(handle, 0),
+            );
+            return self.store(result, target);
+        }
         if handle != Register::Rsi {
             self.assembler
                 .move_register(Width::Quad, Register::Rsi, handle);
@@ -402,6 +429,9 @@ impl FunctionGenerator<'_> {
                 register,
                 size.trailing_zeros() as u8,
             );
+        } else if let Ok(short) = i32::try_from(size) {
+            self.assembler
+                .multiply_immediate(Width::Quad, register, register, short);
         } else {
             self.assembler.move_immediate(Register::R11, size as i64);
             self.assembler

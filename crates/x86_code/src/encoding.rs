@@ -1003,6 +1003,32 @@ impl Assembler {
         );
     }
 
+    /// `imul регистр, место, число` — младшая половина произведения на 32-битное число;
+    /// OF — если не поместилось.
+    pub fn multiply_immediate(
+        &mut self,
+        width: Width,
+        destination: Register,
+        source: impl Into<Location>,
+        value: i32,
+    ) {
+        assert_ne!(width, Width::Byte, "imul r, r/m, imm has no byte form");
+        // Число в байт — короткая форма `6B` (как у ассемблера GNU).
+        let (opcode, immediate) = match (i8::try_from(value), width) {
+            (Ok(short), _) => (0x6B, vec![short as u8]),
+            (Err(_), Width::Word) => (0x69, (value as i16).to_le_bytes().to_vec()),
+            (Err(_), _) => (0x69, value.to_le_bytes().to_vec()),
+        };
+        self.encode_sized(
+            width,
+            &[],
+            &[opcode],
+            Reg::Register(destination),
+            source.into(),
+            &immediate,
+        );
+    }
+
     /// Группа F6/F7: `not`, `neg`, `mul`, `imul`, `div`, `idiv` с одним операндом.
     pub fn unary(&mut self, operation: UnaryOperation, width: Width, operand: impl Into<Location>) {
         self.encode_sized(
@@ -1605,6 +1631,30 @@ impl Assembler {
             left.0,
             VectorOrGeneral::Vector(right),
             &[],
+        );
+    }
+
+    /// `vinsertps`: `destination` — копия `source`, у которой место `to` заменено местом
+    /// `from` регистра `lane_source`, а места с битами `zeroed` (биты 0–3) — нули.
+    pub fn insert_float_lane(
+        &mut self,
+        destination: VectorRegister,
+        source: VectorRegister,
+        lane_source: VectorRegister,
+        from: u8,
+        to: u8,
+        zeroed: u8,
+    ) {
+        self.encode_vex(
+            OpcodeMap::Map0F3A,
+            1,
+            false,
+            false,
+            0x21,
+            destination.0,
+            source.0,
+            VectorOrGeneral::Vector(lane_source),
+            &[(from & 3) << 6 | (to & 3) << 4 | (zeroed & 15)],
         );
     }
 

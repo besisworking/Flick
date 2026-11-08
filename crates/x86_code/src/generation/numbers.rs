@@ -827,6 +827,42 @@ impl FunctionGenerator<'_> {
         self.store(result, Register::Rax)
     }
 
+    /// Флаги сравнения порядка дробных (`<`, `>`, `<=`, `>=`); ответ — условие «истина».
+    /// «Меньше» — это «больше» с переставленными операндами: так NaN даёт «ложь».
+    pub(super) fn compare_float_flags(
+        &mut self,
+        comparison: Comparison,
+        left: ValueId,
+        right: ValueId,
+    ) -> GenerationResult<Condition> {
+        let kind = float_kind(self.classes[left.0])?;
+        let (first, second) = match comparison {
+            Comparison::Less | Comparison::LessOrEqual => (right, left),
+            _ => (left, right),
+        };
+        let first = self.float_register_or(kind, first, XMM0)?;
+        let second = self.float_register_or(kind, second, XMM1)?;
+        self.assembler.compare_floats(kind, first, second);
+        Ok(match comparison {
+            Comparison::Less | Comparison::Greater => Condition::Above,
+            _ => Condition::AboveOrEqual,
+        })
+    }
+
+    /// Дробное в регистре SIMD: его собственный или `scratch` (туда оно грузится).
+    pub(super) fn float_register_or(
+        &mut self,
+        kind: FloatKind,
+        value: ValueId,
+        scratch: VectorRegister,
+    ) -> GenerationResult<VectorRegister> {
+        if let Some(register) = self.vector_register_of(value) {
+            return Ok(register);
+        }
+        self.load_float(kind, scratch, value)?;
+        Ok(scratch)
+    }
+
     /// Сравнение дробных: `vucomis*` ставит ZF, PF, CF; «не число» — PF и все флаги.
     /// «Меньше» — это «больше» с переставленными операндами: так NaN даёт «ложь».
     fn generate_float_compare(
@@ -836,22 +872,19 @@ impl FunctionGenerator<'_> {
         left: ValueId,
         right: ValueId,
     ) -> GenerationResult<()> {
-        let kind = float_kind(self.classes[left.0])?;
-        let (first, second) = match comparison {
-            Comparison::Less | Comparison::LessOrEqual => (right, left),
-            _ => (left, right),
-        };
-        self.load_float(kind, XMM0, first)?;
-        self.load_float(kind, XMM1, second)?;
-        self.assembler.compare_floats(kind, XMM0, XMM1);
         match comparison {
-            Comparison::Less | Comparison::Greater => {
-                self.set_compare_result(result, Condition::Above)
-            }
-            Comparison::LessOrEqual | Comparison::GreaterOrEqual => {
-                self.set_compare_result(result, Condition::AboveOrEqual)
+            Comparison::Less
+            | Comparison::Greater
+            | Comparison::LessOrEqual
+            | Comparison::GreaterOrEqual => {
+                let condition = self.compare_float_flags(comparison, left, right)?;
+                self.set_compare_result(result, condition)
             }
             Comparison::Equal | Comparison::NotEqual => {
+                let kind = float_kind(self.classes[left.0])?;
+                let first = self.float_register_or(kind, left, XMM0)?;
+                let second = self.float_register_or(kind, right, XMM1)?;
+                self.assembler.compare_floats(kind, first, second);
                 // Равны: ZF и не PF. Не равны: не ZF или PF.
                 let (zero, parity, combine) = if comparison == Comparison::Equal {
                     (

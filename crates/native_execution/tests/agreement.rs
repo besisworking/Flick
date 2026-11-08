@@ -1509,6 +1509,19 @@ fn float_math_matches_the_interpreter() {
         "function float32 Truncate(float32 value) { return value.Truncate() }",
         "function float64 Smaller(float64 first, float64 second) { return first.Minimum(second) }",
         "function float32 Larger(float32 first, float32 second) { return first.Maximum(second) }",
+        // Ветвления по сравнению дробных (слитые `vucomis*` + `jcc`): NaN — «ложь», с `!` —
+        // «истина».
+        "function int32 Branches(float64 first, float64 second)",
+        "{",
+        "    mutable int32 bits = 0",
+        "    if (first < second) { bits = bits + 1 }",
+        "    if (first > second) { bits = bits + 2 }",
+        "    if (first <= second) { bits = bits + 4 }",
+        "    if (first >= second) { bits = bits + 8 }",
+        "    if (!(first < second)) { bits = bits + 16 }",
+        "    if (!(first >= second)) { bits = bits + 32 }",
+        "    return bits",
+        "}",
     ]);
     let values = [
         -2.5,
@@ -1556,6 +1569,7 @@ fn float_math_matches_the_interpreter() {
     .collect();
     assert_eq!(assert_agreement(&module, "game.Smaller", &pairs), 7);
     assert_eq!(assert_agreement(&module, "game.Larger", &pairs), 7);
+    assert_eq!(assert_agreement(&module, "game.Branches", &pairs), 7);
 }
 
 #[test]

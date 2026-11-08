@@ -1,7 +1,8 @@
 //! Векторы `float32` (2–4 числа): в регистре SIMD или в 16-байтной ячейке, числа подряд,
 //! лишние места — нули. Действия над всем вектором — одной командой AVX; особые правила
-//! (NaN у `Minimum`, округления) и работа с отдельными местами — по одному числу в
-//! памяти: вектор из регистра на время кладётся в свою запасную ячейку.
+//! (NaN у `Minimum`, округления) — по одному числу в памяти: вектор из регистра на время
+//! кладётся в свою запасную ячейку. Отдельные места вектора в регистре читаются и пишутся
+//! прямо там (`vinsertps`).
 
 use intermediate_representation::{BinaryOperator, Comparison, MathFunction, Operation, ValueId};
 use runtime_interface::PRINT_VECTOR_NAME;
@@ -24,6 +25,30 @@ impl FunctionGenerator<'_> {
     ) -> GenerationResult<bool> {
         match operation {
             Operation::MakeVector { lanes } => {
+                if let Some(register) = self.vector_register_of(result) {
+                    // В регистре: первое число с нулями в остальных местах, потом по месту
+                    // (`vinsertps`).
+                    for (index, lane) in lanes.iter().enumerate() {
+                        let source = self.float32_register(*lane, XMM1)?;
+                        let (base, zeroed) = if index == 0 {
+                            (source, 0b1110)
+                        } else {
+                            (register, 0)
+                        };
+                        self.assembler.insert_float_lane(
+                            register,
+                            base,
+                            source,
+                            0,
+                            index as u8,
+                            zeroed,
+                        );
+                    }
+                    if lanes.is_empty() {
+                        self.assembler.zero_vector(register);
+                    }
+                    return Ok(true);
+                }
                 let home = self.vector_destination(result)?;
                 self.assembler.store_immediate(Width::Quad, home, 0);
                 self.assembler
@@ -36,29 +61,68 @@ impl FunctionGenerator<'_> {
                         Register::Rax,
                     );
                 }
-                self.commit_vector(result)?;
             }
             Operation::VectorLane { vector, lane } => {
-                let home = self.vector_source(*vector)?;
-                self.assembler.zero_extend(
-                    Width::Double,
-                    Register::Rax,
-                    home.offset(4 * *lane as i32),
-                );
-                self.store(result, Register::Rax)?;
+                let lane = *lane as u8;
+                match (
+                    self.vector_register_of(result),
+                    self.vector_register_of(*vector),
+                ) {
+                    // Место — в младшее, остальные — нули.
+                    (Some(target), Some(source)) => {
+                        self.assembler
+                            .insert_float_lane(target, target, source, lane, 0, 0b1110);
+                    }
+                    (Some(target), None) => {
+                        let home = self.home(*vector)?;
+                        self.assembler.load_float(
+                            FloatKind::Single,
+                            target,
+                            home.offset(4 * i32::from(lane)),
+                        );
+                    }
+                    (None, Some(source)) => {
+                        self.assembler
+                            .insert_float_lane(XMM0, XMM0, source, lane, 0, 0b1110);
+                        self.assembler
+                            .move_from_vector(Width::Double, Register::Rax, XMM0);
+                        self.store(result, Register::Rax)?;
+                    }
+                    (None, None) => {
+                        let home = self.home(*vector)?;
+                        self.assembler.zero_extend(
+                            Width::Double,
+                            Register::Rax,
+                            home.offset(4 * i32::from(lane)),
+                        );
+                        self.store(result, Register::Rax)?;
+                    }
+                }
             }
             Operation::ReplaceVectorLane {
                 vector,
                 lane,
                 value,
             } => {
+                if let Some(register) = self.vector_register_of(result) {
+                    let base = match self.vector_register_of(*vector) {
+                        Some(source) => source,
+                        None => {
+                            self.load_vector_value(XMM0, *vector)?;
+                            XMM0
+                        }
+                    };
+                    let source = self.float32_register(*value, XMM1)?;
+                    self.assembler
+                        .insert_float_lane(register, base, source, 0, *lane as u8, 0);
+                    return Ok(true);
+                }
                 self.load_vector_value(XMM0, *vector)?;
                 let home = self.vector_destination(result)?;
                 self.assembler.store_vector(home, XMM0);
                 self.load(Register::Rax, *value)?;
                 self.assembler
                     .store(Width::Double, home.offset(4 * *lane as i32), Register::Rax);
-                self.commit_vector(result)?;
             }
             _ => return Ok(false),
         }
@@ -66,6 +130,21 @@ impl FunctionGenerator<'_> {
     }
 
     // ----- Где вектор -----
+
+    /// Число `float32` в регистре SIMD: его собственный или `scratch` (туда оно грузится).
+    fn float32_register(
+        &mut self,
+        value: ValueId,
+        scratch: VectorRegister,
+    ) -> GenerationResult<VectorRegister> {
+        if let Some(register) = self.vector_register_of(value) {
+            return Ok(register);
+        }
+        self.load(Register::Rax, value)?;
+        self.assembler
+            .move_to_vector(Width::Double, scratch, Register::Rax);
+        Ok(scratch)
+    }
 
     /// Вектор целиком — в регистр SIMD.
     pub(super) fn load_vector_value(

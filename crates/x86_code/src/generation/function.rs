@@ -1,7 +1,7 @@
 //! Одна функция: кадр, ячейки значений, переходы, вызовы.
 
 use intermediate_representation::{
-    BlockId, DataLayout, Function, FunctionId, IntegerType, IrType, Module, Operation,
+    BlockId, Comparison, DataLayout, Function, FunctionId, IntegerType, IrType, Module, Operation,
     SourcePosition, Terminator, TrapCode, TypeLayout, ValueId,
 };
 use runtime_interface::{RuntimeTrap, TRAP_HANDLER_NAME};
@@ -177,10 +177,36 @@ impl<'a> FunctionGenerator<'a> {
     pub(super) fn generate(mut self) -> GenerationResult<Piece> {
         self.emit_prologue()?;
         self.forwarded = self.forwarding_targets();
-        for (index, block) in self.function.blocks.iter().enumerate() {
-            if self.forwarded[index] != index {
-                continue;
+        // Место в исходнике на входе каждого блока — по исходному порядку (остановка без
+        // своего места сообщает место перед ней).
+        let mut entry_positions = Vec::with_capacity(self.function.blocks.len());
+        let mut position = None;
+        for block in &self.function.blocks {
+            entry_positions.push(position);
+            for instruction in &block.instructions {
+                position = instruction.position.or(position);
             }
+            position = block.position.or(position);
+        }
+        // Порядок вывода: блоки-остановки (холодные) — в конце, чтобы горячий путь шёл
+        // подряд и не перепрыгивал через вызов остановки.
+        let blocks = &self.function.blocks;
+        let is_cold = |index: usize| {
+            index != 0
+                && matches!(
+                    blocks[index].terminator,
+                    Terminator::Trap(_) | Terminator::Unreachable
+                )
+        };
+        let emitted = |index: &usize| self.forwarded[*index] == *index;
+        let order: Vec<usize> = (0..blocks.len())
+            .filter(|index| emitted(index) && !is_cold(*index))
+            .chain((0..blocks.len()).filter(|index| emitted(index) && is_cold(*index)))
+            .collect();
+        for (place, &index) in order.iter().enumerate() {
+            let block = &self.function.blocks[index];
+            let next = order.get(place + 1).map(|later| self.blocks[*later]);
+            self.position = entry_positions[index];
             self.assembler.bind(self.blocks[index]);
             for instruction in &block.instructions {
                 if instruction.position.is_some() {
@@ -198,7 +224,7 @@ impl<'a> FunctionGenerator<'a> {
             if block.position.is_some() {
                 self.position = block.position;
             }
-            self.generate_terminator(index, &block.terminator)?;
+            self.generate_terminator(index, &block.terminator, next)?;
         }
         // Остановки — в конце функции, вне пути выполнения.
         for (label, trap, site) in std::mem::take(&mut self.traps) {
@@ -975,11 +1001,9 @@ impl<'a> FunctionGenerator<'a> {
         &mut self,
         index: usize,
         terminator: &Terminator,
+        next: Option<Label>,
     ) -> GenerationResult<()> {
-        // Следующий выводимый блок: в него можно не прыгать, а провалиться.
-        let next = (index + 1..self.blocks.len())
-            .find(|later| self.forwarded[*later] == *later)
-            .map(|later| self.blocks[later]);
+        // `next` — следующий выводимый блок: в него можно не прыгать, а провалиться.
         match terminator {
             Terminator::Jump { target, arguments } => {
                 self.copy_block_arguments(*target, arguments)?;
@@ -1131,6 +1155,14 @@ impl<'a> FunctionGenerator<'a> {
             return Err("a fused compare is missing".to_string());
         };
         let (comparison, left, right) = (*comparison, *left, *right);
+        if let ValueClass::Float32 | ValueClass::Float64 = self.classes[left.0] {
+            let condition = self.compare_float_flags(comparison, left, right)?;
+            return Ok(if negated {
+                condition.opposite()
+            } else {
+                condition
+            });
+        }
         let is_signed =
             matches!(self.classes[left.0], ValueClass::Integer(integer) if integer.is_signed);
         let register = match self.register_of(left) {
@@ -1428,11 +1460,18 @@ fn fused_compares(function: &Function, classes: &[ValueClass]) -> Vec<bool> {
             }
             _ => (last, None),
         };
-        if let Operation::Compare { left, .. } = &compare.operation
-            && matches!(
-                classes[left.0],
-                ValueClass::Integer(_) | ValueClass::Boolean | ValueClass::Address
-            )
+        // Дробные — только порядок (`<`, `>`, `<=`, `>=`): одно условие флагов, NaN даёт
+        // «ложь» (а с `not` — «истину», как и положено).
+        if let Operation::Compare {
+            left, comparison, ..
+        } = &compare.operation
+            && match classes[left.0] {
+                ValueClass::Integer(_) | ValueClass::Boolean | ValueClass::Address => true,
+                ValueClass::Float32 | ValueClass::Float64 => {
+                    !matches!(comparison, Comparison::Equal | Comparison::NotEqual)
+                }
+                _ => false,
+            }
         {
             fused[compare.result.0] = true;
             if let Some(negation) = negation {
