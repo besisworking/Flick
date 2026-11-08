@@ -142,6 +142,52 @@ function Sum(v0: i32) -> i32
     );
 }
 
+/// Переменная, которую цикл только читает, и чтение — в блоке с одним входом, через
+/// который идёт обратный переход: поиск значения проходит этот блок дважды (второй раз — уже
+/// через параметр заголовка) и не должен на этом сдаваться.
+#[test]
+fn variables_read_only_inside_a_loop_are_promoted() {
+    let mut builder =
+        FunctionBuilder::new("Read".to_string(), vec![int32(), IrType::Boolean], int32());
+    let (value, condition) = (builder.parameters()[0], builder.parameters()[1]);
+    let slot = builder.append(
+        Operation::StackSlot { slot_type: int32() },
+        IrType::pointer_to(int32()),
+    );
+    builder.append(
+        Operation::Store {
+            pointer: slot,
+            value,
+        },
+        IrType::Unit,
+    );
+    let header = builder.create_block();
+    let body = builder.create_block();
+    let exit = builder.create_block();
+    builder.jump(header, Vec::new());
+    builder.switch_to(header);
+    builder.terminate(Terminator::Branch {
+        condition,
+        if_true: body,
+        if_false: exit,
+    });
+    builder.switch_to(body);
+    let read = builder.append(Operation::Load { pointer: slot }, int32());
+    builder.append(add(read, read), int32());
+    builder.jump(header, Vec::new());
+    builder.switch_to(exit);
+    let result = builder.append(Operation::Load { pointer: slot }, int32());
+    builder.terminate(Terminator::Return(Some(result)));
+    let mut function = builder.finish();
+    assert!(crate::memory_to_registers::promote_memory_to_registers(
+        &mut function.clone()
+    ));
+    optimize_function(&mut function);
+    let text = render(function);
+    assert!(!text.contains("stack_slot"), "{text}");
+    assert!(text.contains("return v0"), "{text}");
+}
+
 #[test]
 fn constant_conditions_remove_branches() {
     let mut builder = FunctionBuilder::new("Pick".to_string(), Vec::new(), int32());

@@ -15,11 +15,14 @@ use intermediate_representation::{
 };
 
 /// Переводит в значения все места памяти, адрес которых используется только `load` и `store`.
-pub fn promote_memory_to_registers(function: &mut Function) {
+/// Возвращает, переведено ли хоть одно.
+/// Возвращает, переведено ли хоть одно.
+pub fn promote_memory_to_registers(function: &mut Function) -> bool {
     let candidates = promotable_slots(function);
     if candidates.is_empty() {
-        return;
+        return false;
     }
+    let mut is_changed = false;
     split_branch_edges(function);
     for (slot, slot_type) in candidates {
         // Каждое место переводится на копии: если перевод не удался (чтение до записи),
@@ -27,8 +30,10 @@ pub fn promote_memory_to_registers(function: &mut Function) {
         let mut attempt = function.clone();
         if Promotion::new(&mut attempt, slot, slot_type).run() {
             *function = attempt;
+            is_changed = true;
         }
     }
+    is_changed
 }
 
 /// Места памяти, адрес которых только читают и пишут целиком.
@@ -102,8 +107,13 @@ struct Promotion<'a> {
     last_store: Vec<Option<ValueId>>,
     /// Значение переменной на входе в блок (найденное или созданный параметр).
     entry_value: HashMap<usize, ValueId>,
-    /// Блоки с одним входом, для которых поиск уже идёт (защита от зацикливания).
-    searching: HashSet<usize>,
+    /// Блоки с одним входом, для которых поиск уже идёт, — и сколько параметров было
+    /// создано, когда он начался. Повторный приход в такой блок — нормален, если с тех пор
+    /// создан параметр (путь шёл по циклу через блок с несколькими входами: следующий
+    /// круг остановится на нём). Без нового параметра — круг из блоков с одним входом
+    /// (недостижимый код): переменной на нём нет.
+    searching: HashMap<usize, usize>,
+    created_parameters: usize,
 }
 
 impl<'a> Promotion<'a> {
@@ -117,7 +127,8 @@ impl<'a> Promotion<'a> {
             predecessors,
             last_store: vec![None; block_count],
             entry_value: HashMap::new(),
-            searching: HashSet::new(),
+            searching: HashMap::new(),
+            created_parameters: 0,
         }
     }
 
@@ -186,11 +197,18 @@ impl<'a> Promotion<'a> {
         match predecessors.as_slice() {
             [] => None,
             [single] => {
-                if !self.searching.insert(block) {
-                    return None;
+                let is_revisit = match self.searching.get(&block) {
+                    Some(created) if *created == self.created_parameters => return None,
+                    Some(_) => true,
+                    None => false,
+                };
+                if !is_revisit {
+                    self.searching.insert(block, self.created_parameters);
                 }
                 let value = self.value_at_exit(single.0);
-                self.searching.remove(&block);
+                if !is_revisit {
+                    self.searching.remove(&block);
+                }
                 let value = value?;
                 self.entry_value.insert(block, value);
                 Some(value)
@@ -198,6 +216,7 @@ impl<'a> Promotion<'a> {
             several => {
                 // Параметр создаётся до поиска у входов: путь по циклу вернётся к нему же.
                 let parameter = self.function.new_value(self.slot_type.clone());
+                self.created_parameters += 1;
                 self.function.blocks[block].parameters.push(parameter);
                 self.entry_value.insert(block, parameter);
                 for predecessor in several {
