@@ -13,7 +13,7 @@
 //! хватает, в памяти остаётся значение, которое живёт дольше всех (оно реже всего мешает).
 
 use intermediate_representation::{
-    BinaryOperator, Comparison, Function, IrType, Operation, Terminator, ValueId,
+    BinaryOperator, Comparison, ConversionMode, Function, IrType, Operation, Terminator, ValueId,
 };
 
 use super::ValueClass;
@@ -120,6 +120,7 @@ fn allocate_class<R: Copy + PartialEq>(
     let value_count = classes.len();
     let mut registers = vec![None; value_count];
     let weights = use_weights(function, value_count);
+    let copies = copy_sources(function, classes);
     // Значения, которым нужна именно память: аргументы ядер и рисования передаются адресом
     // своей ячейки.
     let mut needs_memory = vec![false; value_count];
@@ -149,15 +150,30 @@ fn allocate_class<R: Copy + PartialEq>(
     let mut active: Vec<(usize, usize, R)> = Vec::new();
     let mut free: Vec<R> = clobbered.iter().chain(safe).copied().collect();
     for (start, end, value, crosses_call) in candidates {
-        // Освободить регистры значений, которые кончились раньше начала этого.
-        active.retain(|(active_end, _, register)| {
-            if *active_end < start {
+        // Освободить регистры значений, которые кончились раньше начала этого. Копия
+        // (преобразование без проверки) может занять регистр своего источника, если он
+        // кончается на ней: команда тогда ничего не пересылает.
+        let source = copies[value];
+        active.retain(|(active_end, active_value, register)| {
+            let is_dying_source =
+                Some(*active_value) == source && *active_end == start && !crosses_call;
+            if *active_end < start || is_dying_source {
                 free.push(*register);
                 false
             } else {
                 true
             }
         });
+        let preferred = source.and_then(|source| registers[source]);
+        if let Some(register) = preferred
+            && free.contains(&register)
+            && (!crosses_call || safe.contains(&register))
+        {
+            free.retain(|known| *known != register);
+            registers[value] = Some(register);
+            active.push((end, value, register));
+            continue;
+        }
         let allowed = |register: &R| !crosses_call || safe.contains(register);
         // Свободный разрешённый: сначала из тех, что не переживают вызовы.
         let choice = clobbered
@@ -195,6 +211,30 @@ fn allocate_class<R: Copy + PartialEq>(
         }
     }
     registers
+}
+
+/// Для результата копии — её источник: целое в целое без проверки (`Exact`, `Wrapping`) и
+/// смена типа указателя. Такой результат может взять регистр источника.
+fn copy_sources(function: &Function, classes: &[ValueClass]) -> Vec<Option<usize>> {
+    let mut sources = vec![None; classes.len()];
+    for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        let source = match &instruction.operation {
+            Operation::Convert {
+                value,
+                mode: ConversionMode::Exact | ConversionMode::Wrapping,
+            } if matches!(
+                classes[value.0],
+                ValueClass::Integer(_) | ValueClass::Boolean
+            ) && matches!(classes[instruction.result.0], ValueClass::Integer(_)) =>
+            {
+                Some(value.0)
+            }
+            Operation::PointerCast { pointer } => Some(pointer.0),
+            _ => None,
+        };
+        sources[instruction.result.0] = source;
+    }
+    sources
 }
 
 /// Вес использований каждого значения: использование в блоке глубины цикла `d` весит

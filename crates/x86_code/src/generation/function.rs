@@ -1093,8 +1093,17 @@ impl<'a> FunctionGenerator<'a> {
             if argument == parameter {
                 continue;
             }
+            // Значение уже там, где его ждёт параметр (один регистр) — пересылать нечего.
+            // Кроме составных: их содержимое всё равно копируется в место параметра (место
+            // аргумента следующий проход цикла перепишет).
+            let same_register = self.classes[parameter.0] != ValueClass::Composite
+                && matches!(
+                    (self.location_key(*argument), self.location_key(*parameter)),
+                    (Some((kind, place)), Some(other)) if kind < 2 && (kind, place) == other
+                );
             match self.classes[parameter.0] {
                 ValueClass::Unit => {}
+                _ if same_register => {}
                 ValueClass::Composite => composite.push((*argument, *parameter)),
                 ValueClass::Vector(_) => vectors.push((*argument, *parameter)),
                 _ => simple.push((*argument, *parameter)),

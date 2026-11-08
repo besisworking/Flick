@@ -175,7 +175,8 @@ impl FunctionGenerator<'_> {
                 ));
             }
         };
-        if self.generate_direct_binary(result, operator, mode, integer, left, right)?
+        if self.generate_constant_shift(result, operator, integer, left, right)?
+            || self.generate_direct_binary(result, operator, mode, integer, left, right)?
             || self.generate_division_by_power_of_two(result, operator, integer, left, right)?
         {
             return Ok(());
@@ -217,6 +218,47 @@ impl FunctionGenerator<'_> {
             }
         }
         self.store(result, Register::Rax)
+    }
+
+    /// Сдвиг на константу меньше ширины типа: проверять нечего, `shl r, n` прямо в регистре
+    /// результата.
+    fn generate_constant_shift(
+        &mut self,
+        result: ValueId,
+        operator: BinaryOperator,
+        integer: IntegerType,
+        left: ValueId,
+        right: ValueId,
+    ) -> GenerationResult<bool> {
+        if !matches!(
+            operator,
+            BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight
+        ) {
+            return Ok(false);
+        }
+        let Some(amount) = self.constant_of(right) else {
+            return Ok(false);
+        };
+        if amount < 0 || amount >= i64::from(integer.bits) {
+            return Ok(false);
+        }
+        let target = self.register_of(result).unwrap_or(Register::Rax);
+        self.load(target, left)?;
+        if amount > 0 {
+            let shift = match (operator, integer.is_signed) {
+                (BinaryOperator::ShiftLeft, _) => ShiftOperation::ShiftLeft,
+                (_, true) => ShiftOperation::ShiftRightArithmetic,
+                (_, false) => ShiftOperation::ShiftRightLogical,
+            };
+            self.assembler
+                .shift_immediate(shift, Width::Quad, target, amount as u8);
+            // Сдвиг вправо расширенного числа остаётся расширенным; влево — нет.
+            if operator == BinaryOperator::ShiftLeft {
+                self.normalize(target, integer);
+            }
+        }
+        self.store(result, target)?;
+        Ok(true)
     }
 
     /// Частые действия — прямо над регистром результата: `mov r, левое; add r, правое`
@@ -1053,6 +1095,19 @@ impl FunctionGenerator<'_> {
                 _ => {}
             }
             return self.store(result, Register::Rax);
+        }
+        // Целое в целое без проверки — прямо в регистр результата (точное значение уже
+        // расширено как надо; заворачивающее — расширяется по новому типу).
+        if matches!(mode, ConversionMode::Exact | ConversionMode::Wrapping)
+            && matches!(source, ValueClass::Integer(_) | ValueClass::Boolean)
+            && let ValueClass::Integer(to) = self.classes[result.0]
+        {
+            let target = self.register_of(result).unwrap_or(Register::Rax);
+            self.load(target, value)?;
+            if mode == ConversionMode::Wrapping {
+                self.normalize(target, to);
+            }
+            return self.store(result, target);
         }
         let (target, option) = match mode {
             ConversionMode::Checked(layout) => {
