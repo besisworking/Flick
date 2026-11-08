@@ -27,7 +27,7 @@ use intermediate_representation::{IrType, Module, render_module, verify_module};
 use interpreter::{Machine, Value};
 use lowering::lower_program;
 use name_resolution::render_resolutions;
-use native_execution::{CompiledProgram, NativeValue, TRAP_EXIT_CODE};
+use native_execution::{CodeGenerator, CompiledProgram, NativeValue, TRAP_EXIT_CODE};
 use source_files::SourceFile;
 use std::collections::HashMap;
 use type_checking::render_types;
@@ -55,7 +55,9 @@ Usage:
                          card if there is one;
                          --cpu runs them on the processor, --gpu requires a video card,
                          --time prints how long compiling and running took,
-                         --repeat N runs it N times and reports the best time
+                         --repeat N runs it N times and reports the best time,
+                         --own-code uses our own x86-64 code generator (in progress)
+                         instead of Cranelift
   flick test [--interpreter] <path> [name]
                          run every `test` of the program with the interpreter and as
                          machine code; the answers must agree
@@ -78,10 +80,11 @@ Usage:
   flick lsp              serve an editor (Language Server Protocol over standard input
                          and output): errors while typing, types under the cursor,
                          going to declarations, formatting
-  flick benchmark <path> [name]
+  flick benchmark [--own-code] <path> [name]
                          compile every `benchmark` of the program to machine code and
                          report its best and median time
-                         name: only benchmarks whose full name contains it";
+                         name: only benchmarks whose full name contains it;
+                         --own-code uses our own x86-64 code generator";
 
 fn main() -> ExitCode {
     // Всё — на потоке с большим стеком: у главного потока Windows лишь 1 МБ (у Linux — 8),
@@ -141,15 +144,32 @@ fn main_on_a_large_stack() -> ExitCode {
         [command, flag, path] if command == "format" && flag == "--check" => {
             format_files(path, true)
         }
-        [command, path] if command == "benchmark" => {
-            run_on_program(path, &ProgramOutput::Benchmark { name_filter: None })
+        [command, rest @ ..] if command == "benchmark" => {
+            let (generator, rest) = match rest {
+                [flag, rest @ ..] if flag == "--own-code" => (CodeGenerator::Own, rest),
+                rest => (CodeGenerator::Cranelift, rest),
+            };
+            match rest {
+                [path] => run_on_program(
+                    path,
+                    &ProgramOutput::Benchmark {
+                        name_filter: None,
+                        generator,
+                    },
+                ),
+                [path, filter] => run_on_program(
+                    path,
+                    &ProgramOutput::Benchmark {
+                        name_filter: Some(filter.clone()),
+                        generator,
+                    },
+                ),
+                _ => {
+                    eprintln!("{USAGE}");
+                    ExitCode::from(2)
+                }
+            }
         }
-        [command, path, filter] if command == "benchmark" => run_on_program(
-            path,
-            &ProgramOutput::Benchmark {
-                name_filter: Some(filter.clone()),
-            },
-        ),
         [command] if command == "version" || command == "--version" => show_version(),
         [command] if command == "lsp" => {
             let mut input = std::io::stdin().lock();
@@ -266,6 +286,8 @@ enum ProgramOutput {
     /// Перевести в IR и в машинный код и замерить все `benchmark`.
     Benchmark {
         name_filter: Option<String>,
+        /// Чем переводить в машинный код (`--own-code` — своим генератором).
+        generator: CodeGenerator,
     },
     /// Внутренняя команда `flick test`: выполнить названные проверки машинным кодом в этом
     /// процессе и сообщить вывод каждой (`native-tests <путь> <имена>`).
@@ -576,7 +598,10 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
                 *use_interpreter_only,
             )
         }
-        ProgramOutput::Benchmark { name_filter } => {
+        ProgramOutput::Benchmark {
+            name_filter,
+            generator,
+        } => {
             let chosen: Vec<_> = benchmarks
                 .iter()
                 .copied()
@@ -589,7 +614,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
                             .is_none_or(|filter| name.contains(filter.as_str()))
                 })
                 .collect();
-            run_benchmarks(&module, &chosen)
+            run_benchmarks(&module, &chosen, *generator)
         }
         _ => print_to_standard_output(&render_module(&module)).unwrap_or(ExitCode::SUCCESS),
     }
@@ -657,13 +682,14 @@ fn optimization_roots(
 fn run_benchmarks(
     module: &Module,
     benchmarks: &[intermediate_representation::FunctionId],
+    generator: CodeGenerator,
 ) -> ExitCode {
     const MINIMUM_RUNS: usize = 5;
     const MAXIMUM_RUNS: usize = 1000;
     const TIME_BUDGET: Duration = Duration::from_secs(1);
     for benchmark in benchmarks {
         let name = &module.functions[benchmark.0].name;
-        let program = match CompiledProgram::compile(module, *benchmark) {
+        let program = match CompiledProgram::compile_with(module, *benchmark, generator) {
             Ok(program) => program,
             Err(error) => {
                 eprintln!("error: `{name}` cannot be compiled: {error}");
@@ -886,7 +912,7 @@ fn run_function(module: &Module, options: &RunOptions) -> ExitCode {
         (result, None)
     } else {
         let started = Instant::now();
-        let program = match CompiledProgram::compile(module, function_id) {
+        let program = match CompiledProgram::compile_with(module, function_id, options.generator) {
             Ok(program) => program,
             Err(error) => {
                 eprintln!("error: {error}");
@@ -986,7 +1012,7 @@ fn run_with_texts(
             }
         }
     } else {
-        let program = match CompiledProgram::compile(module, function_id) {
+        let program = match CompiledProgram::compile_with(module, function_id, options.generator) {
             Ok(program) => program,
             Err(error) => {
                 eprintln!("error: {error}");
@@ -1346,6 +1372,8 @@ struct RunOptions {
     repeat: u32,
     /// Где выполняется `Gpu.Run`.
     processor: KernelPlace,
+    /// Чем переводить в машинный код (`--own-code` — своим генератором).
+    generator: CodeGenerator,
 }
 
 /// Где машинный код выполняет ядра (`Gpu.Run`).
@@ -1364,6 +1392,7 @@ fn parse_run_options(written: &[String]) -> Option<(&str, RunOptions)> {
     let mut show_time = false;
     let mut repeat = 1;
     let mut processor = KernelPlace::Automatic;
+    let mut generator = CodeGenerator::Cranelift;
     let mut rest = written;
     while let Some((first, remaining)) = rest.split_first() {
         match first.as_str() {
@@ -1371,6 +1400,7 @@ fn parse_run_options(written: &[String]) -> Option<(&str, RunOptions)> {
             "--time" => show_time = true,
             "--cpu" => processor = KernelPlace::Processor,
             "--gpu" => processor = KernelPlace::VideoCard,
+            "--own-code" => generator = CodeGenerator::Own,
             "--repeat" => {
                 let (count, after_count) = remaining.split_first()?;
                 repeat = count.parse().ok().filter(|count| *count > 0)?;
@@ -1398,6 +1428,7 @@ fn parse_run_options(written: &[String]) -> Option<(&str, RunOptions)> {
             show_time,
             repeat,
             processor,
+            generator,
         },
     ))
 }

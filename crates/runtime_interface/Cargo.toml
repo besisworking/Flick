@@ -1,0 +1,10 @@
+[package]
+name = "runtime_interface"
+version.workspace = true
+edition.workspace = true
+
+# Имена функций среды выполнения и номера остановок: общие для генераторов кода и среды.
+[dependencies]
+
+[lints]
+workspace = true

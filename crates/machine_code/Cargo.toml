@@ -6,6 +6,7 @@ edition.workspace = true
 # Перевод IR в машинный код через Cranelift (решение 22) и запуск этого кода (решение 23).
 [dependencies]
 intermediate_representation = { path = "../intermediate_representation" }
+runtime_interface = { path = "../runtime_interface" }
 cranelift-codegen = "0.135"
 cranelift-frontend = "0.135"
 cranelift-module = "0.135"

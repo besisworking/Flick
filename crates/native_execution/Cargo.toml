@@ -8,6 +8,7 @@ edition.workspace = true
 [dependencies]
 intermediate_representation = { path = "../intermediate_representation" }
 machine_code = { path = "../machine_code" }
+x86_code = { path = "../x86_code" }
 gpu_code = { path = "../gpu_code" }
 gpu_device = { path = "../gpu_device" }
 screen = { path = "../screen" }
@@ -21,6 +22,7 @@ cranelift-native = "0.135"
 
 [lints.rust]
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(flick_check_windows)'] }
 
 [dev-dependencies]
 source_files = { path = "../source_files" }

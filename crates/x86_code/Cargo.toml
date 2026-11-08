@@ -1,0 +1,13 @@
+[package]
+name = "x86_code"
+version.workspace = true
+edition.workspace = true
+
+# Свой генератор машинного кода x86-64 (шаг 2 плана): кодирование команд и перевод IR.
+# Без `unsafe`: модуль только создаёт байты; запускает их `native_execution`.
+[dependencies]
+intermediate_representation = { path = "../intermediate_representation" }
+runtime_interface = { path = "../runtime_interface" }
+
+[lints]
+workspace = true

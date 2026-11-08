@@ -6,7 +6,7 @@
 use intermediate_representation::Module;
 use interpreter::{Machine, Value};
 use name_resolution::{ProgramFile, resolve_names};
-use native_execution::{CompiledProgram, NativeValue};
+use native_execution::{CodeGenerator, CompiledProgram, ExecutionError, NativeValue};
 use source_files::SourceFile;
 use type_checking::check_types;
 
@@ -85,6 +85,22 @@ fn assert_agreement(module: &Module, function: &str, inputs: &[Vec<Value>]) -> u
         .unwrap_or_else(|| panic!("there is no function `{function}`"));
     let program = CompiledProgram::compile(module, id)
         .unwrap_or_else(|error| panic!("`{function}` does not compile: {error}"));
+    // Свой генератор кода — третьим, если уже умеет всё, что нужно функции.
+    let own = match CompiledProgram::compile_with(module, id, CodeGenerator::Own) {
+        Ok(own) => {
+            if std::env::var_os("FLICK_OWN_CODE_REPORT").is_some() {
+                eprintln!("OWN-CODE-COMPILED {function}");
+            }
+            Some(own)
+        }
+        Err(ExecutionError::OwnGeneration(error)) => {
+            if std::env::var_os("FLICK_OWN_CODE_REPORT").is_some() {
+                eprintln!("OWN-CODE-UNSUPPORTED {function}: {error}");
+            }
+            None
+        }
+        Err(error) => panic!("`{function}`: the own generator failed: {error}"),
+    };
     let mut compared = 0;
     for arguments in inputs {
         let Ok(expected) = Machine::new(module).call(id, arguments.clone()) else {
@@ -98,6 +114,15 @@ fn assert_agreement(module: &Module, function: &str, inputs: &[Vec<Value>]) -> u
             is_same(&native(&expected), &actual),
             "`{function}` with {arguments:?}: the interpreter gives {expected:?}, machine code {actual:?}"
         );
+        if let Some(own) = &own {
+            let actual = own
+                .run(&native_arguments)
+                .unwrap_or_else(|error| panic!("`{function}` failed (own code): {error}"));
+            assert!(
+                is_same(&native(&expected), &actual),
+                "`{function}` with {arguments:?}: the interpreter gives {expected:?}, own machine code {actual:?}"
+            );
+        }
         compared += 1;
     }
     compared

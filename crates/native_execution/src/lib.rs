@@ -36,6 +36,7 @@ use machine_code::{
     compile_functions, define_entry_trampoline, reachable_functions,
 };
 
+mod code_memory;
 mod gpu_runtime;
 
 pub use gpu_runtime::{GpuRunner, attach_gpu, detach_gpu};
@@ -65,6 +66,17 @@ pub enum ExecutionError {
     Compilation(Vec<CodeGenerationError>),
     /// Процессор не поддерживается или аргументы не подходят.
     Setup(String),
+    /// Свой генератор кода (`x86_code`) пока не умеет перевести программу.
+    OwnGeneration(x86_code::GenerationError),
+}
+
+/// Чем переводить IR в машинный код.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeGenerator {
+    /// Cranelift (`machine_code`) — пока основной.
+    Cranelift,
+    /// Свой генератор x86-64 (`x86_code`, шаг 2 плана).
+    Own,
 }
 
 impl std::fmt::Display for ExecutionError {
@@ -79,6 +91,9 @@ impl std::fmt::Display for ExecutionError {
                 )
             }
             ExecutionError::Setup(message) => write!(formatter, "{message}"),
+            ExecutionError::OwnGeneration(error) => {
+                write!(formatter, "the own code generator cannot compile {error}")
+            }
         }
     }
 }
@@ -1301,10 +1316,17 @@ extern "C" fn flick_runtime_float64_remainder(left: f64, right: f64) -> f64 {
     left % right
 }
 
+/// Кто владеет памятью с кодом (значение только держит её, пока жива программа).
+#[allow(dead_code)]
+enum CodeOwner {
+    Cranelift(Box<JITModule>),
+    Own(code_memory::ExecutableMemory),
+}
+
 /// Функция, переведённая в машинный код и готовая к запуску.
 pub struct CompiledProgram {
-    /// Модуль владеет памятью с кодом: пока он жив, адрес переходника действителен.
-    _module: JITModule,
+    /// Владелец памяти с кодом: пока он жив, адрес переходника действителен.
+    _code: CodeOwner,
     trampoline: *const u8,
     parameter_types: Vec<IrType>,
     return_type: IrType,
@@ -1344,7 +1366,7 @@ impl CompiledProgram {
             .collect();
         call_sites.sort_unstable();
         Ok(CompiledProgram {
-            _module: jit,
+            _code: CodeOwner::Cranelift(Box::new(jit)),
             trampoline: address,
             parameter_types: ir_function
                 .parameters
@@ -1355,6 +1377,73 @@ impl CompiledProgram {
             name: ir_function.name.clone(),
             call_sites,
             trap_sites: compiled
+                .trap_sites
+                .iter()
+                .map(|position| module.describe_position(*position).unwrap_or_default())
+                .collect(),
+        })
+    }
+
+    /// Переводит функцию выбранным генератором кода.
+    pub fn compile_with(
+        module: &Module,
+        function: FunctionId,
+        generator: CodeGenerator,
+    ) -> Result<CompiledProgram, ExecutionError> {
+        match generator {
+            CodeGenerator::Cranelift => CompiledProgram::compile(module, function),
+            CodeGenerator::Own => CompiledProgram::compile_own(module, function),
+        }
+    }
+
+    /// Переводит функцию своим генератором (`x86_code`).
+    fn compile_own(
+        module: &Module,
+        function: FunctionId,
+    ) -> Result<CompiledProgram, ExecutionError> {
+        let generated = x86_code::generate_program(
+            module,
+            function,
+            x86_code::SystemConvention::of_this_system(),
+        )
+        .map_err(ExecutionError::OwnGeneration)?;
+        let functions = runtime_functions();
+        let slots = generated
+            .external_slots
+            .iter()
+            .map(|(offset, name)| {
+                functions
+                    .iter()
+                    .find(|(known, _)| known == name)
+                    .map(|(_, address)| (*offset as usize, *address as u64))
+                    .ok_or_else(|| ExecutionError::Setup(format!("no runtime function `{name}`")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let absolute: Vec<usize> = generated
+            .absolute_addresses
+            .iter()
+            .map(|offset| *offset as usize)
+            .collect();
+        let memory = code_memory::ExecutableMemory::new(&generated.bytes, &slots, &absolute)
+            .map_err(ExecutionError::Setup)?;
+        let start = memory.address(0) as usize;
+        let ir_function = &module.functions[function.0];
+        Ok(CompiledProgram {
+            trampoline: memory.address(generated.entry as usize),
+            _code: CodeOwner::Own(memory),
+            parameter_types: ir_function
+                .parameters
+                .iter()
+                .map(|parameter| ir_function.value_type(*parameter).clone())
+                .collect(),
+            return_type: ir_function.return_type.clone(),
+            name: ir_function.name.clone(),
+            call_sites: generated
+                .call_sites
+                .iter()
+                .map(|(from, to, site)| (start + *from as usize, start + *to as usize, *site))
+                .collect(),
+            trap_sites: generated
                 .trap_sites
                 .iter()
                 .map(|position| module.describe_position(*position).unwrap_or_default())
@@ -1450,154 +1539,163 @@ fn create_jit_module() -> Result<JITModule, ExecutionError> {
         .finish(settings::Flags::new(flags))
         .map_err(|error| setup(error.to_string()))?;
     let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
-    builder.symbol(TRAP_HANDLER_NAME, flick_runtime_trap as *const u8);
-    builder.symbol(
-        FLOAT32_REMAINDER_NAME,
-        flick_runtime_float32_remainder as *const u8,
-    );
-    builder.symbol(
-        FLOAT64_REMAINDER_NAME,
-        flick_runtime_float64_remainder as *const u8,
-    );
-    builder.symbol(REGION_CREATE_NAME, flick_runtime_region_create as *const u8);
-    builder.symbol(DMA_ALLOCATE_NAME, flick_runtime_dma_allocate as *const u8);
-    builder.symbol(DMA_RELEASE_NAME, flick_runtime_dma_release as *const u8);
-    builder.symbol(PORT_READ_NAME, flick_runtime_port_read as *const u8);
-    builder.symbol(PORT_WRITE_NAME, flick_runtime_port_write as *const u8);
-    builder.symbol(FILE_READ_NAME, flick_runtime_file_read as *const u8);
-    builder.symbol(FILE_WRITE_NAME, flick_runtime_file_write as *const u8);
-    builder.symbol(FILE_EXISTS_NAME, flick_runtime_file_exists as *const u8);
-    builder.symbol(FILE_CHANGE_NAME, flick_runtime_file_change as *const u8);
-    builder.symbol(CLOCK_READ_NAME, flick_runtime_clock_read as *const u8);
-    builder.symbol(CLOCK_SLEEP_NAME, flick_runtime_clock_sleep as *const u8);
-    builder.symbol(SCREEN_OPEN_NAME, flick_runtime_screen_open as *const u8);
-    builder.symbol(SCREEN_SHOW_NAME, flick_runtime_screen_show as *const u8);
-    builder.symbol(SCREEN_QUERY_NAME, flick_runtime_screen_query as *const u8);
-    builder.symbol(SCREEN_MOUSE_NAME, flick_runtime_screen_mouse as *const u8);
-    builder.symbol(SCREEN_CLOSE_NAME, flick_runtime_screen_close as *const u8);
-    builder.symbol(GAMEPAD_QUERY_NAME, flick_runtime_gamepad_query as *const u8);
-    builder.symbol(
-        SCREEN_TYPED_TEXT_NAME,
-        flick_runtime_screen_typed_text as *const u8,
-    );
-    builder.symbol(GAMEPAD_AXIS_NAME, flick_runtime_gamepad_axis as *const u8);
-    builder.symbol(
-        GAMEPAD_VIBRATE_NAME,
-        flick_runtime_gamepad_vibrate as *const u8,
-    );
-    builder.symbol(AUDIO_OPEN_NAME, flick_runtime_audio_open as *const u8);
-    builder.symbol(
-        AUDIO_FRAMES_WANTED_NAME,
-        flick_runtime_audio_frames_wanted as *const u8,
-    );
-    builder.symbol(AUDIO_WRITE_NAME, flick_runtime_audio_write as *const u8);
-    builder.symbol(AUDIO_IS_OPEN_NAME, flick_runtime_audio_is_open as *const u8);
-    builder.symbol(AUDIO_CLOSE_NAME, flick_runtime_audio_close as *const u8);
-    builder.symbol(
-        NETWORK_UDP_OPEN_NAME,
-        flick_runtime_network_udp_open as *const u8,
-    );
-    builder.symbol(
-        NETWORK_UDP_PORT_NAME,
-        flick_runtime_network_udp_port as *const u8,
-    );
-    builder.symbol(
-        NETWORK_UDP_SEND_NAME,
-        flick_runtime_network_udp_send as *const u8,
-    );
-    builder.symbol(
-        NETWORK_UDP_RECEIVE_NAME,
-        flick_runtime_network_udp_receive as *const u8,
-    );
-    builder.symbol(
-        NETWORK_UDP_SENDER_NAME,
-        flick_runtime_network_udp_sender as *const u8,
-    );
-    builder.symbol(
-        NETWORK_RESOLVED_ADDRESS_NAME,
-        flick_runtime_network_resolved_address as *const u8,
-    );
-    builder.symbol(
-        NETWORK_UDP_CLOSE_NAME,
-        flick_runtime_network_udp_close as *const u8,
-    );
-    builder.symbol(
-        NETWORK_RESOLVE_NAME,
-        flick_runtime_network_resolve as *const u8,
-    );
-    builder.symbol(
-        machine_code::NETWORK_TCP_NAME,
-        flick_runtime_network_tcp as *const u8,
-    );
-    builder.symbol(
-        REGION_PARTITION_NAME,
-        flick_runtime_region_partition as *const u8,
-    );
-    builder.symbol(
-        READ_TIMESTAMP_COUNTER_NAME,
-        flick_runtime_read_timestamp_counter as *const u8,
-    );
-    builder.symbol(RUN_PARALLEL_NAME, flick_runtime_run_parallel as *const u8);
-    builder.symbol(PRINT_INTEGER_NAME, flick_runtime_print_integer as *const u8);
-    builder.symbol(PRINT_FLOAT_NAME, flick_runtime_print_float as *const u8);
-    builder.symbol(PRINT_BOOLEAN_NAME, flick_runtime_print_boolean as *const u8);
-    builder.symbol(PRINT_TEXT_NAME, flick_runtime_print_text as *const u8);
-    builder.symbol(PRINT_VECTOR_NAME, flick_runtime_print_vector as *const u8);
-    builder.symbol(PRINT_NEWLINE_NAME, flick_runtime_print_newline as *const u8);
-    builder.symbol(
-        TEXT_CONCATENATE_NAME,
-        flick_runtime_text_concatenate as *const u8,
-    );
-    builder.symbol(TEXT_FORMAT_NAME, flick_runtime_text_format as *const u8);
-    builder.symbol(
-        TEXT_TEMPORARY_MARK_NAME,
-        flick_runtime_text_temporary_mark as *const u8,
-    );
-    builder.symbol(
-        TEXT_TEMPORARY_RELEASE_NAME,
-        flick_runtime_text_temporary_release as *const u8,
-    );
-    builder.symbol(TEXT_PARSE_NAME, flick_runtime_text_parse as *const u8);
-    builder.symbol(TEXT_HASH_NAME, flick_runtime_text_hash as *const u8);
-    builder.symbol(TEXT_ORDER_NAME, flick_runtime_text_order as *const u8);
-    builder.symbol(
-        TEXT_FROM_BYTES_NAME,
-        flick_runtime_text_from_bytes as *const u8,
-    );
-    builder.symbol(
-        TIMESTAMP_COUNTER_FREQUENCY_NAME,
-        flick_runtime_timestamp_counter_frequency as *const u8,
-    );
-    builder.symbol(KEEP_VALUE_NAME, flick_runtime_keep_value as *const u8);
-    builder.symbol(
-        PROCESSOR_FEATURES_NAME,
-        flick_runtime_processor_features as *const u8,
-    );
-    builder.symbol(
-        machine_code::GPU_RUN_NAME,
-        gpu_runtime::flick_runtime_gpu_run as *const u8,
-    );
-    builder.symbol(
-        machine_code::GPU_REGION_CREATE_NAME,
-        gpu_runtime::flick_runtime_gpu_region_create as *const u8,
-    );
-    builder.symbol(
-        machine_code::GPU_DRAW_NAME,
-        gpu_runtime::flick_runtime_gpu_draw as *const u8,
-    );
-    builder.symbol(
-        machine_code::GPU_HOST_ACCESS_NAME,
-        gpu_runtime::flick_runtime_gpu_host_access as *const u8,
-    );
-    builder.symbol(
-        PAUSE_PROCESSOR_NAME,
-        flick_runtime_pause_processor as *const u8,
-    );
-    builder.symbol(
-        REGION_RELEASE_NAME,
-        flick_runtime_region_release as *const u8,
-    );
+    for (name, address) in runtime_functions() {
+        builder.symbol(name, address);
+    }
     Ok(JITModule::new(builder))
+}
+
+/// Функции среды выполнения, которые вызывает машинный код: имя и адрес.
+fn runtime_functions() -> Vec<(&'static str, *const u8)> {
+    vec![
+        (TRAP_HANDLER_NAME, flick_runtime_trap as *const u8),
+        (
+            FLOAT32_REMAINDER_NAME,
+            flick_runtime_float32_remainder as *const u8,
+        ),
+        (
+            FLOAT64_REMAINDER_NAME,
+            flick_runtime_float64_remainder as *const u8,
+        ),
+        (REGION_CREATE_NAME, flick_runtime_region_create as *const u8),
+        (DMA_ALLOCATE_NAME, flick_runtime_dma_allocate as *const u8),
+        (DMA_RELEASE_NAME, flick_runtime_dma_release as *const u8),
+        (PORT_READ_NAME, flick_runtime_port_read as *const u8),
+        (PORT_WRITE_NAME, flick_runtime_port_write as *const u8),
+        (FILE_READ_NAME, flick_runtime_file_read as *const u8),
+        (FILE_WRITE_NAME, flick_runtime_file_write as *const u8),
+        (FILE_EXISTS_NAME, flick_runtime_file_exists as *const u8),
+        (FILE_CHANGE_NAME, flick_runtime_file_change as *const u8),
+        (CLOCK_READ_NAME, flick_runtime_clock_read as *const u8),
+        (CLOCK_SLEEP_NAME, flick_runtime_clock_sleep as *const u8),
+        (SCREEN_OPEN_NAME, flick_runtime_screen_open as *const u8),
+        (SCREEN_SHOW_NAME, flick_runtime_screen_show as *const u8),
+        (SCREEN_QUERY_NAME, flick_runtime_screen_query as *const u8),
+        (SCREEN_MOUSE_NAME, flick_runtime_screen_mouse as *const u8),
+        (SCREEN_CLOSE_NAME, flick_runtime_screen_close as *const u8),
+        (GAMEPAD_QUERY_NAME, flick_runtime_gamepad_query as *const u8),
+        (
+            SCREEN_TYPED_TEXT_NAME,
+            flick_runtime_screen_typed_text as *const u8,
+        ),
+        (GAMEPAD_AXIS_NAME, flick_runtime_gamepad_axis as *const u8),
+        (
+            GAMEPAD_VIBRATE_NAME,
+            flick_runtime_gamepad_vibrate as *const u8,
+        ),
+        (AUDIO_OPEN_NAME, flick_runtime_audio_open as *const u8),
+        (
+            AUDIO_FRAMES_WANTED_NAME,
+            flick_runtime_audio_frames_wanted as *const u8,
+        ),
+        (AUDIO_WRITE_NAME, flick_runtime_audio_write as *const u8),
+        (AUDIO_IS_OPEN_NAME, flick_runtime_audio_is_open as *const u8),
+        (AUDIO_CLOSE_NAME, flick_runtime_audio_close as *const u8),
+        (
+            NETWORK_UDP_OPEN_NAME,
+            flick_runtime_network_udp_open as *const u8,
+        ),
+        (
+            NETWORK_UDP_PORT_NAME,
+            flick_runtime_network_udp_port as *const u8,
+        ),
+        (
+            NETWORK_UDP_SEND_NAME,
+            flick_runtime_network_udp_send as *const u8,
+        ),
+        (
+            NETWORK_UDP_RECEIVE_NAME,
+            flick_runtime_network_udp_receive as *const u8,
+        ),
+        (
+            NETWORK_UDP_SENDER_NAME,
+            flick_runtime_network_udp_sender as *const u8,
+        ),
+        (
+            NETWORK_RESOLVED_ADDRESS_NAME,
+            flick_runtime_network_resolved_address as *const u8,
+        ),
+        (
+            NETWORK_UDP_CLOSE_NAME,
+            flick_runtime_network_udp_close as *const u8,
+        ),
+        (
+            NETWORK_RESOLVE_NAME,
+            flick_runtime_network_resolve as *const u8,
+        ),
+        (
+            machine_code::NETWORK_TCP_NAME,
+            flick_runtime_network_tcp as *const u8,
+        ),
+        (
+            REGION_PARTITION_NAME,
+            flick_runtime_region_partition as *const u8,
+        ),
+        (
+            READ_TIMESTAMP_COUNTER_NAME,
+            flick_runtime_read_timestamp_counter as *const u8,
+        ),
+        (RUN_PARALLEL_NAME, flick_runtime_run_parallel as *const u8),
+        (PRINT_INTEGER_NAME, flick_runtime_print_integer as *const u8),
+        (PRINT_FLOAT_NAME, flick_runtime_print_float as *const u8),
+        (PRINT_BOOLEAN_NAME, flick_runtime_print_boolean as *const u8),
+        (PRINT_TEXT_NAME, flick_runtime_print_text as *const u8),
+        (PRINT_VECTOR_NAME, flick_runtime_print_vector as *const u8),
+        (PRINT_NEWLINE_NAME, flick_runtime_print_newline as *const u8),
+        (
+            TEXT_CONCATENATE_NAME,
+            flick_runtime_text_concatenate as *const u8,
+        ),
+        (TEXT_FORMAT_NAME, flick_runtime_text_format as *const u8),
+        (
+            TEXT_TEMPORARY_MARK_NAME,
+            flick_runtime_text_temporary_mark as *const u8,
+        ),
+        (
+            TEXT_TEMPORARY_RELEASE_NAME,
+            flick_runtime_text_temporary_release as *const u8,
+        ),
+        (TEXT_PARSE_NAME, flick_runtime_text_parse as *const u8),
+        (TEXT_HASH_NAME, flick_runtime_text_hash as *const u8),
+        (TEXT_ORDER_NAME, flick_runtime_text_order as *const u8),
+        (
+            TEXT_FROM_BYTES_NAME,
+            flick_runtime_text_from_bytes as *const u8,
+        ),
+        (
+            TIMESTAMP_COUNTER_FREQUENCY_NAME,
+            flick_runtime_timestamp_counter_frequency as *const u8,
+        ),
+        (KEEP_VALUE_NAME, flick_runtime_keep_value as *const u8),
+        (
+            PROCESSOR_FEATURES_NAME,
+            flick_runtime_processor_features as *const u8,
+        ),
+        (
+            machine_code::GPU_RUN_NAME,
+            gpu_runtime::flick_runtime_gpu_run as *const u8,
+        ),
+        (
+            machine_code::GPU_REGION_CREATE_NAME,
+            gpu_runtime::flick_runtime_gpu_region_create as *const u8,
+        ),
+        (
+            machine_code::GPU_DRAW_NAME,
+            gpu_runtime::flick_runtime_gpu_draw as *const u8,
+        ),
+        (
+            machine_code::GPU_HOST_ACCESS_NAME,
+            gpu_runtime::flick_runtime_gpu_host_access as *const u8,
+        ),
+        (
+            PAUSE_PROCESSOR_NAME,
+            flick_runtime_pause_processor as *const u8,
+        ),
+        (
+            REGION_RELEASE_NAME,
+            flick_runtime_region_release as *const u8,
+        ),
+    ]
 }
 
 /// Дописывает аргумент в буфер переходника: одно слово, у текста — два (адрес байтов
@@ -1675,12 +1773,147 @@ fn read_returned_text(address: u64, count: u64) -> String {
 #[allow(unsafe_code)]
 fn call_trampoline(address: *const u8, arguments: &[u64], result: &mut [u64; 2]) {
     type Trampoline = extern "C" fn(*const u64, *mut u64);
-    // SAFETY: `address` — начало переходника, созданного `define_entry_trampoline` с подписью
-    // «два адреса, без результата» в соглашении о вызовах этого процессора, то есть ровно
-    // `extern "C" fn(*const u64, *mut u64)`. Его модуль JIT принадлежит `CompiledProgram`,
-    // который жив во время вызова, поэтому память кода не освобождена. Переходник читает
+    // SAFETY: `address` — начало переходника, созданного `define_entry_trampoline` (Cranelift)
+    // или `x86_code::generate_program` (свой генератор) с подписью «два адреса, без
+    // результата» в соглашении о вызовах этой системы, то есть ровно
+    // `extern "C" fn(*const u64, *mut u64)`. Память кода принадлежит `CompiledProgram`,
+    // который жив во время вызова, поэтому она не освобождена. Переходник читает
     // `arguments.len()` слов (их заполнил `encode_argument` по типам параметров функции,
     // число параметров проверено в `run`) и пишет не больше двух слов в `result`.
     let trampoline: Trampoline = unsafe { std::mem::transmute::<*const u8, Trampoline>(address) };
     trampoline(arguments.as_ptr(), result.as_mut_ptr());
+}
+
+/// Переходник входа по соглашению Windows проверяется и на Linux: Rust умеет вызывать
+/// функции `extern "win64"`. Так ошибка в сохранении регистров Windows видна до запуска на
+/// Windows.
+#[cfg(all(test, target_arch = "x86_64", not(windows)))]
+mod windows_convention_tests {
+    use super::*;
+    use intermediate_representation::{
+        ArithmeticMode, BinaryOperator, Block, Comparison, Constant, Function, Instruction,
+        IntegerType, Operation, Terminator, ValueId,
+    };
+
+    /// `function int64 Steps(int64 value)`: `value < 0 ? 7 : value * 3 + 1`.
+    fn module() -> Module {
+        let integer = IrType::Integer(IntegerType {
+            bits: 64,
+            is_signed: true,
+        });
+        let instruction = |result: usize, operation| Instruction {
+            result: ValueId(result),
+            operation,
+            position: None,
+        };
+        let function = Function {
+            name: "game.Steps".to_string(),
+            parameters: vec![ValueId(0)],
+            return_type: integer.clone(),
+            blocks: vec![
+                Block {
+                    parameters: vec![ValueId(0)],
+                    instructions: vec![
+                        instruction(1, Operation::Constant(Constant::Integer(0))),
+                        instruction(
+                            2,
+                            Operation::Compare {
+                                comparison: Comparison::Less,
+                                left: ValueId(0),
+                                right: ValueId(1),
+                            },
+                        ),
+                    ],
+                    terminator: Terminator::Branch {
+                        condition: ValueId(2),
+                        if_true: intermediate_representation::BlockId(1),
+                        if_false: intermediate_representation::BlockId(2),
+                    },
+                    position: None,
+                },
+                Block {
+                    parameters: vec![],
+                    instructions: vec![instruction(3, Operation::Constant(Constant::Integer(7)))],
+                    terminator: Terminator::Return(Some(ValueId(3))),
+                    position: None,
+                },
+                Block {
+                    parameters: vec![],
+                    instructions: vec![
+                        instruction(4, Operation::Constant(Constant::Integer(3))),
+                        instruction(
+                            5,
+                            Operation::Binary {
+                                operator: BinaryOperator::Multiply,
+                                mode: ArithmeticMode::Wrapping,
+                                left: ValueId(0),
+                                right: ValueId(4),
+                            },
+                        ),
+                        instruction(6, Operation::Constant(Constant::Integer(1))),
+                        instruction(
+                            7,
+                            Operation::Binary {
+                                operator: BinaryOperator::Add,
+                                mode: ArithmeticMode::Wrapping,
+                                left: ValueId(5),
+                                right: ValueId(6),
+                            },
+                        ),
+                    ],
+                    terminator: Terminator::Return(Some(ValueId(7))),
+                    position: None,
+                },
+            ],
+            value_types: vec![
+                integer.clone(),
+                integer.clone(),
+                IrType::Boolean,
+                integer.clone(),
+                integer.clone(),
+                integer.clone(),
+                integer.clone(),
+                integer,
+            ],
+            constructs: Vec::new(),
+        };
+        Module {
+            functions: vec![function],
+            ..Module::default()
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_windows_entry_keeps_the_registers_windows_needs() {
+        let generated = x86_code::generate_program(
+            &module(),
+            FunctionId(0),
+            x86_code::SystemConvention::Windows,
+        )
+        .expect("the function is supported");
+        let functions = runtime_functions();
+        let slots: Vec<(usize, u64)> = generated
+            .external_slots
+            .iter()
+            .map(|(offset, name)| {
+                let (_, address) = functions.iter().find(|(known, _)| known == name).unwrap();
+                (*offset as usize, *address as u64)
+            })
+            .collect();
+        let memory = code_memory::ExecutableMemory::new(&generated.bytes, &slots, &[]).unwrap();
+        type Entry = extern "win64" fn(*const u64, *mut u64);
+        // SAFETY: переходник создан для соглашения Windows с подписью
+        // `fn(*const u64, *mut u64)`; память кода жива до конца проверки; функция читает
+        // одно слово аргументов и пишет одно слово результата.
+        let entry: Entry = unsafe {
+            std::mem::transmute::<*const u8, Entry>(memory.address(generated.entry as usize))
+        };
+        for (argument, expected) in [(5i64, 16i64), (-2, 7), (0, 1)] {
+            let arguments = [argument as u64];
+            let mut result = [0u64; 2];
+            entry(arguments.as_ptr(), result.as_mut_ptr());
+            assert_eq!(result[0] as i64, expected);
+        }
+    }
 }
