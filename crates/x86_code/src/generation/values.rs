@@ -240,6 +240,18 @@ impl FunctionGenerator<'_> {
         value_type: &IrType,
     ) -> GenerationResult<()> {
         let class = self.classes[value.0];
+        // Дробное в регистре SIMD — прямо оттуда.
+        if let Some(register) = self.vector_register_of(value)
+            && let ValueClass::Float32 | ValueClass::Float64 = class
+        {
+            let kind = if class == ValueClass::Float32 {
+                FloatKind::Single
+            } else {
+                FloatKind::Double
+            };
+            self.assembler.store_float(kind, destination, register);
+            return Ok(());
+        }
         match class.memory_width() {
             Some(width) => {
                 self.load(Register::Rax, value)?;
@@ -266,6 +278,18 @@ impl FunctionGenerator<'_> {
         result: ValueId,
         source: Memory,
     ) -> GenerationResult<()> {
+        // Дробное с регистром SIMD — прямо в него.
+        if let Some(register) = self.vector_register_of(result)
+            && let class @ (ValueClass::Float32 | ValueClass::Float64) = self.classes[result.0]
+        {
+            let kind = if class == ValueClass::Float32 {
+                FloatKind::Single
+            } else {
+                FloatKind::Double
+            };
+            self.assembler.load_float(kind, register, source);
+            return Ok(());
+        }
         match self.classes[result.0] {
             ValueClass::Unit => return Ok(()),
             ValueClass::Vector(lanes) => {
@@ -545,10 +569,8 @@ impl FunctionGenerator<'_> {
                 value_type @ (IrType::Float32 | IrType::Float64) => {
                     let is_float32 = value_type == IrType::Float32;
                     // Число выводится как `float64`.
-                    let home = self.home(value)?;
                     let wide = if is_float32 {
-                        self.assembler
-                            .load_float(FloatKind::Single, VectorRegister(1), home);
+                        self.load_float(FloatKind::Single, VectorRegister(1), value)?;
                         self.assembler.convert_float(
                             FloatKind::Single,
                             VectorRegister(1),
@@ -559,7 +581,10 @@ impl FunctionGenerator<'_> {
                             .store_float(FloatKind::Double, slot, VectorRegister(1));
                         slot
                     } else {
-                        home
+                        let slot = self.scratch(0);
+                        self.load(Register::Rax, value)?;
+                        self.assembler.store(Width::Quad, slot, Register::Rax);
+                        slot
                     };
                     let arguments = [
                         RuntimeArgument::Float64(wide),

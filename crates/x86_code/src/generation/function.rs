@@ -9,7 +9,7 @@ use runtime_interface::{RuntimeTrap, TRAP_HANDLER_NAME};
 use super::{GenerationResult, MINIMUM_CALL_AREA, Piece, ProgramState, ValueClass, class_of};
 use crate::encoding::{
     ArithmeticOperation, Assembler, Condition, FloatKind, Label, Memory, Register, Symbol,
-    VectorRegister, Width,
+    VectorLocation, VectorRegister, Width,
 };
 
 /// Регистры, через которые идут значения при переходе (параллельное копирование).
@@ -38,6 +38,10 @@ pub(super) enum RuntimeArgument {
     /// Значение из регистра значений (`rbx`, `r12`–`r15`: ни одна система не передаёт в них
     /// аргументы, поэтому порядок пересылок не важен).
     Register(Register),
+    /// Дробное из регистра SIMD значений (`xmm6`–`xmm15`) — в регистр SIMD.
+    FloatRegister(VectorRegister),
+    /// 64 бита регистра SIMD значений — в целый регистр.
+    FloatBits(VectorRegister),
     /// Адрес — в целый регистр.
     Address(Memory),
     /// `float32` из памяти — в регистр SIMD.
@@ -50,7 +54,9 @@ impl RuntimeArgument {
     fn is_float(self) -> bool {
         matches!(
             self,
-            RuntimeArgument::Float32(_) | RuntimeArgument::Float64(_)
+            RuntimeArgument::Float32(_)
+                | RuntimeArgument::Float64(_)
+                | RuntimeArgument::FloatRegister(_)
         )
     }
 }
@@ -69,6 +75,8 @@ struct Frame {
     /// Регистр значения (`allocation`): тогда ячейка не используется (у параметров
     /// функции ячейка — место, где их положил вызывающий; оттуда они берутся при входе).
     registers: Vec<Option<Register>>,
+    /// Регистр SIMD дробного значения.
+    vector_registers: Vec<Option<VectorRegister>>,
     /// Ячейки для сохранения регистров значений (`rbx`, `r12`–`r15`), которые меняет функция.
     saved_registers: i32,
     /// Место содержимого составного значения, которое создаёт команда (и параметров
@@ -82,9 +90,9 @@ struct Frame {
     operation_area: i32,
     /// Ячейка скрытого адреса результата (составной результат функции).
     return_pointer: Option<i32>,
-    /// Векторы-параметры: адрес пришёл в `[rbp + первое]`, сам вектор копируется в своё
-    /// место `[rbp + второе]` при входе.
-    vector_parameters: Vec<(i32, i32)>,
+    /// Векторы-параметры: адрес пришёл в `[rbp + смещение]`, сам вектор копируется в
+    /// значение-параметр (регистр или ячейку) при входе.
+    vector_parameters: Vec<(i32, ValueId)>,
     size: u32,
 }
 
@@ -134,7 +142,9 @@ impl<'a> FunctionGenerator<'a> {
             .zip(&fused)
             .map(|(constant, fused)| constant.is_some() || *fused)
             .collect();
-        frame.registers = super::allocation::allocate_registers(function, &classes, &excluded);
+        let allocation = super::allocation::allocate_registers(function, &classes, &excluded);
+        frame.registers = allocation.registers;
+        frame.vector_registers = allocation.vector_registers;
         let mut assembler = Assembler::new();
         let blocks = function
             .blocks
@@ -233,22 +243,30 @@ impl<'a> FunctionGenerator<'a> {
         }
         // Параметры в регистрах — из места, куда их положил вызывающий.
         for parameter in &self.function.parameters {
-            if let (Some(register), Some(incoming)) = (
-                self.frame.registers[parameter.0],
-                self.frame.homes[parameter.0],
-            ) {
+            let Some(incoming) = self.frame.homes[parameter.0] else {
+                continue;
+            };
+            let incoming = Memory::at(Register::Rbp, incoming);
+            if let Some(register) = self.frame.registers[parameter.0] {
+                self.assembler.load(Width::Quad, register, incoming);
+            }
+            if let Some(register) = self.frame.vector_registers[parameter.0] {
                 self.assembler
-                    .load(Width::Quad, register, Memory::at(Register::Rbp, incoming));
+                    .load_float(FloatKind::Double, register, incoming);
             }
         }
+        // Ячейка параметра блока составного типа всегда указывает на его место (в регистре
+        // адрес ставит каждый переход: регистр между переходами может быть занят другим).
         for block in self.function.blocks.iter().skip(1) {
             for parameter in &block.parameters {
-                if self.classes[parameter.0] == ValueClass::Composite {
+                if self.classes[parameter.0] == ValueClass::Composite
+                    && self.register_of(*parameter).is_none()
+                {
                     self.set_home_to_storage(*parameter)?;
                 }
             }
         }
-        for (incoming, home) in self.frame.vector_parameters.clone() {
+        for (incoming, parameter) in self.frame.vector_parameters.clone() {
             self.assembler.load(
                 Width::Quad,
                 Register::Rax,
@@ -256,8 +274,7 @@ impl<'a> FunctionGenerator<'a> {
             );
             self.assembler
                 .load_vector(VectorRegister(0), Memory::at(Register::Rax, 0));
-            self.assembler
-                .store_vector(Memory::at(Register::Rbp, home), VectorRegister(0));
+            self.store_vector_value(parameter, VectorRegister(0))?;
         }
         Ok(())
     }
@@ -295,7 +312,8 @@ impl<'a> FunctionGenerator<'a> {
         if self.constants[value.0].is_some() {
             return Err(format!("v{} is a constant, not in memory", value.0));
         }
-        if self.frame.registers[value.0].is_some() {
+        if self.frame.registers[value.0].is_some() || self.frame.vector_registers[value.0].is_some()
+        {
             return Err(format!("v{} is in a register, not in memory", value.0));
         }
         self.frame.homes[value.0]
@@ -308,10 +326,34 @@ impl<'a> FunctionGenerator<'a> {
         self.frame.registers[value.0]
     }
 
+    /// Запасная ячейка значения: у значения в памяти — его ячейка, у значения в регистре —
+    /// место, куда его можно положить на время.
+    pub(super) fn spill_slot(&self, value: ValueId) -> GenerationResult<Memory> {
+        self.frame.homes[value.0]
+            .map(|offset| Memory::at(Register::Rbp, offset))
+            .ok_or_else(|| format!("v{} has no place", value.0))
+    }
+
+    /// Регистр SIMD дробного значения, если оно в регистре.
+    pub(super) fn vector_register_of(&self, value: ValueId) -> Option<VectorRegister> {
+        self.frame.vector_registers[value.0]
+    }
+
+    /// Дробное значение как операнд команды: регистр или ячейка.
+    pub(super) fn float_operand(&self, value: ValueId) -> GenerationResult<VectorLocation> {
+        Ok(match self.vector_register_of(value) {
+            Some(register) => VectorLocation::Register(register),
+            None => VectorLocation::Memory(self.home(value)?),
+        })
+    }
+
     /// Аргумент среды — 64 бита значения (из регистра или ячейки).
     pub(super) fn word_argument(&self, value: ValueId) -> GenerationResult<RuntimeArgument> {
         if let Some(bits) = self.constants[value.0] {
             return Ok(RuntimeArgument::Immediate(bits));
+        }
+        if let Some(register) = self.vector_register_of(value) {
+            return Ok(RuntimeArgument::FloatBits(register));
         }
         Ok(match self.register_of(value) {
             Some(register) => RuntimeArgument::Register(register),
@@ -348,6 +390,12 @@ impl<'a> FunctionGenerator<'a> {
         value: ValueId,
         bits: i64,
     ) -> GenerationResult<()> {
+        if let Some(register) = self.vector_register_of(value) {
+            self.assembler.move_immediate(Register::Rax, bits);
+            self.assembler
+                .move_to_vector(Width::Quad, register, Register::Rax);
+            return Ok(());
+        }
         if let Some(register) = self.register_of(value) {
             self.assembler.move_immediate(register, bits);
             return Ok(());
@@ -447,6 +495,11 @@ impl<'a> FunctionGenerator<'a> {
             }
             return Ok(());
         }
+        if let Some(source) = self.vector_register_of(value) {
+            self.assembler
+                .move_from_vector(Width::Quad, register, source);
+            return Ok(());
+        }
         let home = self.home(value)?;
         self.assembler.load(Width::Quad, register, home);
         Ok(())
@@ -460,6 +513,11 @@ impl<'a> FunctionGenerator<'a> {
             }
             return Ok(());
         }
+        if let Some(destination) = self.vector_register_of(value) {
+            self.assembler
+                .move_to_vector(Width::Quad, destination, register);
+            return Ok(());
+        }
         let home = self.home(value)?;
         self.assembler.store(Width::Quad, home, register);
         Ok(())
@@ -471,6 +529,12 @@ impl<'a> FunctionGenerator<'a> {
         register: VectorRegister,
         value: ValueId,
     ) -> GenerationResult<()> {
+        if let Some(source) = self.vector_register_of(value) {
+            if source != register {
+                self.assembler.move_vector(register, source);
+            }
+            return Ok(());
+        }
         let home = self.home(value)?;
         self.assembler.load_float(kind, register, home);
         Ok(())
@@ -482,6 +546,12 @@ impl<'a> FunctionGenerator<'a> {
         value: ValueId,
         register: VectorRegister,
     ) -> GenerationResult<()> {
+        if let Some(destination) = self.vector_register_of(value) {
+            if destination != register {
+                self.assembler.move_vector(destination, register);
+            }
+            return Ok(());
+        }
         let home = self.home(value)?;
         self.assembler.store_float(kind, home, register);
         Ok(())
@@ -615,7 +685,7 @@ impl<'a> FunctionGenerator<'a> {
                 ValueClass::Unit => continue,
                 // Вектор передаётся адресом своей ячейки.
                 ValueClass::Vector(_) => {
-                    let home = self.home(*argument)?;
+                    let home = self.vector_source(*argument)?;
                     self.assembler.load_address(Register::Rax, home);
                 }
                 _ => self.load(Register::Rax, *argument)?,
@@ -660,11 +730,7 @@ impl<'a> FunctionGenerator<'a> {
     pub(super) fn store_call_result(&mut self, result: ValueId) -> GenerationResult<()> {
         match self.classes[result.0] {
             ValueClass::Unit => Ok(()),
-            ValueClass::Vector(_) => {
-                let home = self.home(result)?;
-                self.assembler.store_vector(home, VectorRegister(0));
-                Ok(())
-            }
+            ValueClass::Vector(_) => self.store_vector_value(result, VectorRegister(0)),
             _ => self.store(result, Register::Rax),
         }
     }
@@ -732,6 +798,10 @@ impl<'a> FunctionGenerator<'a> {
                         self.assembler
                             .move_register(Width::Quad, Register::Rax, *source);
                     }
+                    RuntimeArgument::FloatRegister(source) | RuntimeArgument::FloatBits(source) => {
+                        self.assembler
+                            .move_from_vector(Width::Quad, Register::Rax, *source);
+                    }
                     RuntimeArgument::Address(memory) => {
                         self.assembler.load_address(Register::Rax, *memory);
                     }
@@ -756,6 +826,13 @@ impl<'a> FunctionGenerator<'a> {
                     self.assembler
                         .move_register(Width::Quad, *register, *source);
                 }
+                (RuntimeArgument::FloatBits(source), Place::Integer(register)) => {
+                    self.assembler
+                        .move_from_vector(Width::Quad, *register, *source);
+                }
+                (RuntimeArgument::FloatRegister(source), Place::Float(number)) => {
+                    self.assembler.move_vector(VectorRegister(*number), *source);
+                }
                 (RuntimeArgument::Address(memory), Place::Integer(register)) => {
                     self.assembler.load_address(*register, *memory);
                 }
@@ -777,6 +854,9 @@ impl<'a> FunctionGenerator<'a> {
 
     /// Аргумент среды из значения: дробные — в регистр SIMD, остальные — 8 байт ячейки.
     pub(super) fn value_argument(&self, value: ValueId) -> GenerationResult<RuntimeArgument> {
+        if let Some(register) = self.vector_register_of(value) {
+            return Ok(RuntimeArgument::FloatRegister(register));
+        }
         Ok(match self.classes[value.0] {
             ValueClass::Float32 => RuntimeArgument::Float32(self.home(value)?),
             ValueClass::Float64 => RuntimeArgument::Float64(self.home(value)?),
@@ -846,8 +926,7 @@ impl<'a> FunctionGenerator<'a> {
                     (Some(value), None) => match self.classes[value.0] {
                         ValueClass::Unit => {}
                         ValueClass::Vector(_) => {
-                            let home = self.home(*value)?;
-                            self.assembler.load_vector(VectorRegister(0), home);
+                            self.load_vector_value(VectorRegister(0), *value)?;
                         }
                         _ => self.load(Register::Rax, *value)?,
                     },
@@ -874,6 +953,49 @@ impl<'a> FunctionGenerator<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Где значение: регистр, регистр SIMD, ячейка (константа — нигде).
+    fn location_key(&self, value: ValueId) -> Option<(u8, i32)> {
+        if let Some(register) = self.register_of(value) {
+            return Some((0, i32::from(register.number())));
+        }
+        if let Some(register) = self.vector_register_of(value) {
+            return Some((1, i32::from(register.0)));
+        }
+        if self.constants[value.0].is_some() {
+            return None;
+        }
+        self.frame.homes[value.0].map(|offset| (2, offset))
+    }
+
+    /// Можно ли сделать пересылки по одной: ни одно место-назначение не служит источником
+    /// другой пересылки.
+    fn moves_are_independent(&self, moves: &[(ValueId, ValueId)]) -> bool {
+        let sources: Vec<(u8, i32)> = moves
+            .iter()
+            .filter_map(|(argument, _)| self.location_key(*argument))
+            .collect();
+        moves.iter().all(|(_, parameter)| {
+            self.location_key(*parameter)
+                .is_none_or(|destination| !sources.contains(&destination))
+        })
+    }
+
+    /// Значение `source` — в значение `destination` (простое, одного класса).
+    fn move_value(&mut self, destination: ValueId, source: ValueId) -> GenerationResult<()> {
+        if let Some(register) = self.register_of(destination) {
+            return self.load(register, source);
+        }
+        if let (Some(target), Some(origin)) = (
+            self.vector_register_of(destination),
+            self.vector_register_of(source),
+        ) {
+            self.assembler.move_vector(target, origin);
+            return Ok(());
+        }
+        self.load(Register::Rax, source)?;
+        self.store(destination, Register::Rax)
     }
 
     /// Флаги слитого сравнения — последней команды блока; ответ — условие «истина».
@@ -953,21 +1075,26 @@ impl<'a> FunctionGenerator<'a> {
                 Memory::at(Register::Rsi, 0),
                 size,
             );
+            if self.register_of(parameter).is_some() {
+                self.store(parameter, Register::Rdi)?;
+            }
         }
-        if vectors.len() > 16 {
-            return Err("a jump with more than 16 vectors".to_string());
+        // Векторы — через рабочие регистры SIMD (`xmm0`–`xmm5`; в остальных — значения).
+        if vectors.len() > 6 {
+            return Err("a jump with more than 6 vectors".to_string());
         }
         for (number, (argument, _)) in vectors.iter().enumerate() {
-            let home = self.home(*argument)?;
-            self.assembler
-                .load_vector(VectorRegister(number as u8), home);
+            self.load_vector_value(VectorRegister(number as u8), *argument)?;
         }
         for (number, (_, parameter)) in vectors.iter().enumerate() {
-            let home = self.home(*parameter)?;
-            self.assembler
-                .store_vector(home, VectorRegister(number as u8));
+            self.store_vector_value(*parameter, VectorRegister(number as u8))?;
         }
-        if simple.len() <= COPY_REGISTERS.len() {
+        // Если ни одно значение-назначение не читается как источник — пересылки прямые.
+        if self.moves_are_independent(&simple) {
+            for (argument, parameter) in &simple {
+                self.move_value(*parameter, *argument)?;
+            }
+        } else if simple.len() <= COPY_REGISTERS.len() {
             for ((argument, _), register) in simple.iter().zip(COPY_REGISTERS) {
                 self.load(register, *argument)?;
             }
@@ -1113,7 +1240,7 @@ fn plan_frame(
     }
     let vector_parameters = vector_incoming
         .iter()
-        .map(|(parameter, incoming)| (*incoming, homes[parameter.0].expect("placed above")))
+        .map(|(parameter, incoming)| (*incoming, *parameter))
         .collect();
     // Места составных значений.
     let mut call_area = MINIMUM_CALL_AREA;
@@ -1194,6 +1321,7 @@ fn plan_frame(
         scratch,
         operation_area,
         registers: Vec::new(),
+        vector_registers: Vec::new(),
         saved_registers,
         return_pointer,
         vector_parameters,

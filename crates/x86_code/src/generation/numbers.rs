@@ -552,11 +552,19 @@ impl FunctionGenerator<'_> {
             }
             other => return Err(format!("`{other:?}` of floats")),
         };
-        self.load_float(kind, XMM0, left)?;
-        let right = self.home(right)?;
+        // Три операнда AVX: прямо из регистров значений в регистр результата.
+        let destination = self.vector_register_of(result).unwrap_or(XMM0);
+        let left = match self.vector_register_of(left) {
+            Some(register) => register,
+            None => {
+                self.load_float(kind, XMM0, left)?;
+                XMM0
+            }
+        };
+        let right = self.float_operand(right)?;
         self.assembler
-            .float_operation(operation, kind, XMM0, XMM0, right);
-        self.store_float(kind, result, XMM0)
+            .float_operation(operation, kind, destination, left, right);
+        self.store_float(kind, result, destination)
     }
 
     pub(super) fn generate_compare(
@@ -670,13 +678,13 @@ impl FunctionGenerator<'_> {
                 let kind = float_kind(class)?;
                 match function {
                     MathFunction::SquareRoot => {
-                        let home = self.home(first)?;
+                        let operand = self.float_operand(first)?;
                         self.assembler.float_operation(
                             FloatOperation::SquareRoot,
                             kind,
                             XMM0,
                             XMM0,
-                            home,
+                            operand,
                         );
                         self.store_float(kind, result, XMM0)
                     }
@@ -818,10 +826,10 @@ impl FunctionGenerator<'_> {
         first: ValueId,
         second: ValueId,
     ) -> GenerationResult<()> {
-        let (first, second, destination) =
-            (self.home(first)?, self.home(second)?, self.home(result)?);
-        self.float_extreme(function, kind, first, second, destination);
-        Ok(())
+        self.load_float(kind, XMM0, first)?;
+        self.load_float(kind, XMM1, second)?;
+        self.float_extreme_in_registers(function, kind);
+        self.store_float(kind, result, XMM0)
     }
 
     /// То же над числами в памяти (одно место вектора — тоже).
@@ -833,6 +841,14 @@ impl FunctionGenerator<'_> {
         second: Memory,
         destination: Memory,
     ) {
+        self.assembler.load_float(kind, XMM0, first);
+        self.assembler.load_float(kind, XMM1, second);
+        self.float_extreme_in_registers(function, kind);
+        self.assembler.store_float(kind, destination, XMM0);
+    }
+
+    /// Меньшее или большее `xmm0` и `xmm1` — в `xmm0`.
+    fn float_extreme_in_registers(&mut self, function: MathFunction, kind: FloatKind) {
         let packed = if kind == FloatKind::Single {
             FloatKind::PackedSingle
         } else {
@@ -843,8 +859,6 @@ impl FunctionGenerator<'_> {
             self.assembler.new_label(),
             self.assembler.new_label(),
         );
-        self.assembler.load_float(kind, XMM0, first);
-        self.assembler.load_float(kind, XMM1, second);
         self.assembler.compare_floats(kind, XMM0, XMM1);
         self.assembler.jump_if(Condition::Parity, not_a_number);
         self.assembler.jump_if(Condition::Equal, equal);
@@ -869,7 +883,6 @@ impl FunctionGenerator<'_> {
         self.assembler
             .float_operation(FloatOperation::Add, kind, XMM0, XMM0, XMM1);
         self.assembler.bind(done);
-        self.assembler.store_float(kind, destination, XMM0);
     }
 
     // ----- Преобразования (правила — `arithmetic::convert_number`) -----

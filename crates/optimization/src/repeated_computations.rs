@@ -107,17 +107,18 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::VectorLane { .. }
         | Operation::ReplaceVectorLane { .. }
         // Адрес доказанного элемента ничего не проверяет: зависит только от операндов.
-        | Operation::ArrayElementAddressInside { .. } => true,
-        // Память, вызовы и новые места памяти — не только значения. Число элементов и адрес
-        // элемента пока тоже не повторяются: размер массива может стать изменяемым.
+        | Operation::ArrayElementAddressInside { .. }
+        // Ручка массива — значение SSA: её число элементов не меняется. Повторная проверка
+        // границ с тем же номером не может остановить программу, если первая не остановила.
+        | Operation::ArrayCount { .. }
+        | Operation::ArrayElementAddress { .. } => true,
+        // Память, вызовы и новые места памяти — не только значения.
         Operation::StackSlot { .. }
         | Operation::Load { .. }
         | Operation::Store { .. }
         | Operation::Call { .. }
         | Operation::CallIndirect { .. }
         | Operation::TextPart { .. }
-        | Operation::ArrayCount { .. }
-        | Operation::ArrayElementAddress { .. }
         | Operation::ArraySlice { .. }
         | Operation::ConstantArray { .. }
         | Operation::RegionCopyArray { .. }

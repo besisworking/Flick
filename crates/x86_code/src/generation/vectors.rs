@@ -1,6 +1,7 @@
-//! Векторы `float32` (2–4 числа): ячейка — 16 байт, числа подряд, лишние места — нули.
-//! Действия над всем вектором — одной командой AVX; особые правила (NaN у `Minimum`,
-//! округления) — по одному месту, теми же командами, что у одного числа.
+//! Векторы `float32` (2–4 числа): в регистре SIMD или в 16-байтной ячейке, числа подряд,
+//! лишние места — нули. Действия над всем вектором — одной командой AVX; особые правила
+//! (NaN у `Minimum`, округления) и работа с отдельными местами — по одному числу в
+//! памяти: вектор из регистра на время кладётся в свою запасную ячейку.
 
 use intermediate_representation::{BinaryOperator, Comparison, MathFunction, Operation, ValueId};
 use runtime_interface::PRINT_VECTOR_NAME;
@@ -9,7 +10,7 @@ use super::GenerationResult;
 use super::function::{FunctionGenerator, RuntimeArgument};
 use crate::encoding::{
     ArithmeticOperation, Condition, FloatKind, FloatOperation, Memory, Register, Rounding,
-    VectorRegister, Width,
+    VectorLocation, VectorRegister, Width,
 };
 
 const XMM0: VectorRegister = VectorRegister(0);
@@ -23,7 +24,7 @@ impl FunctionGenerator<'_> {
     ) -> GenerationResult<bool> {
         match operation {
             Operation::MakeVector { lanes } => {
-                let home = self.home(result)?;
+                let home = self.vector_destination(result)?;
                 self.assembler.store_immediate(Width::Quad, home, 0);
                 self.assembler
                     .store_immediate(Width::Quad, home.offset(8), 0);
@@ -35,9 +36,10 @@ impl FunctionGenerator<'_> {
                         Register::Rax,
                     );
                 }
+                self.commit_vector(result)?;
             }
             Operation::VectorLane { vector, lane } => {
-                let home = self.home(*vector)?;
+                let home = self.vector_source(*vector)?;
                 self.assembler.zero_extend(
                     Width::Double,
                     Register::Rax,
@@ -50,25 +52,90 @@ impl FunctionGenerator<'_> {
                 lane,
                 value,
             } => {
-                self.copy_vector(result, *vector)?;
+                self.load_vector_value(XMM0, *vector)?;
+                let home = self.vector_destination(result)?;
+                self.assembler.store_vector(home, XMM0);
                 self.load(Register::Rax, *value)?;
-                let home = self.home(result)?;
                 self.assembler
                     .store(Width::Double, home.offset(4 * *lane as i32), Register::Rax);
+                self.commit_vector(result)?;
             }
             _ => return Ok(false),
         }
         Ok(true)
     }
 
-    /// Копия вектора в ячейку `result`.
-    fn copy_vector(&mut self, result: ValueId, source: ValueId) -> GenerationResult<()> {
-        let source = self.home(source)?;
-        self.assembler.load_vector(XMM0, source);
-        let home = self.home(result)?;
-        self.assembler.store_vector(home, XMM0);
+    // ----- Где вектор -----
+
+    /// Вектор целиком — в регистр SIMD.
+    pub(super) fn load_vector_value(
+        &mut self,
+        register: VectorRegister,
+        value: ValueId,
+    ) -> GenerationResult<()> {
+        match self.vector_register_of(value) {
+            Some(source) if source != register => self.assembler.move_vector(register, source),
+            Some(_) => {}
+            None => {
+                let home = self.home(value)?;
+                self.assembler.load_vector(register, home);
+            }
+        }
         Ok(())
     }
+
+    /// Вектор целиком из регистра SIMD — в значение.
+    pub(super) fn store_vector_value(
+        &mut self,
+        value: ValueId,
+        register: VectorRegister,
+    ) -> GenerationResult<()> {
+        match self.vector_register_of(value) {
+            Some(destination) if destination != register => {
+                self.assembler.move_vector(destination, register);
+            }
+            Some(_) => {}
+            None => {
+                let home = self.home(value)?;
+                self.assembler.store_vector(home, register);
+            }
+        }
+        Ok(())
+    }
+
+    /// Вектор в памяти для чтения по местам: ячейка или, если вектор в регистре, — его
+    /// запасная ячейка (туда он сначала кладётся).
+    pub(super) fn vector_source(&mut self, value: ValueId) -> GenerationResult<Memory> {
+        let spill = self.spill_slot(value)?;
+        if let Some(register) = self.vector_register_of(value) {
+            self.assembler.store_vector(spill, register);
+        }
+        Ok(spill)
+    }
+
+    /// Куда писать вектор по местам; потом — `commit_vector`.
+    fn vector_destination(&self, value: ValueId) -> GenerationResult<Memory> {
+        self.spill_slot(value)
+    }
+
+    /// Вектор, записанный по местам, — в его регистр (если он в регистре).
+    fn commit_vector(&mut self, value: ValueId) -> GenerationResult<()> {
+        if let Some(register) = self.vector_register_of(value) {
+            let spill = self.spill_slot(value)?;
+            self.assembler.load_vector(register, spill);
+        }
+        Ok(())
+    }
+
+    /// Вектор как операнд команды: регистр или ячейка.
+    fn vector_operand(&self, value: ValueId) -> GenerationResult<VectorLocation> {
+        Ok(match self.vector_register_of(value) {
+            Some(register) => VectorLocation::Register(register),
+            None => VectorLocation::Memory(self.home(value)?),
+        })
+    }
+
+    // ----- Действия -----
 
     /// `-v`: смена знакового бита каждого места.
     pub(super) fn vector_negate(
@@ -76,17 +143,30 @@ impl FunctionGenerator<'_> {
         result: ValueId,
         operand: ValueId,
     ) -> GenerationResult<()> {
-        self.copy_vector(result, operand)?;
-        let home = self.home(result)?;
+        self.vector_by_bits(result, operand, ArithmeticOperation::Xor, i32::MIN)
+    }
+
+    /// Каждое место вектора `operand` с числом `mask` по битам (`xor` — смена знака, `and` —
+    /// модуль).
+    fn vector_by_bits(
+        &mut self,
+        result: ValueId,
+        operand: ValueId,
+        operation: ArithmeticOperation,
+        mask: i32,
+    ) -> GenerationResult<()> {
+        self.load_vector_value(XMM0, operand)?;
+        let home = self.vector_destination(result)?;
+        self.assembler.store_vector(home, XMM0);
         for lane in 0..4 {
             self.assembler.arithmetic_immediate(
-                ArithmeticOperation::Xor,
+                operation,
                 Width::Double,
                 home.offset(4 * lane),
-                i32::MIN,
+                mask,
             );
         }
-        Ok(())
+        self.commit_vector(result)
     }
 
     /// `+ − × /` векторов — одной командой над всеми местами.
@@ -104,14 +184,24 @@ impl FunctionGenerator<'_> {
             BinaryOperator::Divide => FloatOperation::Divide,
             other => return Err(format!("`{other:?}` of vectors")),
         };
-        let left = self.home(left)?;
-        self.assembler.load_vector(XMM0, left);
-        let right = self.home(right)?;
-        self.assembler
-            .float_operation(operation, FloatKind::PackedSingle, XMM0, XMM0, right);
-        let home = self.home(result)?;
-        self.assembler.store_vector(home, XMM0);
-        Ok(())
+        // Три операнда AVX: прямо из регистров значений в регистр результата.
+        let destination = self.vector_register_of(result).unwrap_or(XMM0);
+        let left = match self.vector_register_of(left) {
+            Some(register) => register,
+            None => {
+                self.load_vector_value(XMM0, left)?;
+                XMM0
+            }
+        };
+        let right = self.vector_operand(right)?;
+        self.assembler.float_operation(
+            operation,
+            FloatKind::PackedSingle,
+            destination,
+            left,
+            right,
+        );
+        self.store_vector_value(result, destination)
     }
 
     /// Векторы равны, когда равны все их числа (лишние места не смотрятся); `NaN` не равен
@@ -127,7 +217,8 @@ impl FunctionGenerator<'_> {
         if !matches!(comparison, Comparison::Equal | Comparison::NotEqual) {
             return Err("ordering vectors".to_string());
         }
-        let (left, right) = (self.home(left)?, self.home(right)?);
+        let left = self.vector_source(left)?;
+        let right = self.vector_source(right)?;
         self.assembler.move_immediate(Register::Rdx, 1);
         for lane in 0..i32::from(lanes) {
             self.assembler
@@ -173,66 +264,55 @@ impl FunctionGenerator<'_> {
         first: ValueId,
         second: Option<ValueId>,
     ) -> GenerationResult<()> {
-        let source = self.home(first)?;
-        let other = match second {
-            Some(second) => Some(self.home(second)?),
-            None => None,
-        };
-        let need_other = || other.ok_or_else(|| format!("`{}` needs two values", function.name()));
-        if function == MathFunction::Dot {
-            // Произведения, затем сумма по порядку мест: `((x·x′ + y·y′) + z·z′) + w·w′`.
-            let other = need_other()?;
-            self.assembler.load_float(FloatKind::Single, XMM0, source);
-            self.assembler.float_operation(
-                FloatOperation::Multiply,
-                FloatKind::Single,
-                XMM0,
-                XMM0,
-                other,
-            );
-            for lane in 1..i32::from(lanes) {
-                self.assembler
-                    .load_float(FloatKind::Single, XMM1, source.offset(4 * lane));
+        let need_second =
+            || second.ok_or_else(|| format!("`{}` needs two values", function.name()));
+        match function {
+            MathFunction::Dot => {
+                // Произведения, затем сумма по порядку мест: `((x·x′ + y·y′) + z·z′) + w·w′`.
+                let source = self.vector_source(first)?;
+                let other = self.vector_source(need_second()?)?;
+                self.assembler.load_float(FloatKind::Single, XMM0, source);
                 self.assembler.float_operation(
                     FloatOperation::Multiply,
                     FloatKind::Single,
-                    XMM1,
-                    XMM1,
-                    other.offset(4 * lane),
-                );
-                self.assembler.float_operation(
-                    FloatOperation::Add,
-                    FloatKind::Single,
                     XMM0,
                     XMM0,
-                    XMM1,
+                    other,
                 );
+                for lane in 1..i32::from(lanes) {
+                    self.assembler
+                        .load_float(FloatKind::Single, XMM1, source.offset(4 * lane));
+                    self.assembler.float_operation(
+                        FloatOperation::Multiply,
+                        FloatKind::Single,
+                        XMM1,
+                        XMM1,
+                        other.offset(4 * lane),
+                    );
+                    self.assembler.float_operation(
+                        FloatOperation::Add,
+                        FloatKind::Single,
+                        XMM0,
+                        XMM0,
+                        XMM1,
+                    );
+                }
+                self.store_float(FloatKind::Single, result, XMM0)
             }
-            return self.store_float(FloatKind::Single, result, XMM0);
-        }
-        let destination = self.home(result)?;
-        match function {
             MathFunction::SquareRoot => {
                 // У `vsqrtps` второй источник не используется (поле — `xmm0`, то есть 1111).
+                let operand = self.vector_operand(first)?;
                 self.assembler.float_operation(
                     FloatOperation::SquareRoot,
                     FloatKind::PackedSingle,
                     XMM0,
                     XMM0,
-                    source,
+                    operand,
                 );
-                self.assembler.store_vector(destination, XMM0);
+                self.store_vector_value(result, XMM0)
             }
             MathFunction::Absolute => {
-                self.copy_vector(result, first)?;
-                for lane in 0..4 {
-                    self.assembler.arithmetic_immediate(
-                        ArithmeticOperation::And,
-                        Width::Double,
-                        destination.offset(4 * lane),
-                        i32::MAX,
-                    );
-                }
+                self.vector_by_bits(result, first, ArithmeticOperation::And, i32::MAX)
             }
             MathFunction::Floor
             | MathFunction::Ceiling
@@ -244,6 +324,8 @@ impl FunctionGenerator<'_> {
                     MathFunction::Round => Rounding::Nearest,
                     _ => Rounding::TowardZero,
                 };
+                let source = self.vector_source(first)?;
+                let destination = self.vector_destination(result)?;
                 for lane in 0..4 {
                     self.assembler
                         .load_float(FloatKind::Single, XMM1, source.offset(4 * lane));
@@ -255,9 +337,12 @@ impl FunctionGenerator<'_> {
                         XMM0,
                     );
                 }
+                self.commit_vector(result)
             }
             MathFunction::Minimum | MathFunction::Maximum => {
-                let other = need_other()?;
+                let source = self.vector_source(first)?;
+                let other = self.vector_source(need_second()?)?;
+                let destination = self.vector_destination(result)?;
                 for lane in 0..4 {
                     self.float_extreme(
                         function,
@@ -267,10 +352,10 @@ impl FunctionGenerator<'_> {
                         destination.offset(4 * lane),
                     );
                 }
+                self.commit_vector(result)
             }
-            _ => return Err(format!("`{}` of vectors", function.name())),
+            _ => Err(format!("`{}` of vectors", function.name())),
         }
-        Ok(())
     }
 
     /// Выбор вектора по условию.
@@ -282,22 +367,12 @@ impl FunctionGenerator<'_> {
         if_false: ValueId,
     ) -> GenerationResult<()> {
         let done = self.assembler.new_label();
-        let if_false = self.home(if_false)?;
-        self.assembler.load_vector(XMM0, if_false);
-        let condition = self.home(condition)?;
-        self.assembler.arithmetic_immediate(
-            ArithmeticOperation::Compare,
-            Width::Byte,
-            condition,
-            0,
-        );
+        self.load_vector_value(XMM0, if_false)?;
+        self.test_boolean(condition)?;
         self.assembler.jump_if(Condition::Equal, done);
-        let if_true = self.home(if_true)?;
-        self.assembler.load_vector(XMM0, if_true);
+        self.load_vector_value(XMM0, if_true)?;
         self.assembler.bind(done);
-        let home = self.home(result)?;
-        self.assembler.store_vector(home, XMM0);
-        Ok(())
+        self.store_vector_value(result, XMM0)
     }
 
     /// Вектор в память: `vector2` — 8 байт, `vector3` и `vector4` — 16.
@@ -307,13 +382,18 @@ impl FunctionGenerator<'_> {
         value: ValueId,
         lanes: u8,
     ) -> GenerationResult<()> {
-        let home = self.home(value)?;
-        self.assembler.load_vector(XMM0, home);
+        let source = match self.vector_register_of(value) {
+            Some(register) => register,
+            None => {
+                self.load_vector_value(XMM0, value)?;
+                XMM0
+            }
+        };
         if lanes == 2 {
             self.assembler
-                .store_float(FloatKind::Double, destination, XMM0);
+                .store_float(FloatKind::Double, destination, source);
         } else {
-            self.assembler.store_vector(destination, XMM0);
+            self.assembler.store_vector(destination, source);
         }
         Ok(())
     }
@@ -325,14 +405,14 @@ impl FunctionGenerator<'_> {
         source: Memory,
         lanes: u8,
     ) -> GenerationResult<()> {
+        let destination = self.vector_register_of(result).unwrap_or(XMM0);
         if lanes == 2 {
-            self.assembler.load_float(FloatKind::Double, XMM0, source);
+            self.assembler
+                .load_float(FloatKind::Double, destination, source);
         } else {
-            self.assembler.load_vector(XMM0, source);
+            self.assembler.load_vector(destination, source);
         }
-        let home = self.home(result)?;
-        self.assembler.store_vector(home, XMM0);
-        Ok(())
+        self.store_vector_value(result, destination)
     }
 
     /// `Console.Print` вектора: число мест (и знаков после запятой) и четыре числа как
@@ -343,7 +423,7 @@ impl FunctionGenerator<'_> {
         lanes: u8,
         digits_code: i64,
     ) -> GenerationResult<()> {
-        let home = self.home(value)?;
+        let home = self.vector_source(value)?;
         for lane in 0..4 {
             self.assembler
                 .load_float(FloatKind::Single, XMM0, home.offset(4 * lane));

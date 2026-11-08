@@ -1,6 +1,7 @@
 //! Раскладка значений по регистрам: живость по блокам и линейное сканирование.
 //!
-//! Значения целых, `boolean` и адресов получают регистры `rbx`, `r12`–`r15`. Это регистры,
+//! Значения целых, `boolean`, адресов и составных (в регистре — адрес содержимого)
+//! получают регистры `rbx`, `r12`–`r15`; дробные и векторы — `xmm6`–`xmm15`. Это регистры,
 //! которые сохраняют обе системы (System V и Windows) — значит, их сохраняют и функции
 //! среды выполнения; свои функции сохраняют те из них, которые используют. Поэтому значение
 //! в регистре переживает любой вызов. Остальные регистры — рабочие у команд (`rax`, `rcx`,
@@ -10,10 +11,12 @@
 //! использования, а внутри цикла — до конца цикла): просто и надёжно. Если регистров не
 //! хватает, в памяти остаётся значение, которое живёт дольше всех (оно реже всего мешает).
 
-use intermediate_representation::{Function, Operation, Terminator, ValueId};
+use intermediate_representation::{
+    BinaryOperator, Comparison, Function, IrType, Operation, Terminator, ValueId,
+};
 
 use super::ValueClass;
-use crate::encoding::Register;
+use crate::encoding::{Register, VectorRegister};
 
 /// Регистры для значений — те, что сохраняют все.
 pub(super) const ALLOCATABLE: [Register; 5] = [
@@ -24,16 +27,86 @@ pub(super) const ALLOCATABLE: [Register; 5] = [
     Register::R15,
 ];
 
-/// Регистр каждого значения (`None` — значение в своей ячейке кадра). Значения из
-/// `excluded` (константы, слитые сравнения) регистра не получают.
+/// Регистры SIMD для дробных значений. `xmm0`–`xmm5` — рабочие у команд.
+pub(super) const VECTOR_ALLOCATABLE: [VectorRegister; 10] = [
+    VectorRegister(6),
+    VectorRegister(7),
+    VectorRegister(8),
+    VectorRegister(9),
+    VectorRegister(10),
+    VectorRegister(11),
+    VectorRegister(12),
+    VectorRegister(13),
+    VectorRegister(14),
+    VectorRegister(15),
+];
+
+/// Раскладка: регистр общего назначения или SIMD каждого значения (`None` — в ячейке).
+pub(super) struct Allocation {
+    pub(super) registers: Vec<Option<Register>>,
+    pub(super) vector_registers: Vec<Option<VectorRegister>>,
+}
+
+/// Раскладывает значения по регистрам. Значения из `excluded` (константы, слитые
+/// сравнения) регистра не получают. Дробные получают регистр SIMD, только если не живут
+/// через вызов: функции среды (System V) и свои функции меняют все регистры SIMD.
 pub(super) fn allocate_registers(
     function: &Function,
     classes: &[ValueClass],
     excluded: &[bool],
-) -> Vec<Option<Register>> {
+) -> Allocation {
+    let value_count = classes.len();
+    let (intervals, calls) = live_intervals(function, classes, value_count);
+    let registers = allocate_class(
+        &intervals,
+        classes,
+        excluded,
+        function,
+        &ALLOCATABLE,
+        |class| {
+            matches!(
+                class,
+                ValueClass::Integer(_)
+                    | ValueClass::Boolean
+                    | ValueClass::Address
+                    | ValueClass::Composite
+            )
+        },
+        &[],
+    );
+    let vector_registers = allocate_class(
+        &intervals,
+        classes,
+        excluded,
+        function,
+        &VECTOR_ALLOCATABLE,
+        |class| {
+            matches!(
+                class,
+                ValueClass::Float32 | ValueClass::Float64 | ValueClass::Vector(_)
+            )
+        },
+        &calls,
+    );
+    Allocation {
+        registers,
+        vector_registers,
+    }
+}
+
+/// Линейное сканирование одного вида регистров. Значение, отрезок которого строго
+/// содержит место вызова из `calls`, регистра не получает.
+fn allocate_class<R: Copy + PartialEq>(
+    intervals: &[Option<(usize, usize)>],
+    classes: &[ValueClass],
+    excluded: &[bool],
+    function: &Function,
+    pool: &[R],
+    suits: impl Fn(ValueClass) -> bool,
+    calls: &[usize],
+) -> Vec<Option<R>> {
     let value_count = classes.len();
     let mut registers = vec![None; value_count];
-    let intervals = live_intervals(function, value_count);
     // Значения, которым нужна именно память: аргументы ядер и рисования передаются адресом
     // своей ячейки.
     let mut needs_memory = vec![false; value_count];
@@ -51,18 +124,16 @@ pub(super) fn allocate_registers(
         .enumerate()
         .filter_map(|(value, interval)| {
             let (start, end) = (*interval)?;
-            let suitable = matches!(
-                classes[value],
-                ValueClass::Integer(_) | ValueClass::Boolean | ValueClass::Address
-            ) && !needs_memory[value]
-                && !excluded[value];
+            let crosses_call = calls.iter().any(|call| start < *call && *call < end);
+            let suitable =
+                suits(classes[value]) && !needs_memory[value] && !excluded[value] && !crosses_call;
             suitable.then_some((start, end, value))
         })
         .collect();
     candidates.sort_unstable();
     // Занятые сейчас: (конец, значение, регистр).
-    let mut active: Vec<(usize, usize, Register)> = Vec::new();
-    let mut free: Vec<Register> = ALLOCATABLE.iter().rev().copied().collect();
+    let mut active: Vec<(usize, usize, R)> = Vec::new();
+    let mut free: Vec<R> = pool.iter().rev().copied().collect();
     for (start, end, value) in candidates {
         // Освободить регистры значений, которые кончились раньше начала этого.
         active.retain(|(active_end, _, register)| {
@@ -95,8 +166,14 @@ pub(super) fn allocate_registers(
 }
 
 /// Отрезок жизни каждого значения в номерах команд по порядку блоков (`None` — значения
-/// нет в коде).
-fn live_intervals(function: &Function, value_count: usize) -> Vec<Option<(usize, usize)>> {
+/// нет в коде) и номера команд, которые вызывают функции.
+#[allow(clippy::type_complexity)]
+fn live_intervals(
+    function: &Function,
+    classes: &[ValueClass],
+    value_count: usize,
+) -> (Vec<Option<(usize, usize)>>, Vec<usize>) {
+    let mut calls = Vec::new();
     let block_count = function.blocks.len();
     // Номера: начало блока (параметры), команды, переход в конце.
     let mut starts = Vec::with_capacity(block_count);
@@ -128,6 +205,15 @@ fn live_intervals(function: &Function, value_count: usize) -> Vec<Option<(usize,
         }
         for (number, instruction) in block.instructions.iter().enumerate() {
             let at = starts[index] + 1 + number;
+            if calls_function(function, classes, &instruction.operation) {
+                calls.push(at);
+            }
+            if calls_function(function, classes, &instruction.operation) {
+                calls.push(at);
+            }
+            if calls_function(function, classes, &instruction.operation) {
+                calls.push(at);
+            }
             for operand in instruction.operation.operands() {
                 if !has(&killed[index], operand.0) {
                     set(&mut generated[index], operand);
@@ -192,7 +278,72 @@ fn live_intervals(function: &Function, value_count: usize) -> Vec<Option<(usize,
             }
         }
     }
-    intervals
+    (intervals, calls)
+}
+
+/// Вызывает ли команда функцию (свою или среды выполнения). Без вызова — только команды,
+/// которые генератор делает прямо в коде.
+fn calls_function(function: &Function, classes: &[ValueClass], operation: &Operation) -> bool {
+    match operation {
+        Operation::Constant(_)
+        | Operation::Unary { .. }
+        | Operation::Convert { .. }
+        | Operation::Math { .. }
+        | Operation::Select { .. }
+        | Operation::MakeStruct { .. }
+        | Operation::ExtractField { .. }
+        | Operation::MakeVariant { .. }
+        | Operation::VariantTag { .. }
+        | Operation::ExtractVariantField { .. }
+        | Operation::StackSlot { .. }
+        | Operation::Load { .. }
+        | Operation::Store { .. }
+        | Operation::FieldAddress { .. }
+        | Operation::PointerCast { .. }
+        | Operation::ArrayCount { .. }
+        | Operation::ArrayElementAddress { .. }
+        | Operation::ArrayElementAddressInside { .. }
+        | Operation::ArraySlice { .. }
+        | Operation::ConstantArray { .. }
+        | Operation::FunctionAddress { .. }
+        | Operation::TextByteCount { .. }
+        | Operation::TextPart { .. }
+        | Operation::TextBytes { .. }
+        | Operation::MakeVector { .. }
+        | Operation::VectorLane { .. }
+        | Operation::ReplaceVectorLane { .. }
+        | Operation::ReadBytes { .. }
+        | Operation::WriteBytes { .. }
+        | Operation::AtomicLoad { .. }
+        | Operation::AtomicStore { .. }
+        | Operation::AtomicUpdate { .. }
+        | Operation::AtomicCompareExchange { .. }
+        | Operation::DeviceRead { .. }
+        | Operation::DeviceWrite { .. }
+        | Operation::RegionMark { .. }
+        | Operation::RegionRewind { .. }
+        | Operation::RegionAllocateArray { .. }
+        | Operation::RegionCopyArray { .. }
+        | Operation::MemoryBarrier
+        | Operation::PauseProcessor
+        | Operation::ReadTimestampCounter => false,
+        // Остаток от деления дробных — функция среды.
+        Operation::Binary { operator, left, .. } => {
+            *operator == BinaryOperator::Remainder
+                && matches!(
+                    classes[left.0],
+                    ValueClass::Float32 | ValueClass::Float64 | ValueClass::Vector(_)
+                )
+        }
+        // Порядок текстов — функция среды.
+        Operation::Compare {
+            comparison, left, ..
+        } => {
+            *function.value_type(*left) == IrType::Text
+                && !matches!(comparison, Comparison::Equal | Comparison::NotEqual)
+        }
+        _ => true,
+    }
 }
 
 /// Значения, которые читает переход (условие, аргументы, результат).

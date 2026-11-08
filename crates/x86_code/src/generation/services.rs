@@ -520,8 +520,15 @@ impl FunctionGenerator<'_> {
                     if integer.is_signed { 0 } else { 1 }
                 }
                 IrType::Float32 => {
-                    let home = self.home(*value)?;
-                    self.promote_to_scratch(home, 0);
+                    self.load_float(FloatKind::Single, VectorRegister(0), *value)?;
+                    self.assembler.convert_float(
+                        FloatKind::Single,
+                        VectorRegister(0),
+                        VectorRegister(0),
+                    );
+                    let slot = self.scratch(0);
+                    self.assembler
+                        .store_float(FloatKind::Double, slot, VectorRegister(0));
                     self.assembler.store_immediate(
                         Width::Quad,
                         numbers.offset(8),
@@ -557,7 +564,7 @@ impl FunctionGenerator<'_> {
                     5
                 }
                 IrType::Vector(lanes) => {
-                    let home = self.home(*value)?;
+                    let home = self.vector_source(*value)?;
                     for lane in 0..4 {
                         self.promote_to_scratch(home.offset(4 * lane), lane);
                     }
@@ -990,8 +997,7 @@ impl FunctionGenerator<'_> {
                 match self.classes[argument.0] {
                     ValueClass::Unit => continue,
                     ValueClass::Vector(_) => {
-                        let home = self.home(*argument)?;
-                        self.assembler.load_vector(VectorRegister(0), home);
+                        self.load_vector_value(VectorRegister(0), *argument)?;
                         self.assembler.store_vector(buffer, VectorRegister(0));
                     }
                     _ => {
