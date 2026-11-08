@@ -73,8 +73,8 @@ Usage:
                          write a reference of the program's public declarations (types,
                          functions, constants, fields, methods) with their `///` comments
                          as one HTML page, for example: flick doc library/standard api.html
-  flick update           update the Flick repository (`git pull`) and flick itself to the
-                         newest build from GitHub; Rust is not needed
+  flick update           update the Flick repository (`git pull`), build flick and put
+                         it in place of this one
   flick version          the commit flick was built from
   flick lsp              serve an editor (Language Server Protocol over standard input
                          and output): errors while typing, types under the cursor,

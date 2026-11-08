@@ -61,20 +61,17 @@ examples/program/ программа из нескольких модулей, �
 examples/gpu/     текстуры видеокарты: два ядра и пиксельный шейдер, проверка `flick test`
 ```
 
-## Установка без Rust (Windows)
+## Команда `flick`
 
-Готовый `flick.exe` после каждого коммита собирает GitHub (ветка `windows-build`). Один раз
-запустить `tools\install.bat` из папки репозитория: `flick.exe` ляжет в
-`%LOCALAPPDATA%\Flick\bin`, папка — в PATH (открыть новое окно терминала). Дальше:
+Один раз запустить `tools\install.bat` (Windows) из папки репозитория: он соберёт компилятор,
+положит `flick.exe` в `%LOCALAPPDATA%\Flick\bin` и добавит папку в PATH (открыть новое окно
+терминала). Дальше:
 
 ```
 flick run examples/table      # запустить программу
-flick update                  # git pull и свежий flick.exe с GitHub
+flick update                  # git pull, сборка и замена flick (после первой — секунды)
 flick version                 # из какого коммита собран flick
 ```
-
-Нужны только git (с доступом к репозиторию) и Windows; Rust — только тем, кто меняет сам
-компилятор.
 
 ## Требования для сборки компилятора
 
