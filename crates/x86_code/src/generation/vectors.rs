@@ -25,9 +25,11 @@ impl FunctionGenerator<'_> {
     ) -> GenerationResult<bool> {
         match operation {
             Operation::MakeVector { lanes } => {
-                if let Some(register) = self.vector_register_of(result) {
-                    // В регистре: первое число с нулями в остальных местах, потом по месту
-                    // (`vinsertps`).
+                // В регистре (свой или `xmm0`, потом — в ячейку одной записью: чтение 16
+                // байтов после записей по 4 ждало бы их): первое число с нулями в остальных
+                // местах, потом по месту (`vinsertps`).
+                {
+                    let register = self.vector_register_of(result).unwrap_or(XMM0);
                     for (index, lane) in lanes.iter().enumerate() {
                         let source = self.float32_register(*lane, XMM1)?;
                         let (base, zeroed) = if index == 0 {
@@ -47,19 +49,7 @@ impl FunctionGenerator<'_> {
                     if lanes.is_empty() {
                         self.assembler.zero_vector(register);
                     }
-                    return Ok(true);
-                }
-                let home = self.vector_destination(result)?;
-                self.assembler.store_immediate(Width::Quad, home, 0);
-                self.assembler
-                    .store_immediate(Width::Quad, home.offset(8), 0);
-                for (index, lane) in lanes.iter().enumerate() {
-                    self.load(Register::Rax, *lane)?;
-                    self.assembler.store(
-                        Width::Double,
-                        home.offset(4 * index as i32),
-                        Register::Rax,
-                    );
+                    self.store_vector_value(result, register)?;
                 }
             }
             Operation::VectorLane { vector, lane } => {
@@ -68,10 +58,11 @@ impl FunctionGenerator<'_> {
                     self.vector_register_of(result),
                     self.vector_register_of(*vector),
                 ) {
-                    // Место — в младшее, остальные — нули.
+                    // Место — в младшее, остальные — нули (основа — сам вектор: команда не
+                    // ждёт прежнего значения `target`).
                     (Some(target), Some(source)) => {
                         self.assembler
-                            .insert_float_lane(target, target, source, lane, 0, 0b1110);
+                            .insert_float_lane(target, source, source, lane, 0, 0b1110);
                     }
                     (Some(target), None) => {
                         let home = self.home(*vector)?;
@@ -83,7 +74,7 @@ impl FunctionGenerator<'_> {
                     }
                     (None, Some(source)) => {
                         self.assembler
-                            .insert_float_lane(XMM0, XMM0, source, lane, 0, 0b1110);
+                            .insert_float_lane(XMM0, source, source, lane, 0, 0b1110);
                         self.assembler
                             .move_from_vector(Width::Double, Register::Rax, XMM0);
                         self.store(result, Register::Rax)?;
@@ -104,25 +95,18 @@ impl FunctionGenerator<'_> {
                 lane,
                 value,
             } => {
-                if let Some(register) = self.vector_register_of(result) {
-                    let base = match self.vector_register_of(*vector) {
-                        Some(source) => source,
-                        None => {
-                            self.load_vector_value(XMM0, *vector)?;
-                            XMM0
-                        }
-                    };
-                    let source = self.float32_register(*value, XMM1)?;
-                    self.assembler
-                        .insert_float_lane(register, base, source, 0, *lane as u8, 0);
-                    return Ok(true);
-                }
-                self.load_vector_value(XMM0, *vector)?;
-                let home = self.vector_destination(result)?;
-                self.assembler.store_vector(home, XMM0);
-                self.load(Register::Rax, *value)?;
+                let register = self.vector_register_of(result).unwrap_or(XMM0);
+                let base = match self.vector_register_of(*vector) {
+                    Some(source) => source,
+                    None => {
+                        self.load_vector_value(XMM0, *vector)?;
+                        XMM0
+                    }
+                };
+                let source = self.float32_register(*value, XMM1)?;
                 self.assembler
-                    .store(Width::Double, home.offset(4 * *lane as i32), Register::Rax);
+                    .insert_float_lane(register, base, source, 0, *lane as u8, 0);
+                self.store_vector_value(result, register)?;
             }
             _ => return Ok(false),
         }
@@ -306,9 +290,9 @@ impl FunctionGenerator<'_> {
                 .load_float(FloatKind::Single, XMM1, right.offset(4 * lane));
             self.assembler.compare_floats(FloatKind::Single, XMM0, XMM1);
             self.assembler
-                .set_condition(Condition::Equal, Register::Rax);
+                .set_condition_to_register(Condition::Equal, Register::Rax);
             self.assembler
-                .set_condition(Condition::NotParity, Register::Rcx);
+                .set_condition_to_register(Condition::NotParity, Register::Rcx);
             self.assembler.arithmetic(
                 ArithmeticOperation::And,
                 Width::Byte,

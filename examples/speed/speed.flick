@@ -184,3 +184,38 @@ benchmark Checksums
         }
     }
 }
+
+constant uint32 PictureWidth = 640
+constant uint32 PictureHeight = 360
+
+/// Градиент в текстуру sRGB ядром (без видеокарты — на процессоре): на точку — sRGB (корни
+/// Ньютона), перевод в байты и запись (так рисует пример `model` без видеокарты).
+kernel(8, 8) function void Gradient(GpuThread thread, exclusive GpuTexture picture)
+{
+    let height = float32.FromNearest(thread.y) / float32.FromNearest(PictureHeight)
+    let color = vector4_float32{
+        x: 0.06 + 0.05 * height,
+        y: 0.07 + 0.06 * height,
+        z: 0.10 + 0.08 * height,
+        w: 1.0
+    }
+    picture.Write(thread.x, thread.y, color)
+}
+
+benchmark TextureWrites
+{
+    var picture = match (Gpu.NewTextureSrgb(
+        PictureWidth,
+        PictureHeight,
+        vector4_float32.Filled(0.0)
+    ))
+    {
+        Ok(texture) => texture
+        Error(_) => return
+    }
+    if (Gpu.Run(Gradient, PictureWidth, PictureHeight, picture).IsError())
+    {
+        return
+    }
+    Benchmark.Keep(1)
+}

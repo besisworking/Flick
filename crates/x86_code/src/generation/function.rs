@@ -116,7 +116,7 @@ pub(super) struct FunctionGenerator<'a> {
     constants: Vec<Option<i64>>,
     /// Сравнения, которые слиты с ветвлением сразу за ними (`cmp` + `jcc`): их `boolean`
     /// нигде не хранится.
-    fused: Vec<bool>,
+    pub(super) fused: Vec<bool>,
     /// Адреса элементов, которые нужны только чтению или записи сразу за ними: адрес не
     /// считается, команда памяти берёт `[данные + номер × размер]` (массив, номер, с
     /// проверкой ли границ).
@@ -696,6 +696,9 @@ impl<'a> FunctionGenerator<'a> {
                     ValueClass::Vector(_) => {
                         return self.select_vector(result, *condition, *if_true, *if_false);
                     }
+                    ValueClass::Float32 | ValueClass::Float64 => {
+                        return self.select_floats(result, *condition, *if_true, *if_false);
+                    }
                     _ => {}
                 }
                 // Слитое сравнение: флаги, затем `cmov` по его условию (пересылки флагов
@@ -1131,6 +1134,17 @@ impl<'a> FunctionGenerator<'a> {
         self.compare_flags(compare, negated)
     }
 
+    /// Слитое сравнение, которое даёт `condition`.
+    pub(super) fn fused_compare_of(&self, condition: ValueId) -> GenerationResult<Operation> {
+        self.function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|instruction| instruction.result == condition)
+            .map(|instruction| instruction.operation.clone())
+            .ok_or_else(|| "a fused compare is missing".to_string())
+    }
+
     /// Флаги слитого сравнения, которое даёт `condition` (для `select`).
     fn flags_of_fused(&mut self, condition: ValueId) -> GenerationResult<Condition> {
         let compare = self
@@ -1430,6 +1444,27 @@ fn fused_compares(function: &Function, classes: &[ValueClass]) -> Vec<bool> {
                         | ValueClass::Boolean
                         | ValueClass::Address
                         | ValueClass::Composite
+                )
+            {
+                fused[condition.0] = true;
+            }
+            // Дробные: `vcmpss` + `vblendvps` (маска вместо флагов).
+            if let (
+                Operation::Compare { left, .. },
+                Operation::Select {
+                    condition,
+                    if_true,
+                    if_false,
+                },
+            ) = (&pair[0].operation, &pair[1].operation)
+                && *condition == pair[0].result
+                && uses[condition.0] == 1
+                && *if_true != *condition
+                && *if_false != *condition
+                && matches!(classes[left.0], ValueClass::Float32 | ValueClass::Float64)
+                && matches!(
+                    classes[pair[1].result.0],
+                    ValueClass::Float32 | ValueClass::Float64
                 )
             {
                 fused[condition.0] = true;

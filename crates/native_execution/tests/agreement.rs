@@ -199,6 +199,14 @@ fn checked_arithmetic_of_every_width() {
         "function uint8 DivideUnsigned(uint8 first, uint8 second) { return first / second }",
         "function int64 Multiply64(int64 first, int64 second) { return first * second }",
         "function int8 Negate8(int8 value) { return -value }",
+        // 32 бита делятся 32-битной командой, 64 — 64-битной; `MIN / -1` — остановка.
+        "function int32 Divide32(int32 first, int32 second) { return first / second }",
+        "function int32 Remainder32(int32 first, int32 second) { return first % second }",
+        "function uint32 DivideUnsigned32(uint32 first, uint32 second) { return first / second }",
+        "function uint32 RemainderUnsigned32(uint32 first, uint32 second) { return first % second }",
+        "function int64 Divide64(int64 first, int64 second) { return first / second }",
+        "function int64 Remainder64(int64 first, int64 second) { return first % second }",
+        "function int16 Divide16(int16 first, int16 second) { return first / second }",
     ]);
     let signed = integer_pairs(&INT8_EDGES);
     let unsigned = integer_pairs(&UINT8_EDGES);
@@ -235,6 +243,26 @@ fn checked_arithmetic_of_every_width() {
     ]);
     assert!(assert_agreement(&module, "game.Multiply64", &big) > 10);
     assert!(assert_agreement(&module, "game.Negate8", &integers(&INT8_EDGES)) == 8);
+    let wide = integer_pairs(&[i128::from(i32::MIN), -7, -1, 0, 1, 3, i128::from(i32::MAX)]);
+    for function in ["game.Divide32", "game.Remainder32"] {
+        assert!(
+            assert_agreement(&module, function, &wide) > 20,
+            "{function}"
+        );
+    }
+    let wide_unsigned =
+        integer_pairs(&[0, 1, 3, 7, i128::from(u32::MAX) - 1, i128::from(u32::MAX)]);
+    for function in ["game.DivideUnsigned32", "game.RemainderUnsigned32"] {
+        assert!(
+            assert_agreement(&module, function, &wide_unsigned) > 20,
+            "{function}"
+        );
+    }
+    for function in ["game.Divide64", "game.Remainder64"] {
+        assert!(assert_agreement(&module, function, &big) > 20, "{function}");
+    }
+    let short = integer_pairs(&[-32768, -7, -1, 0, 1, 3, 32767]);
+    assert!(assert_agreement(&module, "game.Divide16", &short) > 20);
 }
 
 #[test]
@@ -1522,6 +1550,79 @@ fn float_math_matches_the_interpreter() {
         "    if (!(first >= second)) { bits = bits + 32 }",
         "    return bits",
         "}",
+        // Выбор дробного по сравнению дробных (`vcmpss` + `vblendvps`).
+        "function float64 PickLess(float64 a, float64 b)",
+        "{",
+        "    mutable float64 r = a",
+        "    if (a < b)",
+        "    {",
+        "        r = b",
+        "    }",
+        "    return r",
+        "}",
+        "function float64 PickGreater(float64 a, float64 b)",
+        "{",
+        "    mutable float64 r = a",
+        "    if (a > b)",
+        "    {",
+        "        r = b",
+        "    }",
+        "    return r",
+        "}",
+        "function float64 PickAtMost(float64 a, float64 b)",
+        "{",
+        "    mutable float64 r = a",
+        "    if (a <= b)",
+        "    {",
+        "        r = b",
+        "    }",
+        "    return r",
+        "}",
+        "function float64 PickAtLeast(float64 a, float64 b)",
+        "{",
+        "    mutable float64 r = a",
+        "    if (a >= b)",
+        "    {",
+        "        r = b",
+        "    }",
+        "    return r",
+        "}",
+        "function float64 PickEqual(float64 a, float64 b)",
+        "{",
+        "    mutable float64 r = a",
+        "    if (a == b)",
+        "    {",
+        "        r = 7.0",
+        "    }",
+        "    return r",
+        "}",
+        "function float64 PickDifferent(float64 a, float64 b)",
+        "{",
+        "    mutable float64 r = a",
+        "    if (a != b)",
+        "    {",
+        "        r = 7.0",
+        "    }",
+        "    return r",
+        "}",
+        "function float32 PickNarrow(float64 a, float64 b)",
+        "{",
+        "    mutable float32 r = 1.5",
+        "    if (a < b)",
+        "    {",
+        "        r = 2.5",
+        "    }",
+        "    return r",
+        "}",
+        "function float64 PickByFlag(boolean flag, float64 a, float64 b)",
+        "{",
+        "    mutable float64 r = a",
+        "    if (flag)",
+        "    {",
+        "        r = b",
+        "    }",
+        "    return r",
+        "}",
     ]);
     let values = [
         -2.5,
@@ -1570,6 +1671,22 @@ fn float_math_matches_the_interpreter() {
     assert_eq!(assert_agreement(&module, "game.Smaller", &pairs), 7);
     assert_eq!(assert_agreement(&module, "game.Larger", &pairs), 7);
     assert_eq!(assert_agreement(&module, "game.Branches", &pairs), 7);
+    for function in [
+        "game.PickLess",
+        "game.PickGreater",
+        "game.PickAtMost",
+        "game.PickAtLeast",
+        "game.PickEqual",
+        "game.PickDifferent",
+        "game.PickNarrow",
+    ] {
+        assert_eq!(assert_agreement(&module, function, &pairs), 7, "{function}");
+    }
+    let flagged: Vec<Vec<Value>> = [true, false]
+        .iter()
+        .map(|flag| vec![Value::Boolean(*flag), Value::Float(1.5), Value::Float(-2.0)])
+        .collect();
+    assert_eq!(assert_agreement(&module, "game.PickByFlag", &flagged), 2);
 }
 
 #[test]

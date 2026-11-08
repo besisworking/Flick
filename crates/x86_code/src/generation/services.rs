@@ -280,7 +280,7 @@ impl FunctionGenerator<'_> {
                 self.assembler
                     .test(Width::Quad, Register::Rax, Register::Rax);
                 self.assembler
-                    .set_condition(Condition::NotEqual, Register::Rax);
+                    .set_condition_to_register(Condition::NotEqual, Register::Rax);
                 self.assembler
                     .zero_extend(Width::Byte, Register::Rax, Register::Rax);
                 self.status_result(result, *layout, OkPayload::Word(output), &[], "RegionFull")?;

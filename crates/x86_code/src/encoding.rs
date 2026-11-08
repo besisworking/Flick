@@ -1100,6 +1100,14 @@ impl Assembler {
         );
     }
 
+    /// `mov r32, 0` и `setcc r8`: весь регистр — 0 или 1. `mov` флагов не трогает и рвёт
+    /// зависимость: `setcc` пишет только младший байт и иначе ждал бы прежнего значения
+    /// регистра (у процессоров Intel запись байта сливается с остальным регистром).
+    pub fn set_condition_to_register(&mut self, condition: Condition, destination: Register) {
+        self.move_immediate(destination, 0);
+        self.set_condition(condition, destination);
+    }
+
     /// `popcnt` (число единичных битов).
     pub fn count_ones(&mut self, width: Width, destination: Register, source: impl Into<Location>) {
         self.bit_count(0xB8, width, destination, source.into());
@@ -1567,7 +1575,9 @@ impl Assembler {
         );
     }
 
-    /// `vcvtss2sd` (`from` — `Single`) или `vcvtsd2ss` (`from` — `Double`).
+    /// `vcvtss2sd` (`from` — `Single`) или `vcvtsd2ss` (`from` — `Double`). Старшие места —
+    /// из `source`, не из `destination`: иначе команда ждала бы прежнего значения
+    /// `destination` (ложная зависимость).
     pub fn convert_float(
         &mut self,
         from: FloatKind,
@@ -1581,13 +1591,14 @@ impl Assembler {
             false,
             0x5A,
             destination.0,
-            destination.0,
+            source.0,
             VectorOrGeneral::Vector(source),
             &[],
         );
     }
 
-    /// `vroundss`/`vroundsd` с отключённым сообщением о неточности.
+    /// `vroundss`/`vroundsd` с отключённым сообщением о неточности; старшие места — из
+    /// `source` (без ложной зависимости от `destination`).
     pub fn round_float(
         &mut self,
         kind: FloatKind,
@@ -1607,7 +1618,7 @@ impl Assembler {
             false,
             opcode,
             destination.0,
-            destination.0,
+            source.0,
             VectorOrGeneral::Vector(source),
             &[rounding as u8 | 8],
         );
@@ -1655,6 +1666,58 @@ impl Assembler {
             source.0,
             VectorOrGeneral::Vector(lane_source),
             &[(from & 3) << 6 | (to & 3) << 4 | (zeroed & 15)],
+        );
+    }
+
+    /// `vcmpss`/`vcmpsd`: маска сравнения (все единицы — «истина») в младшее место
+    /// `destination`; `predicate` — условие AVX (0 — равно, 1 — меньше, 2 — не больше,
+    /// 4 — не равно или «не число»).
+    pub fn compare_floats_to_mask(
+        &mut self,
+        kind: FloatKind,
+        destination: VectorRegister,
+        left: VectorRegister,
+        right: VectorRegister,
+        predicate: u8,
+    ) {
+        self.encode_vex(
+            OpcodeMap::Map0F,
+            kind.prefix_field(),
+            false,
+            false,
+            0xC2,
+            destination.0,
+            left.0,
+            VectorOrGeneral::Vector(right),
+            &[predicate],
+        );
+    }
+
+    /// `vblendvps`/`vblendvpd`: каждое место — из `if_set`, если знаковый бит места `mask`
+    /// поднят, иначе из `if_clear`.
+    pub fn blend_floats(
+        &mut self,
+        kind: FloatKind,
+        destination: VectorRegister,
+        if_clear: VectorRegister,
+        if_set: VectorRegister,
+        mask: VectorRegister,
+    ) {
+        let opcode = if kind == FloatKind::Double {
+            0x4B
+        } else {
+            0x4A
+        };
+        self.encode_vex(
+            OpcodeMap::Map0F3A,
+            1,
+            false,
+            false,
+            opcode,
+            destination.0,
+            if_clear.0,
+            VectorOrGeneral::Vector(if_set),
+            &[mask.0 << 4],
         );
     }
 

@@ -312,6 +312,11 @@ pub fn compile_functions<M: CodeModule>(
                 if let Err(error) = target.define_function(id, &mut context) {
                     errors.push(module_error(&ir_function.name, error));
                 } else if let Some(code) = context.compiled_code() {
+                    // `FLICK_CRANELIFT_CODE_DUMP=файл`: байты каждой функции (имя и
+                    // шестнадцатеричная строка) — для сравнения со своим генератором.
+                    if let Some(path) = std::env::var_os("FLICK_CRANELIFT_CODE_DUMP") {
+                        dump_function_code(&path, &ir_function.name, code.code_buffer());
+                    }
                     let calls: Vec<(u32, u32, u32)> = code
                         .buffer
                         .get_srclocs_sorted()
@@ -698,4 +703,22 @@ pub fn define_entry_trampoline<M: CodeModule>(
         .define_function(id, &mut context)
         .map_err(|module_error| error(module_error.to_string()))?;
     Ok(id)
+}
+
+/// Дописывает код функции в файл: строка `=== имя`, затем байты шестнадцатерично.
+fn dump_function_code(path: &std::ffi::OsStr, name: &str, bytes: &[u8]) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    let mut text = format!("=== {name}\n");
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text.push('\n');
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(text.as_bytes());
+    }
 }

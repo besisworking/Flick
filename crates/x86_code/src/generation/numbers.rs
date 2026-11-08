@@ -2,7 +2,7 @@
 
 use intermediate_representation::{
     ArithmeticMode, BinaryOperator, Comparison, Constant, ConversionMode, EnumId, IntegerType,
-    IrType, MathFunction, UnaryOperator, ValueId,
+    IrType, MathFunction, Operation, UnaryOperator, ValueId,
 };
 use runtime_interface::{FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, RuntimeTrap};
 
@@ -571,9 +571,8 @@ impl FunctionGenerator<'_> {
                     self.compare_with_extension(Register::Rax, integer);
                     Condition::Equal
                 };
-                self.assembler.set_condition(fits, Register::Rdx);
                 self.assembler
-                    .zero_extend(Width::Byte, Register::Rdx, Register::Rdx);
+                    .set_condition_to_register(fits, Register::Rdx);
                 return self.write_option(result, layout, Register::Rdx, OptionPayload::Integer);
             }
         }
@@ -676,10 +675,16 @@ impl FunctionGenerator<'_> {
         }
     }
 
-    /// `/` и `%` над `rax` и `rcx`; результат — в `rax`.
+    /// Деление `rax` на `rcx` (ответ — в `rax`). Типы до 32 бит делятся 32-битной командой:
+    /// она в разы быстрее 64-битной (числа в регистрах уже расширены, и 32 младших бита
+    /// — само число).
     fn generate_division(&mut self, operator: BinaryOperator, integer: IntegerType) {
-        self.assembler
-            .test(Width::Quad, Register::Rcx, Register::Rcx);
+        let width = if integer.bits <= 32 {
+            Width::Double
+        } else {
+            Width::Quad
+        };
+        self.assembler.test(width, Register::Rcx, Register::Rcx);
         self.trap_if(Condition::Equal, RuntimeTrap::DivisionByZero);
         if !integer.is_signed {
             self.assembler.arithmetic(
@@ -688,14 +693,15 @@ impl FunctionGenerator<'_> {
                 Register::Rdx,
                 Register::Rdx,
             );
+            // Запись 32-битного регистра обнуляет старшую половину: ответ уже расширен.
             self.assembler
-                .unary(UnaryOperation::DivideUnsigned, Width::Quad, Register::Rcx);
+                .unary(UnaryOperation::DivideUnsigned, width, Register::Rcx);
         } else if operator == BinaryOperator::Remainder {
             // `x % -1 == 0`; делитель 1 даёт тот же ответ без особого случая процессора
-            // (`i64::MIN % -1` — исключение).
+            // (`MIN % -1` — исключение).
             self.assembler.arithmetic_immediate(
                 ArithmeticOperation::Compare,
-                Width::Quad,
+                width,
                 Register::Rcx,
                 -1,
             );
@@ -706,21 +712,30 @@ impl FunctionGenerator<'_> {
                 Register::Rcx,
                 Register::Rdx,
             );
-            self.assembler.sign_extend_accumulator(Width::Quad);
+            self.assembler.sign_extend_accumulator(width);
             self.assembler
-                .unary(UnaryOperation::DivideSigned, Width::Quad, Register::Rcx);
+                .unary(UnaryOperation::DivideSigned, width, Register::Rcx);
+            if width == Width::Double {
+                self.assembler
+                    .sign_extend(Width::Double, Register::Rdx, Register::Rdx);
+            }
         } else {
-            if integer.bits == 64 {
-                // `i64::MIN / -1` не помещается (и процессор бы упал).
+            if integer.bits == 64 || integer.bits == 32 {
+                // `MIN / -1` не помещается в тип (и процессор бы упал).
                 let normal = self.assembler.new_label();
                 self.assembler.arithmetic_immediate(
                     ArithmeticOperation::Compare,
-                    Width::Quad,
+                    width,
                     Register::Rcx,
                     -1,
                 );
                 self.assembler.jump_if(Condition::NotEqual, normal);
-                self.assembler.move_immediate(Register::Rdx, i64::MIN);
+                let minimum = if integer.bits == 64 {
+                    i64::MIN
+                } else {
+                    i64::from(i32::MIN)
+                };
+                self.assembler.move_immediate(Register::Rdx, minimum);
                 self.assembler.arithmetic(
                     ArithmeticOperation::Compare,
                     Width::Quad,
@@ -730,10 +745,14 @@ impl FunctionGenerator<'_> {
                 self.trap_if(Condition::Equal, RuntimeTrap::Overflow);
                 self.assembler.bind(normal);
             }
-            self.assembler.sign_extend_accumulator(Width::Quad);
+            self.assembler.sign_extend_accumulator(width);
             self.assembler
-                .unary(UnaryOperation::DivideSigned, Width::Quad, Register::Rcx);
-            if integer.bits < 64 {
+                .unary(UnaryOperation::DivideSigned, width, Register::Rcx);
+            if width == Width::Double {
+                self.assembler
+                    .sign_extend(Width::Double, Register::Rax, Register::Rax);
+            }
+            if integer.bits < 32 {
                 // Наименьшее / −1 узкого типа не помещается в тип.
                 self.check_fits(Register::Rax, integer);
             }
@@ -821,10 +840,60 @@ impl FunctionGenerator<'_> {
         result: ValueId,
         condition: Condition,
     ) -> GenerationResult<()> {
-        self.assembler.set_condition(condition, Register::Rax);
         self.assembler
-            .zero_extend(Width::Byte, Register::Rax, Register::Rax);
+            .set_condition_to_register(condition, Register::Rax);
         self.store(result, Register::Rax)
+    }
+
+    /// `select` дробных без перехода и без пересылок через целые регистры: маска условия
+    /// в `xmm0` (слитое сравнение — `vcmpss`, иначе `boolean` 0/1 → 0/−1), затем
+    /// `vblendvps`.
+    pub(super) fn select_floats(
+        &mut self,
+        result: ValueId,
+        condition: ValueId,
+        if_true: ValueId,
+        if_false: ValueId,
+    ) -> GenerationResult<()> {
+        let kind = float_kind(self.classes[result.0])?;
+        if self.fused[condition.0] {
+            let Operation::Compare {
+                comparison,
+                left,
+                right,
+            } = self.fused_compare_of(condition)?
+            else {
+                return Err("a fused compare is missing".to_string());
+            };
+            let compared = float_kind(self.classes[left.0])?;
+            // «Больше» — «меньше» с переставленными операндами; NaN: порядок и равенство —
+            // «ложь», неравенство — «истина».
+            let (first, second, predicate) = match comparison {
+                Comparison::Equal => (left, right, 0),
+                Comparison::Less => (left, right, 1),
+                Comparison::LessOrEqual => (left, right, 2),
+                Comparison::NotEqual => (left, right, 4),
+                Comparison::Greater => (right, left, 1),
+                Comparison::GreaterOrEqual => (right, left, 2),
+            };
+            let first = self.float_register_or(compared, first, XMM1)?;
+            let second = self.float_register_or(compared, second, XMM2)?;
+            self.assembler
+                .compare_floats_to_mask(compared, XMM0, first, second, predicate);
+        } else {
+            self.load(Register::Rax, condition)?;
+            self.assembler
+                .unary(UnaryOperation::Negate, Width::Quad, Register::Rax);
+            // Все 64 бита: у `vblendvpd` знак места — бит 63.
+            self.assembler
+                .move_to_vector(Width::Quad, XMM0, Register::Rax);
+        }
+        let chosen = self.float_register_or(kind, if_true, XMM1)?;
+        let other = self.float_register_or(kind, if_false, XMM2)?;
+        let target = self.vector_register_of(result).unwrap_or(XMM3);
+        self.assembler
+            .blend_floats(kind, target, other, chosen, XMM0);
+        self.store_float(kind, result, target)
     }
 
     /// Флаги сравнения порядка дробных (`<`, `>`, `<=`, `>=`); ответ — условие «истина».
@@ -899,8 +968,10 @@ impl FunctionGenerator<'_> {
                         ArithmeticOperation::Or,
                     )
                 };
-                self.assembler.set_condition(zero, Register::Rax);
-                self.assembler.set_condition(parity, Register::Rcx);
+                self.assembler
+                    .set_condition_to_register(zero, Register::Rax);
+                self.assembler
+                    .set_condition_to_register(parity, Register::Rcx);
                 self.assembler
                     .arithmetic(combine, Width::Byte, Register::Rax, Register::Rcx);
                 self.assembler
@@ -929,15 +1000,18 @@ impl FunctionGenerator<'_> {
                 let kind = float_kind(class)?;
                 match function {
                     MathFunction::SquareRoot => {
-                        let operand = self.float_operand(first)?;
+                        // Первый источник — само число: старшие места берутся из него, и
+                        // команда не ждёт прежнего значения регистра результата.
+                        let source = self.float_register_or(kind, first, XMM0)?;
+                        let target = self.vector_register_of(result).unwrap_or(XMM0);
                         self.assembler.float_operation(
                             FloatOperation::SquareRoot,
                             kind,
-                            XMM0,
-                            XMM0,
-                            operand,
+                            target,
+                            source,
+                            source,
                         );
-                        self.store_float(kind, result, XMM0)
+                        self.store_float(kind, result, target)
                     }
                     MathFunction::Absolute => {
                         // Сбросить знаковый бит.
@@ -1205,7 +1279,7 @@ impl FunctionGenerator<'_> {
             (ValueClass::Float32 | ValueClass::Float64, ValueClass::Integer(to)) => {
                 let kind = float_kind(source)?;
                 self.load_float(kind, XMM1, value)?;
-                self.float_to_integer(kind, to);
+                self.float_to_integer(kind, to, option.is_some());
                 OptionPayload::Integer
             }
             (ValueClass::Float32, ValueClass::Float64) => {
@@ -1432,9 +1506,23 @@ impl FunctionGenerator<'_> {
     /// Дробное `xmm1` → целое `to` в `rax` с отбрасыванием дробной части; `rdx` = 1, если
     /// помещается: `минимум ≤ отброшенное < максимум + 1` (граница — степень двойки, она
     /// точна; сравнения с NaN ложны).
-    fn float_to_integer(&mut self, kind: FloatKind, to: IntegerType) {
+    fn float_to_integer(&mut self, kind: FloatKind, to: IntegerType, with_fits: bool) {
         self.assembler
             .round_float(kind, Rounding::TowardZero, XMM0, XMM1);
+        if with_fits {
+            self.float_fits(kind, to);
+        }
+        if to.bits == 64 && !to.is_signed {
+            self.float_to_unsigned_wide(kind, XMM0, Register::Rax);
+        } else {
+            self.assembler
+                .float_to_integer(kind, Width::Quad, Register::Rax, XMM0);
+            self.normalize(Register::Rax, to);
+        }
+    }
+
+    /// `rdx` = 1, если целая часть `xmm0` помещается в `to`.
+    fn float_fits(&mut self, kind: FloatKind, to: IntegerType) {
         self.assembler.move_immediate(Register::Rdx, 1);
         self.assembler.arithmetic(
             ArithmeticOperation::Xor,
@@ -1472,13 +1560,6 @@ impl FunctionGenerator<'_> {
             Register::Rdx,
             Register::Rsi,
         );
-        if to.bits == 64 && !to.is_signed {
-            self.float_to_unsigned_wide(kind, XMM0, Register::Rax);
-        } else {
-            self.assembler
-                .float_to_integer(kind, Width::Quad, Register::Rax, XMM0);
-            self.normalize(Register::Rax, to);
-        }
     }
 
     /// `rdx` = 1, если `float64 → float32` не потерял конечность: результат `xmm0` конечен
@@ -1500,7 +1581,7 @@ impl FunctionGenerator<'_> {
             0x7F80_0000,
         );
         self.assembler
-            .set_condition(Condition::Below, Register::Rdx);
+            .set_condition_to_register(Condition::Below, Register::Rdx);
         // Исходное не конечно: биты без знака не меньше 0x7FF0…0.
         self.load(Register::Rcx, value)?;
         self.assembler.move_immediate(Register::R11, i64::MAX);
@@ -1519,7 +1600,7 @@ impl FunctionGenerator<'_> {
             Register::R11,
         );
         self.assembler
-            .set_condition(Condition::AboveOrEqual, Register::Rcx);
+            .set_condition_to_register(Condition::AboveOrEqual, Register::Rcx);
         self.assembler.arithmetic(
             ArithmeticOperation::Or,
             Width::Byte,

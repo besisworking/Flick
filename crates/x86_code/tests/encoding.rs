@@ -129,6 +129,7 @@ fn arithmetic() {
         "seto al", "0f90c0", |a| a.set_condition(Condition::Overflow, Rax);
         "setl sil", "400f9cc6", |a| a.set_condition(Condition::Less, Rsi);
         "setne r9b", "410f95c1", |a| a.set_condition(Condition::NotEqual, R9);
+        "mov eax, 0; setb al", "b8000000000f92c0", |a| a.set_condition_to_register(Condition::Below, Rax);
         "sete byte ptr [rbp - 1]", "0f9445ff", |a| a.set_condition(Condition::Equal, Memory::at(Rbp, -1));
         "popcnt rax, rcx", "f3480fb8c1", |a| a.count_ones(Quad, Rax, Rcx);
         "popcnt r8w, ax", "66f3440fb8c0", |a| a.count_ones(Word, R8, Rax);
@@ -176,6 +177,10 @@ fn floats() {
         "vmovdqu xmmword ptr [rbp - 160], xmm15", "c57a7fbd60ffffff", |a| a.store_vector(Memory::at(Rbp, -160), x(15));
         "vmovd xmm0, eax", "c5f96ec0", |a| a.move_to_vector(Double, x(0), Rax);
         "vinsertps xmm1, xmm2, xmm3, 0x10", "c4e36921cb10", |a| a.insert_float_lane(x(1), x(2), x(3), 0, 1, 0);
+        "vcmpltss xmm0, xmm7, xmm12", "c4c142c2c401", |a| a.compare_floats_to_mask(FloatKind::Single, x(0), x(7), x(12), 1);
+        "vcmpneqsd xmm3, xmm1, xmm2", "c5f3c2da04", |a| a.compare_floats_to_mask(FloatKind::Double, x(3), x(1), x(2), 4);
+        "vblendvps xmm9, xmm1, xmm2, xmm0", "c463714aca00", |a| a.blend_floats(FloatKind::Single, x(9), x(1), x(2), x(0));
+        "vblendvpd xmm3, xmm14, xmm15, xmm2", "c4c3094bdf20", |a| a.blend_floats(FloatKind::Double, x(3), x(14), x(15), x(2));
         "vinsertps xmm12, xmm9, xmm14, 0x4e", "c4433121e64e", |a| a.insert_float_lane(x(12), x(9), x(14), 1, 0, 14);
         "vmovq xmm3, r10", "c4c1f96eda", |a| a.move_to_vector(Quad, x(3), R10);
         "vmovd ecx, xmm2", "c5f97ed1", |a| a.move_from_vector(Double, Rcx, x(2));
@@ -194,9 +199,9 @@ fn floats() {
         "vcvtsi2sd xmm1, xmm1, r9", "c4c1f32ac9", |a| a.integer_to_float(FloatKind::Double, Quad, x(1), R9);
         "vcvttss2si eax, xmm0", "c5fa2cc0", |a| a.float_to_integer(FloatKind::Single, Double, Rax, x(0));
         "vcvttsd2si r10, xmm14", "c441fb2cd6", |a| a.float_to_integer(FloatKind::Double, Quad, R10, x(14));
-        "vcvtss2sd xmm0, xmm0, xmm1", "c5fa5ac1", |a| a.convert_float(FloatKind::Single, x(0), x(1));
+        "vcvtss2sd xmm0, xmm1, xmm1", "c5f25ac1", |a| a.convert_float(FloatKind::Single, x(0), x(1));
         "vcvtsd2ss xmm2, xmm2, xmm2", "c5eb5ad2", |a| a.convert_float(FloatKind::Double, x(2), x(2));
-        "vroundss xmm0, xmm0, xmm1, 9", "c4e3790ac109", |a| a.round_float(FloatKind::Single, Rounding::Down, x(0), x(1));
+        "vroundss xmm0, xmm1, xmm1, 9", "c4e3710ac109", |a| a.round_float(FloatKind::Single, Rounding::Down, x(0), x(1));
         "vroundsd xmm5, xmm5, xmm5, 11", "c4e3510bed0b", |a| a.round_float(FloatKind::Double, Rounding::TowardZero, x(5), x(5));
         "vfmadd231ss xmm0, xmm1, xmm2", "c4e271b9c2", |a| a.fused_multiply_add(FloatKind::Single, x(0), x(1), x(2));
         "vfmadd231sd xmm0, xmm1, xmm2", "c4e2f1b9c2", |a| a.fused_multiply_add(FloatKind::Double, x(0), x(1), x(2));
