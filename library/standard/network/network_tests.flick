@@ -314,12 +314,14 @@ test TcpNobodyListeningIsRefused
             return
         }
     }
+    // Ждать отказа до 5 секунд: Windows отвечает на соединение с закрытым портом своей же
+    // машины не сразу, а после повторных попыток (около 2 секунд); Linux — сразу.
     mutable boolean refused = false
     for (let _ in 0..500)
     {
         match (client.IsReady())
         {
-            Ok(false) => Clock.Sleep(2000)
+            Ok(false) => Clock.Sleep(10000)
             Ok(true) => break
             Error(problem) =>
             {
