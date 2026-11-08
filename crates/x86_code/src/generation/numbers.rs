@@ -344,6 +344,23 @@ impl FunctionGenerator<'_> {
                     self.assembler.multiply(Width::Quad, target, home);
                 }
             }
+        } else if integer.bits == 32 && !is_bitwise {
+            // 32 бита: действие той же ширины ставит флаги переполнения самого типа, а
+            // запись в 32-битный регистр обнуляет старшую половину (число без знака уже
+            // расширено; со знаком — `movsxd`).
+            self.apply_operand_with_width(operation, Width::Double, target, right)?;
+            let overflow = match (operator, integer.is_signed) {
+                (_, true) => Condition::Overflow,
+                (_, false) => Condition::Below,
+            };
+            if mode == ArithmeticMode::Checked {
+                self.trap_if(overflow, RuntimeTrap::Overflow);
+            }
+            if integer.is_signed {
+                self.assembler.sign_extend(Width::Double, target, target);
+            }
+            self.store(result, target)?;
+            return Ok(true);
         } else {
             self.apply_operand(operation, target, right)?;
         }

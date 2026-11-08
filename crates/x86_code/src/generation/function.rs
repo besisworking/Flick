@@ -445,28 +445,37 @@ impl<'a> FunctionGenerator<'a> {
         register: Register,
         value: ValueId,
     ) -> GenerationResult<()> {
+        self.apply_operand_with_width(operation, Width::Quad, register, value)
+    }
+
+    /// То же шириной `width` (у ячейки — её младшие байты: число в ней расширено).
+    pub(super) fn apply_operand_with_width(
+        &mut self,
+        operation: ArithmeticOperation,
+        width: Width,
+        register: Register,
+        value: ValueId,
+    ) -> GenerationResult<()> {
         if let Some(bits) = self.constants[value.0] {
             match i32::try_from(bits) {
                 Ok(short) => {
                     self.assembler
-                        .arithmetic_immediate(operation, Width::Quad, register, short);
+                        .arithmetic_immediate(operation, width, register, short);
                 }
                 Err(_) => {
                     self.assembler.move_immediate(Register::R11, bits);
                     self.assembler
-                        .arithmetic(operation, Width::Quad, register, Register::R11);
+                        .arithmetic(operation, width, register, Register::R11);
                 }
             }
             return Ok(());
         }
         match self.register_of(value) {
-            Some(other) => self
-                .assembler
-                .arithmetic(operation, Width::Quad, register, other),
+            Some(other) => self.assembler.arithmetic(operation, width, register, other),
             None => {
                 let home = self.home(value)?;
                 self.assembler
-                    .arithmetic_from(operation, Width::Quad, register, home);
+                    .arithmetic_from(operation, width, register, home);
             }
         }
         Ok(())
