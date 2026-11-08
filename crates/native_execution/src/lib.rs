@@ -1407,6 +1407,11 @@ impl CompiledProgram {
             x86_code::SystemConvention::of_this_system(),
         )
         .map_err(ExecutionError::OwnGeneration)?;
+        // Для разработки генератора: байты программы в файл (смотреть `objdump -D -b binary
+        // -m i386:x86-64`).
+        if let Some(path) = std::env::var_os("FLICK_OWN_CODE_DUMP") {
+            let _ = std::fs::write(path, &generated.bytes);
+        }
         let functions = runtime_functions();
         let slots = generated
             .external_slots

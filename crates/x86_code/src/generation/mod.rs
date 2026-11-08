@@ -28,6 +28,7 @@
 //!   результат: *mut u64)`, как у Cranelift (`machine_code`). Он сохраняет регистры,
 //!   которые система требует сохранить.
 
+mod allocation;
 mod arrays;
 mod function;
 mod numbers;

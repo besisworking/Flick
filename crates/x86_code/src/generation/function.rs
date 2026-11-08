@@ -35,6 +35,9 @@ pub(super) enum RuntimeArgument {
     Word(Memory),
     /// Число — в целый регистр.
     Immediate(i64),
+    /// Значение из регистра значений (`rbx`, `r12`–`r15`: ни одна система не передаёт в них
+    /// аргументы, поэтому порядок пересылок не важен).
+    Register(Register),
     /// Адрес — в целый регистр.
     Address(Memory),
     /// `float32` из памяти — в регистр SIMD.
@@ -63,6 +66,11 @@ enum Callee {
 struct Frame {
     /// Ячейка каждого значения: смещение от `rbp`.
     homes: Vec<Option<i32>>,
+    /// Регистр значения (`allocation`): тогда ячейка не используется (у параметров
+    /// функции ячейка — место, где их положил вызывающий; оттуда они берутся при входе).
+    registers: Vec<Option<Register>>,
+    /// Ячейки для сохранения регистров значений (`rbx`, `r12`–`r15`), которые меняет функция.
+    saved_registers: i32,
     /// Место содержимого составного значения, которое создаёт команда (и параметров
     /// блоков составного типа).
     storage: Vec<Option<i32>>,
@@ -98,6 +106,12 @@ pub(super) struct FunctionGenerator<'a> {
     position: Option<SourcePosition>,
     /// Данные каждой постоянной таблицы функции (номер куска данных).
     pub(super) constant_arrays: std::collections::HashMap<ValueId, u32>,
+    /// Целые и `boolean`-константы: биты значения. Такое значение не занимает ни регистра,
+    /// ни ячейки — число подставляется прямо в команду.
+    constants: Vec<Option<i64>>,
+    /// Сравнения, которые слиты с ветвлением сразу за ними (`cmp` + `jcc`): их `boolean`
+    /// нигде не хранится.
+    fused: Vec<bool>,
 }
 
 impl<'a> FunctionGenerator<'a> {
@@ -112,7 +126,15 @@ impl<'a> FunctionGenerator<'a> {
             .iter()
             .map(class_of)
             .collect::<GenerationResult<Vec<_>>>()?;
-        let frame = plan_frame(module, layout, function, &classes)?;
+        let mut frame = plan_frame(module, layout, function, &classes)?;
+        let constants = integer_constants(function, &classes);
+        let fused = fused_compares(function, &classes);
+        let excluded: Vec<bool> = constants
+            .iter()
+            .zip(&fused)
+            .map(|(constant, fused)| constant.is_some() || *fused)
+            .collect();
+        frame.registers = super::allocation::allocate_registers(function, &classes, &excluded);
         let mut assembler = Assembler::new();
         let blocks = function
             .blocks
@@ -132,6 +154,8 @@ impl<'a> FunctionGenerator<'a> {
             call_sites: Vec::new(),
             position: None,
             constant_arrays: std::collections::HashMap::new(),
+            constants,
+            fused,
         })
     }
 
@@ -142,6 +166,10 @@ impl<'a> FunctionGenerator<'a> {
             for instruction in &block.instructions {
                 if instruction.position.is_some() {
                     self.position = instruction.position;
+                }
+                let result = instruction.result.0;
+                if self.constants[result].is_some() || self.fused[result] {
+                    continue;
                 }
                 self.generate_operation(instruction.result, &instruction.operation)?;
             }
@@ -192,6 +220,27 @@ impl<'a> FunctionGenerator<'a> {
                 remaining as i32,
             );
         }
+        // Регистры значений принадлежат вызывающему: те, что меняет функция, сохраняются.
+        for (number, register) in self.used_registers().into_iter().enumerate() {
+            self.assembler.store(
+                Width::Quad,
+                Memory::at(
+                    Register::Rbp,
+                    self.frame.saved_registers + 8 * number as i32,
+                ),
+                register,
+            );
+        }
+        // Параметры в регистрах — из места, куда их положил вызывающий.
+        for parameter in &self.function.parameters {
+            if let (Some(register), Some(incoming)) = (
+                self.frame.registers[parameter.0],
+                self.frame.homes[parameter.0],
+            ) {
+                self.assembler
+                    .load(Width::Quad, register, Memory::at(Register::Rbp, incoming));
+            }
+        }
         for block in self.function.blocks.iter().skip(1) {
             for parameter in &block.parameters {
                 if self.classes[parameter.0] == ValueClass::Composite {
@@ -213,7 +262,26 @@ impl<'a> FunctionGenerator<'a> {
         Ok(())
     }
 
+    /// Регистры значений, которые получила функция (по порядку).
+    fn used_registers(&self) -> Vec<Register> {
+        super::allocation::ALLOCATABLE
+            .iter()
+            .copied()
+            .filter(|register| self.frame.registers.contains(&Some(*register)))
+            .collect()
+    }
+
     fn emit_epilogue(&mut self) {
+        for (number, register) in self.used_registers().into_iter().enumerate() {
+            self.assembler.load(
+                Width::Quad,
+                register,
+                Memory::at(
+                    Register::Rbp,
+                    self.frame.saved_registers + 8 * number as i32,
+                ),
+            );
+        }
         self.assembler
             .move_register(Width::Quad, Register::Rsp, Register::Rbp);
         self.assembler.pop(Register::Rbp);
@@ -222,10 +290,126 @@ impl<'a> FunctionGenerator<'a> {
 
     // ----- Ячейки и места -----
 
+    /// Ячейка значения в памяти (у значения в регистре её нет — это ошибка генератора).
     pub(super) fn home(&self, value: ValueId) -> GenerationResult<Memory> {
+        if self.constants[value.0].is_some() {
+            return Err(format!("v{} is a constant, not in memory", value.0));
+        }
+        if self.frame.registers[value.0].is_some() {
+            return Err(format!("v{} is in a register, not in memory", value.0));
+        }
         self.frame.homes[value.0]
             .map(|offset| Memory::at(Register::Rbp, offset))
             .ok_or_else(|| format!("v{} has no place", value.0))
+    }
+
+    /// Регистр значения, если оно в регистре.
+    pub(super) fn register_of(&self, value: ValueId) -> Option<Register> {
+        self.frame.registers[value.0]
+    }
+
+    /// Аргумент среды — 64 бита значения (из регистра или ячейки).
+    pub(super) fn word_argument(&self, value: ValueId) -> GenerationResult<RuntimeArgument> {
+        if let Some(bits) = self.constants[value.0] {
+            return Ok(RuntimeArgument::Immediate(bits));
+        }
+        Ok(match self.register_of(value) {
+            Some(register) => RuntimeArgument::Register(register),
+            None => RuntimeArgument::Word(self.home(value)?),
+        })
+    }
+
+    /// Флаги по `boolean`: «не равно» — истина.
+    pub(super) fn test_boolean(&mut self, value: ValueId) -> GenerationResult<()> {
+        if let Some(bits) = self.constants[value.0] {
+            self.assembler.move_immediate(Register::Rax, bits);
+            self.assembler
+                .test(Width::Quad, Register::Rax, Register::Rax);
+            return Ok(());
+        }
+        match self.register_of(value) {
+            Some(register) => self.assembler.test(Width::Quad, register, register),
+            None => {
+                let home = self.home(value)?;
+                self.assembler.arithmetic_immediate(
+                    ArithmeticOperation::Compare,
+                    Width::Byte,
+                    home,
+                    0,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Число в значение (в регистр или ячейку).
+    pub(super) fn store_immediate_value(
+        &mut self,
+        value: ValueId,
+        bits: i64,
+    ) -> GenerationResult<()> {
+        if let Some(register) = self.register_of(value) {
+            self.assembler.move_immediate(register, bits);
+            return Ok(());
+        }
+        let home = self.home(value)?;
+        match i32::try_from(bits) {
+            Ok(short) => self.assembler.store_immediate(Width::Quad, home, short),
+            Err(_) => {
+                self.assembler.move_immediate(Register::Rax, bits);
+                self.assembler.store(Width::Quad, home, Register::Rax);
+            }
+        }
+        Ok(())
+    }
+
+    /// Флаги по `register` − значение (64 бита).
+    pub(super) fn compare_with_value(
+        &mut self,
+        register: Register,
+        value: ValueId,
+    ) -> GenerationResult<()> {
+        self.apply_operand(ArithmeticOperation::Compare, register, value)
+    }
+
+    /// Константа значения (биты), если оно — константа.
+    pub(super) fn constant_of(&self, value: ValueId) -> Option<i64> {
+        self.constants[value.0]
+    }
+
+    /// `op register, значение` (`add`, `sub`, `and`, `or`, `xor`, `cmp`): значение — числом
+    /// в команде, регистром или ячейкой.
+    pub(super) fn apply_operand(
+        &mut self,
+        operation: ArithmeticOperation,
+        register: Register,
+        value: ValueId,
+    ) -> GenerationResult<()> {
+        if let Some(bits) = self.constants[value.0] {
+            match i32::try_from(bits) {
+                Ok(short) => {
+                    self.assembler
+                        .arithmetic_immediate(operation, Width::Quad, register, short);
+                }
+                Err(_) => {
+                    self.assembler.move_immediate(Register::R11, bits);
+                    self.assembler
+                        .arithmetic(operation, Width::Quad, register, Register::R11);
+                }
+            }
+            return Ok(());
+        }
+        match self.register_of(value) {
+            Some(other) => self
+                .assembler
+                .arithmetic(operation, Width::Quad, register, other),
+            None => {
+                let home = self.home(value)?;
+                self.assembler
+                    .arithmetic_from(operation, Width::Quad, register, home);
+            }
+        }
+        Ok(())
     }
 
     /// Место содержимого составного значения, созданного командой.
@@ -253,12 +437,29 @@ impl<'a> FunctionGenerator<'a> {
     }
 
     pub(super) fn load(&mut self, register: Register, value: ValueId) -> GenerationResult<()> {
+        if let Some(bits) = self.constants[value.0] {
+            self.assembler.move_immediate(register, bits);
+            return Ok(());
+        }
+        if let Some(source) = self.register_of(value) {
+            if source != register {
+                self.assembler.move_register(Width::Quad, register, source);
+            }
+            return Ok(());
+        }
         let home = self.home(value)?;
         self.assembler.load(Width::Quad, register, home);
         Ok(())
     }
 
     pub(super) fn store(&mut self, value: ValueId, register: Register) -> GenerationResult<()> {
+        if let Some(destination) = self.register_of(value) {
+            if destination != register {
+                self.assembler
+                    .move_register(Width::Quad, destination, register);
+            }
+            return Ok(());
+        }
         let home = self.home(value)?;
         self.assembler.store(Width::Quad, home, register);
         Ok(())
@@ -368,13 +569,7 @@ impl<'a> FunctionGenerator<'a> {
                 // У составных значений выбирается адрес — значения SSA не меняются.
                 self.load(Register::Rax, *if_false)?;
                 self.load(Register::Rcx, *if_true)?;
-                let condition = self.home(*condition)?;
-                self.assembler.arithmetic_immediate(
-                    ArithmeticOperation::Compare,
-                    Width::Byte,
-                    condition,
-                    0,
-                );
+                self.test_boolean(*condition)?;
                 self.assembler.conditional_move(
                     Condition::NotEqual,
                     Width::Quad,
@@ -533,6 +728,10 @@ impl<'a> FunctionGenerator<'a> {
                     RuntimeArgument::Immediate(value) => {
                         self.assembler.move_immediate(Register::Rax, *value);
                     }
+                    RuntimeArgument::Register(source) => {
+                        self.assembler
+                            .move_register(Width::Quad, Register::Rax, *source);
+                    }
                     RuntimeArgument::Address(memory) => {
                         self.assembler.load_address(Register::Rax, *memory);
                     }
@@ -552,6 +751,10 @@ impl<'a> FunctionGenerator<'a> {
                 }
                 (RuntimeArgument::Immediate(value), Place::Integer(register)) => {
                     self.assembler.move_immediate(*register, *value);
+                }
+                (RuntimeArgument::Register(source), Place::Integer(register)) => {
+                    self.assembler
+                        .move_register(Width::Quad, *register, *source);
                 }
                 (RuntimeArgument::Address(memory), Place::Integer(register)) => {
                     self.assembler.load_address(*register, *memory);
@@ -574,11 +777,10 @@ impl<'a> FunctionGenerator<'a> {
 
     /// Аргумент среды из значения: дробные — в регистр SIMD, остальные — 8 байт ячейки.
     pub(super) fn value_argument(&self, value: ValueId) -> GenerationResult<RuntimeArgument> {
-        let home = self.home(value)?;
         Ok(match self.classes[value.0] {
-            ValueClass::Float32 => RuntimeArgument::Float32(home),
-            ValueClass::Float64 => RuntimeArgument::Float64(home),
-            _ => RuntimeArgument::Word(home),
+            ValueClass::Float32 => RuntimeArgument::Float32(self.home(value)?),
+            ValueClass::Float64 => RuntimeArgument::Float64(self.home(value)?),
+            _ => self.word_argument(value)?,
         })
     }
 
@@ -602,18 +804,18 @@ impl<'a> FunctionGenerator<'a> {
                 if_true,
                 if_false,
             } => {
-                let condition = self.home(*condition)?;
-                self.assembler.arithmetic_immediate(
-                    ArithmeticOperation::Compare,
-                    Width::Byte,
-                    condition,
-                    0,
-                );
+                // Слитое сравнение — флаги прямо здесь; иначе — проверка `boolean`.
+                let when_true = if self.fused[condition.0] {
+                    self.fused_compare(index)?
+                } else {
+                    self.test_boolean(*condition)?;
+                    Condition::NotEqual
+                };
                 let (if_true, if_false) = (self.blocks[if_true.0], self.blocks[if_false.0]);
                 if next == Some(if_true) {
-                    self.assembler.jump_if(Condition::Equal, if_false);
+                    self.assembler.jump_if(when_true.opposite(), if_false);
                 } else {
-                    self.assembler.jump_if(Condition::NotEqual, if_true);
+                    self.assembler.jump_if(when_true, if_true);
                     if next != Some(if_false) {
                         self.assembler.jump(if_false);
                     }
@@ -672,6 +874,33 @@ impl<'a> FunctionGenerator<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Флаги слитого сравнения — последней команды блока; ответ — условие «истина».
+    fn fused_compare(&mut self, block: usize) -> GenerationResult<Condition> {
+        let Some(Operation::Compare {
+            comparison,
+            left,
+            right,
+        }) = self.function.blocks[block]
+            .instructions
+            .last()
+            .map(|instruction| &instruction.operation)
+        else {
+            return Err("a fused compare is missing".to_string());
+        };
+        let (comparison, left, right) = (*comparison, *left, *right);
+        let is_signed =
+            matches!(self.classes[left.0], ValueClass::Integer(integer) if integer.is_signed);
+        let register = match self.register_of(left) {
+            Some(register) => register,
+            None => {
+                self.load(Register::Rax, left)?;
+                Register::Rax
+            }
+        };
+        self.compare_with_value(register, right)?;
+        Ok(super::numbers::integer_condition(comparison, is_signed))
     }
 
     /// Аргументы перехода — в параметры блока, все сразу: сначала все читаются, потом все
@@ -747,16 +976,92 @@ impl<'a> FunctionGenerator<'a> {
             }
         } else {
             for (argument, _) in &simple {
-                let home = self.home(*argument)?;
-                self.assembler.push_memory(home);
+                match self.register_of(*argument) {
+                    Some(register) => self.assembler.push(register),
+                    None if self.constants[argument.0].is_some() => {
+                        self.load(Register::Rax, *argument)?;
+                        self.assembler.push(Register::Rax);
+                    }
+                    None => {
+                        let home = self.home(*argument)?;
+                        self.assembler.push_memory(home);
+                    }
+                }
             }
             for (_, parameter) in simple.iter().rev() {
-                let home = self.home(*parameter)?;
-                self.assembler.pop_memory(home);
+                match self.register_of(*parameter) {
+                    Some(register) => self.assembler.pop(register),
+                    None => {
+                        let home = self.home(*parameter)?;
+                        self.assembler.pop_memory(home);
+                    }
+                }
             }
         }
         Ok(())
     }
+}
+
+/// Биты целых и `boolean`-констант.
+fn integer_constants(function: &Function, classes: &[ValueClass]) -> Vec<Option<i64>> {
+    let mut constants = vec![None; classes.len()];
+    for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        let result = instruction.result.0;
+        constants[result] = match (&instruction.operation, classes[result]) {
+            (Operation::Constant(intermediate_representation::Constant::Boolean(value)), _) => {
+                Some(i64::from(*value))
+            }
+            (
+                Operation::Constant(intermediate_representation::Constant::Integer(value)),
+                ValueClass::Integer(integer),
+            ) => {
+                let wrapped = integer.wrap(*value);
+                Some(if integer.bits == 64 && !integer.is_signed {
+                    wrapped as u64 as i64
+                } else {
+                    wrapped as i64
+                })
+            }
+            _ => None,
+        };
+    }
+    constants
+}
+
+/// Сравнения целых, `boolean` и адресов, которые стоят последними в блоке и нужны только
+/// его ветвлению.
+fn fused_compares(function: &Function, classes: &[ValueClass]) -> Vec<bool> {
+    let mut uses = vec![0usize; classes.len()];
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            for operand in instruction.operation.operands() {
+                uses[operand.0] += 1;
+            }
+        }
+        for operand in block.terminator.operands() {
+            uses[operand.0] += 1;
+        }
+    }
+    let mut fused = vec![false; classes.len()];
+    for block in &function.blocks {
+        let Terminator::Branch { condition, .. } = &block.terminator else {
+            continue;
+        };
+        let Some(last) = block.instructions.last() else {
+            continue;
+        };
+        if let Operation::Compare { left, .. } = &last.operation
+            && last.result == *condition
+            && uses[condition.0] == 1
+            && matches!(
+                classes[left.0],
+                ValueClass::Integer(_) | ValueClass::Boolean | ValueClass::Address
+            )
+        {
+            fused[condition.0] = true;
+        }
+    }
+    fused
 }
 
 /// Раскладывает кадр: ячейки значений, места составных значений, промежуточное место
@@ -878,6 +1183,7 @@ fn plan_frame(
         })
         .fold(64, u64::max);
     let operation_area = allocate(operation_area_size, 16);
+    let saved_registers = allocate(8 * super::allocation::ALLOCATABLE.len() as u64, 8);
     let scratch = allocate(8 * SCRATCH_SLOTS as u64, 16);
     let _ = module;
     let size = (used + call_area).next_multiple_of(16);
@@ -887,6 +1193,8 @@ fn plan_frame(
         jump_temporary,
         scratch,
         operation_area,
+        registers: Vec::new(),
+        saved_registers,
         return_pointer,
         vector_parameters,
         size,

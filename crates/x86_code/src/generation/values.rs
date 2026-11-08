@@ -200,7 +200,7 @@ impl FunctionGenerator<'_> {
                 if self.classes[value.0] == ValueClass::Unit {
                     return Ok(());
                 }
-                let argument = RuntimeArgument::Word(self.home(*value)?);
+                let argument = self.word_argument(*value)?;
                 self.call_runtime(KEEP_VALUE_NAME, &[argument])
             }
             Operation::ClockRead { reading } => {
@@ -213,7 +213,7 @@ impl FunctionGenerator<'_> {
                 self.store(result, Register::Rax)
             }
             Operation::ClockSleep { microseconds } => {
-                let argument = RuntimeArgument::Word(self.home(*microseconds)?);
+                let argument = self.word_argument(*microseconds)?;
                 self.call_runtime(CLOCK_SLEEP_NAME, &[argument])
             }
             other => {
@@ -534,11 +534,10 @@ impl FunctionGenerator<'_> {
     ) -> GenerationResult<()> {
         let digits_code = fraction_digits.map_or(0, |digits| i64::from(digits) + 1);
         if let Some(value) = value {
-            let home = self.home(value)?;
             match self.function.value_type(value).clone() {
                 IrType::Integer(integer) => {
                     let arguments = [
-                        RuntimeArgument::Word(home),
+                        self.word_argument(value)?,
                         RuntimeArgument::Immediate(i64::from(integer.is_signed)),
                     ];
                     self.call_runtime(PRINT_INTEGER_NAME, &arguments)?;
@@ -546,6 +545,7 @@ impl FunctionGenerator<'_> {
                 value_type @ (IrType::Float32 | IrType::Float64) => {
                     let is_float32 = value_type == IrType::Float32;
                     // Число выводится как `float64`.
+                    let home = self.home(value)?;
                     let wide = if is_float32 {
                         self.assembler
                             .load_float(FloatKind::Single, VectorRegister(1), home);
@@ -568,7 +568,7 @@ impl FunctionGenerator<'_> {
                     self.call_runtime(PRINT_FLOAT_NAME, &arguments)?;
                 }
                 IrType::Boolean => {
-                    self.call_runtime(PRINT_BOOLEAN_NAME, &[RuntimeArgument::Word(home)])?;
+                    self.call_runtime(PRINT_BOOLEAN_NAME, &[self.word_argument(value)?])?;
                 }
                 // `Console.PrintUtf8(bytes)`: ручка массива устроена как ручка текста.
                 IrType::Text | IrType::Array(_) => {

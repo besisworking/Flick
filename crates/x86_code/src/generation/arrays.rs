@@ -92,12 +92,12 @@ impl FunctionGenerator<'_> {
                 } else {
                     REGION_CREATE_NAME
                 };
-                let argument = RuntimeArgument::Word(self.home(*capacity)?);
+                let argument = self.word_argument(*capacity)?;
                 self.call_runtime(name, &[argument])?;
                 self.store(result, Register::Rax)?;
             }
             Operation::RegionRelease { region } => {
-                let argument = RuntimeArgument::Word(self.home(*region)?);
+                let argument = self.word_argument(*region)?;
                 self.call_runtime(REGION_RELEASE_NAME, &[argument])?;
             }
             // Заголовок региона: `[адрес памяти, занято, ёмкость]`.
@@ -153,8 +153,8 @@ impl FunctionGenerator<'_> {
             } => {
                 // Среда пишет адрес заголовка раздела в рабочую ячейку и отвечает 1 или 0.
                 let arguments = [
-                    RuntimeArgument::Word(self.home(*region)?),
-                    RuntimeArgument::Word(self.home(*capacity)?),
+                    self.word_argument(*region)?,
+                    self.word_argument(*capacity)?,
                     RuntimeArgument::Address(self.scratch(0)),
                 ];
                 self.call_runtime(REGION_PARTITION_NAME, &arguments)?;

@@ -62,7 +62,7 @@ impl FunctionGenerator<'_> {
             } => {
                 self.text_parts_to_scratch(&[*first, *second])?;
                 let arguments = [
-                    RuntimeArgument::Word(self.home(*region)?),
+                    self.word_argument(*region)?,
                     RuntimeArgument::Word(self.scratch(0)),
                     RuntimeArgument::Word(self.scratch(1)),
                     RuntimeArgument::Word(self.scratch(2)),
@@ -85,7 +85,7 @@ impl FunctionGenerator<'_> {
             } => {
                 self.text_parts_to_scratch(&[*bytes])?;
                 let arguments = [
-                    RuntimeArgument::Word(self.home(*region)?),
+                    self.word_argument(*region)?,
                     RuntimeArgument::Word(self.scratch(0)),
                     RuntimeArgument::Word(self.scratch(1)),
                     RuntimeArgument::Address(output),
@@ -105,7 +105,7 @@ impl FunctionGenerator<'_> {
                 fraction_digits,
                 result: layout,
             } => {
-                let region = RuntimeArgument::Word(self.home(*region)?);
+                let region = self.word_argument(*region)?;
                 self.text_format(region, values, fraction_digits, output)?;
                 self.status_result(
                     result,
@@ -134,7 +134,7 @@ impl FunctionGenerator<'_> {
                 self.set_home_to_storage(result)?;
             }
             Operation::TextTemporaryRelease { mark } => {
-                let argument = RuntimeArgument::Word(self.home(*mark)?);
+                let argument = self.word_argument(*mark)?;
                 self.call_runtime(TEXT_TEMPORARY_RELEASE_NAME, &[argument])?;
             }
             Operation::TextParse {
@@ -151,7 +151,7 @@ impl FunctionGenerator<'_> {
             } => {
                 self.text_parts_to_scratch(&[*path])?;
                 let arguments = [
-                    RuntimeArgument::Word(self.home(*region)?),
+                    self.word_argument(*region)?,
                     RuntimeArgument::Word(self.scratch(0)),
                     RuntimeArgument::Word(self.scratch(1)),
                     RuntimeArgument::Immediate(i64::from(contents.number())),
@@ -220,7 +220,7 @@ impl FunctionGenerator<'_> {
                 let table = self.argument_table(arguments)?;
                 let mut call_arguments = vec![RuntimeArgument::Immediate(kernel.0 as i64)];
                 for count in counts {
-                    call_arguments.push(RuntimeArgument::Word(self.home(*count)?));
+                    call_arguments.push(self.word_argument(*count)?);
                 }
                 call_arguments.push(RuntimeArgument::Address(table));
                 self.call_runtime(GPU_RUN_NAME, &call_arguments)?;
@@ -273,7 +273,7 @@ impl FunctionGenerator<'_> {
                 byte_count,
                 result: layout,
             } => {
-                let argument = RuntimeArgument::Word(self.home(*byte_count)?);
+                let argument = self.word_argument(*byte_count)?;
                 self.call_runtime(DMA_ALLOCATE_NAME, &[argument])?;
                 // Адрес 0 — система не дала памяти.
                 self.assembler.store(Width::Quad, output, Register::Rax);
@@ -286,11 +286,11 @@ impl FunctionGenerator<'_> {
                 self.status_result(result, *layout, OkPayload::Word(output), &[], "RegionFull")?;
             }
             Operation::DmaRelease { address } => {
-                let argument = RuntimeArgument::Word(self.home(*address)?);
+                let argument = self.word_argument(*address)?;
                 self.call_runtime(DMA_RELEASE_NAME, &[argument])?;
             }
             Operation::PortRead { port } => {
-                let argument = RuntimeArgument::Word(self.home(*port)?);
+                let argument = self.word_argument(*port)?;
                 self.call_runtime(PORT_READ_NAME, &[argument])?;
                 self.store_runtime_result(result, Returned::Quad)?;
             }
@@ -306,10 +306,7 @@ impl FunctionGenerator<'_> {
                 }
                 let scratch = self.scratch(0);
                 self.assembler.store(Width::Quad, scratch, Register::Rax);
-                let arguments = [
-                    RuntimeArgument::Word(self.home(*port)?),
-                    RuntimeArgument::Word(scratch),
-                ];
+                let arguments = [self.word_argument(*port)?, RuntimeArgument::Word(scratch)];
                 self.call_runtime(PORT_WRITE_NAME, &arguments)?;
             }
             Operation::Parallel { calls } => self.parallel(calls)?,
@@ -516,14 +513,14 @@ impl FunctionGenerator<'_> {
             self.assembler.store_immediate(Width::Quad, numbers, 0);
             self.assembler
                 .store_immediate(Width::Quad, numbers.offset(8), 0);
-            let home = self.home(*value)?;
             let kind = match self.function.value_type(*value).clone() {
                 IrType::Integer(integer) => {
-                    self.assembler.load(Width::Quad, Register::Rax, home);
+                    self.load(Register::Rax, *value)?;
                     self.assembler.store(Width::Quad, numbers, Register::Rax);
                     if integer.is_signed { 0 } else { 1 }
                 }
                 IrType::Float32 => {
+                    let home = self.home(*value)?;
                     self.promote_to_scratch(home, 0);
                     self.assembler.store_immediate(
                         Width::Quad,
@@ -533,7 +530,7 @@ impl FunctionGenerator<'_> {
                     2
                 }
                 IrType::Float64 => {
-                    self.assembler.load(Width::Quad, Register::Rax, home);
+                    self.load(Register::Rax, *value)?;
                     let slot = self.scratch(0);
                     self.assembler.store(Width::Quad, slot, Register::Rax);
                     self.assembler.store_immediate(
@@ -544,12 +541,12 @@ impl FunctionGenerator<'_> {
                     3
                 }
                 IrType::Boolean => {
-                    self.assembler.load(Width::Quad, Register::Rax, home);
+                    self.load(Register::Rax, *value)?;
                     self.assembler.store(Width::Quad, numbers, Register::Rax);
                     4
                 }
                 IrType::Text => {
-                    self.assembler.load(Width::Quad, Register::Rsi, home);
+                    self.load(Register::Rsi, *value)?;
                     self.assembler
                         .load(Width::Quad, Register::Rax, Memory::at(Register::Rsi, 0));
                     self.assembler.store(Width::Quad, numbers, Register::Rax);
@@ -560,6 +557,7 @@ impl FunctionGenerator<'_> {
                     5
                 }
                 IrType::Vector(lanes) => {
+                    let home = self.home(*value)?;
                     for lane in 0..4 {
                         self.promote_to_scratch(home.offset(4 * lane), lane);
                     }
@@ -658,7 +656,7 @@ impl FunctionGenerator<'_> {
         layout: Option<EnumId>,
     ) -> GenerationResult<()> {
         let word = |generator: &Self, value: ValueId| -> GenerationResult<RuntimeArgument> {
-            Ok(RuntimeArgument::Word(generator.home(value)?))
+            generator.word_argument(value)
         };
         match request {
             ScreenRequest::Open => {
@@ -790,7 +788,7 @@ impl FunctionGenerator<'_> {
     ) -> GenerationResult<()> {
         match (request, arguments) {
             (AudioRequest::Open, [rate]) => {
-                let argument = RuntimeArgument::Word(self.home(*rate)?);
+                let argument = self.word_argument(*rate)?;
                 self.call_runtime(AUDIO_OPEN_NAME, &[argument])?;
                 let layout = layout.ok_or("`audio open` gives a `Result`")?;
                 self.service_result(result, layout)
@@ -827,7 +825,7 @@ impl FunctionGenerator<'_> {
             return self.tcp(result, request, number, arguments);
         }
         let word = |generator: &Self, value: ValueId| -> GenerationResult<RuntimeArgument> {
-            Ok(RuntimeArgument::Word(generator.home(value)?))
+            generator.word_argument(value)
         };
         let (name, call_arguments) = match (request, arguments) {
             (NetworkRequest::UdpOpen, [port]) => (NETWORK_UDP_OPEN_NAME, vec![word(self, *port)?]),
@@ -989,15 +987,15 @@ impl FunctionGenerator<'_> {
             self.assembler
                 .store(Width::Quad, entry.offset(8), Register::Rax);
             for argument in &call.arguments {
-                let home = self.home(*argument)?;
                 match self.classes[argument.0] {
                     ValueClass::Unit => continue,
                     ValueClass::Vector(_) => {
+                        let home = self.home(*argument)?;
                         self.assembler.load_vector(VectorRegister(0), home);
                         self.assembler.store_vector(buffer, VectorRegister(0));
                     }
                     _ => {
-                        self.assembler.load(Width::Quad, Register::Rax, home);
+                        self.load(Register::Rax, *argument)?;
                         self.assembler.store(Width::Quad, buffer, Register::Rax);
                     }
                 }

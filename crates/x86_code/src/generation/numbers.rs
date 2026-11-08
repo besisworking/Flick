@@ -52,15 +52,7 @@ impl FunctionGenerator<'_> {
                 return Err(format!("a constant {constant:?} of class {class:?}"));
             }
         };
-        let home = self.home(result)?;
-        match i32::try_from(bits) {
-            Ok(short) => self.assembler.store_immediate(Width::Quad, home, short),
-            Err(_) => {
-                self.assembler.move_immediate(Register::Rax, bits);
-                self.assembler.store(Width::Quad, home, Register::Rax);
-            }
-        }
-        Ok(())
+        self.store_immediate_value(result, bits)
     }
 
     pub(super) fn generate_unary(
@@ -183,6 +175,9 @@ impl FunctionGenerator<'_> {
                 ));
             }
         };
+        if self.generate_direct_binary(result, operator, mode, integer, left, right)? {
+            return Ok(());
+        }
         self.load(Register::Rax, left)?;
         self.load(Register::Rcx, right)?;
         match operator {
@@ -220,6 +215,76 @@ impl FunctionGenerator<'_> {
             }
         }
         self.store(result, Register::Rax)
+    }
+
+    /// Частые действия — прямо над регистром результата: `mov r, левое; add r, правое`
+    /// (правое — числом, регистром или ячейкой), проверка переполнения — флагом или
+    /// расширением. Ответ — получилось ли (иначе — общий путь через `rax` и `rcx`).
+    fn generate_direct_binary(
+        &mut self,
+        result: ValueId,
+        operator: BinaryOperator,
+        mode: ArithmeticMode,
+        integer: IntegerType,
+        left: ValueId,
+        right: ValueId,
+    ) -> GenerationResult<bool> {
+        let is_wide = integer.bits == 64;
+        let operation = match operator {
+            BinaryOperator::Add => ArithmeticOperation::Add,
+            BinaryOperator::Subtract => ArithmeticOperation::Subtract,
+            BinaryOperator::BitwiseAnd => ArithmeticOperation::And,
+            BinaryOperator::BitwiseOr => ArithmeticOperation::Or,
+            BinaryOperator::BitwiseXor => ArithmeticOperation::Xor,
+            // `imul` со знаком; без знака 64 бита — только `mul` (общий путь).
+            BinaryOperator::Multiply if integer.is_signed || !is_wide => {
+                ArithmeticOperation::Compare
+            }
+            _ => return Ok(false),
+        };
+        let is_bitwise = matches!(
+            operator,
+            BinaryOperator::BitwiseAnd | BinaryOperator::BitwiseOr | BinaryOperator::BitwiseXor
+        );
+        if !is_bitwise && !matches!(mode, ArithmeticMode::Checked | ArithmeticMode::Wrapping) {
+            return Ok(false);
+        }
+        // Считать прямо в регистре результата, если правое значение не в нём же.
+        let target = match self.register_of(result) {
+            Some(register) if self.register_of(right) != Some(register) => register,
+            _ => Register::Rax,
+        };
+        self.load(target, left)?;
+        if operator == BinaryOperator::Multiply {
+            match (self.constant_of(right), self.register_of(right)) {
+                (Some(bits), _) => {
+                    self.assembler.move_immediate(Register::Rcx, bits);
+                    self.assembler.multiply(Width::Quad, target, Register::Rcx);
+                }
+                (None, Some(register)) => self.assembler.multiply(Width::Quad, target, register),
+                (None, None) => {
+                    let home = self.home(right)?;
+                    self.assembler.multiply(Width::Quad, target, home);
+                }
+            }
+        } else {
+            self.apply_operand(operation, target, right)?;
+        }
+        if !is_bitwise {
+            match mode {
+                ArithmeticMode::Wrapping => self.normalize(target, integer),
+                _ if is_wide => {
+                    let overflow = match (operator, integer.is_signed) {
+                        (BinaryOperator::Add | BinaryOperator::Subtract, false) => Condition::Below,
+                        _ => Condition::Overflow,
+                    };
+                    self.trap_if(overflow, RuntimeTrap::Overflow);
+                }
+                _ => self.check_fits(target, integer),
+            }
+        }
+        self.store(result, target)?;
+        Ok(true)
     }
 
     /// `+ − ×` над `rax` и `rcx` по режиму; результат — в ячейку `result`.
@@ -520,13 +585,7 @@ impl FunctionGenerator<'_> {
             }
         };
         self.load(Register::Rax, left)?;
-        let right = self.home(right)?;
-        self.assembler.arithmetic_from(
-            ArithmeticOperation::Compare,
-            Width::Quad,
-            Register::Rax,
-            right,
-        );
+        self.compare_with_value(Register::Rax, right)?;
         self.set_compare_result(result, integer_condition(comparison, is_signed))
     }
 
