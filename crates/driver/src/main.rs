@@ -73,6 +73,8 @@ Usage:
                          write a reference of the program's public declarations (types,
                          functions, constants, fields, methods) with their `///` comments
                          as one HTML page, for example: flick doc library/standard api.html
+  flick memory <path>    how many bytes each region of the program takes at most, or
+                         why it is known only when the program runs
   flick update           update the Flick repository (`git pull`), build flick and put
                          it in place of this one
   flick version          the commit flick was built from
@@ -115,6 +117,7 @@ fn main_on_a_large_stack() -> ExitCode {
             },
         ),
         [command, path] if command == "names" => run_on_program(path, &ProgramOutput::Names),
+        [command, path] if command == "memory" => run_on_program(path, &ProgramOutput::Memory),
         [command, path] if command == "ir" => {
             run_on_program(path, &ProgramOutput::Ir { is_optimized: true })
         }
@@ -254,6 +257,8 @@ enum ProgramOutput {
     Documentation {
         output: String,
     },
+    /// Перевести в IR и посчитать память каждого региона (`flick memory`).
+    Memory,
     /// Перевести в IR и выполнить функцию.
     Run(RunOptions),
     /// Перевести в IR и запустить все проверки.
@@ -298,6 +303,7 @@ impl ProgramOutput {
             self,
             ProgramOutput::Ir { .. }
                 | ProgramOutput::Gpu { .. }
+                | ProgramOutput::Memory
                 | ProgramOutput::Run(_)
                 | ProgramOutput::Test { .. }
                 | ProgramOutput::Benchmark { .. }
@@ -371,6 +377,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         | ProgramOutput::Documentation { .. }
         | ProgramOutput::Ir { .. }
         | ProgramOutput::Gpu { .. }
+        | ProgramOutput::Memory
         | ProgramOutput::Run(_)
         | ProgramOutput::Test { .. }
         | ProgramOutput::Benchmark { .. }
@@ -433,6 +440,13 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
             eprintln!("  {error}");
         }
         return ExitCode::from(3);
+    }
+    if let ProgramOutput::Memory = output_kind {
+        // Без встраивания: причины — на строках своей программы, а не внутри библиотеки.
+        let mut module = lowered.module.clone();
+        optimization::optimize_module_without_inlining(&mut module);
+        print_region_usage(&module, &source_files);
+        return ExitCode::SUCCESS;
     }
     let tests = lowered.tests;
     let tests_that_stop = lowered.tests_that_stop;
@@ -530,6 +544,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         }
     }
     match output_kind {
+        ProgramOutput::Memory => ExitCode::SUCCESS,
         ProgramOutput::Run(options) => {
             if let Err(exit_code) = attach_video_card(&module, gpu_program, options) {
                 return exit_code;
@@ -1756,4 +1771,94 @@ fn place(machine: &Machine) -> String {
         index += repeats;
     }
     text
+}
+
+/// `flick memory`: счёт каждого региона программы (не библиотеки) — сколько байтов он займёт
+/// самое большее, или почему это нельзя знать до запуска, и сравнение с ёмкостью.
+fn print_region_usage(module: &Module, source_files: &[SourceFile]) {
+    let place = |position: Option<intermediate_representation::SourcePosition>| {
+        position
+            .and_then(|position| {
+                let file = source_files.get(position.file as usize)?;
+                let at = file.locate(position.offset as usize);
+                Some(format!("{}:{}", file.name(), at.line))
+            })
+            .unwrap_or_else(|| "(place unknown)".to_string())
+    };
+    let mut reports: Vec<_> = optimization::region_reports(module)
+        .into_iter()
+        // Только регионы, написанные в самой программе (`region … capacity`), а не в
+        // библиотеке и не скрытые внутри вызовов вроде `Gpu.NewTexture`.
+        .filter(|report| {
+            report.position.is_some_and(|position| {
+                source_files
+                    .get(position.file as usize)
+                    .filter(|file| !file.name().starts_with("<standard>"))
+                    .and_then(|file| file.text().get(position.offset as usize..))
+                    .is_some_and(|text| text.starts_with("region"))
+            })
+        })
+        .collect();
+    reports.sort_by_key(|report| {
+        report
+            .position
+            .map(|position| (position.file, position.offset))
+    });
+    reports.dedup_by_key(|report| report.position);
+    if reports.is_empty() {
+        println!("the program creates no regions");
+        return;
+    }
+    for report in reports {
+        let capacity = report.capacity.map_or_else(
+            || "a capacity known when it runs".to_string(),
+            |bytes| format!("capacity {}", group_digits(bytes)),
+        );
+        println!(
+            "{}  {}  ({capacity})",
+            place(report.position),
+            report.function
+        );
+        match report.usage {
+            optimization::RegionUsage::AtMost(bytes) => {
+                print!("  takes at most {} bytes", group_digits(bytes));
+                match report.capacity {
+                    Some(capacity) if bytes > capacity => println!(
+                        " -- MORE than the capacity: set it to at least {}",
+                        group_digits(bytes)
+                    ),
+                    Some(capacity) if capacity > 0 => println!(
+                        " -- {}% of the capacity; {} would do",
+                        bytes.saturating_mul(100).div_ceil(capacity),
+                        group_digits(suggested_capacity(bytes))
+                    ),
+                    _ => println!(),
+                }
+            }
+            optimization::RegionUsage::Unknown(reasons) => {
+                println!("  known only when the program runs:");
+                for reason in reasons {
+                    println!("    {}: {}", place(reason.position), reason.reason);
+                }
+            }
+        }
+    }
+}
+
+/// Ёмкость с запасом: счёт, округлённый вверх до 64 байтов.
+fn suggested_capacity(bytes: u64) -> u64 {
+    bytes.max(1).div_ceil(64) * 64
+}
+
+/// `65536` → `65 536`.
+fn group_digits(number: u64) -> String {
+    let digits = number.to_string();
+    let mut grouped = String::new();
+    for (position, digit) in digits.chars().enumerate() {
+        if position > 0 && (digits.len() - position).is_multiple_of(3) {
+            grouped.push(' ');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }

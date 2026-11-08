@@ -37,6 +37,7 @@ mod inlining;
 mod loop_invariants;
 mod loop_rotation;
 mod memory_to_registers;
+mod region_usage;
 mod repeated_computations;
 mod repeated_loads;
 #[cfg(test)]
@@ -54,6 +55,7 @@ pub use inlining::inline_small_functions;
 pub use loop_invariants::hoist_loop_invariants;
 pub use loop_rotation::rotate_loops;
 pub use memory_to_registers::promote_memory_to_registers;
+pub use region_usage::{RegionReport, RegionUsage, UnknownReason, region_reports};
 pub use repeated_computations::remove_repeated_computations;
 pub use repeated_loads::{TypeTable, remove_repeated_loads};
 
@@ -68,6 +70,14 @@ const INLINING_ROUNDS: usize = 3;
 pub fn optimize_module(module: &mut Module) {
     let everything = vec![true; module.functions.len()];
     optimize_needed(module, &everything);
+}
+
+/// Оптимизирует каждую функцию отдельно, без встраивания: вызовы остаются вызовами (так
+/// `flick memory` показывает строку своей программы, а не строку внутри библиотеки).
+pub fn optimize_module_without_inlining(module: &mut Module) {
+    for index in 0..module.functions.len() {
+        optimize_in_module(module, index);
+    }
 }
 
 /// Оптимизирует только функции, нужные программе, которая начинается с `roots` (точка

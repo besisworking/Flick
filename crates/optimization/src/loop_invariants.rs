@@ -47,7 +47,7 @@ pub fn hoist_loop_invariants(function: &mut Function, types: TypeTable) -> bool 
 }
 
 /// Циклы: начало и все блоки цикла.
-fn find_loops(function: &Function) -> Vec<(usize, HashSet<usize>)> {
+pub(crate) fn find_loops(function: &Function) -> Vec<(usize, HashSet<usize>)> {
     let predecessors = function.predecessors();
     let dominators = function.immediate_dominators();
     let dominates = |dominator: usize, block: usize| {

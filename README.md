@@ -71,6 +71,7 @@ examples/gpu/     текстуры видеокарты: два ядра и пи
 flick run examples/table      # запустить программу
 flick update                  # git pull, сборка и замена flick (после первой — секунды)
 flick version                 # из какого коммита собран flick
+flick memory examples/table   # сколько памяти нужно каждому региону программы
 ```
 
 ## Требования для сборки компилятора
