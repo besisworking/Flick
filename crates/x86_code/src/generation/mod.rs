@@ -28,9 +28,11 @@
 //!   результат: *mut u64)`, как у Cranelift (`machine_code`). Он сохраняет регистры,
 //!   которые система требует сохранить.
 
+mod arrays;
 mod function;
 mod numbers;
 mod values;
+mod vectors;
 
 use std::collections::HashMap;
 
@@ -152,6 +154,7 @@ pub fn generate_program(
         externals: Vec::new(),
         data: Vec::new(),
         texts: HashMap::new(),
+        data_addresses: Vec::new(),
         trap_sites: Vec::new(),
     };
     let mut pieces = Vec::new();
@@ -191,6 +194,8 @@ struct ProgramState {
     data: Vec<(Vec<u8>, u32)>,
     /// Номер куска данных каждой текстовой константы (одинаковые хранятся один раз).
     texts: HashMap<String, u32>,
+    /// Адреса в данных: `(кусок, смещение в нём, кусок, адрес которого там лежит)`.
+    data_addresses: Vec<(u32, u32, u32)>,
     trap_sites: Vec<SourcePosition>,
 }
 
@@ -267,6 +272,12 @@ fn link(program: ProgramState, pieces: Vec<Piece>) -> GenerationResult<Generated
         bytes.extend_from_slice(&[0; 8]);
     }
     let mut absolute_addresses = Vec::new();
+    for (data, offset, target) in &program.data_addresses {
+        let at = data_starts[*data as usize] + *offset as usize;
+        let address = data_starts[*target as usize] as u64;
+        bytes[at..at + 8].copy_from_slice(&address.to_le_bytes());
+        absolute_addresses.push(at as u32);
+    }
     let mut call_sites = Vec::new();
     for (piece, start) in pieces.iter().zip(&starts) {
         for relocation in &piece.code.relocations {
@@ -320,6 +331,8 @@ enum ValueClass {
     Address,
     /// Структура, перечисление, ручка текста или массива: в ячейке — адрес содержимого.
     Composite,
+    /// Вектор из 2–4 `float32`: ячейка — 16 байт, сами числа (лишние места — нули).
+    Vector(u8),
 }
 
 impl ValueClass {
@@ -330,7 +343,7 @@ impl ValueClass {
             ValueClass::Integer(integer) => Width::of_bits(integer.bits)?,
             ValueClass::Float32 => Width::Double,
             ValueClass::Float64 | ValueClass::Address => Width::Quad,
-            ValueClass::Unit | ValueClass::Composite => return None,
+            ValueClass::Unit | ValueClass::Composite | ValueClass::Vector(_) => return None,
         })
     }
 }
@@ -351,7 +364,7 @@ fn class_of(value_type: &IrType) -> GenerationResult<ValueClass> {
         IrType::Struct(_) | IrType::Enum(_) | IrType::Text | IrType::Array(_) => {
             ValueClass::Composite
         }
-        IrType::Vector(_) => return Err("vectors are not supported yet".to_string()),
+        IrType::Vector(lanes) => ValueClass::Vector(*lanes),
     })
 }
 

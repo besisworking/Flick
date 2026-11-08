@@ -147,6 +147,9 @@ fn control_and_system() {
         "push qword ptr [rbp - 8]", "ff75f8", |a| a.push_memory(Memory::at(Rbp, -8));
         "pop qword ptr [r13 + 512]", "418f8500020000", |a| a.pop_memory(Memory::at(R13, 512));
         "ud2", "0f0b", |a| a.undefined_instruction();
+        "bswap eax", "0fc8", |a| a.byte_swap(Double, Rax);
+        "bswap r9", "490fc9", |a| a.byte_swap(Quad, R9);
+        "rol cx, 8", "66c1c108", |a| a.byte_swap(Word, Rcx);
         "rep movsb", "f3a4", |a| a.repeat_move_bytes();
         "rep stosb", "f3aa", |a| a.repeat_store_bytes();
         "mfence", "0faef0", |a| a.memory_fence();

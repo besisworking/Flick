@@ -216,10 +216,17 @@ impl FunctionGenerator<'_> {
                 let argument = RuntimeArgument::Word(self.home(*microseconds)?);
                 self.call_runtime(CLOCK_SLEEP_NAME, &[argument])
             }
-            other => Err(format!(
-                "the operation `{}` is not supported yet",
-                operation_name(other)
-            )),
+            other => {
+                if self.generate_vector_operation(result, other)?
+                    || self.generate_array_operation(result, other)?
+                {
+                    return Ok(());
+                }
+                Err(format!(
+                    "the operation `{}` is not supported yet",
+                    operation_name(other)
+                ))
+            }
         }
     }
 
@@ -238,6 +245,9 @@ impl FunctionGenerator<'_> {
                 self.assembler.store(width, destination, Register::Rax);
             }
             None if class == ValueClass::Unit => {}
+            None if let ValueClass::Vector(lanes) = class => {
+                self.write_vector_to_memory(destination, value, lanes)?;
+            }
             None => {
                 let size = self.type_layout(value_type).size;
                 self.load(Register::Rsi, value)?;
@@ -257,6 +267,9 @@ impl FunctionGenerator<'_> {
     ) -> GenerationResult<()> {
         match self.classes[result.0] {
             ValueClass::Unit => return Ok(()),
+            ValueClass::Vector(lanes) => {
+                return self.read_vector_from_memory(result, source, lanes);
+            }
             ValueClass::Composite => self.assembler.load_address(Register::Rax, source),
             ValueClass::Boolean => self
                 .assembler
@@ -574,6 +587,7 @@ impl FunctionGenerator<'_> {
                     ];
                     self.call_runtime(PRINT_TEXT_NAME, &arguments)?;
                 }
+                IrType::Vector(lanes) => self.print_vector(value, lanes, digits_code)?,
                 other => return Err(format!("printing `{other:?}`")),
             }
         }

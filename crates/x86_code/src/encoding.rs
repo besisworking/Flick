@@ -1226,6 +1226,25 @@ impl Assembler {
         self.bytes.push(0x58 + register.low_bits());
     }
 
+    /// Порядок байтов наоборот: `bswap` (32 и 64 бита) или `rol r16, 8` (16 бит).
+    pub fn byte_swap(&mut self, width: Width, register: Register) {
+        match width {
+            Width::Byte => {}
+            Width::Word => {
+                self.shift_immediate(ShiftOperation::RotateLeft, Width::Word, register, 8)
+            }
+            Width::Double | Width::Quad => {
+                let rex =
+                    0x40 | (u8::from(width == Width::Quad) << 3) | u8::from(register.is_extended());
+                if rex != 0x40 {
+                    self.bytes.push(rex);
+                }
+                self.bytes
+                    .extend_from_slice(&[0x0F, 0xC8 + register.low_bits()]);
+            }
+        }
+    }
+
     /// `push qword ptr [место]`.
     pub fn push_memory(&mut self, source: Memory) {
         self.encode(

@@ -9,8 +9,8 @@ use runtime_interface::{FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, RuntimeT
 use super::function::FunctionGenerator;
 use super::{GenerationResult, ValueClass};
 use crate::encoding::{
-    ArithmeticOperation, Condition, FloatKind, FloatOperation, Register, Rounding, ShiftOperation,
-    UnaryOperation, VectorRegister, Width,
+    ArithmeticOperation, Condition, FloatKind, FloatOperation, Memory, Register, Rounding,
+    ShiftOperation, UnaryOperation, VectorRegister, Width,
 };
 
 const XMM0: VectorRegister = VectorRegister(0);
@@ -105,6 +105,9 @@ impl FunctionGenerator<'_> {
                     Register::Rcx,
                 );
             }
+            (UnaryOperator::Negate, ValueClass::Vector(_)) => {
+                return self.vector_negate(result, operand);
+            }
             (UnaryOperator::BitwiseNot, ValueClass::Integer(integer)) => {
                 self.assembler
                     .unary(UnaryOperation::Not, Width::Quad, Register::Rax);
@@ -170,6 +173,9 @@ impl FunctionGenerator<'_> {
             }
             ValueClass::Float32 | ValueClass::Float64 => {
                 return self.generate_float_binary(result, operator, left, right);
+            }
+            ValueClass::Vector(_) => {
+                return self.vector_binary(result, operator, left, right);
             }
             class => {
                 return Err(format!(
@@ -504,6 +510,9 @@ impl FunctionGenerator<'_> {
             ValueClass::Composite => {
                 return self.generate_composite_compare(result, comparison, left, right);
             }
+            ValueClass::Vector(lanes) => {
+                return self.vector_compare(result, comparison, lanes, left, right);
+            }
             class => {
                 return Err(format!(
                     "comparison of class {class:?} is not supported yet"
@@ -653,6 +662,7 @@ impl FunctionGenerator<'_> {
                     _ => Err(format!("`{}` of a float", function.name())),
                 }
             }
+            ValueClass::Vector(lanes) => self.vector_math(result, function, lanes, first, second),
             class => Err(format!("`{}` of class {class:?}", function.name())),
         }
     }
@@ -749,6 +759,21 @@ impl FunctionGenerator<'_> {
         first: ValueId,
         second: ValueId,
     ) -> GenerationResult<()> {
+        let (first, second, destination) =
+            (self.home(first)?, self.home(second)?, self.home(result)?);
+        self.float_extreme(function, kind, first, second, destination);
+        Ok(())
+    }
+
+    /// То же над числами в памяти (одно место вектора — тоже).
+    pub(super) fn float_extreme(
+        &mut self,
+        function: MathFunction,
+        kind: FloatKind,
+        first: Memory,
+        second: Memory,
+        destination: Memory,
+    ) {
         let packed = if kind == FloatKind::Single {
             FloatKind::PackedSingle
         } else {
@@ -759,8 +784,8 @@ impl FunctionGenerator<'_> {
             self.assembler.new_label(),
             self.assembler.new_label(),
         );
-        self.load_float(kind, XMM0, first)?;
-        self.load_float(kind, XMM1, second)?;
+        self.assembler.load_float(kind, XMM0, first);
+        self.assembler.load_float(kind, XMM1, second);
         self.assembler.compare_floats(kind, XMM0, XMM1);
         self.assembler.jump_if(Condition::Parity, not_a_number);
         self.assembler.jump_if(Condition::Equal, equal);
@@ -785,7 +810,7 @@ impl FunctionGenerator<'_> {
         self.assembler
             .float_operation(FloatOperation::Add, kind, XMM0, XMM0, XMM1);
         self.assembler.bind(done);
-        self.store_float(kind, result, XMM0)
+        self.assembler.store_float(kind, destination, XMM0);
     }
 
     // ----- Преобразования (правила — `arithmetic::convert_number`) -----

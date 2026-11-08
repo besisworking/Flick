@@ -35,6 +35,8 @@ pub(super) enum RuntimeArgument {
     Word(Memory),
     /// Число — в целый регистр.
     Immediate(i64),
+    /// Адрес — в целый регистр.
+    Address(Memory),
     /// `float32` из памяти — в регистр SIMD.
     Float32(Memory),
     /// `float64` из памяти — в регистр SIMD.
@@ -50,6 +52,13 @@ impl RuntimeArgument {
     }
 }
 
+/// Какую функцию вызывают: известную или по адресу из значения.
+#[derive(Debug, Clone, Copy)]
+enum Callee {
+    Direct(FunctionId),
+    Indirect(ValueId),
+}
+
 /// Места кадра функции.
 struct Frame {
     /// Ячейка каждого значения: смещение от `rbp`.
@@ -63,6 +72,9 @@ struct Frame {
     scratch: i32,
     /// Ячейка скрытого адреса результата (составной результат функции).
     return_pointer: Option<i32>,
+    /// Векторы-параметры: адрес пришёл в `[rbp + первое]`, сам вектор копируется в своё
+    /// место `[rbp + второе]` при входе.
+    vector_parameters: Vec<(i32, i32)>,
     size: u32,
 }
 
@@ -82,6 +94,8 @@ pub(super) struct FunctionGenerator<'a> {
     traps: Vec<(Label, RuntimeTrap, u32)>,
     call_sites: Vec<(u32, u32, u32)>,
     position: Option<SourcePosition>,
+    /// Данные каждой постоянной таблицы функции (номер куска данных).
+    pub(super) constant_arrays: std::collections::HashMap<ValueId, u32>,
 }
 
 impl<'a> FunctionGenerator<'a> {
@@ -115,6 +129,7 @@ impl<'a> FunctionGenerator<'a> {
             traps: Vec::new(),
             call_sites: Vec::new(),
             position: None,
+            constant_arrays: std::collections::HashMap::new(),
         })
     }
 
@@ -181,6 +196,17 @@ impl<'a> FunctionGenerator<'a> {
                     self.set_home_to_storage(*parameter)?;
                 }
             }
+        }
+        for (incoming, home) in self.frame.vector_parameters.clone() {
+            self.assembler.load(
+                Width::Quad,
+                Register::Rax,
+                Memory::at(Register::Rbp, incoming),
+            );
+            self.assembler
+                .load_vector(VectorRegister(0), Memory::at(Register::Rax, 0));
+            self.assembler
+                .store_vector(Memory::at(Register::Rbp, home), VectorRegister(0));
         }
         Ok(())
     }
@@ -325,8 +351,12 @@ impl<'a> FunctionGenerator<'a> {
                 if_true,
                 if_false,
             } => {
-                if self.classes[result.0] == ValueClass::Unit {
-                    return Ok(());
+                match self.classes[result.0] {
+                    ValueClass::Unit => return Ok(()),
+                    ValueClass::Vector(_) => {
+                        return self.select_vector(result, *condition, *if_true, *if_false);
+                    }
+                    _ => {}
                 }
                 // У составных значений выбирается адрес — значения SSA не меняются.
                 self.load(Register::Rax, *if_false)?;
@@ -349,7 +379,10 @@ impl<'a> FunctionGenerator<'a> {
             Operation::Call {
                 function,
                 arguments,
-            } => self.generate_call(result, *function, arguments),
+            } => self.generate_call(result, Callee::Direct(*function), arguments),
+            Operation::CallIndirect { callee, arguments } => {
+                self.generate_call(result, Callee::Indirect(*callee), arguments)
+            }
             Operation::Print {
                 value,
                 fraction_digits,
@@ -364,14 +397,9 @@ impl<'a> FunctionGenerator<'a> {
     fn generate_call(
         &mut self,
         result: ValueId,
-        function: FunctionId,
+        callee: Callee,
         arguments: &[ValueId],
     ) -> GenerationResult<()> {
-        let symbol = *self
-            .program
-            .function_symbols
-            .get(&function)
-            .ok_or_else(|| format!("function {} is not in the program", function.0))?;
         let mut slot = 0;
         if self.classes[result.0] == ValueClass::Composite {
             let storage = self.storage(result)?;
@@ -381,10 +409,15 @@ impl<'a> FunctionGenerator<'a> {
             slot += 1;
         }
         for argument in arguments {
-            if self.classes[argument.0] == ValueClass::Unit {
-                continue;
+            match self.classes[argument.0] {
+                ValueClass::Unit => continue,
+                // Вектор передаётся адресом своей ячейки.
+                ValueClass::Vector(_) => {
+                    let home = self.home(*argument)?;
+                    self.assembler.load_address(Register::Rax, home);
+                }
+                _ => self.load(Register::Rax, *argument)?,
             }
-            self.load(Register::Rax, *argument)?;
             self.assembler.store(
                 Width::Quad,
                 Memory::at(Register::Rsp, slot * 8),
@@ -393,14 +426,45 @@ impl<'a> FunctionGenerator<'a> {
             slot += 1;
         }
         let site = self.program.site(self.position);
-        let start = self.assembler.position();
-        self.assembler.call(Symbol::Function(symbol));
+        let start = match callee {
+            Callee::Direct(function) => {
+                let symbol = self.function_symbol(function)?;
+                let start = self.assembler.position();
+                self.assembler.call(symbol);
+                start
+            }
+            Callee::Indirect(value) => {
+                self.load(Register::Rax, value)?;
+                let start = self.assembler.position();
+                self.assembler.call_indirect(Register::Rax);
+                start
+            }
+        };
         let end = self.assembler.position();
         self.call_sites.push((start, end, site));
-        if self.classes[result.0] != ValueClass::Unit {
-            self.store(result, Register::Rax)?;
+        self.store_call_result(result)
+    }
+
+    /// Символ функции программы.
+    pub(super) fn function_symbol(&self, function: FunctionId) -> GenerationResult<Symbol> {
+        self.program
+            .function_symbols
+            .get(&function)
+            .map(|number| Symbol::Function(*number))
+            .ok_or_else(|| format!("function {} is not in the program", function.0))
+    }
+
+    /// Результат вызова своей функции: вектор — из `xmm0`, остальное — из `rax`.
+    pub(super) fn store_call_result(&mut self, result: ValueId) -> GenerationResult<()> {
+        match self.classes[result.0] {
+            ValueClass::Unit => Ok(()),
+            ValueClass::Vector(_) => {
+                let home = self.home(result)?;
+                self.assembler.store_vector(home, VectorRegister(0));
+                Ok(())
+            }
+            _ => self.store(result, Register::Rax),
         }
-        Ok(())
     }
 
     /// Вызов функции среды выполнения по соглашению системы. Результат — в `rax` или
@@ -462,6 +526,9 @@ impl<'a> FunctionGenerator<'a> {
                     RuntimeArgument::Immediate(value) => {
                         self.assembler.move_immediate(Register::Rax, *value);
                     }
+                    RuntimeArgument::Address(memory) => {
+                        self.assembler.load_address(Register::Rax, *memory);
+                    }
                 }
                 self.assembler.store(
                     Width::Quad,
@@ -478,6 +545,9 @@ impl<'a> FunctionGenerator<'a> {
                 }
                 (RuntimeArgument::Immediate(value), Place::Integer(register)) => {
                     self.assembler.move_immediate(*register, *value);
+                }
+                (RuntimeArgument::Address(memory), Place::Integer(register)) => {
+                    self.assembler.load_address(*register, *memory);
                 }
                 (RuntimeArgument::Float32(memory), Place::Float(number)) => {
                     self.assembler
@@ -564,9 +634,14 @@ impl<'a> FunctionGenerator<'a> {
                             Memory::at(Register::Rbp, pointer),
                         );
                     }
-                    (Some(value), None) if self.classes[value.0] != ValueClass::Unit => {
-                        self.load(Register::Rax, *value)?;
-                    }
+                    (Some(value), None) => match self.classes[value.0] {
+                        ValueClass::Unit => {}
+                        ValueClass::Vector(_) => {
+                            let home = self.home(*value)?;
+                            self.assembler.load_vector(VectorRegister(0), home);
+                        }
+                        _ => self.load(Register::Rax, *value)?,
+                    },
                     _ => {}
                 }
                 self.emit_epilogue();
@@ -604,6 +679,7 @@ impl<'a> FunctionGenerator<'a> {
         let parameters = &self.function.blocks[target.0].parameters;
         let mut simple = Vec::new();
         let mut composite = Vec::new();
+        let mut vectors = Vec::new();
         for (argument, parameter) in arguments.iter().zip(parameters) {
             if argument == parameter {
                 continue;
@@ -611,6 +687,7 @@ impl<'a> FunctionGenerator<'a> {
             match self.classes[parameter.0] {
                 ValueClass::Unit => {}
                 ValueClass::Composite => composite.push((*argument, *parameter)),
+                ValueClass::Vector(_) => vectors.push((*argument, *parameter)),
                 _ => simple.push((*argument, *parameter)),
             }
         }
@@ -640,6 +717,19 @@ impl<'a> FunctionGenerator<'a> {
                 Memory::at(Register::Rsi, 0),
                 size,
             );
+        }
+        if vectors.len() > 16 {
+            return Err("a jump with more than 16 vectors".to_string());
+        }
+        for (number, (argument, _)) in vectors.iter().enumerate() {
+            let home = self.home(*argument)?;
+            self.assembler
+                .load_vector(VectorRegister(number as u8), home);
+        }
+        for (number, (_, parameter)) in vectors.iter().enumerate() {
+            let home = self.home(*parameter)?;
+            self.assembler
+                .store_vector(home, VectorRegister(number as u8));
         }
         if simple.len() <= COPY_REGISTERS.len() {
             for ((argument, _), register) in simple.iter().zip(COPY_REGISTERS) {
@@ -687,17 +777,32 @@ fn plan_frame(
     } else {
         None
     };
+    let mut vector_incoming = Vec::new();
     for parameter in &function.parameters {
-        if classes[parameter.0] != ValueClass::Unit {
-            homes[parameter.0] = Some(incoming);
-            incoming += 8;
+        match classes[parameter.0] {
+            ValueClass::Unit => {}
+            ValueClass::Vector(_) => {
+                vector_incoming.push((*parameter, incoming));
+                incoming += 8;
+            }
+            _ => {
+                homes[parameter.0] = Some(incoming);
+                incoming += 8;
+            }
         }
     }
     for (index, class) in classes.iter().enumerate() {
-        if *class != ValueClass::Unit && homes[index].is_none() {
-            homes[index] = Some(allocate(8, 8));
+        match class {
+            ValueClass::Unit => {}
+            _ if homes[index].is_some() => {}
+            ValueClass::Vector(_) => homes[index] = Some(allocate(16, 16)),
+            _ => homes[index] = Some(allocate(8, 8)),
         }
     }
+    let vector_parameters = vector_incoming
+        .iter()
+        .map(|(parameter, incoming)| (*incoming, homes[parameter.0].expect("placed above")))
+        .collect();
     // Места составных значений.
     let mut call_area = MINIMUM_CALL_AREA;
     let mut jump_temporary_size = 0;
@@ -728,7 +833,9 @@ fn plan_frame(
                 let type_layout = layout.layout_of(&needed_type);
                 storage[result.0] = Some(allocate(type_layout.size, type_layout.alignment));
             }
-            if let Operation::Call { arguments, .. } = &instruction.operation {
+            if let Operation::Call { arguments, .. } | Operation::CallIndirect { arguments, .. } =
+                &instruction.operation
+            {
                 call_area = call_area.max(8 * (arguments.len() as u32 + 1));
             }
         }
@@ -757,6 +864,7 @@ fn plan_frame(
         jump_temporary,
         scratch,
         return_pointer,
+        vector_parameters,
         size,
     })
 }
