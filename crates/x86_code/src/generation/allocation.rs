@@ -187,22 +187,30 @@ fn allocate_class<R: Copy + PartialEq>(
             active.push((end, value, register));
             continue;
         }
-        // Свободных нет: в памяти остаётся самое «лёгкое» значение — с наименьшим весом
-        // использований (в цикле использование весит больше), из занимающих разрешённый
-        // регистр; при равенстве — то, что живёт дольше.
+        // Свободных нет: в памяти остаётся самое «лёгкое» значение — с наименьшей
+        // плотностью использований (вес использований на длину жизни; в цикле
+        // использование весит больше): долгоживущее значение с редкими использованиями
+        // дешевле держать в памяти, чем короткое промежуточное. Выбор — из занимающих
+        // разрешённый регистр.
+        let density = |value: usize, interval_start: usize, interval_end: usize| {
+            let length = (interval_end - interval_start + 1) as u128;
+            u128::from(weights[value]) * 1024 / length
+        };
         let lightest = active
             .iter()
             .enumerate()
             .filter(|(_, (_, _, register))| allowed(register))
             .min_by_key(|(_, (active_end, active_value, _))| {
-                (weights[*active_value], std::cmp::Reverse(*active_end))
+                let active_start = intervals[*active_value].map_or(0, |(start, _)| start);
+                density(*active_value, active_start, *active_end)
             })
             .map(|(position, _)| position);
         if let Some(lightest) = lightest
-            && (
-                weights[active[lightest].1],
-                std::cmp::Reverse(active[lightest].0),
-            ) < (weights[value], std::cmp::Reverse(end))
+            && {
+                let (active_end, active_value, _) = active[lightest];
+                let active_start = intervals[active_value].map_or(0, |(start, _)| start);
+                density(active_value, active_start, active_end) < density(value, start, end)
+            }
         {
             let (_, spilled, register) = active.swap_remove(lightest);
             registers[spilled] = None;
