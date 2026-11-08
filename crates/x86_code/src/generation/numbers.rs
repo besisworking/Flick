@@ -238,9 +238,42 @@ impl FunctionGenerator<'_> {
             BinaryOperator::BitwiseAnd => ArithmeticOperation::And,
             BinaryOperator::BitwiseOr => ArithmeticOperation::Or,
             BinaryOperator::BitwiseXor => ArithmeticOperation::Xor,
-            // `imul` со знаком; без знака 64 бита — только `mul` (общий путь).
+            // `imul` со знаком; без знака 64 бита — сдвиг на степень двойки или `mul` (общий
+            // путь).
             BinaryOperator::Multiply if integer.is_signed || !is_wide => {
                 ArithmeticOperation::Compare
+            }
+            BinaryOperator::Multiply
+                if matches!(mode, ArithmeticMode::Checked | ArithmeticMode::Wrapping)
+                    && self
+                        .constant_of(right)
+                        .is_some_and(|bits| bits > 0 && (bits as u64).is_power_of_two()) =>
+            {
+                let shift = self.constant_of(right).unwrap_or(1).trailing_zeros() as u8;
+                let target = self.register_of(result).unwrap_or(Register::Rax);
+                self.load(target, left)?;
+                if shift > 0 {
+                    if mode == ArithmeticMode::Checked {
+                        // Старшие `shift` битов должны быть нулями.
+                        self.assembler
+                            .move_register(Width::Quad, Register::Rcx, target);
+                        self.assembler.shift_immediate(
+                            ShiftOperation::ShiftRightLogical,
+                            Width::Quad,
+                            Register::Rcx,
+                            64 - shift,
+                        );
+                        self.trap_if(Condition::NotEqual, RuntimeTrap::Overflow);
+                    }
+                    self.assembler.shift_immediate(
+                        ShiftOperation::ShiftLeft,
+                        Width::Quad,
+                        target,
+                        shift,
+                    );
+                }
+                self.store(result, target)?;
+                return Ok(true);
             }
             _ => return Ok(false),
         };

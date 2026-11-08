@@ -100,23 +100,23 @@ impl FunctionGenerator<'_> {
                 if self.classes[result.0] == ValueClass::Unit {
                     return Ok(());
                 }
-                self.load(Register::Rsi, *pointer)?;
+                let base = self.address_register(*pointer, Register::Rsi)?;
                 if self.classes[result.0] == ValueClass::Composite {
                     // Снимок: место, на которое указывает адрес, может измениться позже.
                     let size = self.type_layout(self.function.value_type(result)).size;
                     let storage = self.storage(result)?;
-                    self.copy_memory(storage, Memory::at(Register::Rsi, 0), size);
+                    self.copy_memory(storage, Memory::at(base, 0), size);
                     return self.set_home_to_storage(result);
                 }
-                self.read_from_memory(result, Memory::at(Register::Rsi, 0))
+                self.read_from_memory(result, Memory::at(base, 0))
             }
             Operation::Store { pointer, value } => {
                 if self.classes[value.0] == ValueClass::Unit {
                     return Ok(());
                 }
-                self.load(Register::Rdi, *pointer)?;
+                let base = self.address_register(*pointer, Register::Rdi)?;
                 let value_type = self.function.value_type(*value).clone();
-                self.write_to_memory(Memory::at(Register::Rdi, 0), *value, &value_type)
+                self.write_to_memory(Memory::at(base, 0), *value, &value_type)
             }
             Operation::FieldAddress { pointer, field } => {
                 let Some(IrType::Struct(layout)) = self.function.value_type(*pointer).pointee()
@@ -253,9 +253,23 @@ impl FunctionGenerator<'_> {
             return Ok(());
         }
         match class.memory_width() {
+            // Число — прямо в команду записи; значение в регистре — прямо из него.
+            Some(width) if let Some(bits) = self.constant_of(value) => match i32::try_from(bits) {
+                Ok(short) => self.assembler.store_immediate(width, destination, short),
+                Err(_) => {
+                    self.assembler.move_immediate(Register::Rax, bits);
+                    self.assembler.store(width, destination, Register::Rax);
+                }
+            },
             Some(width) => {
-                self.load(Register::Rax, value)?;
-                self.assembler.store(width, destination, Register::Rax);
+                let source = match self.register_of(value) {
+                    Some(register) => register,
+                    None => {
+                        self.load(Register::Rax, value)?;
+                        Register::Rax
+                    }
+                };
+                self.assembler.store(width, destination, source);
             }
             None if class == ValueClass::Unit => {}
             None if let ValueClass::Vector(lanes) = class => {
@@ -290,31 +304,29 @@ impl FunctionGenerator<'_> {
             self.assembler.load_float(kind, register, source);
             return Ok(());
         }
+        // Прямо в регистр значения, если он есть.
+        let target = self.register_of(result).unwrap_or(Register::Rax);
         match self.classes[result.0] {
             ValueClass::Unit => return Ok(()),
             ValueClass::Vector(lanes) => {
                 return self.read_vector_from_memory(result, source, lanes);
             }
-            ValueClass::Composite => self.assembler.load_address(Register::Rax, source),
-            ValueClass::Boolean => self
-                .assembler
-                .zero_extend(Width::Byte, Register::Rax, source),
+            ValueClass::Composite => self.assembler.load_address(target, source),
+            ValueClass::Boolean => self.assembler.zero_extend(Width::Byte, target, source),
             ValueClass::Integer(integer) => {
                 let width = Width::of_bits(integer.bits).expect("checked in class_of");
                 if integer.is_signed {
-                    self.assembler.sign_extend(width, Register::Rax, source);
+                    self.assembler.sign_extend(width, target, source);
                 } else {
-                    self.assembler.zero_extend(width, Register::Rax, source);
+                    self.assembler.zero_extend(width, target, source);
                 }
             }
-            ValueClass::Float32 => self
-                .assembler
-                .zero_extend(Width::Double, Register::Rax, source),
+            ValueClass::Float32 => self.assembler.zero_extend(Width::Double, target, source),
             ValueClass::Float64 | ValueClass::Address => {
-                self.assembler.load(Width::Quad, Register::Rax, source);
+                self.assembler.load(Width::Quad, target, source);
             }
         }
-        self.store(result, Register::Rax)
+        self.store(result, target)
     }
 
     /// Копирует `size` байт. Портит `rax`, `rcx`; основы адресов сохраняются.

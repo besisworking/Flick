@@ -119,6 +119,7 @@ fn allocate_class<R: Copy + PartialEq>(
 ) -> Vec<Option<R>> {
     let value_count = classes.len();
     let mut registers = vec![None; value_count];
+    let weights = use_weights(function, value_count);
     // Значения, которым нужна именно память: аргументы ядер и рисования передаются адресом
     // своей ячейки.
     let mut needs_memory = vec![false; value_count];
@@ -170,24 +171,60 @@ fn allocate_class<R: Copy + PartialEq>(
             active.push((end, value, register));
             continue;
         }
-        // Свободных нет: в памяти остаётся то, что живёт дольше (из занимающих
-        // разрешённый регистр).
-        let longest = active
+        // Свободных нет: в памяти остаётся самое «лёгкое» значение — с наименьшим весом
+        // использований (в цикле использование весит больше), из занимающих разрешённый
+        // регистр; при равенстве — то, что живёт дольше.
+        let lightest = active
             .iter()
             .enumerate()
             .filter(|(_, (_, _, register))| allowed(register))
-            .max_by_key(|(_, (active_end, _, _))| *active_end)
+            .min_by_key(|(_, (active_end, active_value, _))| {
+                (weights[*active_value], std::cmp::Reverse(*active_end))
+            })
             .map(|(position, _)| position);
-        if let Some(longest) = longest
-            && active[longest].0 > end
+        if let Some(lightest) = lightest
+            && (
+                weights[active[lightest].1],
+                std::cmp::Reverse(active[lightest].0),
+            ) < (weights[value], std::cmp::Reverse(end))
         {
-            let (_, spilled, register) = active.swap_remove(longest);
+            let (_, spilled, register) = active.swap_remove(lightest);
             registers[spilled] = None;
             registers[value] = Some(register);
             active.push((end, value, register));
         }
     }
     registers
+}
+
+/// Вес использований каждого значения: использование в блоке глубины цикла `d` весит
+/// `8^d` (глубина — сколько обратных переходов накрывают блок в порядке блоков).
+fn use_weights(function: &Function, value_count: usize) -> Vec<u64> {
+    let block_count = function.blocks.len();
+    let mut depth = vec![0u32; block_count];
+    for (source, block) in function.blocks.iter().enumerate() {
+        for target in block.terminator.targets() {
+            if target.0 <= source {
+                for level in &mut depth[target.0..=source] {
+                    *level += 1;
+                }
+            }
+        }
+    }
+    let mut weights = vec![0u64; value_count];
+    for (index, block) in function.blocks.iter().enumerate() {
+        let weight = 8u64.saturating_pow(depth[index].min(6));
+        for instruction in &block.instructions {
+            for operand in instruction.operation.operands() {
+                weights[operand.0] = weights[operand.0].saturating_add(weight);
+            }
+            weights[instruction.result.0] = weights[instruction.result.0].saturating_add(weight);
+        }
+        for operand in block.terminator.operands() {
+            weights[operand.0] = weights[operand.0].saturating_add(weight);
+        }
+    }
+    weights
 }
 
 /// Отрезок жизни каждого значения в номерах команд по порядку блоков (`None` — значения

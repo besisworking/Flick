@@ -323,6 +323,21 @@ impl<'a> FunctionGenerator<'a> {
         self.frame.registers[value.0]
     }
 
+    /// Регистр с адресом-значением: его собственный или `scratch` (туда адрес загружается).
+    pub(super) fn address_register(
+        &mut self,
+        value: ValueId,
+        scratch: Register,
+    ) -> GenerationResult<Register> {
+        match self.register_of(value) {
+            Some(register) => Ok(register),
+            None => {
+                self.load(scratch, value)?;
+                Ok(scratch)
+            }
+        }
+    }
+
     /// Запасная ячейка значения: у значения в памяти — его ячейка, у значения в регистре —
     /// место, куда его можно положить на время.
     pub(super) fn spill_slot(&self, value: ValueId) -> GenerationResult<Memory> {
@@ -632,6 +647,17 @@ impl<'a> FunctionGenerator<'a> {
                         return self.select_vector(result, *condition, *if_true, *if_false);
                     }
                     _ => {}
+                }
+                // Слитое сравнение: флаги, затем `cmov` по его условию (пересылки флагов
+                // не трогают).
+                if self.fused[condition.0] {
+                    let when_true = self.flags_of_fused(*condition)?;
+                    let target = self.register_of(result).unwrap_or(Register::Rax);
+                    self.load(target, *if_false)?;
+                    self.load(Register::Rcx, *if_true)?;
+                    self.assembler
+                        .conditional_move(when_true, Width::Quad, target, Register::Rcx);
+                    return self.store(result, target);
                 }
                 // У составных значений выбирается адрес — значения SSA не меняются.
                 self.load(Register::Rax, *if_false)?;
@@ -1005,6 +1031,24 @@ impl<'a> FunctionGenerator<'a> {
             }
             other => (other.ok_or("a fused compare is missing")?, false),
         };
+        self.compare_flags(compare, negated)
+    }
+
+    /// Флаги слитого сравнения, которое даёт `condition` (для `select`).
+    fn flags_of_fused(&mut self, condition: ValueId) -> GenerationResult<Condition> {
+        let compare = self
+            .function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .find(|instruction| instruction.result == condition)
+            .map(|instruction| &instruction.operation)
+            .ok_or("a fused compare is missing")?;
+        self.compare_flags(compare, false)
+    }
+
+    /// Флаги сравнения целых; ответ — условие «истина» (с `negated` — обратное).
+    fn compare_flags(&mut self, compare: &Operation, negated: bool) -> GenerationResult<Condition> {
         let Operation::Compare {
             comparison,
             left,
@@ -1184,6 +1228,37 @@ fn fused_compares(function: &Function, classes: &[ValueClass]) -> Vec<bool> {
         }
     }
     let mut fused = vec![false; classes.len()];
+    // Сравнение, которое нужно только `select` сразу за ним: `cmp` + `cmov`.
+    for block in &function.blocks {
+        for pair in block.instructions.windows(2) {
+            if let (
+                Operation::Compare { left, .. },
+                Operation::Select {
+                    condition,
+                    if_true,
+                    if_false,
+                },
+            ) = (&pair[0].operation, &pair[1].operation)
+                && *condition == pair[0].result
+                && uses[condition.0] == 1
+                && *if_true != *condition
+                && *if_false != *condition
+                && matches!(
+                    classes[left.0],
+                    ValueClass::Integer(_) | ValueClass::Boolean | ValueClass::Address
+                )
+                && matches!(
+                    classes[pair[1].result.0],
+                    ValueClass::Integer(_)
+                        | ValueClass::Boolean
+                        | ValueClass::Address
+                        | ValueClass::Composite
+                )
+            {
+                fused[condition.0] = true;
+            }
+        }
+    }
     for block in &function.blocks {
         let Terminator::Branch { condition, .. } = &block.terminator else {
             continue;

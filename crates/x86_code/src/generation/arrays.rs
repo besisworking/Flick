@@ -35,12 +35,10 @@ impl FunctionGenerator<'_> {
     ) -> GenerationResult<bool> {
         match operation {
             Operation::ArrayElementAddress { array, index } => {
-                self.element_address(*array, *index, true)?;
-                self.store(result, Register::Rax)?;
+                self.element_address(result, *array, *index, true)?;
             }
             Operation::ArrayElementAddressInside { array, index } => {
-                self.element_address(*array, *index, false)?;
-                self.store(result, Register::Rax)?;
+                self.element_address(result, *array, *index, false)?;
             }
             Operation::ArraySlice { array, start, end } => {
                 let size = self.element_size(*array)?;
@@ -304,16 +302,40 @@ impl FunctionGenerator<'_> {
         Ok(self.type_layout(element_type).size)
     }
 
-    /// `rax` = адрес элемента; с проверкой границ — остановка, если номер не меньше числа
-    /// элементов.
+    /// Адрес элемента — в значение `result`; с проверкой границ — остановка, если номер не
+    /// меньше числа элементов. Номер в регистре и элемент в 1, 2, 4 или 8 байт —
+    /// `cmp номер, [ручка + 8]` и `lea адрес, [данные + номер × размер]`.
     fn element_address(
         &mut self,
+        result: ValueId,
         array: ValueId,
         index: ValueId,
         checked: bool,
     ) -> GenerationResult<()> {
         let size = self.element_size(array)?;
-        self.load(Register::Rsi, array)?;
+        let handle = self.address_register(array, Register::Rsi)?;
+        if let (Some(index_register), Some(scale)) = (self.register_of(index), Scale::of_size(size))
+        {
+            if checked {
+                self.assembler.arithmetic_from(
+                    ArithmeticOperation::Compare,
+                    Width::Quad,
+                    index_register,
+                    Memory::at(handle, 8),
+                );
+                self.trap_if(Condition::AboveOrEqual, RuntimeTrap::IndexOutOfBounds);
+            }
+            let target = self.register_of(result).unwrap_or(Register::Rax);
+            self.assembler
+                .load(Width::Quad, target, Memory::at(handle, 0));
+            self.assembler
+                .load_address(target, Memory::indexed(target, index_register, scale, 0));
+            return self.store(result, target);
+        }
+        if handle != Register::Rsi {
+            self.assembler
+                .move_register(Width::Quad, Register::Rsi, handle);
+        }
         self.load(Register::Rax, index)?;
         if checked {
             self.assembler.arithmetic_from(
@@ -331,7 +353,7 @@ impl FunctionGenerator<'_> {
             Register::Rax,
             Memory::at(Register::Rsi, 0),
         );
-        Ok(())
+        self.store(result, Register::Rax)
     }
 
     /// `register × size` (степень двойки — сдвигом). Портит `r11`.
