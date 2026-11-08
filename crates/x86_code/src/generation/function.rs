@@ -121,6 +121,9 @@ pub(super) struct FunctionGenerator<'a> {
     /// считается, команда памяти берёт `[данные + номер × размер]` (массив, номер, с
     /// проверкой ли границ).
     pub(super) folded: Vec<Option<(ValueId, ValueId, bool)>>,
+    /// Дробные константы: метка их битов в таблице после кода функции (дробные команды
+    /// берут число прямо из памяти, регистр константа не занимает).
+    float_constants: std::collections::HashMap<ValueId, Label>,
     /// Куда на деле ведёт переход в каждый блок: пустой блок без параметров, чей переход
     /// ничего не пересылает, не выводится — переходы в него идут сразу дальше.
     forwarded: Vec<usize>,
@@ -149,6 +152,13 @@ impl<'a> FunctionGenerator<'a> {
         frame.registers = allocation.registers;
         frame.vector_registers = allocation.vector_registers;
         let mut assembler = Assembler::new();
+        let float_constants = (0..classes.len())
+            .filter(|value| {
+                constants[*value].is_some()
+                    && matches!(classes[*value], ValueClass::Float32 | ValueClass::Float64)
+            })
+            .map(|value| (ValueId(value), assembler.new_label()))
+            .collect();
         let blocks = function
             .blocks
             .iter()
@@ -170,6 +180,7 @@ impl<'a> FunctionGenerator<'a> {
             constants,
             fused,
             folded,
+            float_constants,
             forwarded: Vec::new(),
         })
     }
@@ -230,6 +241,21 @@ impl<'a> FunctionGenerator<'a> {
         for (label, trap, site) in std::mem::take(&mut self.traps) {
             self.assembler.bind(label);
             self.emit_trap_call(trap, site);
+        }
+        // Таблица дробных констант: по 8 байт (у `float32` — младшие 4).
+        let mut float_constants: Vec<(ValueId, Label)> = self
+            .float_constants
+            .iter()
+            .map(|(value, label)| (*value, *label))
+            .collect();
+        float_constants.sort_unstable_by_key(|(value, _)| value.0);
+        if !float_constants.is_empty() {
+            self.assembler.align(8, 0xCC);
+        }
+        for (value, label) in float_constants {
+            self.assembler.bind(label);
+            let bits = self.constants[value.0].unwrap_or(0);
+            self.assembler.emit_bytes(&bits.to_le_bytes());
         }
         let code = self.assembler.finish()?;
         Ok(Piece {
@@ -347,6 +373,9 @@ impl<'a> FunctionGenerator<'a> {
 
     /// Ячейка значения в памяти (у значения в регистре её нет — это ошибка генератора).
     pub(super) fn home(&self, value: ValueId) -> GenerationResult<Memory> {
+        if let Some(label) = self.float_constants.get(&value) {
+            return Ok(Memory::label(*label));
+        }
         if self.constants[value.0].is_some() {
             return Err(format!("v{} is a constant, not in memory", value.0));
         }
@@ -1326,6 +1355,17 @@ fn integer_constants(function: &Function, classes: &[ValueClass]) -> Vec<Option<
             (Operation::Constant(intermediate_representation::Constant::Boolean(value)), _) => {
                 Some(i64::from(*value))
             }
+            // Дробные константы — их биты (`float32` — в младших 32): в ячейку и в целый
+            // регистр они пишутся числом, а дробные команды читают их из таблицы
+            // констант функции (`float_constants`).
+            (
+                Operation::Constant(intermediate_representation::Constant::Float(value)),
+                ValueClass::Float32,
+            ) => Some(i64::from((*value as f32).to_bits())),
+            (
+                Operation::Constant(intermediate_representation::Constant::Float(value)),
+                ValueClass::Float64,
+            ) => Some(value.to_bits() as i64),
             (
                 Operation::Constant(intermediate_representation::Constant::Integer(value)),
                 ValueClass::Integer(integer),
