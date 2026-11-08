@@ -61,20 +61,7 @@ examples/program/ программа из нескольких модулей, �
 examples/gpu/     текстуры видеокарты: два ядра и пиксельный шейдер, проверка `flick test`
 ```
 
-## Команда `flick`
-
-Один раз запустить `tools\install.bat` (Windows) из папки репозитория: он соберёт компилятор,
-положит `flick.exe` в `%LOCALAPPDATA%\Flick\bin` и добавит папку в PATH (открыть новое окно
-терминала). Дальше:
-
-```
-flick run examples/table      # запустить программу
-flick update                  # git pull, сборка и замена flick (после первой — секунды)
-flick version                 # из какого коммита собран flick
-flick memory examples/table   # сколько памяти нужно каждому региону программы
-```
-
-## Требования для сборки компилятора
+## Требования
 
 - Rust (через [rustup](https://rustup.rs)), версия не ниже 1.95 (этого требует Cranelift; обновить — `rustup update`).
 - На Windows для Rust нужны Visual Studio Build Tools с компонентом «Разработка классических
@@ -93,6 +80,7 @@ cargo run --bin flick -- names examples/program
 cargo run --bin flick -- types examples/program
 cargo run --bin flick -- ir examples/program
 cargo run --bin flick -- run examples/program engine.math.SumOfSquares 10
+cargo run --bin flick -- memory examples/table      # сколько памяти нужно каждому региону
 cargo run --release --bin flick -- run --time examples/program engine.math.SumOfSquares 100000
 cargo run --bin flick -- test examples/gpu
 cargo run --bin flick -- gpu examples/gpu gallery.spv

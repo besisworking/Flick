@@ -21,7 +21,6 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 mod documentation;
-mod update;
 
 use diagnostics::{Diagnostic, Severity, has_errors};
 use intermediate_representation::{IrType, Module, render_module, verify_module};
@@ -75,8 +74,6 @@ Usage:
                          as one HTML page, for example: flick doc library/standard api.html
   flick memory <path>    how many bytes each region of the program takes at most, or
                          why it is known only when the program runs
-  flick update           update the Flick repository (`git pull`), build flick and put
-                         it in place of this one
   flick version          the commit flick was built from
   flick lsp              serve an editor (Language Server Protocol over standard input
                          and output): errors while typing, types under the cursor,
@@ -153,8 +150,7 @@ fn main_on_a_large_stack() -> ExitCode {
                 name_filter: Some(filter.clone()),
             },
         ),
-        [command] if command == "update" => update::update(),
-        [command] if command == "version" || command == "--version" => update::show_version(),
+        [command] if command == "version" || command == "--version" => show_version(),
         [command] if command == "lsp" => {
             let mut input = std::io::stdin().lock();
             let mut output = std::io::stdout().lock();
@@ -1861,4 +1857,13 @@ fn group_digits(number: u64) -> String {
         grouped.push(digit);
     }
     grouped
+}
+
+/// `flick version`: коммит, из которого собран `flick` (`build.rs`).
+fn show_version() -> ExitCode {
+    match option_env!("FLICK_COMMIT").filter(|commit| !commit.is_empty()) {
+        Some(commit) => println!("flick {}", commit.get(..7).unwrap_or(commit)),
+        None => println!("flick (commit unknown)"),
+    }
+    ExitCode::SUCCESS
 }
