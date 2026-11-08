@@ -733,3 +733,63 @@ fn hover_shows_signatures_and_documentation() {
     // Переменная — по-прежнему тип выражения.
     assert!(shown(5).contains("heavy : float32"), "{}", shown(5));
 }
+
+#[test]
+fn regions_show_how_much_memory_they_need() {
+    let folder = std::env::temp_dir().join(format!("flick-regions-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("main.flick");
+    let text = "module game\n\nmay_block function int32 Main()\n{\n    region frame capacity 1024\n    {\n        int32 zero = 0\n        let numbers = frame.NewArray(100, zero)\n    }\n    region small capacity 16\n    {\n        let more = small.NewArray(100, 0)\n    }\n    return 0\n}\n";
+    std::fs::write(&path, text).unwrap();
+    let uri = uri_of_path(&path);
+    let replies = talk(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"flick","version":1,"text":{}}}}}}}"#,
+            quoted(&uri),
+            quoted(text)
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/inlayHint","params":{{"textDocument":{{"uri":{}}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":100,"character":0}}}}}}}}"#,
+            quoted(&uri)
+        ),
+        r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
+    ]);
+    std::fs::remove_dir_all(&folder).ok();
+    let reply = replies
+        .iter()
+        .find(|reply| reply.get("id").and_then(Json::as_index) == Some(2))
+        .unwrap();
+    let Some(Json::Array(hints)) = reply.get("result") else {
+        panic!("no hints");
+    };
+    let regions: Vec<(usize, usize, String)> = hints
+        .iter()
+        .filter(|hint| hint.get("kind").is_none())
+        .map(|hint| {
+            (
+                hint.at(&["position", "line"])
+                    .and_then(Json::as_index)
+                    .unwrap(),
+                hint.at(&["position", "character"])
+                    .and_then(Json::as_index)
+                    .unwrap(),
+                hint.get("label")
+                    .and_then(Json::as_text)
+                    .unwrap()
+                    .to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        regions,
+        [
+            (4, 30, "at most 403 bytes".to_string()),
+            (
+                9,
+                28,
+                "needs up to 403 bytes — more than the capacity".to_string()
+            ),
+        ]
+    );
+}

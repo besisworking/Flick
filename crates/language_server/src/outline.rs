@@ -117,8 +117,83 @@ pub(crate) fn inlay_hints(
             ]),
         ));
     }
+    region_hints(analysis, file, first_line, last_line, &mut hints);
     hints.sort_by_key(|(start, _)| *start);
     Json::Array(hints.into_iter().map(|(_, hint)| hint).collect())
+}
+
+/// Память регионов (`flick memory`) в конце строки `region … capacity N`: «at most 15 933
+/// bytes», «needs 135 bytes > capacity» или «size known when running».
+fn region_hints(
+    analysis: &Analysis,
+    file: FileId,
+    first_line: usize,
+    last_line: usize,
+    hints: &mut Vec<(usize, Json)>,
+) {
+    let text = analysis.source_files[file.0].text();
+    for report in analysis.region_reports() {
+        let Some(position) = report.position else {
+            continue;
+        };
+        let offset = position.offset as usize;
+        if position.file as usize != file.0
+            || !text
+                .get(offset..)
+                .is_some_and(|rest| rest.starts_with("region"))
+        {
+            continue;
+        }
+        let line_end = text[offset..]
+            .find('\n')
+            .map_or(text.len(), |at| offset + at);
+        let line_end = text[..line_end].trim_end().len();
+        let (line, character) = crate::position_of(text, line_end);
+        if line < first_line || line > last_line {
+            continue;
+        }
+        let label = match (&report.usage, report.capacity) {
+            (optimization::RegionUsage::AtMost(bytes), Some(capacity)) if *bytes > capacity => {
+                format!(
+                    "needs up to {} bytes — more than the capacity",
+                    group_digits(*bytes)
+                )
+            }
+            (optimization::RegionUsage::AtMost(bytes), _) => {
+                format!("at most {} bytes", group_digits(*bytes))
+            }
+            (optimization::RegionUsage::Unknown(_), _) => {
+                "size known when running (flick memory)".to_string()
+            }
+        };
+        hints.push((
+            line_end,
+            Json::object(vec![
+                (
+                    "position",
+                    Json::object(vec![
+                        ("line", Json::number(line)),
+                        ("character", Json::number(character)),
+                    ]),
+                ),
+                ("label", Json::text(label)),
+                ("paddingLeft", Json::Boolean(true)),
+            ]),
+        ));
+    }
+}
+
+/// `65536` → `65 536`.
+fn group_digits(number: u64) -> String {
+    let digits = number.to_string();
+    let mut grouped = String::new();
+    for (position, digit) in digits.chars().enumerate() {
+        if position > 0 && (digits.len() - position).is_multiple_of(3) {
+            grouped.push(' ');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 /// Подпись объявления, имя которого начинается в `offset`, и его описание из `///` над ним.

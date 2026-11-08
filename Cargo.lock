@@ -379,7 +379,9 @@ version = "0.1.0"
 dependencies = [
  "diagnostics",
  "formatter",
+ "lowering",
  "name_resolution",
+ "optimization",
  "program_checking",
  "source_files",
  "standard_library",

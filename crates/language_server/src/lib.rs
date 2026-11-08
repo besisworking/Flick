@@ -32,6 +32,34 @@ use protocol::{read_message, write_message};
 pub(crate) struct Analysis {
     source_files: Vec<SourceFile>,
     checked: CheckedProgram,
+    /// Счёт памяти регионов (`flick memory`): считается при первой просьбе подсказок —
+    /// перевод в IR дороже проверки.
+    regions: std::cell::OnceCell<Vec<optimization::RegionReport>>,
+}
+
+impl Analysis {
+    fn new(source_files: Vec<SourceFile>, checked: CheckedProgram) -> Analysis {
+        Analysis {
+            source_files,
+            checked,
+            regions: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Регионы программы и сколько памяти им нужно; пусто, если в программе ошибки.
+    pub(crate) fn region_reports(&self) -> &[optimization::RegionReport] {
+        self.regions.get_or_init(|| {
+            if self.checked.has_errors() {
+                return Vec::new();
+            }
+            let files = program_checking::program_files(&self.source_files, &self.checked.parsed);
+            let lowered =
+                lowering::lower_program(&files, &self.checked.program, &self.checked.typed);
+            let mut module = lowered.module;
+            optimization::optimize_module_without_inlining(&mut module);
+            optimization::region_reports(&module)
+        })
+    }
 }
 
 struct Server {
@@ -295,10 +323,7 @@ impl Server {
         self.published
             .retain(|old| old.parent() != Some(root.as_path()));
         self.published.extend(reported);
-        let analysis = Rc::new(Analysis {
-            source_files,
-            checked,
-        });
+        let analysis = Rc::new(Analysis::new(source_files, checked));
         // Файл, который сейчас правят, разобрался без ошибок: запомнить для подсказок.
         let name = path.display().to_string();
         if let Some(index) = analysis
@@ -326,10 +351,7 @@ impl Server {
             })
             .collect();
         let checked = program_checking::check_program(&source_files);
-        let analysis = Rc::new(Analysis {
-            source_files,
-            checked,
-        });
+        let analysis = Rc::new(Analysis::new(source_files, checked));
         for source_file in &analysis.source_files {
             let path = PathBuf::from(source_file.name());
             if let Some(folder) = path.parent() {

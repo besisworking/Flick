@@ -12,6 +12,8 @@ formatter = { path = "../formatter" }
 syntax_tree = { path = "../syntax_tree" }
 program_checking = { path = "../program_checking" }
 standard_library = { path = "../standard_library" }
+lowering = { path = "../lowering" }
+optimization = { path = "../optimization" }
 
 [lints]
 workspace = true
