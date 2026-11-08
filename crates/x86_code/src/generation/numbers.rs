@@ -175,7 +175,9 @@ impl FunctionGenerator<'_> {
                 ));
             }
         };
-        if self.generate_direct_binary(result, operator, mode, integer, left, right)? {
+        if self.generate_direct_binary(result, operator, mode, integer, left, right)?
+            || self.generate_division_by_power_of_two(result, operator, integer, left, right)?
+        {
             return Ok(());
         }
         self.load(Register::Rax, left)?;
@@ -287,6 +289,118 @@ impl FunctionGenerator<'_> {
         Ok(true)
     }
 
+    /// `/` и `%` на константу-степень двойки — сдвигом и маской вместо медленного `div`
+    /// (у чисел со знаком — с поправкой, чтобы частное округлялось к нулю, как у `idiv`).
+    fn generate_division_by_power_of_two(
+        &mut self,
+        result: ValueId,
+        operator: BinaryOperator,
+        integer: IntegerType,
+        left: ValueId,
+        right: ValueId,
+    ) -> GenerationResult<bool> {
+        if !matches!(operator, BinaryOperator::Divide | BinaryOperator::Remainder) {
+            return Ok(false);
+        }
+        let Some(divisor) = self.constant_of(right) else {
+            return Ok(false);
+        };
+        // У беззнакового `u64` больше `i64::MAX` биты отрицательны — такие не берём.
+        if divisor <= 0 || !(divisor as u64).is_power_of_two() {
+            return Ok(false);
+        }
+        let shift = divisor.trailing_zeros() as u8;
+        let target = self.register_of(result).unwrap_or(Register::Rax);
+        self.load(target, left)?;
+        let mask = |generator: &mut Self, register: Register| match i32::try_from(divisor - 1) {
+            Ok(short) => generator.assembler.arithmetic_immediate(
+                ArithmeticOperation::And,
+                Width::Quad,
+                register,
+                short,
+            ),
+            Err(_) => {
+                generator
+                    .assembler
+                    .move_immediate(Register::R11, divisor - 1);
+                generator.assembler.arithmetic(
+                    ArithmeticOperation::And,
+                    Width::Quad,
+                    register,
+                    Register::R11,
+                );
+            }
+        };
+        if !integer.is_signed {
+            if operator == BinaryOperator::Divide {
+                if shift > 0 {
+                    self.assembler.shift_immediate(
+                        ShiftOperation::ShiftRightLogical,
+                        Width::Quad,
+                        target,
+                        shift,
+                    );
+                }
+            } else {
+                mask(self, target);
+            }
+            self.store(result, target)?;
+            return Ok(true);
+        }
+        if shift == 0 {
+            // Деление на 1 — само число, остаток — ноль.
+            if operator == BinaryOperator::Remainder {
+                self.assembler.move_immediate(target, 0);
+            }
+            self.store(result, target)?;
+            return Ok(true);
+        }
+        // Поправка: у отрицательного прибавить делитель − 1 (знак → маска младших битов).
+        self.assembler
+            .move_register(Width::Quad, Register::Rcx, target);
+        self.assembler.shift_immediate(
+            ShiftOperation::ShiftRightArithmetic,
+            Width::Quad,
+            Register::Rcx,
+            63,
+        );
+        self.assembler.shift_immediate(
+            ShiftOperation::ShiftRightLogical,
+            Width::Quad,
+            Register::Rcx,
+            64 - shift,
+        );
+        self.assembler
+            .arithmetic(ArithmeticOperation::Add, Width::Quad, Register::Rcx, target);
+        if operator == BinaryOperator::Divide {
+            self.assembler.shift_immediate(
+                ShiftOperation::ShiftRightArithmetic,
+                Width::Quad,
+                Register::Rcx,
+                shift,
+            );
+            self.assembler
+                .move_register(Width::Quad, target, Register::Rcx);
+        } else {
+            // Остаток = число − (число + поправка) с обнулёнными младшими битами.
+            self.assembler.move_immediate(Register::R11, -divisor);
+            self.assembler.arithmetic(
+                ArithmeticOperation::And,
+                Width::Quad,
+                Register::Rcx,
+                Register::R11,
+            );
+            self.assembler.arithmetic(
+                ArithmeticOperation::Subtract,
+                Width::Quad,
+                target,
+                Register::Rcx,
+            );
+        }
+        self.store(result, target)?;
+        Ok(true)
+    }
+
     /// `+ − ×` над `rax` и `rcx` по режиму; результат — в ячейку `result`.
     fn generate_overflowing(
         &mut self,
@@ -336,12 +450,12 @@ impl FunctionGenerator<'_> {
             }
             ArithmeticMode::Checked => self.check_fits(Register::Rax, integer),
             ArithmeticMode::Saturating if is_wide => {
-                // Граница — в `r10`; берётся, если было переполнение.
+                // Граница — в `rsi`; берётся, если было переполнение.
                 self.assembler.conditional_move(
                     wide_overflow,
                     Width::Quad,
                     Register::Rax,
-                    Register::R10,
+                    Register::Rsi,
                 );
             }
             ArithmeticMode::Saturating => self.saturate_narrow(operator, integer),
@@ -362,7 +476,7 @@ impl FunctionGenerator<'_> {
         self.store(result, Register::Rax)
     }
 
-    /// Граница насыщения 64-битного действия — в `r10` (по `rax` и `rcx` до действия).
+    /// Граница насыщения 64-битного действия — в `rsi` (по `rax` и `rcx` до действия).
     fn saturation_bound_wide(&mut self, operator: BinaryOperator, integer: IntegerType) {
         let assembler = &mut self.assembler;
         if !integer.is_signed {
@@ -371,25 +485,25 @@ impl FunctionGenerator<'_> {
             } else {
                 -1
             };
-            assembler.move_immediate(Register::R10, bound);
+            assembler.move_immediate(Register::Rsi, bound);
             return;
         }
         // Вверх: сложение с неотрицательным, вычитание отрицательного, произведение чисел
-        // одного знака. `r10 = i64::MAX + (вниз ? 1 : 0)` — то есть MAX или MIN.
+        // одного знака. `rsi = i64::MAX + (вниз ? 1 : 0)` — то есть MAX или MIN.
         match operator {
             BinaryOperator::Add => {
-                assembler.move_register(Width::Quad, Register::R10, Register::Rcx);
+                assembler.move_register(Width::Quad, Register::Rsi, Register::Rcx);
             }
             BinaryOperator::Subtract => {
-                assembler.move_register(Width::Quad, Register::R10, Register::Rcx);
-                assembler.unary(UnaryOperation::Not, Width::Quad, Register::R10);
+                assembler.move_register(Width::Quad, Register::Rsi, Register::Rcx);
+                assembler.unary(UnaryOperation::Not, Width::Quad, Register::Rsi);
             }
             _ => {
-                assembler.move_register(Width::Quad, Register::R10, Register::Rax);
+                assembler.move_register(Width::Quad, Register::Rsi, Register::Rax);
                 assembler.arithmetic(
                     ArithmeticOperation::Xor,
                     Width::Quad,
-                    Register::R10,
+                    Register::Rsi,
                     Register::Rcx,
                 );
             }
@@ -398,14 +512,14 @@ impl FunctionGenerator<'_> {
         assembler.shift_immediate(
             ShiftOperation::ShiftRightLogical,
             Width::Quad,
-            Register::R10,
+            Register::Rsi,
             63,
         );
         assembler.move_immediate(Register::R11, i64::MAX);
         assembler.arithmetic(
             ArithmeticOperation::Add,
             Width::Quad,
-            Register::R10,
+            Register::Rsi,
             Register::R11,
         );
     }
@@ -990,8 +1104,8 @@ impl FunctionGenerator<'_> {
         self.assembler.arithmetic(
             ArithmeticOperation::Xor,
             Width::Double,
-            Register::R10,
-            Register::R10,
+            Register::Rsi,
+            Register::Rsi,
         );
         if from.minimum() < to.minimum() {
             // Нижняя граница нужна только у знакового источника; у цели она ≤ 0.
@@ -1007,7 +1121,7 @@ impl FunctionGenerator<'_> {
                 Condition::Less,
                 Width::Quad,
                 Register::Rdx,
-                Register::R10,
+                Register::Rsi,
             );
         }
         if from.maximum() > to.maximum() {
@@ -1025,7 +1139,7 @@ impl FunctionGenerator<'_> {
                 Condition::Above
             };
             self.assembler
-                .conditional_move(above, Width::Quad, Register::Rdx, Register::R10);
+                .conditional_move(above, Width::Quad, Register::Rdx, Register::Rsi);
         }
     }
 
@@ -1084,8 +1198,8 @@ impl FunctionGenerator<'_> {
         self.assembler.arithmetic(
             ArithmeticOperation::Xor,
             Width::Double,
-            Register::R10,
-            Register::R10,
+            Register::Rsi,
+            Register::Rsi,
         );
         if from.bits == 64 {
             let limit = if from.is_signed { 63 } else { 64 };
@@ -1096,7 +1210,7 @@ impl FunctionGenerator<'_> {
                 Condition::BelowOrEqual,
                 Width::Quad,
                 Register::Rdx,
-                Register::R10,
+                Register::Rsi,
             );
         }
         if from.bits == 64 && !from.is_signed {
@@ -1115,7 +1229,7 @@ impl FunctionGenerator<'_> {
             Condition::NotEqual,
             Width::Quad,
             Register::Rdx,
-            Register::R10,
+            Register::Rsi,
         );
     }
 
@@ -1175,8 +1289,8 @@ impl FunctionGenerator<'_> {
         self.assembler.arithmetic(
             ArithmeticOperation::Xor,
             Width::Double,
-            Register::R10,
-            Register::R10,
+            Register::Rsi,
+            Register::Rsi,
         );
         // Нижняя граница: 0 или −2^(bits−1).
         if to.is_signed {
@@ -1192,7 +1306,7 @@ impl FunctionGenerator<'_> {
             Condition::Below,
             Width::Quad,
             Register::Rdx,
-            Register::R10,
+            Register::Rsi,
         );
         // Верхняя граница: 2^(bits−1) или 2^bits.
         let limit = if to.is_signed {
@@ -1206,7 +1320,7 @@ impl FunctionGenerator<'_> {
             Condition::BelowOrEqual,
             Width::Quad,
             Register::Rdx,
-            Register::R10,
+            Register::Rsi,
         );
         if to.bits == 64 && !to.is_signed {
             self.float_to_unsigned_wide(kind, XMM0, Register::Rax);

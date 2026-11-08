@@ -1,7 +1,8 @@
 //! Раскладка значений по регистрам: живость по блокам и линейное сканирование.
 //!
 //! Значения целых, `boolean`, адресов и составных (в регистре — адрес содержимого)
-//! получают регистры `rbx`, `r12`–`r15`; дробные и векторы — `xmm6`–`xmm15`. Это регистры,
+//! получают регистры `rbx`, `r12`–`r15` (живут и через вызовы) и `r8`–`r10` (только между
+//! вызовами); дробные и векторы — `xmm6`–`xmm15` (только между вызовами). Это регистры,
 //! которые сохраняют обе системы (System V и Windows) — значит, их сохраняют и функции
 //! среды выполнения; свои функции сохраняют те из них, которые используют. Поэтому значение
 //! в регистре переживает любой вызов. Остальные регистры — рабочие у команд (`rax`, `rcx`,
@@ -26,6 +27,10 @@ pub(super) const ALLOCATABLE: [Register; 5] = [
     Register::R14,
     Register::R15,
 ];
+
+/// Регистры для значений, которые не живут через вызов: вызов (среды или свой) может их
+/// поменять. Команды их как рабочие не используют.
+pub(super) const CALL_CLOBBERED: [Register; 3] = [Register::R8, Register::R9, Register::R10];
 
 /// Регистры SIMD для дробных значений. `xmm0`–`xmm5` — рабочие у команд.
 pub(super) const VECTOR_ALLOCATABLE: [VectorRegister; 10] = [
@@ -63,6 +68,7 @@ pub(super) fn allocate_registers(
         excluded,
         function,
         &ALLOCATABLE,
+        &CALL_CLOBBERED,
         |class| {
             matches!(
                 class,
@@ -72,13 +78,14 @@ pub(super) fn allocate_registers(
                     | ValueClass::Composite
             )
         },
-        &[],
+        &calls,
     );
     let vector_registers = allocate_class(
         &intervals,
         classes,
         excluded,
         function,
+        &[],
         &VECTOR_ALLOCATABLE,
         |class| {
             matches!(
@@ -94,14 +101,19 @@ pub(super) fn allocate_registers(
     }
 }
 
-/// Линейное сканирование одного вида регистров. Значение, отрезок которого строго
-/// содержит место вызова из `calls`, регистра не получает.
+/// Линейное сканирование одного вида регистров. Регистры `safe` переживают вызовы,
+/// `clobbered` — нет: их получает только значение, отрезок которого не содержит вызова
+/// (включая вызов, который читает значение последним: аргументы среды раскладываются по
+/// регистрам по очереди и могли бы затереть друг друга). Таким значениям сначала даются
+/// `clobbered`, чтобы `safe` оставались тем, что живёт через вызовы.
+#[allow(clippy::too_many_arguments)]
 fn allocate_class<R: Copy + PartialEq>(
     intervals: &[Option<(usize, usize)>],
     classes: &[ValueClass],
     excluded: &[bool],
     function: &Function,
-    pool: &[R],
+    safe: &[R],
+    clobbered: &[R],
     suits: impl Fn(ValueClass) -> bool,
     calls: &[usize],
 ) -> Vec<Option<R>> {
@@ -119,22 +131,23 @@ fn allocate_class<R: Copy + PartialEq>(
             }
         }
     }
-    let mut candidates: Vec<(usize, usize, usize)> = intervals
+    // (начало, конец, значение, живёт ли через вызов)
+    let mut candidates: Vec<(usize, usize, usize, bool)> = intervals
         .iter()
         .enumerate()
         .filter_map(|(value, interval)| {
             let (start, end) = (*interval)?;
-            let crosses_call = calls.iter().any(|call| start < *call && *call < end);
-            let suitable =
-                suits(classes[value]) && !needs_memory[value] && !excluded[value] && !crosses_call;
-            suitable.then_some((start, end, value))
+            let crosses_call = calls.iter().any(|call| start < *call && *call <= end);
+            let suitable = suits(classes[value]) && !needs_memory[value] && !excluded[value];
+            let possible = !crosses_call || !safe.is_empty();
+            (suitable && possible).then_some((start, end, value, crosses_call))
         })
         .collect();
-    candidates.sort_unstable();
+    candidates.sort_unstable_by_key(|(start, end, value, _)| (*start, *end, *value));
     // Занятые сейчас: (конец, значение, регистр).
     let mut active: Vec<(usize, usize, R)> = Vec::new();
-    let mut free: Vec<R> = pool.iter().rev().copied().collect();
-    for (start, end, value) in candidates {
+    let mut free: Vec<R> = clobbered.iter().chain(safe).copied().collect();
+    for (start, end, value, crosses_call) in candidates {
         // Освободить регистры значений, которые кончились раньше начала этого.
         active.retain(|(active_end, _, register)| {
             if *active_end < start {
@@ -144,18 +157,30 @@ fn allocate_class<R: Copy + PartialEq>(
                 true
             }
         });
-        if let Some(register) = free.pop() {
+        let allowed = |register: &R| !crosses_call || safe.contains(register);
+        // Свободный разрешённый: сначала из тех, что не переживают вызовы.
+        let choice = clobbered
+            .iter()
+            .chain(safe)
+            .copied()
+            .find(|register| allowed(register) && free.contains(register));
+        if let Some(register) = choice {
+            free.retain(|known| *known != register);
             registers[value] = Some(register);
             active.push((end, value, register));
             continue;
         }
-        // Регистров нет: в памяти остаётся то, что живёт дольше.
-        let (longest, _) = active
+        // Свободных нет: в памяти остаётся то, что живёт дольше (из занимающих
+        // разрешённый регистр).
+        let longest = active
             .iter()
             .enumerate()
+            .filter(|(_, (_, _, register))| allowed(register))
             .max_by_key(|(_, (active_end, _, _))| *active_end)
-            .expect("all registers are taken");
-        if active[longest].0 > end {
+            .map(|(position, _)| position);
+        if let Some(longest) = longest
+            && active[longest].0 > end
+        {
             let (_, spilled, register) = active.swap_remove(longest);
             registers[spilled] = None;
             registers[value] = Some(register);

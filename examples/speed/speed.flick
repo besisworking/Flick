@@ -1,0 +1,186 @@
+module speed
+
+// Замеры скорости машинного кода — те, по которым свой генератор кода сравнивается с
+// Cranelift (решение автора: переключение, когда свой не медленнее):
+//   flick benchmark examples/speed
+//   flick benchmark --own-code examples/speed
+
+import standard.collections.Sort
+import standard.compression.Adler32
+import standard.compression.Crc32
+import standard.compression.DeflateZlib
+import standard.compression.InflateZlib
+import standard.random.RandomNumbers
+
+constant index ImageSide = 384
+constant uint32 MaximumIterations = 64
+
+/// Сколько шагов точка `c` остаётся в круге радиуса 2 (не больше `MaximumIterations`).
+realtime function uint32 Escape(float32 real, float32 imaginary)
+{
+    var x = 0.0
+    var y = 0.0
+    var count = uint32.From(0)
+    while (count < MaximumIterations && x * x + y * y <= 4.0) maximum_iterations 64
+    {
+        let next = x * x - y * y + real
+        y = 2.0 * x * y + imaginary
+        x = next
+        count = count + 1
+    }
+    return count
+}
+
+/// Множество Мандельброта 384 × 384: дробные числа и короткий цикл с ветвлением.
+benchmark Mandelbrot
+{
+    var total = uint64.From(0)
+    for (let row in 0..ImageSide)
+    {
+        let imaginary = float32.FromNearest(row) / 192.0 - 1.0
+        for (let column in 0..ImageSide)
+        {
+            let real = float32.FromNearest(column) / 128.0 - 2.0
+            total = total + uint64.From(Escape(real, imaginary))
+        }
+    }
+    Benchmark.Keep(total)
+}
+
+struct Projectile
+{
+    vector3_float32 position
+    vector3_float32 velocity
+    uint32 bounces
+}
+
+constant index ProjectileCount = 65536
+
+/// Снаряды: тяготение, сопротивление воздуха, отскок от земли — векторы, поля структур и
+/// ветвление в цикле по массиву.
+benchmark Projectiles
+{
+    region frame capacity 8 * 1024 * 1024
+    {
+        let start = Projectile{
+            position: vector3_float32{x: 0.0, y: 1.0, z: 0.0},
+            velocity: vector3_float32{x: 3.0, y: 9.0, z: 1.5},
+            bounces: 0
+        }
+        match (frame.NewArray(ProjectileCount, start))
+        {
+            Ok(created) =>
+            {
+                var projectiles = created
+                let gravity = vector3_float32{x: 0.0, y: -9.81, z: 0.0}
+                for (let _ in 0..32)
+                {
+                    for (let i in 0..projectiles.count)
+                    {
+                        var velocity = projectiles[i].velocity + gravity.Scaled(0.016)
+                        velocity = velocity.Scaled(0.999)
+                        var position = projectiles[i].position + velocity.Scaled(0.016)
+                        if (position.y < 0.0)
+                        {
+                            position.y = 0.0 - position.y
+                            velocity.y = 0.0 - velocity.y * 0.8
+                            projectiles[i].bounces = projectiles[i].bounces + 1
+                        }
+                        projectiles[i].position = position
+                        projectiles[i].velocity = velocity
+                    }
+                }
+                Benchmark.Keep(projectiles[ProjectileCount - 1].position.x)
+            }
+            Error(_) => Benchmark.Keep(0)
+        }
+    }
+}
+
+constant index SortCount = 100000
+
+/// Сортировка 100 000 случайных чисел: сравнения, обмены, проверки границ.
+benchmark Sorting
+{
+    region frame capacity 1024 * 1024
+    {
+        match (frame.NewArray(SortCount, uint32.From(0)))
+        {
+            Ok(created) =>
+            {
+                var numbers = created
+                var random = RandomNumbers.Seeded(12345)
+                for (let i in 0..numbers.count)
+                {
+                    numbers[i] = random.NextUInt32()
+                }
+                Sort(numbers)
+                Benchmark.Keep(numbers[SortCount / 2])
+            }
+            Error(_) => Benchmark.Keep(0)
+        }
+    }
+}
+
+constant index DataCount = 262144
+
+/// Данные, похожие на текст: слова из небольшого набора — сжимаются в несколько раз.
+function Result<Array<uint8>, MemoryError> TextLikeData(shared Region frame)
+{
+    var data = try frame.NewArray(DataCount, uint8.From(0))
+    var random = RandomNumbers.Seeded(7)
+    for (let i in 0..data.count)
+    {
+        let word = random.NextBelow(16)
+        if (word < 3)
+        {
+            data[i] = 32
+        }
+        else
+        {
+            data[i] = uint8.FromWrapping(97 + word)
+        }
+    }
+    return Result.Ok(data)
+}
+
+/// Сжатие и распаковка 256 КБ (DEFLATE в формате zlib): байты, поиск совпадений, коды
+/// Хаффмана, чтение битов.
+benchmark Compression
+{
+    region frame capacity 8 * 1024 * 1024
+    {
+        match (TextLikeData(frame))
+        {
+            Ok(data) =>
+            {
+                match (DeflateZlib(frame, data))
+                {
+                    Ok(compressed) =>
+                    {
+                        match (InflateZlib(frame, compressed, DataCount))
+                        {
+                            Ok(restored) => Benchmark.Keep(restored.count + compressed.count)
+                            Error(_) => Benchmark.Keep(0)
+                        }
+                    }
+                    Error(_) => Benchmark.Keep(0)
+                }
+            }
+            Error(_) => Benchmark.Keep(0)
+        }
+    }
+}
+
+/// Суммы Adler-32 и CRC-32 от 256 КБ: один проход по байтам.
+benchmark Checksums
+{
+    region frame capacity 1024 * 1024
+    {
+        match (TextLikeData(frame))
+        {
+            Ok(data) => Benchmark.Keep(Adler32(data) + Crc32(data))
+            Error(_) => Benchmark.Keep(0)
+        }
+    }
+}

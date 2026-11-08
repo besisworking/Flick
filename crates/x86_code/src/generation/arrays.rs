@@ -540,17 +540,17 @@ impl FunctionGenerator<'_> {
         self.load(Register::Rdi, region)?;
         // Смещение, выровненное под элемент.
         self.assembler
-            .load(Width::Quad, Register::R8, Memory::at(Register::Rdi, 8));
+            .load(Width::Quad, Register::Rsi, Memory::at(Register::Rdi, 8));
         self.assembler.arithmetic_immediate(
             ArithmeticOperation::Add,
             Width::Quad,
-            Register::R8,
+            Register::Rsi,
             alignment - 1,
         );
         self.assembler.arithmetic_immediate(
             ArithmeticOperation::And,
             Width::Quad,
-            Register::R8,
+            Register::Rsi,
             -alignment,
         );
         // Конец массива; переполнение при подсчёте тоже значит «не помещается».
@@ -563,7 +563,7 @@ impl FunctionGenerator<'_> {
             ArithmeticOperation::Add,
             Width::Quad,
             Register::Rax,
-            Register::R8,
+            Register::Rsi,
         );
         self.assembler.jump_if(Condition::Below, full);
         self.assembler.arithmetic_from(
@@ -581,7 +581,7 @@ impl FunctionGenerator<'_> {
             ArithmeticOperation::Add,
             Width::Quad,
             Register::Rax,
-            Register::R8,
+            Register::Rsi,
         );
         self.assembler.store(Width::Quad, data, Register::Rax);
         // Заполнение: элемент за элементом.

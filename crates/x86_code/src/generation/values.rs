@@ -317,17 +317,17 @@ impl FunctionGenerator<'_> {
         self.store(result, Register::Rax)
     }
 
-    /// Копирует `size` байт. Портит `rax`, `rcx`, `r8`, `r9`; основы адресов сохраняются.
+    /// Копирует `size` байт. Портит `rax`, `rcx`; основы адресов сохраняются.
     pub(super) fn copy_memory(&mut self, destination: Memory, source: Memory, size: u64) {
         if size > UNROLLED_COPY_LIMIT {
+            self.assembler.load_address(Register::Rax, source);
+            self.assembler.load_address(Register::Rcx, destination);
             self.assembler.push(Register::Rsi);
             self.assembler.push(Register::Rdi);
-            self.assembler.load_address(Register::R8, source);
-            self.assembler.load_address(Register::R9, destination);
             self.assembler
-                .move_register(Width::Quad, Register::Rsi, Register::R8);
+                .move_register(Width::Quad, Register::Rsi, Register::Rax);
             self.assembler
-                .move_register(Width::Quad, Register::Rdi, Register::R9);
+                .move_register(Width::Quad, Register::Rdi, Register::Rcx);
             self.assembler.move_immediate(Register::Rcx, size as i64);
             self.assembler.repeat_move_bytes();
             self.assembler.pop(Register::Rdi);
@@ -387,13 +387,13 @@ impl FunctionGenerator<'_> {
             }
         }
         self.assembler.move_immediate(Register::R11, none as i64);
-        self.assembler.move_immediate(Register::R10, some as i64);
+        self.assembler.move_immediate(Register::Rsi, some as i64);
         self.assembler.test(Width::Quad, present, present);
         self.assembler.conditional_move(
             Condition::NotEqual,
             Width::Quad,
             Register::R11,
-            Register::R10,
+            Register::Rsi,
         );
         self.assembler.store(
             tag_width(placement.tag_size),

@@ -13,15 +13,12 @@ use crate::encoding::{
 };
 
 /// Регистры, через которые идут значения при переходе (параллельное копирование).
-const COPY_REGISTERS: [Register; 9] = [
+const COPY_REGISTERS: [Register; 6] = [
     Register::Rax,
     Register::Rcx,
     Register::Rdx,
     Register::Rsi,
     Register::Rdi,
-    Register::R8,
-    Register::R9,
-    Register::R10,
     Register::R11,
 ];
 
@@ -998,16 +995,21 @@ impl<'a> FunctionGenerator<'a> {
         self.store(destination, Register::Rax)
     }
 
-    /// Флаги слитого сравнения — последней команды блока; ответ — условие «истина».
+    /// Флаги слитого сравнения — последней команды блока (или предпоследней, если за ним
+    /// `not`); ответ — условие «истина».
     fn fused_compare(&mut self, block: usize) -> GenerationResult<Condition> {
-        let Some(Operation::Compare {
+        let instructions = &self.function.blocks[block].instructions;
+        let (compare, negated) = match instructions.last().map(|last| &last.operation) {
+            Some(Operation::Unary { .. }) if instructions.len() >= 2 => {
+                (&instructions[instructions.len() - 2].operation, true)
+            }
+            other => (other.ok_or("a fused compare is missing")?, false),
+        };
+        let Operation::Compare {
             comparison,
             left,
             right,
-        }) = self.function.blocks[block]
-            .instructions
-            .last()
-            .map(|instruction| &instruction.operation)
+        } = compare
         else {
             return Err("a fused compare is missing".to_string());
         };
@@ -1022,7 +1024,12 @@ impl<'a> FunctionGenerator<'a> {
             }
         };
         self.compare_with_value(register, right)?;
-        Ok(super::numbers::integer_condition(comparison, is_signed))
+        let condition = super::numbers::integer_condition(comparison, is_signed);
+        Ok(if negated {
+            condition.opposite()
+        } else {
+            condition
+        })
     }
 
     /// Аргументы перехода — в параметры блока, все сразу: сначала все читаются, потом все
@@ -1105,7 +1112,10 @@ impl<'a> FunctionGenerator<'a> {
             for (argument, _) in &simple {
                 match self.register_of(*argument) {
                     Some(register) => self.assembler.push(register),
-                    None if self.constants[argument.0].is_some() => {
+                    // Константа или дробное в регистре SIMD — через `rax`.
+                    None if self.constants[argument.0].is_some()
+                        || self.vector_register_of(*argument).is_some() =>
+                    {
                         self.load(Register::Rax, *argument)?;
                         self.assembler.push(Register::Rax);
                     }
@@ -1118,6 +1128,10 @@ impl<'a> FunctionGenerator<'a> {
             for (_, parameter) in simple.iter().rev() {
                 match self.register_of(*parameter) {
                     Some(register) => self.assembler.pop(register),
+                    None if self.vector_register_of(*parameter).is_some() => {
+                        self.assembler.pop(Register::Rax);
+                        self.store(*parameter, Register::Rax)?;
+                    }
                     None => {
                         let home = self.home(*parameter)?;
                         self.assembler.pop_memory(home);
@@ -1177,15 +1191,33 @@ fn fused_compares(function: &Function, classes: &[ValueClass]) -> Vec<bool> {
         let Some(last) = block.instructions.last() else {
             continue;
         };
-        if let Operation::Compare { left, .. } = &last.operation
-            && last.result == *condition
-            && uses[condition.0] == 1
+        if uses[condition.0] != 1 || last.result != *condition {
+            continue;
+        }
+        // `branch (not (a < b))` — то же сравнение с обратным условием.
+        let (compare, negation) = match &last.operation {
+            Operation::Unary {
+                operator: intermediate_representation::UnaryOperator::LogicalNot,
+                operand,
+            } if uses[operand.0] == 1 && block.instructions.len() >= 2 => {
+                let before = &block.instructions[block.instructions.len() - 2];
+                if before.result != *operand {
+                    continue;
+                }
+                (before, Some(*condition))
+            }
+            _ => (last, None),
+        };
+        if let Operation::Compare { left, .. } = &compare.operation
             && matches!(
                 classes[left.0],
                 ValueClass::Integer(_) | ValueClass::Boolean | ValueClass::Address
             )
         {
-            fused[condition.0] = true;
+            fused[compare.result.0] = true;
+            if let Some(negation) = negation {
+                fused[negation.0] = true;
+            }
         }
     }
     fused

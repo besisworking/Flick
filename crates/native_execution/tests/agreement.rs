@@ -5307,3 +5307,69 @@ function index Exercise(index mode)
     };
     assert!(seven > 1000000);
 }
+
+#[test]
+fn division_by_powers_of_two_rounds_toward_zero() {
+    let module = compile_one(&[
+        "function int64 Half(int64 value) { return value / 2 }",
+        "function int64 Eighth(int64 value) { return value / 8 }",
+        "function int64 One(int64 value) { return value / 1 }",
+        "function int64 HalfRest(int64 value) { return value % 2 }",
+        "function int64 SixteenthRest(int64 value) { return value % 16 }",
+        "function int64 Huge(int64 value) { return value / 1099511627776 }",
+        "function int64 HugeRest(int64 value) { return value % 1099511627776 }",
+        "function int8 SmallQuarter(int8 value) { return value / 4 }",
+        "function int8 SmallRest(int8 value) { return value % 4 }",
+        "function uint64 UnsignedQuarter(uint64 value) { return value / 4 }",
+        "function uint64 UnsignedRest(uint64 value) { return value % 32 }",
+        "function uint8 ByteHalf(uint8 value) { return value / 2 }",
+    ]);
+    let wide = integers(&[
+        i128::from(i64::MIN),
+        i128::from(i64::MIN) + 1,
+        -1_099_511_627_777,
+        -17,
+        -16,
+        -9,
+        -8,
+        -3,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        7,
+        8,
+        9,
+        1_099_511_627_777,
+        i128::from(i64::MAX),
+    ]);
+    for function in [
+        "game.Half",
+        "game.Eighth",
+        "game.One",
+        "game.HalfRest",
+        "game.SixteenthRest",
+        "game.Huge",
+        "game.HugeRest",
+    ] {
+        assert_eq!(assert_agreement(&module, function, &wide), 19, "{function}");
+    }
+    let small = integers(&INT8_EDGES);
+    for function in ["game.SmallQuarter", "game.SmallRest"] {
+        assert_eq!(assert_agreement(&module, function, &small), 9, "{function}");
+    }
+    let unsigned = integers(&[0, 1, 2, 31, 32, 33, 255, i128::from(u64::MAX)]);
+    for function in ["game.UnsignedQuarter", "game.UnsignedRest"] {
+        assert_eq!(
+            assert_agreement(&module, function, &unsigned),
+            8,
+            "{function}"
+        );
+    }
+    assert_eq!(
+        assert_agreement(&module, "game.ByteHalf", &integers(&UINT8_EDGES)),
+        7
+    );
+}
