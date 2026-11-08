@@ -356,6 +356,40 @@ impl FunctionGenerator<'_> {
         self.store(result, Register::Rax)
     }
 
+    /// Место элемента слитого адреса (`folded`): проверка границ, адрес данных — в
+    /// `scratch`, ответ — `[scratch + номер × размер]` (номер не в регистре — в `r11`).
+    pub(super) fn folded_element(
+        &mut self,
+        address: ValueId,
+        scratch: Register,
+    ) -> GenerationResult<Memory> {
+        let Some((array, index, checked)) = self.folded[address.0] else {
+            return Err(format!("v{} is not a folded element address", address.0));
+        };
+        let size = self.element_size(array)?;
+        let scale = Scale::of_size(size).ok_or("a folded element of an odd size")?;
+        let handle = self.address_register(array, scratch)?;
+        let index_register = match self.register_of(index) {
+            Some(register) => register,
+            None => {
+                self.load(Register::R11, index)?;
+                Register::R11
+            }
+        };
+        if checked {
+            self.assembler.arithmetic_from(
+                ArithmeticOperation::Compare,
+                Width::Quad,
+                index_register,
+                Memory::at(handle, 8),
+            );
+            self.trap_if(Condition::AboveOrEqual, RuntimeTrap::IndexOutOfBounds);
+        }
+        self.assembler
+            .load(Width::Quad, scratch, Memory::at(handle, 0));
+        Ok(Memory::indexed(scratch, index_register, scale, 0))
+    }
+
     /// `register × size` (степень двойки — сдвигом). Портит `r11`.
     fn multiply_by(&mut self, register: Register, size: u64) {
         if size == 1 {

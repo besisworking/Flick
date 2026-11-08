@@ -175,6 +175,18 @@ impl FunctionGenerator<'_> {
                 ));
             }
         };
+        // Результат в регистре правого (оно на этой команде кончается): у перестановочного
+        // действия — поменять операнды, чтобы считать прямо в этом регистре.
+        let (left, right) = match self.register_of(result) {
+            Some(register)
+                if super::allocation::is_commutative(operator)
+                    && self.register_of(right) == Some(register)
+                    && self.register_of(left) != Some(register) =>
+            {
+                (right, left)
+            }
+            _ => (left, right),
+        };
         if self.generate_constant_shift(result, operator, integer, left, right)?
             || self.generate_direct_binary(result, operator, mode, integer, left, right)?
             || self.generate_division_by_power_of_two(result, operator, integer, left, right)?

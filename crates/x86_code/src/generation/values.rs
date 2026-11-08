@@ -100,6 +100,10 @@ impl FunctionGenerator<'_> {
                 if self.classes[result.0] == ValueClass::Unit {
                     return Ok(());
                 }
+                if self.folded[pointer.0].is_some() {
+                    let source = self.folded_element(*pointer, Register::Rsi)?;
+                    return self.read_from_memory(result, source);
+                }
                 let base = self.address_register(*pointer, Register::Rsi)?;
                 if self.classes[result.0] == ValueClass::Composite {
                     // Снимок: место, на которое указывает адрес, может измениться позже.
@@ -114,8 +118,12 @@ impl FunctionGenerator<'_> {
                 if self.classes[value.0] == ValueClass::Unit {
                     return Ok(());
                 }
-                let base = self.address_register(*pointer, Register::Rdi)?;
                 let value_type = self.function.value_type(*value).clone();
+                if self.folded[pointer.0].is_some() {
+                    let destination = self.folded_element(*pointer, Register::Rdi)?;
+                    return self.write_to_memory(destination, *value, &value_type);
+                }
+                let base = self.address_register(*pointer, Register::Rdi)?;
                 self.write_to_memory(Memory::at(base, 0), *value, &value_type)
             }
             Operation::FieldAddress { pointer, field } => {

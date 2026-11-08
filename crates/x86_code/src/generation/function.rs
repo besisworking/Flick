@@ -117,6 +117,13 @@ pub(super) struct FunctionGenerator<'a> {
     /// Сравнения, которые слиты с ветвлением сразу за ними (`cmp` + `jcc`): их `boolean`
     /// нигде не хранится.
     fused: Vec<bool>,
+    /// Адреса элементов, которые нужны только чтению или записи сразу за ними: адрес не
+    /// считается, команда памяти берёт `[данные + номер × размер]` (массив, номер, с
+    /// проверкой ли границ).
+    pub(super) folded: Vec<Option<(ValueId, ValueId, bool)>>,
+    /// Куда на деле ведёт переход в каждый блок: пустой блок без параметров, чей переход
+    /// ничего не пересылает, не выводится — переходы в него идут сразу дальше.
+    forwarded: Vec<usize>,
 }
 
 impl<'a> FunctionGenerator<'a> {
@@ -134,10 +141,9 @@ impl<'a> FunctionGenerator<'a> {
         let mut frame = plan_frame(module, layout, function, &classes)?;
         let constants = integer_constants(function, &classes);
         let fused = fused_compares(function, &classes);
-        let excluded: Vec<bool> = constants
-            .iter()
-            .zip(&fused)
-            .map(|(constant, fused)| constant.is_some() || *fused)
+        let folded = folded_addresses(function, layout, &classes);
+        let excluded: Vec<bool> = (0..classes.len())
+            .map(|value| constants[value].is_some() || fused[value] || folded[value].is_some())
             .collect();
         let allocation = super::allocation::allocate_registers(function, &classes, &excluded);
         frame.registers = allocation.registers;
@@ -163,19 +169,28 @@ impl<'a> FunctionGenerator<'a> {
             constant_arrays: std::collections::HashMap::new(),
             constants,
             fused,
+            folded,
+            forwarded: Vec::new(),
         })
     }
 
     pub(super) fn generate(mut self) -> GenerationResult<Piece> {
         self.emit_prologue()?;
+        self.forwarded = self.forwarding_targets();
         for (index, block) in self.function.blocks.iter().enumerate() {
+            if self.forwarded[index] != index {
+                continue;
+            }
             self.assembler.bind(self.blocks[index]);
             for instruction in &block.instructions {
                 if instruction.position.is_some() {
                     self.position = instruction.position;
                 }
                 let result = instruction.result.0;
-                if self.constants[result].is_some() || self.fused[result] {
+                if self.constants[result].is_some()
+                    || self.fused[result]
+                    || self.folded[result].is_some()
+                {
                     continue;
                 }
                 self.generate_operation(instruction.result, &instruction.operation)?;
@@ -898,17 +913,79 @@ impl<'a> FunctionGenerator<'a> {
 
     // ----- Переходы -----
 
+    /// Метка, куда на деле ведёт переход в блок (мимо пропущенных пустых блоков).
+    fn block_label(&self, block: BlockId) -> Label {
+        self.blocks[self.forwarded[block.0]]
+    }
+
+    /// Для каждого блока — куда на деле ведёт переход в него. Пустой блок (не первый, без
+    /// параметров и команд), чей переход ничего не пересылает, — только ступенька: переход
+    /// в него ведёт сразу в его цель (цепочки — до конца).
+    fn forwarding_targets(&self) -> Vec<usize> {
+        let blocks = &self.function.blocks;
+        let step: Vec<Option<usize>> = blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| {
+                let Terminator::Jump { target, arguments } = &block.terminator else {
+                    return None;
+                };
+                let is_step = index != 0
+                    && target.0 != index
+                    && block.parameters.is_empty()
+                    && block.instructions.is_empty()
+                    && arguments.iter().zip(&blocks[target.0].parameters).all(
+                        |(argument, parameter)| !self.argument_needs_move(*argument, *parameter),
+                    );
+                is_step.then_some(target.0)
+            })
+            .collect();
+        (0..blocks.len())
+            .map(|index| {
+                let mut current = index;
+                for _ in 0..blocks.len() {
+                    match step[current] {
+                        Some(target) => current = target,
+                        None => return current,
+                    }
+                }
+                // Замкнутая цепочка пустых блоков (бесконечный цикл) — выводится как есть.
+                index
+            })
+            .collect()
+    }
+
+    /// Нужна ли пересылка аргумента перехода в параметр: не нужна, если это одно значение,
+    /// значение без данных или простое значение уже в регистре параметра.
+    fn argument_needs_move(&self, argument: ValueId, parameter: ValueId) -> bool {
+        if argument == parameter || self.classes[parameter.0] == ValueClass::Unit {
+            return false;
+        }
+        // Содержимое составных копируется всегда (место аргумента следующий проход цикла
+        // перепишет).
+        let same_register = self.classes[parameter.0] != ValueClass::Composite
+            && matches!(
+                (self.location_key(argument), self.location_key(parameter)),
+                (Some((kind, place)), Some(other)) if kind < 2 && (kind, place) == other
+            );
+        !same_register
+    }
+
     fn generate_terminator(
         &mut self,
         index: usize,
         terminator: &Terminator,
     ) -> GenerationResult<()> {
-        let next = self.blocks.get(index + 1).copied();
+        // Следующий выводимый блок: в него можно не прыгать, а провалиться.
+        let next = (index + 1..self.blocks.len())
+            .find(|later| self.forwarded[*later] == *later)
+            .map(|later| self.blocks[later]);
         match terminator {
             Terminator::Jump { target, arguments } => {
                 self.copy_block_arguments(*target, arguments)?;
-                if next != Some(self.blocks[target.0]) {
-                    self.assembler.jump(self.blocks[target.0]);
+                let label = self.block_label(*target);
+                if next != Some(label) {
+                    self.assembler.jump(label);
                 }
             }
             Terminator::Branch {
@@ -923,7 +1000,7 @@ impl<'a> FunctionGenerator<'a> {
                     self.test_boolean(*condition)?;
                     Condition::NotEqual
                 };
-                let (if_true, if_false) = (self.blocks[if_true.0], self.blocks[if_false.0]);
+                let (if_true, if_false) = (self.block_label(*if_true), self.block_label(*if_false));
                 if next == Some(if_true) {
                     self.assembler.jump_if(when_true.opposite(), if_false);
                 } else {
@@ -999,19 +1076,6 @@ impl<'a> FunctionGenerator<'a> {
             return None;
         }
         self.frame.homes[value.0].map(|offset| (2, offset))
-    }
-
-    /// Можно ли сделать пересылки по одной: ни одно место-назначение не служит источником
-    /// другой пересылки.
-    fn moves_are_independent(&self, moves: &[(ValueId, ValueId)]) -> bool {
-        let sources: Vec<(u8, i32)> = moves
-            .iter()
-            .filter_map(|(argument, _)| self.location_key(*argument))
-            .collect();
-        moves.iter().all(|(_, parameter)| {
-            self.location_key(*parameter)
-                .is_none_or(|destination| !sources.contains(&destination))
-        })
     }
 
     /// Значение `source` — в значение `destination` (простое, одного класса).
@@ -1099,20 +1163,10 @@ impl<'a> FunctionGenerator<'a> {
         let mut composite = Vec::new();
         let mut vectors = Vec::new();
         for (argument, parameter) in arguments.iter().zip(parameters) {
-            if argument == parameter {
+            if !self.argument_needs_move(*argument, *parameter) {
                 continue;
             }
-            // Значение уже там, где его ждёт параметр (один регистр) — пересылать нечего.
-            // Кроме составных: их содержимое всё равно копируется в место параметра (место
-            // аргумента следующий проход цикла перепишет).
-            let same_register = self.classes[parameter.0] != ValueClass::Composite
-                && matches!(
-                    (self.location_key(*argument), self.location_key(*parameter)),
-                    (Some((kind, place)), Some(other)) if kind < 2 && (kind, place) == other
-                );
             match self.classes[parameter.0] {
-                ValueClass::Unit => {}
-                _ if same_register => {}
                 ValueClass::Composite => composite.push((*argument, *parameter)),
                 ValueClass::Vector(_) => vectors.push((*argument, *parameter)),
                 _ => simple.push((*argument, *parameter)),
@@ -1158,12 +1212,24 @@ impl<'a> FunctionGenerator<'a> {
         for (number, (_, parameter)) in vectors.iter().enumerate() {
             self.store_vector_value(*parameter, VectorRegister(number as u8))?;
         }
-        // Если ни одно значение-назначение не читается как источник — пересылки прямые.
-        if self.moves_are_independent(&simple) {
-            for (argument, parameter) in &simple {
-                self.move_value(*parameter, *argument)?;
-            }
-        } else if simple.len() <= COPY_REGISTERS.len() {
+        // Пересылки по одной, пока есть такая, чьё назначение не читает ни одна оставшаяся
+        // (цепочка `c <- b <- a` идёт с конца). Остаток — циклы — разом через рабочие.
+        loop {
+            let ready = simple.iter().position(|(_, parameter)| {
+                self.location_key(*parameter).is_none_or(|destination| {
+                    simple
+                        .iter()
+                        .all(|(argument, _)| self.location_key(*argument) != Some(destination))
+                })
+            });
+            let Some(index) = ready else { break };
+            let (argument, parameter) = simple.remove(index);
+            self.move_value(parameter, argument)?;
+        }
+        if simple.is_empty() {
+            return Ok(());
+        }
+        if simple.len() <= COPY_REGISTERS.len() {
             for ((argument, _), register) in simple.iter().zip(COPY_REGISTERS) {
                 self.load(register, *argument)?;
             }
@@ -1233,6 +1299,67 @@ fn integer_constants(function: &Function, classes: &[ValueClass]) -> Vec<Option<
 
 /// Сравнения целых, `boolean` и адресов, которые стоят последними в блоке и нужны только
 /// его ветвлению.
+/// Адреса элементов, которые читает или пишет только следующая команда (простое
+/// значение, элемент в 1, 2, 4 или 8 байт): такой адрес сливается с командой памяти.
+fn folded_addresses(
+    function: &Function,
+    layout: &DataLayout,
+    classes: &[ValueClass],
+) -> Vec<Option<(ValueId, ValueId, bool)>> {
+    let mut uses = vec![0usize; classes.len()];
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            for operand in instruction.operation.operands() {
+                uses[operand.0] += 1;
+            }
+        }
+        for operand in block.terminator.operands() {
+            uses[operand.0] += 1;
+        }
+    }
+    let is_plain = |value: ValueId| {
+        matches!(
+            classes[value.0],
+            ValueClass::Integer(_)
+                | ValueClass::Boolean
+                | ValueClass::Address
+                | ValueClass::Float32
+                | ValueClass::Float64
+        )
+    };
+    let mut folded = vec![None; classes.len()];
+    for block in &function.blocks {
+        for pair in block.instructions.windows(2) {
+            let (array, index, checked) = match &pair[0].operation {
+                Operation::ArrayElementAddress { array, index } => (*array, *index, true),
+                Operation::ArrayElementAddressInside { array, index } => (*array, *index, false),
+                _ => continue,
+            };
+            let address = pair[0].result;
+            if uses[address.0] != 1 {
+                continue;
+            }
+            let IrType::Array(element_type) = function.value_type(array) else {
+                continue;
+            };
+            if crate::encoding::Scale::of_size(layout.layout_of(element_type).size).is_none() {
+                continue;
+            }
+            let fits = match &pair[1].operation {
+                Operation::Load { pointer } => *pointer == address && is_plain(pair[1].result),
+                Operation::Store { pointer, value } => {
+                    *pointer == address && *value != address && is_plain(*value)
+                }
+                _ => false,
+            };
+            if fits {
+                folded[address.0] = Some((array, index, checked));
+            }
+        }
+    }
+    folded
+}
+
 fn fused_compares(function: &Function, classes: &[ValueClass]) -> Vec<bool> {
     let mut uses = vec![0usize; classes.len()];
     for block in &function.blocks {

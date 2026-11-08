@@ -10,7 +10,9 @@
 //!
 //! Время жизни значения — один отрезок номеров команд (от определения до последнего
 //! использования, а внутри цикла — до конца цикла): просто и надёжно. Если регистров не
-//! хватает, в памяти остаётся значение, которое живёт дольше всех (оно реже всего мешает).
+//! хватает, в памяти остаётся значение с самой редкой работой на длину жизни. Результат
+//! берёт, если можно, регистр операнда, который на нём кончается (`add r, x` без `mov`), или
+//! регистр, где его ждёт параметр блока (переход тогда ничего не пересылает).
 
 use intermediate_representation::{
     BinaryOperator, Comparison, ConversionMode, Function, IrType, Operation, Terminator, ValueId,
@@ -120,7 +122,8 @@ fn allocate_class<R: Copy + PartialEq>(
     let value_count = classes.len();
     let mut registers = vec![None; value_count];
     let weights = use_weights(function, value_count);
-    let copies = copy_sources(function, classes);
+    let sharable = sharable_operands(function, classes);
+    let partners = jump_partners(function, classes);
     // Значения, которым нужна именно память: аргументы ядер и рисования передаются адресом
     // своей ячейки.
     let mut needs_memory = vec![false; value_count];
@@ -150,13 +153,13 @@ fn allocate_class<R: Copy + PartialEq>(
     let mut active: Vec<(usize, usize, R)> = Vec::new();
     let mut free: Vec<R> = clobbered.iter().chain(safe).copied().collect();
     for (start, end, value, crosses_call) in candidates {
-        // Освободить регистры значений, которые кончились раньше начала этого. Копия
-        // (преобразование без проверки) может занять регистр своего источника, если он
-        // кончается на ней: команда тогда ничего не пересылает.
-        let source = copies[value];
+        // Освободить регистры значений, которые кончились раньше начала этого. Операнд,
+        // который кончается на этой команде и который команда читает до записи результата,
+        // тоже отдаёт свой регистр: результат может его занять.
+        let dying = &sharable[value];
         active.retain(|(active_end, active_value, register)| {
             let is_dying_source =
-                Some(*active_value) == source && *active_end == start && !crosses_call;
+                dying.contains(active_value) && *active_end == start && !crosses_call;
             if *active_end < start || is_dying_source {
                 free.push(*register);
                 false
@@ -164,11 +167,14 @@ fn allocate_class<R: Copy + PartialEq>(
                 true
             }
         });
-        let preferred = source.and_then(|source| registers[source]);
-        if let Some(register) = preferred
-            && free.contains(&register)
-            && (!crosses_call || safe.contains(&register))
-        {
+        // Сначала — регистр, где значение ждёт (или откуда приходит) параметр перехода,
+        // потом — регистр кончившегося операнда.
+        let preferred = partners[value]
+            .iter()
+            .chain(dying)
+            .filter_map(|other| registers[*other])
+            .find(|register| free.contains(register) && (!crosses_call || safe.contains(register)));
+        if let Some(register) = preferred {
             free.retain(|known| *known != register);
             registers[value] = Some(register);
             active.push((end, value, register));
@@ -221,12 +227,15 @@ fn allocate_class<R: Copy + PartialEq>(
     registers
 }
 
-/// Для результата копии — её источник: целое в целое без проверки (`Exact`, `Wrapping`) и
-/// смена типа указателя. Такой результат может взять регистр источника.
-fn copy_sources(function: &Function, classes: &[ValueClass]) -> Vec<Option<usize>> {
-    let mut sources = vec![None; classes.len()];
+/// Операнды, чей регистр может занять результат, если операнд на этой команде кончается:
+/// источник копии (целое в целое без проверки, смена типа указателя) и операнды целого
+/// действия — левое (команда кладёт его в регистр результата первым) и правое у
+/// перестановочного (генератор тогда меняет их местами). Остальное команда читает до записи
+/// результата.
+fn sharable_operands(function: &Function, classes: &[ValueClass]) -> Vec<Vec<usize>> {
+    let mut sharable = vec![Vec::new(); classes.len()];
     for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
-        let source = match &instruction.operation {
+        let operands = match &instruction.operation {
             Operation::Convert {
                 value,
                 mode: ConversionMode::Exact | ConversionMode::Wrapping,
@@ -235,14 +244,60 @@ fn copy_sources(function: &Function, classes: &[ValueClass]) -> Vec<Option<usize
                 ValueClass::Integer(_) | ValueClass::Boolean
             ) && matches!(classes[instruction.result.0], ValueClass::Integer(_)) =>
             {
-                Some(value.0)
+                vec![value.0]
             }
-            Operation::PointerCast { pointer } => Some(pointer.0),
-            _ => None,
+            Operation::PointerCast { pointer } => vec![pointer.0],
+            Operation::Binary {
+                operator,
+                left,
+                right,
+                ..
+            } if matches!(
+                classes[left.0],
+                ValueClass::Integer(_) | ValueClass::Boolean
+            ) =>
+            {
+                if is_commutative(*operator) {
+                    vec![left.0, right.0]
+                } else {
+                    vec![left.0]
+                }
+            }
+            _ => Vec::new(),
         };
-        sources[instruction.result.0] = source;
+        sharable[instruction.result.0] = operands;
     }
-    sources
+    sharable
+}
+
+/// Перестановочное целое действие: генератор может поменять операнды местами.
+pub(super) fn is_commutative(operator: BinaryOperator) -> bool {
+    matches!(
+        operator,
+        BinaryOperator::Add
+            | BinaryOperator::Multiply
+            | BinaryOperator::BitwiseAnd
+            | BinaryOperator::BitwiseOr
+            | BinaryOperator::BitwiseXor
+    )
+}
+
+/// Пары «аргумент перехода — параметр блока» (в обе стороны): в одном регистре переход их
+/// не пересылает. Кроме составных (их содержимое копируется всегда).
+fn jump_partners(function: &Function, classes: &[ValueClass]) -> Vec<Vec<usize>> {
+    let mut partners = vec![Vec::new(); classes.len()];
+    for block in &function.blocks {
+        let Terminator::Jump { target, arguments } = &block.terminator else {
+            continue;
+        };
+        for (argument, parameter) in arguments.iter().zip(&function.blocks[target.0].parameters) {
+            if argument != parameter && classes[parameter.0] != ValueClass::Composite {
+                partners[argument.0].push(parameter.0);
+                partners[parameter.0].push(argument.0);
+            }
+        }
+    }
+    partners
 }
 
 /// Вес использований каждого значения: использование в блоке глубины цикла `d` весит
@@ -315,12 +370,6 @@ fn live_intervals(
         }
         for (number, instruction) in block.instructions.iter().enumerate() {
             let at = starts[index] + 1 + number;
-            if calls_function(function, classes, &instruction.operation) {
-                calls.push(at);
-            }
-            if calls_function(function, classes, &instruction.operation) {
-                calls.push(at);
-            }
             if calls_function(function, classes, &instruction.operation) {
                 calls.push(at);
             }
