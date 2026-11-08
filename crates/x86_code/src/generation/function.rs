@@ -1,0 +1,762 @@
+//! Одна функция: кадр, ячейки значений, переходы, вызовы.
+
+use intermediate_representation::{
+    BlockId, DataLayout, Function, FunctionId, IntegerType, IrType, Module, Operation,
+    SourcePosition, Terminator, TrapCode, TypeLayout, ValueId,
+};
+use runtime_interface::{RuntimeTrap, TRAP_HANDLER_NAME};
+
+use super::{GenerationResult, MINIMUM_CALL_AREA, Piece, ProgramState, ValueClass, class_of};
+use crate::encoding::{
+    ArithmeticOperation, Assembler, Condition, FloatKind, Label, Memory, Register, Symbol,
+    VectorRegister, Width,
+};
+
+/// Регистры, через которые идут значения при переходе (параллельное копирование).
+const COPY_REGISTERS: [Register; 9] = [
+    Register::Rax,
+    Register::Rcx,
+    Register::Rdx,
+    Register::Rsi,
+    Register::Rdi,
+    Register::R8,
+    Register::R9,
+    Register::R10,
+    Register::R11,
+];
+
+/// Размер страницы: кадр больше страницы трогается по странице (пробы стека).
+const PAGE_SIZE: u32 = 4096;
+
+/// Аргумент функции среды выполнения: откуда взять и в какой регистр (целый или дробный).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RuntimeArgument {
+    /// 8 байт из памяти — в целый регистр.
+    Word(Memory),
+    /// Число — в целый регистр.
+    Immediate(i64),
+    /// `float32` из памяти — в регистр SIMD.
+    Float32(Memory),
+    /// `float64` из памяти — в регистр SIMD.
+    Float64(Memory),
+}
+
+impl RuntimeArgument {
+    fn is_float(self) -> bool {
+        matches!(
+            self,
+            RuntimeArgument::Float32(_) | RuntimeArgument::Float64(_)
+        )
+    }
+}
+
+/// Места кадра функции.
+struct Frame {
+    /// Ячейка каждого значения: смещение от `rbp`.
+    homes: Vec<Option<i32>>,
+    /// Место содержимого составного значения, которое создаёт команда (и параметров
+    /// блоков составного типа).
+    storage: Vec<Option<i32>>,
+    /// Промежуточное место для составных аргументов перехода.
+    jump_temporary: i32,
+    /// Рабочие ячейки (по 8 байт) для промежуточных значений одной команды.
+    scratch: i32,
+    /// Ячейка скрытого адреса результата (составной результат функции).
+    return_pointer: Option<i32>,
+    size: u32,
+}
+
+/// Сколько рабочих ячеек у каждой функции.
+const SCRATCH_SLOTS: i32 = 4;
+
+pub(super) struct FunctionGenerator<'a> {
+    pub(super) program: &'a mut ProgramState,
+    pub(super) module: &'a Module,
+    pub(super) layout: &'a DataLayout,
+    pub(super) function: &'a Function,
+    pub(super) assembler: Assembler,
+    pub(super) classes: Vec<ValueClass>,
+    frame: Frame,
+    blocks: Vec<Label>,
+    /// Остановки, собранные в конце функции: метка, причина, номер места.
+    traps: Vec<(Label, RuntimeTrap, u32)>,
+    call_sites: Vec<(u32, u32, u32)>,
+    position: Option<SourcePosition>,
+}
+
+impl<'a> FunctionGenerator<'a> {
+    pub(super) fn new(
+        program: &'a mut ProgramState,
+        module: &'a Module,
+        layout: &'a DataLayout,
+        function: &'a Function,
+    ) -> GenerationResult<FunctionGenerator<'a>> {
+        let classes = function
+            .value_types
+            .iter()
+            .map(class_of)
+            .collect::<GenerationResult<Vec<_>>>()?;
+        let frame = plan_frame(module, layout, function, &classes)?;
+        let mut assembler = Assembler::new();
+        let blocks = function
+            .blocks
+            .iter()
+            .map(|_| assembler.new_label())
+            .collect();
+        Ok(FunctionGenerator {
+            program,
+            module,
+            layout,
+            function,
+            assembler,
+            classes,
+            frame,
+            blocks,
+            traps: Vec::new(),
+            call_sites: Vec::new(),
+            position: None,
+        })
+    }
+
+    pub(super) fn generate(mut self) -> GenerationResult<Piece> {
+        self.emit_prologue()?;
+        for (index, block) in self.function.blocks.iter().enumerate() {
+            self.assembler.bind(self.blocks[index]);
+            for instruction in &block.instructions {
+                if instruction.position.is_some() {
+                    self.position = instruction.position;
+                }
+                self.generate_operation(instruction.result, &instruction.operation)?;
+            }
+            if block.position.is_some() {
+                self.position = block.position;
+            }
+            self.generate_terminator(index, &block.terminator)?;
+        }
+        // Остановки — в конце функции, вне пути выполнения.
+        for (label, trap, site) in std::mem::take(&mut self.traps) {
+            self.assembler.bind(label);
+            self.emit_trap_call(trap, site);
+        }
+        let code = self.assembler.finish()?;
+        Ok(Piece {
+            code,
+            call_sites: self.call_sites,
+        })
+    }
+
+    /// `push rbp; mov rbp, rsp; sub rsp, кадр` — с пробами стека, если кадр больше страницы.
+    /// Потом в ячейки параметров блоков составного типа кладётся адрес их места.
+    fn emit_prologue(&mut self) -> GenerationResult<()> {
+        let assembler = &mut self.assembler;
+        assembler.push(Register::Rbp);
+        assembler.move_register(Width::Quad, Register::Rbp, Register::Rsp);
+        let mut remaining = self.frame.size;
+        while remaining > PAGE_SIZE {
+            assembler.arithmetic_immediate(
+                ArithmeticOperation::Subtract,
+                Width::Quad,
+                Register::Rsp,
+                PAGE_SIZE as i32,
+            );
+            assembler.arithmetic_immediate(
+                ArithmeticOperation::Or,
+                Width::Quad,
+                Memory::at(Register::Rsp, 0),
+                0,
+            );
+            remaining -= PAGE_SIZE;
+        }
+        if remaining > 0 {
+            assembler.arithmetic_immediate(
+                ArithmeticOperation::Subtract,
+                Width::Quad,
+                Register::Rsp,
+                remaining as i32,
+            );
+        }
+        for block in self.function.blocks.iter().skip(1) {
+            for parameter in &block.parameters {
+                if self.classes[parameter.0] == ValueClass::Composite {
+                    self.set_home_to_storage(*parameter)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_epilogue(&mut self) {
+        self.assembler
+            .move_register(Width::Quad, Register::Rsp, Register::Rbp);
+        self.assembler.pop(Register::Rbp);
+        self.assembler.return_from_function();
+    }
+
+    // ----- Ячейки и места -----
+
+    pub(super) fn home(&self, value: ValueId) -> GenerationResult<Memory> {
+        self.frame.homes[value.0]
+            .map(|offset| Memory::at(Register::Rbp, offset))
+            .ok_or_else(|| format!("v{} has no place", value.0))
+    }
+
+    /// Место содержимого составного значения, созданного командой.
+    pub(super) fn storage(&self, value: ValueId) -> GenerationResult<Memory> {
+        self.frame.storage[value.0]
+            .map(|offset| Memory::at(Register::Rbp, offset))
+            .ok_or_else(|| format!("v{} has no storage", value.0))
+    }
+
+    /// Рабочая ячейка номер `number` (0–3).
+    pub(super) fn scratch(&self, number: i32) -> Memory {
+        Memory::at(Register::Rbp, self.frame.scratch + 8 * number)
+    }
+
+    /// Ячейка значения указывает на его место: `lea rax, место; mov ячейка, rax`.
+    pub(super) fn set_home_to_storage(&mut self, value: ValueId) -> GenerationResult<()> {
+        let storage = self.storage(value)?;
+        self.assembler.load_address(Register::Rax, storage);
+        self.store(value, Register::Rax)
+    }
+
+    pub(super) fn load(&mut self, register: Register, value: ValueId) -> GenerationResult<()> {
+        let home = self.home(value)?;
+        self.assembler.load(Width::Quad, register, home);
+        Ok(())
+    }
+
+    pub(super) fn store(&mut self, value: ValueId, register: Register) -> GenerationResult<()> {
+        let home = self.home(value)?;
+        self.assembler.store(Width::Quad, home, register);
+        Ok(())
+    }
+
+    pub(super) fn load_float(
+        &mut self,
+        kind: FloatKind,
+        register: VectorRegister,
+        value: ValueId,
+    ) -> GenerationResult<()> {
+        let home = self.home(value)?;
+        self.assembler.load_float(kind, register, home);
+        Ok(())
+    }
+
+    pub(super) fn store_float(
+        &mut self,
+        kind: FloatKind,
+        value: ValueId,
+        register: VectorRegister,
+    ) -> GenerationResult<()> {
+        let home = self.home(value)?;
+        self.assembler.store_float(kind, home, register);
+        Ok(())
+    }
+
+    pub(super) fn type_layout(&self, value_type: &IrType) -> TypeLayout {
+        self.layout.layout_of(value_type)
+    }
+
+    /// Расширяет младшие биты регистра до 64 по типу (знаком или нулями).
+    pub(super) fn normalize(&mut self, register: Register, integer: IntegerType) {
+        let width = Width::of_bits(integer.bits).expect("checked in class_of");
+        if width == Width::Quad {
+            return;
+        }
+        if integer.is_signed {
+            self.assembler.sign_extend(width, register, register);
+        } else {
+            self.assembler.zero_extend(width, register, register);
+        }
+    }
+
+    // ----- Остановки -----
+
+    /// Остановка, если выполнено условие флагов.
+    pub(super) fn trap_if(&mut self, condition: Condition, trap: RuntimeTrap) {
+        let label = self.assembler.new_label();
+        self.assembler.jump_if(condition, label);
+        let site = self.program.site(self.position);
+        self.traps.push((label, trap, site));
+    }
+
+    /// Вызов `flick_runtime_trap(код, место, кадр)`; не возвращается.
+    fn emit_trap_call(&mut self, trap: RuntimeTrap, site: u32) {
+        let registers = self.program.convention.integer_registers();
+        self.assembler.move_immediate(registers[0], trap as i64);
+        self.assembler.move_immediate(registers[1], i64::from(site));
+        self.assembler
+            .move_register(Width::Quad, registers[2], Register::Rbp);
+        let handler = self.program.external(TRAP_HANDLER_NAME);
+        self.assembler.call_indirect(Memory::symbol(handler, 0));
+        self.assembler.undefined_instruction();
+    }
+
+    // ----- Команды -----
+
+    fn generate_operation(
+        &mut self,
+        result: ValueId,
+        operation: &Operation,
+    ) -> GenerationResult<()> {
+        match operation {
+            Operation::Constant(constant) => self.generate_constant(result, constant),
+            Operation::Unary { operator, operand } => {
+                self.generate_unary(result, *operator, *operand)
+            }
+            Operation::Binary {
+                operator,
+                mode,
+                left,
+                right,
+            } => self.generate_binary(result, *operator, *mode, *left, *right),
+            Operation::Compare {
+                comparison,
+                left,
+                right,
+            } => self.generate_compare(result, *comparison, *left, *right),
+            Operation::Convert { value, mode } => self.generate_conversion(result, *value, *mode),
+            Operation::Math {
+                function,
+                arguments,
+            } => self.generate_math(result, *function, arguments),
+            Operation::Select {
+                condition,
+                if_true,
+                if_false,
+            } => {
+                if self.classes[result.0] == ValueClass::Unit {
+                    return Ok(());
+                }
+                // У составных значений выбирается адрес — значения SSA не меняются.
+                self.load(Register::Rax, *if_false)?;
+                self.load(Register::Rcx, *if_true)?;
+                let condition = self.home(*condition)?;
+                self.assembler.arithmetic_immediate(
+                    ArithmeticOperation::Compare,
+                    Width::Byte,
+                    condition,
+                    0,
+                );
+                self.assembler.conditional_move(
+                    Condition::NotEqual,
+                    Width::Quad,
+                    Register::Rax,
+                    Register::Rcx,
+                );
+                self.store(result, Register::Rax)
+            }
+            Operation::Call {
+                function,
+                arguments,
+            } => self.generate_call(result, *function, arguments),
+            Operation::Print {
+                value,
+                fraction_digits,
+                newline,
+            } => self.generate_print(*value, *fraction_digits, *newline),
+            other => self.generate_value_operation(result, other),
+        }
+    }
+
+    /// Вызов своей функции: аргументы — в область вызова, результат — из `rax` (составной —
+    /// в своё место, адрес которого — первый скрытый аргумент).
+    fn generate_call(
+        &mut self,
+        result: ValueId,
+        function: FunctionId,
+        arguments: &[ValueId],
+    ) -> GenerationResult<()> {
+        let symbol = *self
+            .program
+            .function_symbols
+            .get(&function)
+            .ok_or_else(|| format!("function {} is not in the program", function.0))?;
+        let mut slot = 0;
+        if self.classes[result.0] == ValueClass::Composite {
+            let storage = self.storage(result)?;
+            self.assembler.load_address(Register::Rax, storage);
+            self.assembler
+                .store(Width::Quad, Memory::at(Register::Rsp, 0), Register::Rax);
+            slot += 1;
+        }
+        for argument in arguments {
+            if self.classes[argument.0] == ValueClass::Unit {
+                continue;
+            }
+            self.load(Register::Rax, *argument)?;
+            self.assembler.store(
+                Width::Quad,
+                Memory::at(Register::Rsp, slot * 8),
+                Register::Rax,
+            );
+            slot += 1;
+        }
+        let site = self.program.site(self.position);
+        let start = self.assembler.position();
+        self.assembler.call(Symbol::Function(symbol));
+        let end = self.assembler.position();
+        self.call_sites.push((start, end, site));
+        if self.classes[result.0] != ValueClass::Unit {
+            self.store(result, Register::Rax)?;
+        }
+        Ok(())
+    }
+
+    /// Вызов функции среды выполнения по соглашению системы. Результат — в `rax` или
+    /// `xmm0`.
+    pub(super) fn call_runtime(
+        &mut self,
+        name: &'static str,
+        arguments: &[RuntimeArgument],
+    ) -> GenerationResult<()> {
+        let convention = self.program.convention;
+        let integer_registers = convention.integer_registers();
+        let float_count = convention.float_register_count();
+        let windows = convention == super::SystemConvention::Windows;
+        // Где каждый аргумент: регистр (целый или дробный) или место в стеке.
+        enum Place {
+            Integer(Register),
+            Float(u8),
+            Stack(i32),
+        }
+        let mut places = Vec::new();
+        let (mut integers, mut floats, mut stack) = (0, 0, 0);
+        for (position, argument) in arguments.iter().enumerate() {
+            let place = if windows {
+                if position < 4 {
+                    if argument.is_float() {
+                        Place::Float(position as u8)
+                    } else {
+                        Place::Integer(integer_registers[position])
+                    }
+                } else {
+                    stack += 1;
+                    Place::Stack(convention.shadow_space() + 8 * (stack - 1))
+                }
+            } else if argument.is_float() && floats < float_count {
+                floats += 1;
+                Place::Float(floats as u8 - 1)
+            } else if !argument.is_float() && integers < integer_registers.len() {
+                integers += 1;
+                Place::Integer(integer_registers[integers - 1])
+            } else {
+                stack += 1;
+                Place::Stack(8 * (stack - 1))
+            };
+            places.push(place);
+        }
+        let needed = convention.shadow_space() + 8 * stack;
+        if needed as u32 > MINIMUM_CALL_AREA {
+            return Err(format!("`{name}` takes too many arguments"));
+        }
+        // Сначала — в стек (через `rax`, он не аргумент ни в одной системе), потом — в регистры.
+        for (argument, place) in arguments.iter().zip(&places) {
+            if let Place::Stack(offset) = place {
+                match argument {
+                    RuntimeArgument::Word(memory)
+                    | RuntimeArgument::Float32(memory)
+                    | RuntimeArgument::Float64(memory) => {
+                        self.assembler.load(Width::Quad, Register::Rax, *memory);
+                    }
+                    RuntimeArgument::Immediate(value) => {
+                        self.assembler.move_immediate(Register::Rax, *value);
+                    }
+                }
+                self.assembler.store(
+                    Width::Quad,
+                    Memory::at(Register::Rsp, *offset),
+                    Register::Rax,
+                );
+            }
+        }
+        for (argument, place) in arguments.iter().zip(&places) {
+            match (argument, place) {
+                (_, Place::Stack(_)) => {}
+                (RuntimeArgument::Word(memory), Place::Integer(register)) => {
+                    self.assembler.load(Width::Quad, *register, *memory);
+                }
+                (RuntimeArgument::Immediate(value), Place::Integer(register)) => {
+                    self.assembler.move_immediate(*register, *value);
+                }
+                (RuntimeArgument::Float32(memory), Place::Float(number)) => {
+                    self.assembler
+                        .load_float(FloatKind::Single, VectorRegister(*number), *memory);
+                }
+                (RuntimeArgument::Float64(memory), Place::Float(number)) => {
+                    self.assembler
+                        .load_float(FloatKind::Double, VectorRegister(*number), *memory);
+                }
+                _ => unreachable!("places follow the kind of each argument"),
+            }
+        }
+        let function = self.program.external(name);
+        self.assembler.call_indirect(Memory::symbol(function, 0));
+        Ok(())
+    }
+
+    /// Аргумент среды из значения: дробные — в регистр SIMD, остальные — 8 байт ячейки.
+    pub(super) fn value_argument(&self, value: ValueId) -> GenerationResult<RuntimeArgument> {
+        let home = self.home(value)?;
+        Ok(match self.classes[value.0] {
+            ValueClass::Float32 => RuntimeArgument::Float32(home),
+            ValueClass::Float64 => RuntimeArgument::Float64(home),
+            _ => RuntimeArgument::Word(home),
+        })
+    }
+
+    // ----- Переходы -----
+
+    fn generate_terminator(
+        &mut self,
+        index: usize,
+        terminator: &Terminator,
+    ) -> GenerationResult<()> {
+        let next = self.blocks.get(index + 1).copied();
+        match terminator {
+            Terminator::Jump { target, arguments } => {
+                self.copy_block_arguments(*target, arguments)?;
+                if next != Some(self.blocks[target.0]) {
+                    self.assembler.jump(self.blocks[target.0]);
+                }
+            }
+            Terminator::Branch {
+                condition,
+                if_true,
+                if_false,
+            } => {
+                let condition = self.home(*condition)?;
+                self.assembler.arithmetic_immediate(
+                    ArithmeticOperation::Compare,
+                    Width::Byte,
+                    condition,
+                    0,
+                );
+                let (if_true, if_false) = (self.blocks[if_true.0], self.blocks[if_false.0]);
+                if next == Some(if_true) {
+                    self.assembler.jump_if(Condition::Equal, if_false);
+                } else {
+                    self.assembler.jump_if(Condition::NotEqual, if_true);
+                    if next != Some(if_false) {
+                        self.assembler.jump(if_false);
+                    }
+                }
+            }
+            Terminator::Return(value) => {
+                match (value, self.frame.return_pointer) {
+                    (Some(value), Some(pointer)) => {
+                        // Составной результат — в место вызывающего; его адрес — в `rax`.
+                        let size = self.type_layout(self.function.value_type(*value)).size;
+                        self.load(Register::Rsi, *value)?;
+                        self.assembler.load(
+                            Width::Quad,
+                            Register::Rdi,
+                            Memory::at(Register::Rbp, pointer),
+                        );
+                        self.copy_memory(
+                            Memory::at(Register::Rdi, 0),
+                            Memory::at(Register::Rsi, 0),
+                            size,
+                        );
+                        self.assembler.load(
+                            Width::Quad,
+                            Register::Rax,
+                            Memory::at(Register::Rbp, pointer),
+                        );
+                    }
+                    (Some(value), None) if self.classes[value.0] != ValueClass::Unit => {
+                        self.load(Register::Rax, *value)?;
+                    }
+                    _ => {}
+                }
+                self.emit_epilogue();
+            }
+            Terminator::Unreachable => {
+                let site = self.program.site(self.position);
+                self.emit_trap_call(RuntimeTrap::UnreachableReached, site);
+            }
+            Terminator::Trap(code) => {
+                let trap = match code {
+                    TrapCode::IterationLimitExceeded => RuntimeTrap::IterationLimitExceeded,
+                    TrapCode::BitFieldOverflow => RuntimeTrap::BitFieldOverflow,
+                    TrapCode::ExpectationFailed => RuntimeTrap::ExpectationFailed,
+                    TrapCode::DeviceAccessOutOfBounds => RuntimeTrap::DeviceAccessOutOfBounds,
+                    TrapCode::PointOutsideTexture => RuntimeTrap::PointOutsideTexture,
+                    TrapCode::RegionFull => RuntimeTrap::RegionFull,
+                    TrapCode::SplitLengthsDiffer => RuntimeTrap::SplitLengthsDiffer,
+                };
+                let site = self.program.site(self.position);
+                self.emit_trap_call(trap, site);
+            }
+        }
+        Ok(())
+    }
+
+    /// Аргументы перехода — в параметры блока, все сразу: сначала все читаются, потом все
+    /// пишутся (иначе `jump b(y, x)` записал бы новое `x` раньше, чем прочитал старое).
+    /// Простые значения идут через регистры; содержимое составных — через промежуточное
+    /// место в своё место параметра (в ячейке параметра всегда адрес его места).
+    fn copy_block_arguments(
+        &mut self,
+        target: BlockId,
+        arguments: &[ValueId],
+    ) -> GenerationResult<()> {
+        let parameters = &self.function.blocks[target.0].parameters;
+        let mut simple = Vec::new();
+        let mut composite = Vec::new();
+        for (argument, parameter) in arguments.iter().zip(parameters) {
+            if argument == parameter {
+                continue;
+            }
+            match self.classes[parameter.0] {
+                ValueClass::Unit => {}
+                ValueClass::Composite => composite.push((*argument, *parameter)),
+                _ => simple.push((*argument, *parameter)),
+            }
+        }
+        // Составные: сначала все — в промежуточное место, потом — в места параметров.
+        let mut temporaries = Vec::new();
+        let mut offset = self.frame.jump_temporary;
+        for (argument, parameter) in &composite {
+            let size = self.type_layout(self.function.value_type(*parameter)).size;
+            self.load(Register::Rsi, *argument)?;
+            self.assembler
+                .load_address(Register::Rdi, Memory::at(Register::Rbp, offset));
+            self.copy_memory(
+                Memory::at(Register::Rdi, 0),
+                Memory::at(Register::Rsi, 0),
+                size,
+            );
+            temporaries.push((offset, *parameter, size));
+            offset += size.next_multiple_of(16) as i32;
+        }
+        for (temporary, parameter, size) in temporaries {
+            self.assembler
+                .load_address(Register::Rsi, Memory::at(Register::Rbp, temporary));
+            let storage = self.storage(parameter)?;
+            self.assembler.load_address(Register::Rdi, storage);
+            self.copy_memory(
+                Memory::at(Register::Rdi, 0),
+                Memory::at(Register::Rsi, 0),
+                size,
+            );
+        }
+        if simple.len() <= COPY_REGISTERS.len() {
+            for ((argument, _), register) in simple.iter().zip(COPY_REGISTERS) {
+                self.load(register, *argument)?;
+            }
+            for ((_, parameter), register) in simple.iter().zip(COPY_REGISTERS) {
+                self.store(*parameter, register)?;
+            }
+        } else {
+            for (argument, _) in &simple {
+                let home = self.home(*argument)?;
+                self.assembler.push_memory(home);
+            }
+            for (_, parameter) in simple.iter().rev() {
+                let home = self.home(*parameter)?;
+                self.assembler.pop_memory(home);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Раскладывает кадр: ячейки значений, места составных значений, промежуточное место
+/// переходов, рабочие ячейки и область вызова.
+fn plan_frame(
+    module: &Module,
+    layout: &DataLayout,
+    function: &Function,
+    classes: &[ValueClass],
+) -> GenerationResult<Frame> {
+    let mut used: u32 = 0;
+    let mut allocate = |size: u64, alignment: u64| -> i32 {
+        let alignment = alignment.clamp(1, 16) as u32;
+        used = (used + size.max(1) as u32).next_multiple_of(alignment);
+        -(used as i32)
+    };
+    let mut homes = vec![None; classes.len()];
+    let mut storage = vec![None; classes.len()];
+    // Параметры лежат там, куда их положил вызывающий; составной результат — скрытый
+    // первый аргумент.
+    let mut incoming = 16;
+    let return_pointer = if class_of(&function.return_type)? == ValueClass::Composite {
+        incoming += 8;
+        Some(16)
+    } else {
+        None
+    };
+    for parameter in &function.parameters {
+        if classes[parameter.0] != ValueClass::Unit {
+            homes[parameter.0] = Some(incoming);
+            incoming += 8;
+        }
+    }
+    for (index, class) in classes.iter().enumerate() {
+        if *class != ValueClass::Unit && homes[index].is_none() {
+            homes[index] = Some(allocate(8, 8));
+        }
+    }
+    // Места составных значений.
+    let mut call_area = MINIMUM_CALL_AREA;
+    let mut jump_temporary_size = 0;
+    for block in function.blocks.iter().skip(1) {
+        for parameter in &block.parameters {
+            if classes[parameter.0] == ValueClass::Composite {
+                let type_layout = layout.layout_of(function.value_type(*parameter));
+                storage[parameter.0] = Some(allocate(type_layout.size, type_layout.alignment));
+            }
+        }
+    }
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            let result = instruction.result;
+            let needs = match &instruction.operation {
+                // Адрес внутри другого значения или выбор из двух — своего места не нужно.
+                Operation::ExtractField { .. }
+                | Operation::ExtractVariantField { .. }
+                | Operation::Select { .. }
+                | Operation::PointerCast { .. } => None,
+                Operation::StackSlot { slot_type } => Some(slot_type.clone()),
+                _ if classes[result.0] == ValueClass::Composite => {
+                    Some(function.value_type(result).clone())
+                }
+                _ => None,
+            };
+            if let Some(needed_type) = needs {
+                let type_layout = layout.layout_of(&needed_type);
+                storage[result.0] = Some(allocate(type_layout.size, type_layout.alignment));
+            }
+            if let Operation::Call { arguments, .. } = &instruction.operation {
+                call_area = call_area.max(8 * (arguments.len() as u32 + 1));
+            }
+        }
+        if let Terminator::Jump { target, .. } = &block.terminator {
+            let size: u64 = function.blocks[target.0]
+                .parameters
+                .iter()
+                .filter(|parameter| classes[parameter.0] == ValueClass::Composite)
+                .map(|parameter| {
+                    layout
+                        .layout_of(function.value_type(*parameter))
+                        .size
+                        .next_multiple_of(16)
+                })
+                .sum();
+            jump_temporary_size = jump_temporary_size.max(size);
+        }
+    }
+    let jump_temporary = allocate(jump_temporary_size, 16);
+    let scratch = allocate(8 * SCRATCH_SLOTS as u64, 16);
+    let _ = module;
+    let size = (used + call_area).next_multiple_of(16);
+    Ok(Frame {
+        homes,
+        storage,
+        jump_temporary,
+        scratch,
+        return_pointer,
+        size,
+    })
+}
