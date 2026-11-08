@@ -219,6 +219,7 @@ impl FunctionGenerator<'_> {
             other => {
                 if self.generate_vector_operation(result, other)?
                     || self.generate_array_operation(result, other)?
+                    || self.generate_service_operation(result, other)?
                 {
                     return Ok(());
                 }

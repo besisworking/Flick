@@ -58,11 +58,12 @@ Usage:
                          --repeat N runs it N times and reports the best time,
                          --own-code uses our own x86-64 code generator (in progress)
                          instead of Cranelift
-  flick test [--interpreter] <path> [name]
+  flick test [--interpreter] [--own-code] <path> [name]
                          run every `test` of the program with the interpreter and as
                          machine code; the answers must agree
                          name: only tests whose full name contains it
-                         --interpreter runs the tests with the interpreter only
+                         --interpreter runs the tests with the interpreter only,
+                         --own-code uses our own x86-64 code generator
   flick gpu <path> <output.spv>
                          translate the program's kernels (`kernel(...) function`) and
                          shaders (`vertex`/`fragment function`) to a SPIR-V module for
@@ -182,9 +183,16 @@ fn main_on_a_large_stack() -> ExitCode {
                 }
             }
         }
-        [command, path, names @ ..] if command == "native-tests" => {
-            run_on_program(path, &ProgramOutput::NativeTests(names.to_vec()))
+        [command, flag, path, names @ ..] if command == "native-tests" && flag == "--own-code" => {
+            run_on_program(
+                path,
+                &ProgramOutput::NativeTests(names.to_vec(), CodeGenerator::Own),
+            )
         }
+        [command, path, names @ ..] if command == "native-tests" => run_on_program(
+            path,
+            &ProgramOutput::NativeTests(names.to_vec(), CodeGenerator::Cranelift),
+        ),
         [command, rest @ ..] if command == "run" => match parse_run_options(rest) {
             Some((path, run)) => run_on_program(path, &ProgramOutput::Run(run)),
             None => {
@@ -280,6 +288,8 @@ enum ProgramOutput {
     /// Перевести в IR и запустить все проверки.
     Test {
         use_interpreter_only: bool,
+        /// Чем переводить в машинный код (`--own-code` — своим генератором).
+        generator: CodeGenerator,
         /// Только проверки, в полном имени которых есть этот текст.
         name_filter: Option<String>,
     },
@@ -291,15 +301,22 @@ enum ProgramOutput {
     },
     /// Внутренняя команда `flick test`: выполнить названные проверки машинным кодом в этом
     /// процессе и сообщить вывод каждой (`native-tests <путь> <имена>`).
-    NativeTests(Vec<String>),
+    NativeTests(Vec<String>, CodeGenerator),
 }
 
 /// `flick test [--interpreter] <путь> [часть имени]`.
 fn parse_test_options(arguments: &[String]) -> Option<(&str, ProgramOutput)> {
-    let (use_interpreter_only, rest) = match arguments {
-        [flag, rest @ ..] if flag == "--interpreter" => (true, rest),
-        rest => (false, rest),
-    };
+    let mut use_interpreter_only = false;
+    let mut generator = CodeGenerator::Cranelift;
+    let mut rest = arguments;
+    while let Some((first, remaining)) = rest.split_first() {
+        match first.as_str() {
+            "--interpreter" => use_interpreter_only = true,
+            "--own-code" => generator = CodeGenerator::Own,
+            _ => break,
+        }
+        rest = remaining;
+    }
     let (path, name_filter) = match rest {
         [path] => (path, None),
         [path, filter] => (path, Some(filter.clone())),
@@ -309,6 +326,7 @@ fn parse_test_options(arguments: &[String]) -> Option<(&str, ProgramOutput)> {
         path.as_str(),
         ProgramOutput::Test {
             use_interpreter_only,
+            generator,
             name_filter,
         },
     ))
@@ -325,7 +343,7 @@ impl ProgramOutput {
                 | ProgramOutput::Run(_)
                 | ProgramOutput::Test { .. }
                 | ProgramOutput::Benchmark { .. }
-                | ProgramOutput::NativeTests(_)
+                | ProgramOutput::NativeTests(..)
         )
     }
 }
@@ -399,7 +417,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         | ProgramOutput::Run(_)
         | ProgramOutput::Test { .. }
         | ProgramOutput::Benchmark { .. }
-        | ProgramOutput::NativeTests(_) => String::new(),
+        | ProgramOutput::NativeTests(..) => String::new(),
         ProgramOutput::Names => render_resolutions(program, &program_files),
         ProgramOutput::Types => render_types(typed_program, program, &program_files),
     };
@@ -569,9 +587,12 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
             }
             run_function(&module, options)
         }
-        ProgramOutput::NativeTests(names) => run_native_tests(&module, names),
+        ProgramOutput::NativeTests(names, generator) => {
+            run_native_tests(&module, names, *generator)
+        }
         ProgramOutput::Test {
             use_interpreter_only,
+            generator,
             name_filter,
         } => {
             // Только проверки самой программы: проверки библиотеки запускаются отдельно.
@@ -596,6 +617,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
                 &tests_that_stop,
                 path,
                 *use_interpreter_only,
+                *generator,
             )
         }
         ProgramOutput::Benchmark {
@@ -657,7 +679,7 @@ fn optimization_roots(
                     }),
             ),
         },
-        ProgramOutput::NativeTests(names) => {
+        ProgramOutput::NativeTests(names, _) => {
             roots.extend(
                 names
                     .iter()
@@ -1103,6 +1125,7 @@ fn run_tests(
     tests_that_stop: &[intermediate_representation::FunctionId],
     path: &str,
     use_interpreter_only: bool,
+    generator: CodeGenerator,
 ) -> ExitCode {
     screen::use_only_headless_screens();
     audio_output::use_only_silent_outputs();
@@ -1118,7 +1141,7 @@ fn run_tests(
                 .filter(|test| !tests_that_stop.contains(test))
                 .map(|test| module.functions[test.0].name.clone())
                 .collect();
-            scope.spawn(move || native_test_outputs(path, &names))
+            scope.spawn(move || native_test_outputs(path, &names, generator))
         });
         let interpreted = interpret_tests(module, tests);
         let native_outputs = match native {
@@ -1216,7 +1239,11 @@ const NATIVE_TEST_MARK: &str = "\u{1e}flick-test ";
 /// Остановка машинного кода завершает процесс — тогда проверка, на которой он
 /// остановился, считается упавшей, а остальные идут в новом процессе. Ответ — вывод
 /// каждой проверки или описание беды.
-fn native_test_outputs(path: &str, names: &[String]) -> HashMap<String, Result<String, String>> {
+fn native_test_outputs(
+    path: &str,
+    names: &[String],
+    generator: CodeGenerator,
+) -> HashMap<String, Result<String, String>> {
     let mut results = HashMap::new();
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
@@ -1232,12 +1259,12 @@ fn native_test_outputs(path: &str, names: &[String]) -> HashMap<String, Result<S
     };
     let mut remaining: &[String] = names;
     while !remaining.is_empty() {
-        let output = match std::process::Command::new(&executable)
-            .arg("native-tests")
-            .arg(path)
-            .args(remaining)
-            .output()
-        {
+        let mut command = std::process::Command::new(&executable);
+        command.arg("native-tests");
+        if generator == CodeGenerator::Own {
+            command.arg("--own-code");
+        }
+        let output = match command.arg(path).args(remaining).output() {
             Ok(output) => output,
             Err(error) => {
                 for name in remaining {
@@ -1327,7 +1354,7 @@ fn parse_native_records(
 /// `flick native-tests <путь> <имена>`: проверки машинным кодом по очереди. Перед каждой —
 /// запись о начале, после — её вывод (длина в байтах и сам вывод); остановка машинного
 /// кода завершает процесс посреди проверки, и `flick test` это видит.
-fn run_native_tests(module: &Module, names: &[String]) -> ExitCode {
+fn run_native_tests(module: &Module, names: &[String], generator: CodeGenerator) -> ExitCode {
     use std::io::Write as _;
     screen::use_only_headless_screens();
     audio_output::use_only_silent_outputs();
@@ -1342,7 +1369,7 @@ fn run_native_tests(module: &Module, names: &[String]) -> ExitCode {
             );
             continue;
         };
-        let record = match CompiledProgram::compile(module, function)
+        let record = match CompiledProgram::compile_with(module, function, generator)
             .and_then(|program| program.run_capturing_output(&[]))
         {
             Ok((_, output)) => {

@@ -70,6 +70,8 @@ struct Frame {
     jump_temporary: i32,
     /// Рабочие ячейки (по 8 байт) для промежуточных значений одной команды.
     scratch: i32,
+    /// Область одной команды: ответы среды, таблицы аргументов ядер, буферы `parallel`.
+    operation_area: i32,
     /// Ячейка скрытого адреса результата (составной результат функции).
     return_pointer: Option<i32>,
     /// Векторы-параметры: адрес пришёл в `[rbp + первое]`, сам вектор копируется в своё
@@ -231,6 +233,11 @@ impl<'a> FunctionGenerator<'a> {
         self.frame.storage[value.0]
             .map(|offset| Memory::at(Register::Rbp, offset))
             .ok_or_else(|| format!("v{} has no storage", value.0))
+    }
+
+    /// Область одной команды (не меньше 64 байт).
+    pub(super) fn operation_area(&self) -> Memory {
+        Memory::at(Register::Rbp, self.frame.operation_area)
     }
 
     /// Рабочая ячейка номер `number` (0–3).
@@ -855,6 +862,22 @@ fn plan_frame(
         }
     }
     let jump_temporary = allocate(jump_temporary_size, 16);
+    let operation_area_size = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .map(|instruction| match &instruction.operation {
+            Operation::GpuRun { arguments, .. } | Operation::GpuDraw { arguments, .. } => {
+                8 * arguments.len() as u64
+            }
+            Operation::Parallel { calls } => calls
+                .iter()
+                .map(|call| 16 + 16 * call.arguments.len() as u64)
+                .sum(),
+            _ => 0,
+        })
+        .fold(64, u64::max);
+    let operation_area = allocate(operation_area_size, 16);
     let scratch = allocate(8 * SCRATCH_SLOTS as u64, 16);
     let _ = module;
     let size = (used + call_area).next_multiple_of(16);
@@ -863,6 +886,7 @@ fn plan_frame(
         storage,
         jump_temporary,
         scratch,
+        operation_area,
         return_pointer,
         vector_parameters,
         size,

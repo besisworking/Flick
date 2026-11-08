@@ -31,13 +31,14 @@
 mod arrays;
 mod function;
 mod numbers;
+mod services;
 mod values;
 mod vectors;
 
 use std::collections::HashMap;
 
 use intermediate_representation::{
-    DataLayout, Function, FunctionId, IntegerType, IrType, Module, SourcePosition,
+    DataLayout, Function, FunctionId, IntegerType, IrType, Module, Operation, SourcePosition,
 };
 
 use crate::encoding::{
@@ -138,11 +139,7 @@ pub fn generate_program(
     entry: FunctionId,
     convention: SystemConvention,
 ) -> Result<GeneratedProgram, GenerationError> {
-    let reachable = module.reachable_from(&[entry]);
-    let functions: Vec<FunctionId> = (0..module.functions.len())
-        .filter(|index| reachable[*index])
-        .map(FunctionId)
-        .collect();
+    let functions = reachable_functions(module, entry);
     let layout = DataLayout::new(module);
     let mut program = ProgramState {
         convention,
@@ -155,6 +152,7 @@ pub fn generate_program(
         data: Vec::new(),
         texts: HashMap::new(),
         data_addresses: Vec::new(),
+        task_thunks: Vec::new(),
         trap_sites: Vec::new(),
     };
     let mut pieces = Vec::new();
@@ -177,11 +175,57 @@ pub fn generate_program(
                 message,
             }
         })?;
+    let entry_piece = pieces.len();
     pieces.push(trampoline);
-    link(program, pieces).map_err(|message| GenerationError {
+    let mut index = 0;
+    while index < program.task_thunks.len() {
+        let task = program.task_thunks[index];
+        let task_function = &module.functions[task.0];
+        let symbol = program.function_symbols[&task];
+        let thunk =
+            generate_task_thunk(&mut program, task_function, symbol).map_err(|message| {
+                GenerationError {
+                    function: task_function.name.clone(),
+                    message,
+                }
+            })?;
+        pieces.push(thunk);
+        index += 1;
+    }
+    link(program, pieces, entry_piece).map_err(|message| GenerationError {
         function: entry_function.name.clone(),
         message,
     })
+}
+
+/// Функции, до которых можно дойти из `entry` вызовами, адресами функций и задачами
+/// `parallel` (ядра видеокарты сюда не входят: их переводит `gpu_code`).
+fn reachable_functions(module: &Module, entry: FunctionId) -> Vec<FunctionId> {
+    let mut seen = vec![false; module.functions.len()];
+    seen[entry.0] = true;
+    let mut order = vec![entry];
+    let mut index = 0;
+    while index < order.len() {
+        let function = &module.functions[order[index].0];
+        index += 1;
+        for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+            let callees: Vec<FunctionId> = match &instruction.operation {
+                Operation::Call { function, .. } | Operation::FunctionAddress { function } => {
+                    vec![*function]
+                }
+                Operation::Parallel { calls } => calls.iter().map(|call| call.function).collect(),
+                _ => Vec::new(),
+            };
+            for callee in callees {
+                if !seen[callee.0] {
+                    seen[callee.0] = true;
+                    order.push(callee);
+                }
+            }
+        }
+    }
+    order.sort_unstable();
+    order
 }
 
 /// Общее для всех функций программы.
@@ -196,6 +240,8 @@ struct ProgramState {
     texts: HashMap<String, u32>,
     /// Адреса в данных: `(кусок, смещение в нём, кусок, адрес которого там лежит)`.
     data_addresses: Vec<(u32, u32, u32)>,
+    /// Задачи `parallel`, которым нужен переходник (по порядку символов после входа).
+    task_thunks: Vec<FunctionId>,
     trap_sites: Vec<SourcePosition>,
 }
 
@@ -209,6 +255,18 @@ impl ProgramState {
             }
         };
         Symbol::External(number as u32)
+    }
+
+    /// Переходник задачи `parallel` для функции: символы — после всех функций и входа.
+    fn task_thunk(&mut self, function: FunctionId) -> Symbol {
+        let number = match self.task_thunks.iter().position(|known| *known == function) {
+            Some(number) => number,
+            None => {
+                self.task_thunks.push(function);
+                self.task_thunks.len() - 1
+            }
+        };
+        Symbol::Function((self.function_symbols.len() + 1 + number) as u32)
     }
 
     /// Номер места для сообщения об остановке (0 — место неизвестно).
@@ -245,7 +303,11 @@ struct Piece {
 }
 
 /// Раскладывает куски подряд, за ними — данные и ячейки функций среды, и разрешает ссылки.
-fn link(program: ProgramState, pieces: Vec<Piece>) -> GenerationResult<GeneratedProgram> {
+fn link(
+    program: ProgramState,
+    pieces: Vec<Piece>,
+    entry_piece: usize,
+) -> GenerationResult<GeneratedProgram> {
     let mut bytes = Vec::new();
     let mut starts = Vec::new();
     for piece in &pieces {
@@ -308,7 +370,7 @@ fn link(program: ProgramState, pieces: Vec<Piece>) -> GenerationResult<Generated
     call_sites.sort_unstable();
     Ok(GeneratedProgram {
         bytes,
-        entry: *starts.last().expect("the entry piece") as u32,
+        entry: starts[entry_piece] as u32,
         external_slots,
         absolute_addresses,
         trap_sites: program.trap_sites,
@@ -371,7 +433,7 @@ fn class_of(value_type: &IrType) -> GenerationResult<ValueClass> {
 /// Наименьшая область вызова: «теневое место» Windows и запас для аргументов среды.
 const MINIMUM_CALL_AREA: u32 = 96;
 
-// ----- Вход -----
+// ----- Вход и переходники задач -----
 
 /// Регистры, которые обе системы требуют сохранить (у System V `rsi`/`rdi` не обязательны,
 /// но сохранять их дёшево и проще).
@@ -385,29 +447,24 @@ const SAVED_REGISTERS: [Register; 7] = [
     Register::R15,
 ];
 
-/// Переходник входа: `extern "C" fn(аргументы: *const u64, результат: *mut u64)`.
-/// Аргументы — по слову; у текста и массива — два (адрес и число), передаётся их адрес;
-/// `float32` приходит и уходит как `float64`; текстовый результат пишется прямо в буфер
-/// результата (его два слова — это и есть ручка текста).
-fn generate_entry(
-    program: &mut ProgramState,
-    function: &Function,
-    symbol: u32,
-) -> GenerationResult<Piece> {
-    let convention = program.convention;
-    let mut assembler = Assembler::new();
-    let parameters: Vec<&IrType> = function
-        .parameters
-        .iter()
-        .map(|parameter| function.value_type(*parameter))
-        .collect();
-    let returns_text = function.return_type == IrType::Text;
-    let result = class_of(&function.return_type)?;
-    if result == ValueClass::Composite && !returns_text {
-        return Err("only numbers, booleans and texts can be returned to the outside".to_string());
-    }
-    // Кадр: [область вызова][адрес аргументов][адрес результата][xmm6–xmm15 у Windows].
-    let call_area = (8 * (parameters.len() as u32 + 1))
+/// Кадр функции «по соглашению системы» (вход, переходник задачи): сохранённые регистры,
+/// область вызова своей функции и две ячейки для аргументов-адресов.
+struct PlatformFrame {
+    /// Смещение от `rsp` двух ячеек для адресов, пришедших в регистрах.
+    pointers: i32,
+    vector_saves: i32,
+    saved_vectors: u32,
+}
+
+/// Пролог: `rbp`, регистры, которые система требует сохранить (у Windows — и
+/// `xmm6`–`xmm15`), кадр с областью вызова на `slots` аргументов. Первые два целых
+/// аргумента системы кладутся в ячейки `pointers` и `pointers + 8`.
+fn emit_platform_prologue(
+    assembler: &mut Assembler,
+    convention: SystemConvention,
+    slots: usize,
+) -> PlatformFrame {
+    let call_area = (8 * (slots as u32 + 1))
         .max(MINIMUM_CALL_AREA)
         .next_multiple_of(16);
     let pointers = call_area as i32;
@@ -419,7 +476,6 @@ fn generate_entry(
     };
     // После `push rbp` и семи регистров `rsp` ≡ 8 (mod 16): кадр ≡ 8, чтобы выровнять.
     let frame = (call_area + 16 + 16 * saved_vectors).next_multiple_of(16) + 8;
-
     assembler.push(Register::Rbp);
     assembler.move_register(Width::Quad, Register::Rbp, Register::Rsp);
     for register in SAVED_REGISTERS {
@@ -448,10 +504,63 @@ fn generate_entry(
         Memory::at(Register::Rsp, pointers + 8),
         registers[1],
     );
+    PlatformFrame {
+        pointers,
+        vector_saves,
+        saved_vectors,
+    }
+}
 
+/// Эпилог к `emit_platform_prologue`.
+fn emit_platform_epilogue(assembler: &mut Assembler, frame: &PlatformFrame) {
+    for number in 0..frame.saved_vectors {
+        assembler.load_vector(
+            VectorRegister(6 + number as u8),
+            Memory::at(Register::Rsp, frame.vector_saves + 16 * number as i32),
+        );
+    }
+    assembler.load_address(
+        Register::Rsp,
+        Memory::at(Register::Rbp, -8 * SAVED_REGISTERS.len() as i32),
+    );
+    for register in SAVED_REGISTERS.iter().rev() {
+        assembler.pop(*register);
+    }
+    assembler.pop(Register::Rbp);
+    assembler.return_from_function();
+}
+
+/// Переходник входа: `extern "C" fn(аргументы: *const u64, результат: *mut u64)`.
+/// Аргументы — по слову; у текста и массива — два (адрес и число), передаётся их адрес;
+/// `float32` приходит и уходит как `float64`; текстовый результат пишется прямо в буфер
+/// результата (его два слова — это и есть ручка текста).
+fn generate_entry(
+    program: &mut ProgramState,
+    function: &Function,
+    symbol: u32,
+) -> GenerationResult<Piece> {
+    let mut assembler = Assembler::new();
+    let parameters: Vec<&IrType> = function
+        .parameters
+        .iter()
+        .map(|parameter| function.value_type(*parameter))
+        .collect();
+    let returns_text = function.return_type == IrType::Text;
+    let result = class_of(&function.return_type)?;
+    if (result == ValueClass::Composite && !returns_text) || matches!(result, ValueClass::Vector(_))
+    {
+        return Err("only numbers, booleans and texts can be returned to the outside".to_string());
+    }
+    let frame = emit_platform_prologue(&mut assembler, program.convention, parameters.len());
+    let pointers = frame.pointers;
     let mut slot = 0;
     if returns_text {
-        assembler.store(Width::Quad, Memory::at(Register::Rsp, 0), registers[1]);
+        assembler.load(
+            Width::Quad,
+            Register::Rax,
+            Memory::at(Register::Rsp, pointers + 8),
+        );
+        assembler.store(Width::Quad, Memory::at(Register::Rsp, 0), Register::Rax);
         slot += 1;
     }
     let mut offset = 0;
@@ -500,7 +609,7 @@ fn generate_entry(
         Memory::at(Register::Rsp, pointers + 8),
     );
     match result {
-        ValueClass::Unit | ValueClass::Composite => {}
+        ValueClass::Unit | ValueClass::Composite | ValueClass::Vector(_) => {}
         ValueClass::Float32 => {
             assembler.move_to_vector(Width::Double, VectorRegister(0), Register::Rax);
             assembler.convert_float(FloatKind::Single, VectorRegister(0), VectorRegister(0));
@@ -512,21 +621,52 @@ fn generate_entry(
         }
         _ => assembler.store(Width::Quad, Memory::at(Register::Rcx, 0), Register::Rax),
     }
-    for number in 0..saved_vectors {
-        assembler.load_vector(
-            VectorRegister(6 + number as u8),
-            Memory::at(Register::Rsp, vector_saves + 16 * number as i32),
-        );
+    emit_platform_epilogue(&mut assembler, &frame);
+    Ok(Piece {
+        code: assembler.finish()?,
+        call_sites: Vec::new(),
+    })
+}
+
+/// Переходник задачи `parallel`: `extern "C" fn(буфер: *const u8)` по соглашению системы.
+/// В буфере — по 16 байт на аргумент: значение ячейки (у составных — адрес) или вектор
+/// целиком (передаётся его адрес).
+fn generate_task_thunk(
+    program: &mut ProgramState,
+    function: &Function,
+    symbol: u32,
+) -> GenerationResult<Piece> {
+    let mut assembler = Assembler::new();
+    if class_of(&function.return_type)? == ValueClass::Composite {
+        return Err("a task that returns a composite value".to_string());
     }
-    assembler.load_address(
-        Register::Rsp,
-        Memory::at(Register::Rbp, -8 * SAVED_REGISTERS.len() as i32),
+    let frame = emit_platform_prologue(
+        &mut assembler,
+        program.convention,
+        function.parameters.len(),
     );
-    for register in SAVED_REGISTERS.iter().rev() {
-        assembler.pop(*register);
+    let mut slot = 0;
+    for parameter in &function.parameters {
+        let source = Memory::at(Register::R10, 16 * slot);
+        assembler.load(
+            Width::Quad,
+            Register::R10,
+            Memory::at(Register::Rsp, frame.pointers),
+        );
+        match class_of(function.value_type(*parameter))? {
+            ValueClass::Unit => continue,
+            ValueClass::Vector(_) => assembler.load_address(Register::Rax, source),
+            _ => assembler.load(Width::Quad, Register::Rax, source),
+        }
+        assembler.store(
+            Width::Quad,
+            Memory::at(Register::Rsp, 8 * slot),
+            Register::Rax,
+        );
+        slot += 1;
     }
-    assembler.pop(Register::Rbp);
-    assembler.return_from_function();
+    assembler.call(Symbol::Function(symbol));
+    emit_platform_epilogue(&mut assembler, &frame);
     Ok(Piece {
         code: assembler.finish()?,
         call_sites: Vec::new(),
