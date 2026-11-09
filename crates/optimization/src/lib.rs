@@ -229,8 +229,10 @@ fn simplify_repeatedly(function: &mut Function, types: TypeTable) {
         is_changed |= remove_repeated_computations(function);
         is_changed |= hoist_loop_invariants(function, types);
         is_changed |= remove_dead_code(function);
-        is_changed |= convert_branches_to_selects(function);
+        // Сначала прямые переходы для `a && b`, затем выбор: иначе условие цикла стало бы
+        // выбором, и под ним ничего не было бы известно.
         is_changed |= simplification::thread_jumps(function);
+        is_changed |= convert_branches_to_selects(function);
         let block_count = function.blocks.len();
         simplify_control_flow(function);
         is_changed |= function.blocks.len() != block_count;

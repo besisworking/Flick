@@ -681,6 +681,24 @@ impl FunctionGenerator<'_> {
             Register::Rsi,
         );
         self.assembler.store(Width::Quad, data, Register::Rax);
+        // Число (целое, дробное, `boolean`) повторяет одна команда `rep stos`: процессор
+        // заполняет память сразу широкими записями.
+        if let ArrayFill::Repeat(initial) = fill
+            && let Some(width) = self.classes[initial.0].memory_width()
+            && width.bytes() as u64 == element.size
+        {
+            self.write_to_memory(index, initial, element_type)?;
+            self.assembler.load(Width::Quad, Register::Rdi, data);
+            self.assembler.load(Width::Quad, Register::Rcx, count);
+            self.assembler.load(Width::Quad, Register::Rax, index);
+            self.assembler.emit_bytes(match width {
+                Width::Byte => &[0xF3, 0xAA],
+                Width::Word => &[0x66, 0xF3, 0xAB],
+                Width::Double => &[0xF3, 0xAB],
+                Width::Quad => &[0xF3, 0x48, 0xAB],
+            });
+            self.assembler.jump(filled);
+        }
         // Заполнение: элемент за элементом.
         self.assembler.store_immediate(Width::Quad, index, 0);
         self.assembler.bind(fill_loop);
