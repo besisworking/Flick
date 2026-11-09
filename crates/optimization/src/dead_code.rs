@@ -63,6 +63,8 @@ pub(crate) fn is_removable(operation: &Operation, value_types: &[IrType]) -> boo
         | Operation::TextHash { .. }
         | Operation::TextBytes { .. }
         | Operation::FunctionAddress { .. }
+        | Operation::InterruptEntry { .. }
+        | Operation::InterruptEntryAddress { .. }
         | Operation::PointerCast { .. }
         | Operation::TextParse { .. }
         | Operation::Math { .. }

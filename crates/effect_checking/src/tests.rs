@@ -598,6 +598,45 @@ fn only_the_processor_and_tests_call_interrupt_handlers() {
 }
 
 #[test]
+fn interrupt_entries_need_a_permission_and_cannot_be_called() {
+    let text = lines(&[
+        "module kernel.interrupts",
+        "",
+        "hardware_permissions",
+        "{",
+        "    port_io",
+        "}",
+        "",
+        "interrupt_handler touches_hardware function void OnTimer(InterruptFrame frame)",
+        "{",
+        "}",
+        "",
+        "touches_hardware function uint64 TimerEntry()",
+        "{",
+        "    mutable uint64 address = 0",
+        "    hardware",
+        "    {",
+        "        address = Processor.InterruptEntryAddress(OnTimer)",
+        "    }",
+        "    return address",
+        "}",
+        "",
+        "test TimerValue",
+        "{",
+        "    let handler = OnTimer",
+        "    handler(InterruptFrame{instructionPointer: 0, codeSegment: 8, flags: 2, stackPointer: 0, stackSegment: 16})",
+        "}",
+    ]);
+    assert_eq!(
+        short(effect_messages(&[("interrupts.flick", &text)])),
+        vec![
+            "error: using the entry address of an interrupt handler needs the permission `cpu_special_registers`, but module `kernel.interrupts` does not list it",
+            "error: `handler` is the processor's entry of an interrupt handler and cannot be called",
+        ]
+    );
+}
+
+#[test]
 fn assembly_needs_its_permission() {
     let text = lines(&[
         "module kernel.cpu",

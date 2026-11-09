@@ -559,6 +559,20 @@ impl<'a> EffectChecker<'a> {
                             ExpressionKind::Member { member, .. } => member.text.clone(),
                             _ => "this function value".to_string(),
                         };
+                        // Значение-обработчик — вход для процессора (`iretq` в конце): его
+                        // нельзя вызвать даже в проверке, только сам обработчик по имени
+                        // (вне проверок об этом скажет `check_call_effects`).
+                        let in_test = matches!(context, Context::Function(caller)
+                            if self.functions[caller].declaration.kind == syntax_tree::FunctionKind::Test);
+                        if function.effects.interrupt_handler && in_test {
+                            self.error(
+                                expression.span,
+                                format!(
+                                    "`{value_name}` is the processor's entry of an interrupt handler and cannot be called"
+                                ),
+                                Some("a `test` may call the handler itself by its name".to_string()),
+                            );
+                        }
                         self.check_call_effects(
                             expression.span,
                             effects,
@@ -802,6 +816,12 @@ impl<'a> EffectChecker<'a> {
             match self.program.symbol(owner).name.as_str() {
                 "RegionDma" => self.require_permission(span, "dma_memory", "device memory"),
                 "Port" => self.require_permission(span, "port_io", "an I/O port"),
+                "Processor" if self.program.symbol(target).name == "InterruptEntryAddress" => self
+                    .require_permission(
+                        span,
+                        "cpu_special_registers",
+                        "the entry address of an interrupt handler",
+                    ),
                 _ => {}
             }
         }

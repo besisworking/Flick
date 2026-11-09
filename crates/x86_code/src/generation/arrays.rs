@@ -84,6 +84,17 @@ impl FunctionGenerator<'_> {
                     .load_address(Register::Rax, Memory::symbol(symbol, 0));
                 self.store(result, Register::Rax)?;
             }
+            Operation::InterruptEntry { function } => {
+                let symbol = self.program.interrupt_entry(*function);
+                self.assembler
+                    .load_address(Register::Rax, Memory::symbol(symbol, 0));
+                self.store(result, Register::Rax)?;
+            }
+            // Значение-вход и есть адрес.
+            Operation::InterruptEntryAddress { entry } => {
+                self.load(Register::Rax, *entry)?;
+                self.store(result, Register::Rax)?;
+            }
             Operation::RegionCreate { capacity, for_gpu } => {
                 let name = if *for_gpu {
                     GPU_REGION_CREATE_NAME

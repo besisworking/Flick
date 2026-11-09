@@ -121,6 +121,15 @@ pub struct GeneratedProgram {
     pub call_sites: Vec<(u32, u32, u32)>,
 }
 
+/// Переходник после функций программы.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Helper {
+    /// Задача `parallel`: аргументы из таблицы среды — в область вызова.
+    Task(FunctionId),
+    /// Вход обработчика прерывания: сохранить всё, вызвать тело, `iretq`.
+    Interrupt(FunctionId),
+}
+
 /// Почему программу не удалось перевести.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerationError {
@@ -155,7 +164,7 @@ pub fn generate_program(
         data: Vec::new(),
         texts: HashMap::new(),
         data_addresses: Vec::new(),
-        task_thunks: Vec::new(),
+        helpers: Vec::new(),
         trap_sites: Vec::new(),
     };
     let mut pieces = Vec::new();
@@ -181,18 +190,20 @@ pub fn generate_program(
     let entry_piece = pieces.len();
     pieces.push(trampoline);
     let mut index = 0;
-    while index < program.task_thunks.len() {
-        let task = program.task_thunks[index];
-        let task_function = &module.functions[task.0];
-        let symbol = program.function_symbols[&task];
-        let thunk =
-            generate_task_thunk(&mut program, task_function, symbol).map_err(|message| {
-                GenerationError {
-                    function: task_function.name.clone(),
-                    message,
-                }
-            })?;
-        pieces.push(thunk);
+    while index < program.helpers.len() {
+        let helper = program.helpers[index];
+        let (Helper::Task(function) | Helper::Interrupt(function)) = helper;
+        let target = &module.functions[function.0];
+        let symbol = program.function_symbols[&function];
+        let piece = match helper {
+            Helper::Task(_) => generate_task_thunk(&mut program, target, symbol),
+            Helper::Interrupt(_) => generate_interrupt_entry(&layout, target, symbol),
+        }
+        .map_err(|message| GenerationError {
+            function: target.name.clone(),
+            message,
+        })?;
+        pieces.push(piece);
         index += 1;
     }
     link(program, pieces, entry_piece).map_err(|message| GenerationError {
@@ -213,9 +224,9 @@ fn reachable_functions(module: &Module, entry: FunctionId) -> Vec<FunctionId> {
         index += 1;
         for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
             let callees: Vec<FunctionId> = match &instruction.operation {
-                Operation::Call { function, .. } | Operation::FunctionAddress { function } => {
-                    vec![*function]
-                }
+                Operation::Call { function, .. }
+                | Operation::FunctionAddress { function }
+                | Operation::InterruptEntry { function } => vec![*function],
                 Operation::Parallel { calls } => calls.iter().map(|call| call.function).collect(),
                 _ => Vec::new(),
             };
@@ -243,8 +254,9 @@ struct ProgramState {
     texts: HashMap<String, u32>,
     /// Адреса в данных: `(кусок, смещение в нём, кусок, адрес которого там лежит)`.
     data_addresses: Vec<(u32, u32, u32)>,
-    /// Задачи `parallel`, которым нужен переходник (по порядку символов после входа).
-    task_thunks: Vec<FunctionId>,
+    /// Переходники (по порядку символов после входа): задачи `parallel` и входы
+    /// обработчиков прерываний.
+    helpers: Vec<Helper>,
     trap_sites: Vec<SourcePosition>,
 }
 
@@ -262,11 +274,20 @@ impl ProgramState {
 
     /// Переходник задачи `parallel` для функции: символы — после всех функций и входа.
     fn task_thunk(&mut self, function: FunctionId) -> Symbol {
-        let number = match self.task_thunks.iter().position(|known| *known == function) {
+        self.helper(Helper::Task(function))
+    }
+
+    /// Вход обработчика прерывания (для процессора), тоже после функций и входа.
+    fn interrupt_entry(&mut self, function: FunctionId) -> Symbol {
+        self.helper(Helper::Interrupt(function))
+    }
+
+    fn helper(&mut self, helper: Helper) -> Symbol {
+        let number = match self.helpers.iter().position(|known| *known == helper) {
             Some(number) => number,
             None => {
-                self.task_thunks.push(function);
-                self.task_thunks.len() - 1
+                self.helpers.push(helper);
+                self.helpers.len() - 1
             }
         };
         Symbol::Function((self.function_symbols.len() + 1 + number) as u32)
@@ -634,6 +655,116 @@ fn generate_entry(
 /// Переходник задачи `parallel`: `extern "C" fn(буфер: *const u8)` по соглашению системы.
 /// В буфере — по 16 байт на аргумент: значение ячейки (у составных — адрес) или вектор
 /// целиком (передаётся его адрес).
+/// Вход обработчика прерывания. Процессор положил на стек (выровненный им по 16)
+/// `ss, rsp, rflags, cs, rip` и, у некоторых исключений, код ошибки. Вход сохраняет все
+/// регистры общего назначения и `ymm0`–`ymm15` целиком (тело — обычная функция Flick и
+/// может менять любые), вызывает тело с адресом рамки (`InterruptFrame` — те же пять
+/// слов по порядку) и кодом ошибки, всё восстанавливает и возвращается `iretq`.
+fn generate_interrupt_entry(
+    layout: &DataLayout,
+    function: &Function,
+    symbol: u32,
+) -> GenerationResult<Piece> {
+    const GENERAL: [Register; 14] = [
+        Register::Rax,
+        Register::Rcx,
+        Register::Rdx,
+        Register::Rbx,
+        Register::Rsi,
+        Register::Rdi,
+        Register::R8,
+        Register::R9,
+        Register::R10,
+        Register::R11,
+        Register::R12,
+        Register::R13,
+        Register::R14,
+        Register::R15,
+    ];
+    const VECTOR_SAVES: i32 = 16 * 32;
+    // Область вызова тела — как у других вызовов (кратна 32: сохранения `ymm` выровнены).
+    const CALL_AREA: i32 = MINIMUM_CALL_AREA as i32;
+    let has_error_code = match function.parameters.as_slice() {
+        [frame] => {
+            check_interrupt_frame(layout, function.value_type(*frame))?;
+            false
+        }
+        [frame, code] => {
+            check_interrupt_frame(layout, function.value_type(*frame))?;
+            if !matches!(function.value_type(*code), IrType::Integer(integer) if integer.bits == 64)
+            {
+                return Err("the error code of an interrupt handler is not `uint64`".to_string());
+            }
+            true
+        }
+        _ => return Err("an interrupt handler takes the frame and the error code".to_string()),
+    };
+    let mut assembler = Assembler::new();
+    assembler.push(Register::Rbp);
+    assembler.move_register(Width::Quad, Register::Rbp, Register::Rsp);
+    for register in GENERAL {
+        assembler.push(register);
+    }
+    assembler.arithmetic_immediate(ArithmeticOperation::And, Width::Quad, Register::Rsp, -32);
+    assembler.arithmetic_immediate(
+        ArithmeticOperation::Subtract,
+        Width::Quad,
+        Register::Rsp,
+        VECTOR_SAVES + CALL_AREA,
+    );
+    for number in 0..16u8 {
+        assembler.store_wide_vector(
+            Memory::at(Register::Rsp, CALL_AREA + 32 * i32::from(number)),
+            VectorRegister(number),
+        );
+    }
+    // Рамка — над кодом ошибки (если он есть) и сохранённым `rbp`.
+    let frame_offset = if has_error_code { 16 } else { 8 };
+    assembler.load_address(Register::Rax, Memory::at(Register::Rbp, frame_offset));
+    assembler.store(Width::Quad, Memory::at(Register::Rsp, 0), Register::Rax);
+    if has_error_code {
+        assembler.load(Width::Quad, Register::Rax, Memory::at(Register::Rbp, 8));
+        assembler.store(Width::Quad, Memory::at(Register::Rsp, 8), Register::Rax);
+    }
+    assembler.clear_direction();
+    assembler.call(Symbol::Function(symbol));
+    for number in 0..16u8 {
+        assembler.load_wide_vector(
+            VectorRegister(number),
+            Memory::at(Register::Rsp, CALL_AREA + 32 * i32::from(number)),
+        );
+    }
+    assembler.load_address(
+        Register::Rsp,
+        Memory::at(Register::Rbp, -8 * GENERAL.len() as i32),
+    );
+    for register in GENERAL.iter().rev() {
+        assembler.pop(*register);
+    }
+    assembler.pop(Register::Rbp);
+    if has_error_code {
+        assembler.arithmetic_immediate(ArithmeticOperation::Add, Width::Quad, Register::Rsp, 8);
+    }
+    assembler.interrupt_return();
+    Ok(Piece {
+        code: assembler.finish()?,
+        call_sites: Vec::new(),
+    })
+}
+
+/// `InterruptFrame` лежит в памяти так же, как его кладёт процессор: пять слов подряд.
+fn check_interrupt_frame(layout: &DataLayout, frame: &IrType) -> GenerationResult<()> {
+    let IrType::Struct(id) = frame else {
+        return Err(
+            "the first parameter of an interrupt handler is not `InterruptFrame`".to_string(),
+        );
+    };
+    if layout.structs[id.0].field_offsets != [0, 8, 16, 24, 32] {
+        return Err("`InterruptFrame` is not five words in the processor's order".to_string());
+    }
+    Ok(())
+}
+
 fn generate_task_thunk(
     program: &mut ProgramState,
     function: &Function,

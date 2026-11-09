@@ -175,6 +175,10 @@ fn floats() {
         "{load} vmovaps xmm1, xmm15", "c4c17828cf", |a| a.move_vector(x(1), x(15));
         "vmovdqu xmm6, xmmword ptr [rsp + 32]", "c5fa6f742420", |a| a.load_vector(x(6), Memory::at(Rsp, 32));
         "vmovdqu xmmword ptr [rbp - 160], xmm15", "c57a7fbd60ffffff", |a| a.store_vector(Memory::at(Rbp, -160), x(15));
+        "vmovdqu ymm6, ymmword ptr [rsp + 64]", "c5fe6f742440", |a| a.load_wide_vector(x(6), Memory::at(Rsp, 64));
+        "vmovdqu ymmword ptr [rsp + 480], ymm15", "c57e7fbc24e0010000", |a| a.store_wide_vector(Memory::at(Rsp, 480), x(15));
+        "cld", "fc", |a| a.clear_direction();
+        "iretq", "48cf", |a| a.interrupt_return();
         "vmovd xmm0, eax", "c5f96ec0", |a| a.move_to_vector(Double, x(0), Rax);
         "vinsertps xmm1, xmm2, xmm3, 0x10", "c4e36921cb10", |a| a.insert_float_lane(x(1), x(2), x(3), 0, 1, 0);
         "vcmpltss xmm0, xmm7, xmm12", "c4c142c2c401", |a| a.compare_floats_to_mask(FloatKind::Single, x(0), x(7), x(12), 1);

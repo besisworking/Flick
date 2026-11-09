@@ -106,6 +106,8 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::TextHash { .. }
         | Operation::TextBytes { .. }
         | Operation::FunctionAddress { .. }
+        | Operation::InterruptEntry { .. }
+        | Operation::InterruptEntryAddress { .. }
         | Operation::PointerCast { .. }
         | Operation::TextParse { .. }
         | Operation::Math { .. }

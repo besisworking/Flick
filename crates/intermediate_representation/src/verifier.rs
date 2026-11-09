@@ -1450,7 +1450,7 @@ impl FunctionVerifier<'_> {
                 let return_type = callee.return_type.clone();
                 self.expect_result(&result_type, &return_type);
             }
-            Operation::FunctionAddress { function } => {
+            Operation::FunctionAddress { function } | Operation::InterruptEntry { function } => {
                 let Some(callee) = self.module.functions.get(function.0) else {
                     self.error(format!("function {} does not exist", function.0));
                     return;
@@ -1464,6 +1464,12 @@ impl FunctionVerifier<'_> {
                     return_type: callee.return_type.clone(),
                 }));
                 self.expect_result(&result_type, &expected);
+            }
+            Operation::InterruptEntryAddress { entry } => {
+                if !matches!(self.value_type(*entry), IrType::Function(_)) {
+                    self.error(format!("v{} is not an interrupt entry", entry.0));
+                }
+                self.expect_result(&result_type, &IrType::Integer(crate::IntegerType::INDEX));
             }
             Operation::PointerCast { pointer } => {
                 if !matches!(self.value_type(*pointer), IrType::Pointer(_))

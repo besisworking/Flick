@@ -15,6 +15,9 @@ use intermediate_representation::{
 
 use crate::value::{Address, Value};
 
+/// Условные адреса входов обработчиков прерываний в интерпретаторе.
+const INTERPRETER_INTERRUPT_ENTRIES: i128 = 0x7F00_0000_0000;
+
 /// Остановка программы. В языке это определённое поведение, а не «что получится».
 #[derive(Debug, Clone, PartialEq)]
 pub enum Trap {
@@ -1198,7 +1201,19 @@ impl<'module> Machine<'module> {
                 let elements = vec![initial; usize::try_from(count).unwrap_or(0)];
                 self.allocate_in_region(&region, elements, &element_type, *result)
             }
-            Operation::FunctionAddress { function } => Ok(Value::Function(*function)),
+            Operation::FunctionAddress { function } | Operation::InterruptEntry { function } => {
+                Ok(Value::Function(*function))
+            }
+            // Настоящего входа у интерпретатора нет: адрес — условный, но у каждого
+            // обработчика свой и постоянный.
+            Operation::InterruptEntryAddress { entry } => match get(values, *entry)? {
+                Value::Function(function) => Ok(Value::Integer(
+                    INTERPRETER_INTERRUPT_ENTRIES + 16 * function.0 as i128,
+                )),
+                _ => Err(Trap::MalformedProgram(
+                    "an interrupt entry address of a non-function".to_string(),
+                )),
+            },
             Operation::PointerCast { pointer } => get(values, *pointer),
             // Вызовы и `parallel` выполняет `advance`: у них свой стек.
             Operation::Call { .. }

@@ -343,7 +343,17 @@ impl Lowerer<'_> {
                 }
                 let function = self.request_function(symbol, &substitution);
                 let value_type = self.expression_ir_type(state, expression)?;
-                Ok(self.append(state, Operation::FunctionAddress { function }, value_type))
+                // Обработчик прерывания как значение — вход для процессора, а не тело.
+                let is_interrupt_handler = matches!(
+                    self.expression_type(state, expression),
+                    type_checking::Type::Function(signature) if signature.effects.interrupt_handler
+                );
+                let operation = if is_interrupt_handler {
+                    Operation::InterruptEntry { function }
+                } else {
+                    Operation::FunctionAddress { function }
+                };
+                Ok(self.append(state, operation, value_type))
             }
             _ => unsupported(name.span, format!("using `{}` as a value", name.text)),
         }
@@ -2241,6 +2251,20 @@ impl Lowerer<'_> {
         }
         if name == "WaitUntil" {
             return self.lower_wait_until(state, arguments, expression, result_type);
+        }
+        if name == "InterruptEntryAddress" {
+            let [handler] = arguments else {
+                return unsupported(
+                    expression.span,
+                    "`Processor.InterruptEntryAddress` without a handler",
+                );
+            };
+            let entry = self.lower_expression(state, &handler.value)?;
+            return Ok(self.append(
+                state,
+                Operation::InterruptEntryAddress { entry },
+                result_type,
+            ));
         }
         if matches!(
             name.as_str(),

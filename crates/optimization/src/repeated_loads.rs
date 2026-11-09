@@ -166,6 +166,8 @@ pub(crate) fn write_of(operation: &Operation) -> Write {
         | Operation::ArraySlice { .. }
         | Operation::ConstantArray { .. }
         | Operation::FunctionAddress { .. }
+        | Operation::InterruptEntry { .. }
+        | Operation::InterruptEntryAddress { .. }
         | Operation::TimestampCounterFrequency
         | Operation::ProcessorFeatures
         | Operation::ReadTimestampCounter

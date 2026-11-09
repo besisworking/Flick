@@ -369,7 +369,8 @@ impl Module {
                 for instruction in &block.instructions {
                     match &instruction.operation {
                         Operation::Call { function, .. }
-                        | Operation::FunctionAddress { function } => visit(*function, &mut pending),
+                        | Operation::FunctionAddress { function }
+                        | Operation::InterruptEntry { function } => visit(*function, &mut pending),
                         Operation::Parallel { calls } => {
                             for call in calls {
                                 visit(call.function, &mut pending);
@@ -1031,6 +1032,17 @@ pub enum Operation {
     FunctionAddress {
         function: FunctionId,
     },
+    /// Обработчик прерывания как значение: адрес входа для процессора (таблица прерываний),
+    /// а не тела. Вход сохраняет регистры, вызывает тело (`function`) с рамкой прерывания и
+    /// кодом ошибки и возвращается командой `iretq`. Строит его только свой генератор.
+    InterruptEntry {
+        function: FunctionId,
+    },
+    /// `Processor.InterruptEntryAddress(handler)`: адрес входа (`InterruptEntry`) числом —
+    /// для шлюза таблицы прерываний.
+    InterruptEntryAddress {
+        entry: ValueId,
+    },
     /// Тот же адрес как указатель на другой тип: значение `dynamic` хранит адрес копии
     /// без типа (`ptr<unit>`), а переходник метода возвращает ему тип.
     PointerCast {
@@ -1454,7 +1466,8 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
             visit(if_false);
         }
         Operation::KeepValue { value } => visit(value),
-        Operation::FunctionAddress { .. } => {}
+        Operation::FunctionAddress { .. } | Operation::InterruptEntry { .. } => {}
+        Operation::InterruptEntryAddress { entry } => visit(entry),
         Operation::PointerCast { pointer } => visit(pointer),
         Operation::CallIndirect { callee, arguments } => {
             visit(callee);

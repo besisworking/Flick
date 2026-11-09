@@ -488,6 +488,16 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
                 .get(function.0)
                 .map_or("?", |function| function.name.as_str())
         ),
+        Operation::InterruptEntry { function } => format!(
+            "interrupt_entry {}",
+            module
+                .functions
+                .get(function.0)
+                .map_or("?", |function| function.name.as_str())
+        ),
+        Operation::InterruptEntryAddress { entry } => {
+            format!("interrupt_entry_address v{}", entry.0)
+        }
         Operation::PointerCast { pointer } => format!("pointer_cast v{}", pointer.0),
         Operation::CallIndirect { callee, arguments } => {
             format!("call_indirect v{}({})", callee.0, values(arguments))

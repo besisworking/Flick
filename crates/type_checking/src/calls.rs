@@ -496,6 +496,9 @@ impl Checker<'_> {
         if Some(owner) == self.library.hash {
             return self.hash_call(arguments, span);
         }
+        if Some(owner) == self.library.processor && method_name == "InterruptEntryAddress" {
+            return self.interrupt_entry_call(arguments, span);
+        }
         if Some(owner) == self.library.benchmark {
             return self.keep_call(arguments, span);
         }
@@ -2686,6 +2689,45 @@ impl Checker<'_> {
     }
 
     /// `Benchmark.Keep(value)`: число или `boolean`, которые замер «использует».
+    /// `Processor.InterruptEntryAddress(handler)`: адрес входа обработчика прерывания
+    /// (`uint64`) — для шлюза таблицы прерываний. Только в `hardware`.
+    fn interrupt_entry_call(&mut self, arguments: &[Argument], span: Span) -> Type {
+        if self.hardware_depth == 0 {
+            self.error(
+                span,
+                "`Processor.InterruptEntryAddress` can only be used inside `hardware`".to_string(),
+                Some("wrap it: `hardware { ... }`".to_string()),
+            );
+        }
+        let [argument] = arguments else {
+            self.error(
+                span,
+                "`Processor.InterruptEntryAddress` takes one interrupt handler".to_string(),
+                None,
+            );
+            self.check_loose_arguments(arguments);
+            return Type::Primitive(Primitive::UInt64);
+        };
+        let handler_type = self.check_expression(&argument.value, None);
+        let is_handler = handler_type.is_error()
+            || matches!(&handler_type, Type::Function(function) if function.effects.interrupt_handler);
+        if !is_handler {
+            let message = format!(
+                "`Processor.InterruptEntryAddress` takes an interrupt handler, found `{}`",
+                self.describe(&handler_type)
+            );
+            self.error(
+                argument.value.span,
+                message,
+                Some(
+                    "declare the handler as `interrupt_handler touches_hardware function`"
+                        .to_string(),
+                ),
+            );
+        }
+        Type::Primitive(Primitive::UInt64)
+    }
+
     fn keep_call(&mut self, arguments: &[Argument], span: Span) -> Type {
         let [argument] = arguments else {
             self.error(span, "`Benchmark.Keep` takes one value".to_string(), None);

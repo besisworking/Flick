@@ -2822,6 +2822,37 @@ fn assembly_commands_touch_only_declared_registers() {
 }
 
 #[test]
+fn interrupt_entry_addresses_take_handlers() {
+    assert_eq!(
+        analyze_one(&[
+            "interrupt_handler touches_hardware function void OnTimer(InterruptFrame frame)",
+            "{",
+            "}",
+            "",
+            "function void Plain()",
+            "{",
+            "}",
+            "",
+            "touches_hardware function uint64 Entries()",
+            "{",
+            "    let outside = Processor.InterruptEntryAddress(OnTimer)",
+            "    mutable uint64 total = 0",
+            "    hardware",
+            "    {",
+            "        total = Processor.InterruptEntryAddress(OnTimer) + Processor.InterruptEntryAddress(Plain)",
+            "    }",
+            "    return total + outside",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `Processor.InterruptEntryAddress` can only be used inside `hardware`",
+            "error: `Processor.InterruptEntryAddress` takes an interrupt handler, found `function void()`",
+        ]
+    );
+}
+
+#[test]
 fn cleanup_methods_and_release_rules() {
     assert_eq!(
         analyze_one(&[

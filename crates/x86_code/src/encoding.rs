@@ -1454,6 +1454,46 @@ impl Assembler {
         );
     }
 
+    /// `vmovdqu` 256 бит (весь `ymm`) регистр ← память.
+    pub fn load_wide_vector(&mut self, destination: VectorRegister, source: Memory) {
+        self.encode_vex(
+            OpcodeMap::Map0F,
+            2,
+            false,
+            true,
+            0x6F,
+            destination.0,
+            0,
+            VectorOrGeneral::Memory(source),
+            &[],
+        );
+    }
+
+    /// `vmovdqu` 256 бит память ← регистр (весь `ymm`).
+    pub fn store_wide_vector(&mut self, destination: Memory, source: VectorRegister) {
+        self.encode_vex(
+            OpcodeMap::Map0F,
+            2,
+            false,
+            true,
+            0x7F,
+            source.0,
+            0,
+            VectorOrGeneral::Memory(destination),
+            &[],
+        );
+    }
+
+    /// `cld`: строковые команды идут вперёд (так требует соглашение о вызовах).
+    pub fn clear_direction(&mut self) {
+        self.bytes.push(0xFC);
+    }
+
+    /// `iretq`: возврат из прерывания (rip, cs, rflags, rsp, ss со стека).
+    pub fn interrupt_return(&mut self) {
+        self.bytes.extend_from_slice(&[0x48, 0xCF]);
+    }
+
     /// `vmovd`/`vmovq` регистр SIMD ← регистр общего назначения (младшие 32 или 64 бита,
     /// остальное — нули).
     pub fn move_to_vector(&mut self, width: Width, destination: VectorRegister, source: Register) {

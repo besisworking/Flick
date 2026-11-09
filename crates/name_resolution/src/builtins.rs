@@ -437,13 +437,15 @@ pub(crate) const ATOMIC_METHODS: [&str; 12] = [
 /// Встроенные функции процессора: `Processor.ReadTimestampCounter()` — счётчик тактов,
 /// `Processor.Pause()` — подсказка процессору внутри цикла ожидания, `Processor.Features()` —
 /// биты возможностей процессора (разбирает `standard.processor`), `Processor.MemoryBarrier()` —
-/// барьер памяти.
-pub(crate) const PROCESSOR_METHODS: [&str; 5] = [
+/// барьер памяти, `Processor.InterruptEntryAddress(handler)` — адрес входа обработчика
+/// прерывания для таблицы прерываний.
+pub(crate) const PROCESSOR_METHODS: [&str; 6] = [
     "ReadTimestampCounter",
     "Pause",
     "WaitUntil",
     "Features",
     "MemoryBarrier",
+    "InterruptEntryAddress",
 ];
 
 /// Вывод на экран: `Console.Print(value)`, `Console.PrintLine(value)`, `Console.PrintLine()`,

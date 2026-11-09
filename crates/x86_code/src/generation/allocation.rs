@@ -648,6 +648,8 @@ fn calls_function(function: &Function, classes: &[ValueClass], operation: &Opera
         | Operation::ArraySlice { .. }
         | Operation::ConstantArray { .. }
         | Operation::FunctionAddress { .. }
+        | Operation::InterruptEntry { .. }
+        | Operation::InterruptEntryAddress { .. }
         | Operation::TextByteCount { .. }
         | Operation::TextPart { .. }
         | Operation::TextBytes { .. }

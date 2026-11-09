@@ -1850,6 +1850,12 @@ impl Translator<'_, '_> {
             // Регистры устройств: атомарные обращения. Cranelift не склеивает, не убирает и
             // не переставляет их (обычные загрузки он вправе объединить), а на x86-64 чтение —
             // обычная команда `mov`.
+            Operation::InterruptEntry { .. } | Operation::InterruptEntryAddress { .. } => {
+                return Err(
+                    "interrupt entries are built only by our own code generator (run without `--cranelift`)"
+                        .to_string(),
+                );
+            }
             Operation::Assembly { .. } => {
                 return Err(
                     "`assembly` runs only in our own code generator (Cranelift cannot insert the commands; run without `--cranelift`)"
