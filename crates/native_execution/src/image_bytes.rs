@@ -39,6 +39,7 @@ impl Writer {
         self.wide(value.unwrap_or(0));
     }
 
+    #[cfg(feature = "compiler")]
     pub(crate) fn chunk(&mut self, bytes: &[u8]) {
         self.number(bytes.len() as u32);
         self.bytes.extend_from_slice(bytes);

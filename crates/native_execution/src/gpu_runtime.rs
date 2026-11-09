@@ -21,7 +21,7 @@ use gpu_device::{
     SharedSpan,
 };
 use intermediate_representation::{DataLayout, IrType, Module};
-use machine_code::RuntimeTrap;
+use runtime_interface::RuntimeTrap;
 
 mod image;
 

@@ -1,0 +1,16 @@
+[package]
+name = "program_runtime"
+version.workspace = true
+edition.workspace = true
+
+# Среда выполнения готовых программ (`flick build`): находит машинный код программы в своём
+# исполняемом файле и выполняет его. Без компилятора: на нём держится маленький
+# `flick_runtime` (исполняемый файл в крейте `driver`).
+[dependencies]
+native_execution = { path = "../native_execution", default-features = false }
+executable_image = { path = "../executable_image" }
+gpu_device = { path = "../gpu_device" }
+screen = { path = "../screen" }
+
+[lints]
+workspace = true

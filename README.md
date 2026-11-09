@@ -50,6 +50,7 @@ crates/
   machine_code/   перевод IR в машинный код через Cranelift (`--cranelift`, другие машины)
   native_execution/ запуск машинного кода в памяти (единственное место с `unsafe`)
   executable_image/ программа внутри исполняемого файла: секция `.flick` у PE, хвост у ELF
+  program_runtime/ запуск готовой программы — основа маленького `flick_runtime`
   interpreter/    выполнение IR (проверка смысла программ до появления бэкенда)
   gpu_code/       перевод IR в SPIR-V для видеокарты и свой исполнитель SPIR-V
   program_checking/ проверка программы целиком (общая для `flick` и сервера языка)
@@ -105,6 +106,8 @@ cargo run --bin flick -- gpu examples/gpu gallery.spv
 
 `flick build [-o <файл>] <путь>` собирает готовый исполняемый файл программы (её `Main`):
 он запускается сам, без компилятора и исходников (`docs/codegen-v1.md`, «Готовая программа»).
+Основа готового файла — `flick_runtime` (~1,5 МБ) рядом с `flick`: его собирает
+`cargo build --release` (одна команда `cargo run --bin flick` собирает только `flick`).
 
 Стандартная библиотека на самом Flick (`library/standard`, `docs/standard-library-v1.md`)
 встроена в компилятор: `import standard.collections.RingQueue`.

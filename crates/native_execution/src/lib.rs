@@ -14,26 +14,34 @@
 //! Rust через кадры машинного кода нельзя, поэтому остановка проверяется тестами в
 //! отдельном процессе (`flick run --native`).
 
+#[cfg(feature = "compiler")]
 use cranelift_codegen::settings::{self, Configurable};
+#[cfg(feature = "compiler")]
 use cranelift_jit::{JITBuilder, JITModule};
+#[cfg(feature = "compiler")]
 use cranelift_module::default_libcall_names;
-use intermediate_representation::{FunctionId, IrType, Module, text_format};
+#[cfg(feature = "compiler")]
+use intermediate_representation::{FunctionId, Module};
+use intermediate_representation::{IrType, text_format};
+#[cfg(feature = "compiler")]
 use machine_code::{
+    CodeGenerationError, compile_functions, define_entry_trampoline, reachable_functions,
+};
+use runtime_interface::{
     AUDIO_CLOSE_NAME, AUDIO_FRAMES_WANTED_NAME, AUDIO_IS_OPEN_NAME, AUDIO_OPEN_NAME,
-    AUDIO_WRITE_NAME, CLOCK_READ_NAME, CLOCK_SLEEP_NAME, CodeGenerationError, DMA_ALLOCATE_NAME,
-    DMA_RELEASE_NAME, FILE_CHANGE_NAME, FILE_EXISTS_NAME, FILE_READ_NAME, FILE_WRITE_NAME,
-    FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, GAMEPAD_AXIS_NAME, GAMEPAD_QUERY_NAME,
-    GAMEPAD_VIBRATE_NAME, KEEP_VALUE_NAME, NETWORK_RESOLVE_NAME, NETWORK_RESOLVED_ADDRESS_NAME,
-    NETWORK_UDP_CLOSE_NAME, NETWORK_UDP_OPEN_NAME, NETWORK_UDP_PORT_NAME, NETWORK_UDP_RECEIVE_NAME,
-    NETWORK_UDP_SEND_NAME, NETWORK_UDP_SENDER_NAME, PAUSE_PROCESSOR_NAME, PORT_READ_NAME,
-    PORT_WRITE_NAME, PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME,
-    PRINT_TEXT_NAME, PRINT_VECTOR_NAME, PROCESSOR_FEATURES_NAME, READ_TIMESTAMP_COUNTER_NAME,
-    REGION_CREATE_NAME, REGION_PARTITION_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap,
-    SCREEN_CLOSE_NAME, SCREEN_MOUSE_NAME, SCREEN_OPEN_NAME, SCREEN_QUERY_NAME, SCREEN_SHOW_NAME,
+    AUDIO_WRITE_NAME, CLOCK_READ_NAME, CLOCK_SLEEP_NAME, DMA_ALLOCATE_NAME, DMA_RELEASE_NAME,
+    FILE_CHANGE_NAME, FILE_EXISTS_NAME, FILE_READ_NAME, FILE_WRITE_NAME, FLOAT32_REMAINDER_NAME,
+    FLOAT64_REMAINDER_NAME, GAMEPAD_AXIS_NAME, GAMEPAD_QUERY_NAME, GAMEPAD_VIBRATE_NAME,
+    KEEP_VALUE_NAME, NETWORK_RESOLVE_NAME, NETWORK_RESOLVED_ADDRESS_NAME, NETWORK_UDP_CLOSE_NAME,
+    NETWORK_UDP_OPEN_NAME, NETWORK_UDP_PORT_NAME, NETWORK_UDP_RECEIVE_NAME, NETWORK_UDP_SEND_NAME,
+    NETWORK_UDP_SENDER_NAME, PAUSE_PROCESSOR_NAME, PORT_READ_NAME, PORT_WRITE_NAME,
+    PRINT_BOOLEAN_NAME, PRINT_FLOAT_NAME, PRINT_INTEGER_NAME, PRINT_NEWLINE_NAME, PRINT_TEXT_NAME,
+    PRINT_VECTOR_NAME, PROCESSOR_FEATURES_NAME, READ_TIMESTAMP_COUNTER_NAME, REGION_CREATE_NAME,
+    REGION_PARTITION_NAME, REGION_RELEASE_NAME, RUN_PARALLEL_NAME, RuntimeTrap, SCREEN_CLOSE_NAME,
+    SCREEN_MOUSE_NAME, SCREEN_OPEN_NAME, SCREEN_QUERY_NAME, SCREEN_SHOW_NAME,
     SCREEN_TYPED_TEXT_NAME, TEXT_CONCATENATE_NAME, TEXT_FORMAT_NAME, TEXT_FROM_BYTES_NAME,
     TEXT_HASH_NAME, TEXT_ORDER_NAME, TEXT_PARSE_NAME, TEXT_TEMPORARY_MARK_NAME,
     TEXT_TEMPORARY_RELEASE_NAME, TIMESTAMP_COUNTER_FREQUENCY_NAME, TRAP_HANDLER_NAME,
-    compile_functions, define_entry_trampoline, reachable_functions,
 };
 
 mod code_memory;
@@ -65,10 +73,12 @@ pub enum NativeValue {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionError {
     /// Какие-то функции пока нельзя перевести в машинный код.
+    #[cfg(feature = "compiler")]
     Compilation(Vec<CodeGenerationError>),
     /// Процессор не поддерживается или аргументы не подходят.
     Setup(String),
     /// Свой генератор кода (`x86_code`) пока не умеет перевести программу.
+    #[cfg(feature = "compiler")]
     OwnGeneration(x86_code::GenerationError),
 }
 
@@ -118,6 +128,7 @@ pub fn own_code_runs_here() -> bool {
 impl std::fmt::Display for ExecutionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(feature = "compiler")]
             ExecutionError::Compilation(errors) => {
                 let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
                 write!(
@@ -127,6 +138,7 @@ impl std::fmt::Display for ExecutionError {
                 )
             }
             ExecutionError::Setup(message) => write!(formatter, "{message}"),
+            #[cfg(feature = "compiler")]
             ExecutionError::OwnGeneration(error) => {
                 write!(formatter, "the own code generator cannot compile {error}")
             }
@@ -1355,6 +1367,7 @@ extern "C" fn flick_runtime_float64_remainder(left: f64, right: f64) -> f64 {
 /// Кто владеет памятью с кодом (значение только держит её, пока жива программа).
 #[allow(dead_code)]
 enum CodeOwner {
+    #[cfg(feature = "compiler")]
     Cranelift(Box<JITModule>),
     Own(code_memory::ExecutableMemory),
 }
@@ -1374,6 +1387,7 @@ pub struct CompiledProgram {
 }
 
 impl CompiledProgram {
+    #[cfg(feature = "compiler")]
     /// Переводит функцию и всё, что она вызывает, в машинный код.
     pub fn compile(
         module: &Module,
@@ -1420,6 +1434,7 @@ impl CompiledProgram {
         })
     }
 
+    #[cfg(feature = "compiler")]
     /// Переводит функцию выбранным генератором кода.
     pub fn compile_with(
         module: &Module,
@@ -1432,6 +1447,7 @@ impl CompiledProgram {
         }
     }
 
+    #[cfg(feature = "compiler")]
     /// Переводит функцию своим генератором (`x86_code`).
     fn compile_own(
         module: &Module,
@@ -1440,6 +1456,7 @@ impl CompiledProgram {
         CompiledProgram::load(own_parts(module, function)?)
     }
 
+    #[cfg(feature = "compiler")]
     /// Программа своего генератора байтами — для готового исполняемого файла
     /// (`flick build`); обратно — `from_image`.
     /// `gpu` — план видеокарты, если у программы есть ядра или шейдеры.
@@ -1568,6 +1585,7 @@ pub(crate) struct OwnProgram {
     pub(crate) gpu: Option<Vec<u8>>,
 }
 
+#[cfg(feature = "compiler")]
 /// Переводит функцию и всё, что она вызывает, своим генератором.
 fn own_parts(module: &Module, function: FunctionId) -> Result<OwnProgram, ExecutionError> {
     let generated = x86_code::generate_program(
@@ -1608,6 +1626,7 @@ fn own_parts(module: &Module, function: FunctionId) -> Result<OwnProgram, Execut
     })
 }
 
+#[cfg(feature = "compiler")]
 /// Переводит функцию в машинный код и сразу выполняет её.
 pub fn run_function(
     module: &Module,
@@ -1617,6 +1636,7 @@ pub fn run_function(
     CompiledProgram::compile(module, function)?.run(arguments)
 }
 
+#[cfg(feature = "compiler")]
 fn create_jit_module() -> Result<JITModule, ExecutionError> {
     let mut flags = settings::builder();
     let setup = |error: String| ExecutionError::Setup(error);
@@ -1739,7 +1759,7 @@ fn runtime_functions() -> Vec<(&'static str, *const u8)> {
             flick_runtime_network_resolve as *const u8,
         ),
         (
-            machine_code::NETWORK_TCP_NAME,
+            runtime_interface::NETWORK_TCP_NAME,
             flick_runtime_network_tcp as *const u8,
         ),
         (
@@ -1787,19 +1807,19 @@ fn runtime_functions() -> Vec<(&'static str, *const u8)> {
             flick_runtime_processor_features as *const u8,
         ),
         (
-            machine_code::GPU_RUN_NAME,
+            runtime_interface::GPU_RUN_NAME,
             gpu_runtime::flick_runtime_gpu_run as *const u8,
         ),
         (
-            machine_code::GPU_REGION_CREATE_NAME,
+            runtime_interface::GPU_REGION_CREATE_NAME,
             gpu_runtime::flick_runtime_gpu_region_create as *const u8,
         ),
         (
-            machine_code::GPU_DRAW_NAME,
+            runtime_interface::GPU_DRAW_NAME,
             gpu_runtime::flick_runtime_gpu_draw as *const u8,
         ),
         (
-            machine_code::GPU_HOST_ACCESS_NAME,
+            runtime_interface::GPU_HOST_ACCESS_NAME,
             gpu_runtime::flick_runtime_gpu_host_access as *const u8,
         ),
         (
@@ -1902,7 +1922,7 @@ fn call_trampoline(address: *const u8, arguments: &[u64], result: &mut [u64; 2])
 /// Переходник входа по соглашению Windows проверяется и на Linux: Rust умеет вызывать
 /// функции `extern "win64"`. Так ошибка в сохранении регистров Windows видна до запуска на
 /// Windows.
-#[cfg(all(test, target_arch = "x86_64", not(windows)))]
+#[cfg(all(test, feature = "compiler", target_arch = "x86_64", not(windows)))]
 mod windows_convention_tests {
     use super::*;
     use intermediate_representation::{

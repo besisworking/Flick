@@ -4,6 +4,9 @@
 //! Входы, на которых программа останавливается, проверяются в тестах `flick run`
 //! (остановка машинного кода завершает процесс).
 
+// Нужен перевод в машинный код (возможность `compiler`, она включена по умолчанию).
+#![cfg(feature = "compiler")]
+
 use intermediate_representation::Module;
 use interpreter::{Machine, Value};
 use name_resolution::{ProgramFile, resolve_names};

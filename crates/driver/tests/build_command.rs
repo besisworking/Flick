@@ -55,6 +55,23 @@ fn built_programs_run_with_their_command_line() {
         ],
     );
     let executable = build(&folder);
+    // Основа — маленький `flick_runtime` (его собирает Cargo вместе с `flick`), а не
+    // компилятор целиком.
+    let size = std::fs::metadata(&executable).expect("файл есть").len();
+    let compiler_size = std::fs::metadata(env!("CARGO_BIN_EXE_flick"))
+        .expect("flick есть")
+        .len();
+    assert!(
+        size < compiler_size,
+        "the built program ({size} bytes) is not smaller than flick ({compiler_size})"
+    );
+    // В отладочной сборке файлы огромны из-за отладочных сведений; в выпускной — ~1,5 МБ.
+    if !cfg!(debug_assertions) {
+        assert!(
+            size < 4 * 1024 * 1024,
+            "the built program weighs {size} bytes"
+        );
+    }
     // Исходники больше не нужны: файл несёт программу в себе.
     std::fs::remove_file(folder.join("main.flick")).expect("исходник удаляется");
     let output = Command::new(&executable)

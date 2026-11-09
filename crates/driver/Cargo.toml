@@ -8,6 +8,11 @@ edition.workspace = true
 name = "flick"
 path = "src/main.rs"
 
+# Основа готовых программ (`flick build`): только запуск машинного кода, без компилятора.
+[[bin]]
+name = "flick_runtime"
+path = "src/runtime.rs"
+
 [dependencies]
 source_files = { path = "../source_files" }
 diagnostics = { path = "../diagnostics" }
@@ -23,6 +28,7 @@ optimization = { path = "../optimization" }
 interpreter = { path = "../interpreter" }
 native_execution = { path = "../native_execution" }
 executable_image = { path = "../executable_image" }
+program_runtime = { path = "../program_runtime" }
 gpu_code = { path = "../gpu_code" }
 gpu_device = { path = "../gpu_device" }
 screen = { path = "../screen" }

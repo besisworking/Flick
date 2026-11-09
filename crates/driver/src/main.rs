@@ -27,9 +27,7 @@ use intermediate_representation::{IrType, Module, render_module, verify_function
 use interpreter::{Machine, Value};
 use lowering::lower_program;
 use name_resolution::render_resolutions;
-use native_execution::{
-    CodeGenerator, CompiledProgram, GpuRunner, GpuSetup, NativeValue, TRAP_EXIT_CODE,
-};
+use native_execution::{CodeGenerator, CompiledProgram, GpuSetup, NativeValue, TRAP_EXIT_CODE};
 use source_files::SourceFile;
 use std::collections::HashMap;
 use type_checking::render_types;
@@ -104,24 +102,16 @@ fn chosen_generator(flag: &str) -> Option<CodeGenerator> {
 }
 
 fn main() -> ExitCode {
-    // Всё — на потоке с большим стеком: у главного потока Windows лишь 1 МБ (у Linux — 8),
-    // а программы Flick и рекурсивный интерпретатор берут больше. Окно, ввод и звук живут в
-    // этом потоке целиком, так что им всё равно, какой он.
-    let worker = std::thread::Builder::new()
-        .name("flick".to_string())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(main_on_a_large_stack);
-    match worker {
-        Ok(worker) => worker.join().unwrap_or(ExitCode::FAILURE),
-        Err(_) => main_on_a_large_stack(),
-    }
+    // Всё — на потоке с большим стеком: программы Flick и рекурсивный интерпретатор берут
+    // больше, чем у главного потока Windows.
+    program_runtime::run_on_a_large_stack(main_on_a_large_stack)
 }
 
 fn main_on_a_large_stack() -> ExitCode {
     screen::enable_console_colors();
-    // Готовая программа (`flick build`): файл несёт в себе машинный код — это не
-    // компилятор, а сама программа.
-    if let Some(exit_code) = run_built_program() {
+    // Готовая программа (`flick build` без `flick_runtime` рядом): файл несёт в себе
+    // машинный код — это не компилятор, а сама программа.
+    if let Some(exit_code) = program_runtime::run_built_program() {
         return exit_code;
     }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -972,10 +962,10 @@ fn build_executable(
             return ExitCode::FAILURE;
         }
     };
-    let host = match std::env::current_exe().and_then(std::fs::read) {
+    let host = match runtime_host() {
         Ok(host) => host,
         Err(error) => {
-            eprintln!("error: cannot read the Flick runtime (this executable): {error}");
+            eprintln!("error: cannot read the Flick runtime: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -1010,6 +1000,24 @@ fn build_executable(
     ExitCode::SUCCESS
 }
 
+/// Основа готовой программы: `flick_runtime` рядом с `flick` (среда без компилятора,
+/// ~1 МБ). Если его нет — сам `flick` (тогда в программе и компилятор, ~15 МБ).
+fn runtime_host() -> std::io::Result<Vec<u8>> {
+    let this_file = std::env::current_exe()?;
+    let runtime =
+        this_file.with_file_name(format!("flick_runtime{}", std::env::consts::EXE_SUFFIX));
+    match std::fs::read(&runtime) {
+        Ok(runtime) => Ok(runtime),
+        Err(_) => {
+            eprintln!(
+                "note: `{}` is not found, so the program carries the whole compiler; `cargo build --release --bin flick_runtime` makes it much smaller",
+                runtime.display()
+            );
+            std::fs::read(this_file)
+        }
+    }
+}
+
 /// Пишет исполняемый файл (на Linux — с правом запуска).
 fn write_executable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, bytes)?;
@@ -1019,49 +1027,6 @@ fn write_executable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
-}
-
-/// Запуск готовой программы: если в этом файле есть машинный код программы
-/// (`flick build`), он выполняется со словами командной строки. `None` — это компилятор.
-fn run_built_program() -> Option<ExitCode> {
-    let path = std::env::current_exe().ok()?;
-    let image = executable_image::find_in_file(&path).ok()??;
-    if !native_execution::own_code_runs_here() {
-        eprintln!("error: this program needs an x86-64 processor with AVX2 (x86-64-v3)");
-        return Some(ExitCode::FAILURE);
-    }
-    let (program, gpu_setup) = match CompiledProgram::from_image(&image) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            eprintln!("error: the program inside this file cannot be loaded: {error}");
-            return Some(ExitCode::FAILURE);
-        }
-    };
-    // Видеокарта, если программа с ней работает и она есть; иначе ядра и рисование идут на
-    // процессоре (тот же ответ, медленнее).
-    if let Some(setup) = gpu_setup {
-        match gpu_device::GpuDevice::open() {
-            Ok(device) => native_execution::attach_gpu(GpuRunner::with_setup(device, setup)),
-            Err(error) => {
-                eprintln!(
-                    "warning: kernels and drawing run on the processor: no video card: {error}"
-                );
-            }
-        }
-    }
-    let arguments: Vec<NativeValue> = if program.takes_texts() {
-        vec![NativeValue::Texts(std::env::args().skip(1).collect())]
-    } else {
-        Vec::new()
-    };
-    match program.run(&arguments) {
-        Ok(NativeValue::Integer(code)) => Some(ExitCode::from((code & 0xFF) as u8)),
-        Ok(_) => Some(ExitCode::SUCCESS),
-        Err(error) => {
-            eprintln!("error: {error}");
-            Some(ExitCode::FAILURE)
-        }
-    }
 }
 
 fn run_function(module: &Module, options: &RunOptions) -> ExitCode {

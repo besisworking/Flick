@@ -3,17 +3,25 @@
 //! видеокарты (`GpuSetup`), если он есть.
 //!
 //! Всё — числа по 4 байта (little-endian) и строки «длина + UTF-8» после метки
-//! `FLICKIMG` и номера версии. Загружает такую программу тот же `flick`, что её собрал
-//! (таблица среды ищется по именам, так что порядок функций среды не важен).
+//! `FLICKIMG` и номера версии. Загружает такую программу среда той же версии Flick, что её
+//! собрала (`flick_runtime` или сам `flick`; таблица среды ищется по именам, так что
+//! порядок функций среды не важен). Без перевода в машинный код (`compiler`) здесь только
+//! чтение.
 
+#[cfg(feature = "compiler")]
 use intermediate_representation::IrType;
 
-use super::{ExecutionError, OwnProgram};
-use crate::image_bytes::{Reader, Writer};
+#[cfg(feature = "compiler")]
+use super::ExecutionError;
+use super::OwnProgram;
+use crate::image_bytes::Reader;
+#[cfg(feature = "compiler")]
+use crate::image_bytes::Writer;
 
 const MARK: &[u8; 8] = b"FLICKIMG";
 const VERSION: u32 = 2;
 
+#[cfg(feature = "compiler")]
 pub(crate) fn encode(program: &OwnProgram) -> Result<Vec<u8>, ExecutionError> {
     let mut writer = Writer::default();
     writer.bytes.extend_from_slice(MARK);
@@ -117,7 +125,7 @@ pub(crate) fn decode(image: &[u8]) -> Result<OwnProgram, String> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler"))]
 mod tests {
     use super::*;
     use intermediate_representation::IntegerType;

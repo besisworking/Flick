@@ -235,6 +235,7 @@ dependencies = [
  "optimization",
  "parser",
  "program_checking",
+ "program_runtime",
  "screen",
  "source_files",
  "standard_library",
@@ -508,6 +509,7 @@ dependencies = [
  "network",
  "optimization",
  "parser",
+ "runtime_interface",
  "screen",
  "source_files",
  "system_clock",
@@ -557,6 +559,16 @@ dependencies = [
  "source_files",
  "standard_library",
  "type_checking",
+]
+
+[[package]]
+name = "program_runtime"
+version = "0.1.0"
+dependencies = [
+ "executable_image",
+ "gpu_device",
+ "native_execution",
+ "screen",
 ]
 
 [[package]]
