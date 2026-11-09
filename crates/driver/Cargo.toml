@@ -22,6 +22,7 @@ lowering = { path = "../lowering" }
 optimization = { path = "../optimization" }
 interpreter = { path = "../interpreter" }
 native_execution = { path = "../native_execution" }
+executable_image = { path = "../executable_image" }
 gpu_code = { path = "../gpu_code" }
 gpu_device = { path = "../gpu_device" }
 screen = { path = "../screen" }
@@ -32,3 +33,6 @@ language_server = { path = "../language_server" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+native_execution = { path = "../native_execution" }

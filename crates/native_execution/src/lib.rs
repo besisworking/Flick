@@ -38,6 +38,7 @@ use machine_code::{
 
 mod code_memory;
 mod gpu_runtime;
+mod program_image;
 
 pub use gpu_runtime::{GpuRunner, attach_gpu, detach_gpu};
 
@@ -1435,19 +1436,24 @@ impl CompiledProgram {
         module: &Module,
         function: FunctionId,
     ) -> Result<CompiledProgram, ExecutionError> {
-        let generated = x86_code::generate_program(
-            module,
-            function,
-            x86_code::SystemConvention::of_this_system(),
-        )
-        .map_err(ExecutionError::OwnGeneration)?;
-        // Для разработки генератора: байты программы в файл (смотреть `objdump -D -b binary
-        // -m i386:x86-64`).
-        if let Some(path) = std::env::var_os("FLICK_OWN_CODE_DUMP") {
-            let _ = std::fs::write(path, &generated.bytes);
-        }
+        CompiledProgram::load(own_parts(module, function)?)
+    }
+
+    /// Программа своего генератора байтами — для готового исполняемого файла
+    /// (`flick build`); обратно — `from_image`.
+    pub fn image(module: &Module, function: FunctionId) -> Result<Vec<u8>, ExecutionError> {
+        program_image::encode(&own_parts(module, function)?)
+    }
+
+    /// Программа из байтов `image` (из исполняемого файла), готовая к запуску.
+    pub fn from_image(image: &[u8]) -> Result<CompiledProgram, ExecutionError> {
+        CompiledProgram::load(program_image::decode(image).map_err(ExecutionError::Setup)?)
+    }
+
+    /// Код в исполняемую память, адреса функций среды — в таблицу.
+    fn load(parts: OwnProgram) -> Result<CompiledProgram, ExecutionError> {
         let functions = runtime_functions();
-        let slots = generated
+        let slots = parts
             .external_slots
             .iter()
             .map(|(offset, name)| {
@@ -1458,36 +1464,32 @@ impl CompiledProgram {
                     .ok_or_else(|| ExecutionError::Setup(format!("no runtime function `{name}`")))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let absolute: Vec<usize> = generated
+        let absolute: Vec<usize> = parts
             .absolute_addresses
             .iter()
             .map(|offset| *offset as usize)
             .collect();
-        let memory = code_memory::ExecutableMemory::new(&generated.bytes, &slots, &absolute)
+        let memory = code_memory::ExecutableMemory::new(&parts.bytes, &slots, &absolute)
             .map_err(ExecutionError::Setup)?;
         let start = memory.address(0) as usize;
-        let ir_function = &module.functions[function.0];
         Ok(CompiledProgram {
-            trampoline: memory.address(generated.entry as usize),
+            trampoline: memory.address(parts.entry as usize),
             _code: CodeOwner::Own(memory),
-            parameter_types: ir_function
-                .parameters
-                .iter()
-                .map(|parameter| ir_function.value_type(*parameter).clone())
-                .collect(),
-            return_type: ir_function.return_type.clone(),
-            name: ir_function.name.clone(),
-            call_sites: generated
+            parameter_types: parts.parameter_types,
+            return_type: parts.return_type,
+            name: parts.name,
+            call_sites: parts
                 .call_sites
                 .iter()
                 .map(|(from, to, site)| (start + *from as usize, start + *to as usize, *site))
                 .collect(),
-            trap_sites: generated
-                .trap_sites
-                .iter()
-                .map(|position| module.describe_position(*position).unwrap_or_default())
-                .collect(),
+            trap_sites: parts.trap_sites,
         })
+    }
+
+    /// Принимает ли программа слова командной строки (`Main(Array<Text> arguments)`).
+    pub fn takes_texts(&self) -> bool {
+        matches!(self.parameter_types.as_slice(), [IrType::Array(element)] if **element == IrType::Text)
     }
 
     /// Выполняет функцию и возвращает её результат вместе со всем, что она вывела
@@ -1530,6 +1532,60 @@ impl CompiledProgram {
         call_trampoline(self.trampoline, &encoded, &mut result);
         Ok(decode_result(result, &self.return_type))
     }
+}
+
+/// Программа своего генератора до загрузки в память: всё, что нужно, чтобы её запустить,
+/// без IR (так её можно сохранить в исполняемый файл).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OwnProgram {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) entry: u32,
+    pub(crate) external_slots: Vec<(u32, String)>,
+    pub(crate) absolute_addresses: Vec<u32>,
+    pub(crate) call_sites: Vec<(u32, u32, u32)>,
+    pub(crate) trap_sites: Vec<String>,
+    pub(crate) parameter_types: Vec<IrType>,
+    pub(crate) return_type: IrType,
+    pub(crate) name: String,
+}
+
+/// Переводит функцию и всё, что она вызывает, своим генератором.
+fn own_parts(module: &Module, function: FunctionId) -> Result<OwnProgram, ExecutionError> {
+    let generated = x86_code::generate_program(
+        module,
+        function,
+        x86_code::SystemConvention::of_this_system(),
+    )
+    .map_err(ExecutionError::OwnGeneration)?;
+    // Для разработки генератора: байты программы в файл (смотреть `objdump -D -b binary
+    // -m i386:x86-64`).
+    if let Some(path) = std::env::var_os("FLICK_OWN_CODE_DUMP") {
+        let _ = std::fs::write(path, &generated.bytes);
+    }
+    let ir_function = &module.functions[function.0];
+    Ok(OwnProgram {
+        entry: generated.entry,
+        external_slots: generated
+            .external_slots
+            .iter()
+            .map(|(offset, name)| (*offset, (*name).to_string()))
+            .collect(),
+        absolute_addresses: generated.absolute_addresses.clone(),
+        call_sites: generated.call_sites.clone(),
+        trap_sites: generated
+            .trap_sites
+            .iter()
+            .map(|position| module.describe_position(*position).unwrap_or_default())
+            .collect(),
+        parameter_types: ir_function
+            .parameters
+            .iter()
+            .map(|parameter| ir_function.value_type(*parameter).clone())
+            .collect(),
+        return_type: ir_function.return_type.clone(),
+        name: ir_function.name.clone(),
+        bytes: generated.bytes,
+    })
 }
 
 /// Переводит функцию в машинный код и сразу выполняет её.

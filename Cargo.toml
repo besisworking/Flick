@@ -25,6 +25,7 @@ members = [
     "crates/network",
     "crates/system_clock",
     "crates/native_execution",
+    "crates/executable_image",
     "crates/standard_library",
     "crates/program_checking",
     "crates/language_server",

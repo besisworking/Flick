@@ -1,0 +1,11 @@
+[package]
+name = "executable_image"
+version.workspace = true
+edition.workspace = true
+
+# Программа внутри исполняемого файла: своя секция `.flick` у PE (Windows), хвост у ELF
+# (Linux). Только байты — без компоновщика и без чужих библиотек.
+[dependencies]
+
+[lints]
+workspace = true

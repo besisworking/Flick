@@ -41,6 +41,10 @@ Usage:
   flick check <path>     check a program: a .flick file or a folder with .flick files
   flick names <path>     print what every name in the program refers to
   flick types <path>     print the type of every expression in the program
+  flick build [-o <file>] <path>
+                         build a standalone executable of the program (its `Main`):
+                         the Flick runtime with the program's machine code inside;
+                         -o names the file (default: the program's name in this folder)
   flick ir [--unoptimized] <path>
                          print the program in the intermediate representation (IR),
                          after optimizations unless --unoptimized is given
@@ -113,6 +117,11 @@ fn main() -> ExitCode {
 
 fn main_on_a_large_stack() -> ExitCode {
     screen::enable_console_colors();
+    // Готовая программа (`flick build`): файл несёт в себе машинный код — это не
+    // компилятор, а сама программа.
+    if let Some(exit_code) = run_built_program() {
+        return exit_code;
+    }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.as_slice() {
         [command, path] if command == "tokens" => run_on_file(path, show_tokens),
@@ -205,6 +214,17 @@ fn main_on_a_large_stack() -> ExitCode {
             path,
             &ProgramOutput::NativeTests(names.to_vec(), CodeGenerator::default_for_this_machine()),
         ),
+        [command, rest @ ..] if command == "build" => {
+            let (output, path) = match rest {
+                [path] => (None, path),
+                [flag, file, path] if flag == "-o" => (Some(file.clone()), path),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+            };
+            run_on_program(path, &ProgramOutput::Build { output })
+        }
         [command, rest @ ..] if command == "run" => match parse_run_options(rest) {
             Some((path, run)) => run_on_program(path, &ProgramOutput::Run(run)),
             None => {
@@ -297,6 +317,10 @@ enum ProgramOutput {
     Memory,
     /// Перевести в IR и выполнить функцию.
     Run(RunOptions),
+    /// Собрать исполняемый файл программы (`flick build`); `output` — его имя.
+    Build {
+        output: Option<String>,
+    },
     /// Перевести в IR и запустить все проверки.
     Test {
         use_interpreter_only: bool,
@@ -355,6 +379,7 @@ impl ProgramOutput {
                 | ProgramOutput::Gpu { .. }
                 | ProgramOutput::Memory
                 | ProgramOutput::Run(_)
+                | ProgramOutput::Build { .. }
                 | ProgramOutput::Test { .. }
                 | ProgramOutput::Benchmark { .. }
                 | ProgramOutput::NativeTests(..)
@@ -429,6 +454,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         | ProgramOutput::Gpu { .. }
         | ProgramOutput::Memory
         | ProgramOutput::Run(_)
+        | ProgramOutput::Build { .. }
         | ProgramOutput::Test { .. }
         | ProgramOutput::Benchmark { .. }
         | ProgramOutput::NativeTests(..) => String::new(),
@@ -612,6 +638,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     }
     match output_kind {
         ProgramOutput::Memory => ExitCode::SUCCESS,
+        ProgramOutput::Build { output } => build_executable(&module, path, output.as_deref()),
         ProgramOutput::Run(options) => {
             if let Err(exit_code) = attach_video_card(&module, gpu_program, options) {
                 return exit_code;
@@ -700,6 +727,13 @@ fn optimization_roots(
     let mut roots: Vec<_> = kernels.iter().map(|(kernel, _)| *kernel).collect();
     roots.extend(shaders.iter().map(|(shader, _, _)| *shader));
     match output_kind {
+        ProgramOutput::Build { .. } => roots.extend(
+            (0..module.functions.len())
+                .map(intermediate_representation::FunctionId)
+                .filter(|function| {
+                    module.functions[function.0].name.rsplit('.').next() == Some("Main")
+                }),
+        ),
         ProgramOutput::Run(options) => match &options.function {
             Some(name) => roots.extend(module.function_by_name(name)),
             None => roots.extend(
@@ -858,6 +892,151 @@ fn attach_video_card(
             Ok(())
         }
         Err(error) => refuse(error, true),
+    }
+}
+
+/// `flick build`: машинный код `Main` своим генератором — внутрь копии этого же файла
+/// (`executable_image`): готовый файл при запуске выполняет программу.
+fn build_executable(module: &Module, path: &str, output: Option<&str>) -> ExitCode {
+    let mains: Vec<usize> = (0..module.functions.len())
+        .filter(|index| module.functions[*index].name.rsplit('.').next() == Some("Main"))
+        .collect();
+    let main = match mains.as_slice() {
+        [only] => intermediate_representation::FunctionId(*only),
+        [] => {
+            eprintln!("error: the program has no `Main` function");
+            eprintln!("note: write `may_block function int32 Main(Array<Text> arguments)`");
+            return ExitCode::from(2);
+        }
+        _ => {
+            eprintln!("error: the program has several `Main` functions");
+            return ExitCode::from(2);
+        }
+    };
+    let function = &module.functions[main.0];
+    let parameters: Vec<&IrType> = function
+        .parameters
+        .iter()
+        .map(|parameter| function.value_type(*parameter))
+        .collect();
+    let takes_texts =
+        matches!(parameters.as_slice(), [IrType::Array(element)] if **element == IrType::Text);
+    if !(parameters.is_empty() || takes_texts) {
+        eprintln!(
+            "error: a built program's `Main` takes nothing or `Array<Text> arguments` (the command line)"
+        );
+        return ExitCode::from(2);
+    }
+    if !native_execution::own_code_runs_here() {
+        eprintln!(
+            "error: `flick build` needs our own code generator: x86-64 (Linux or Windows) with AVX2"
+        );
+        return ExitCode::from(2);
+    }
+    let image = match CompiledProgram::image(module, main) {
+        Ok(image) => image,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let host = match std::env::current_exe().and_then(std::fs::read) {
+        Ok(host) => host,
+        Err(error) => {
+            eprintln!("error: cannot read the Flick runtime (this executable): {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let executable = match executable_image::attach(&host, &image) {
+        Ok(executable) => executable,
+        Err(error) => {
+            eprintln!("error: cannot build the executable: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let output = match output {
+        Some(output) => PathBuf::from(output),
+        // Имя программы: имя её папки или файла (без `.flick`) — в текущей папке.
+        None => {
+            let source = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+            let mut name = source
+                .file_stem()
+                .map_or_else(|| "program".into(), std::ffi::OsStr::to_os_string);
+            name.push(std::env::consts::EXE_SUFFIX);
+            PathBuf::from(name)
+        }
+    };
+    if let Err(error) = write_executable(&output, &executable) {
+        eprintln!("error: cannot write `{}`: {error}", output.display());
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "built {} ({} KB of machine code)",
+        output.display(),
+        image.len().div_ceil(1024)
+    );
+    // Работа видеокарты (`Gpu.Run`, рисование) где-то в программе.
+    let reachable = module.reachable_from(&[main]);
+    let has_video_card_work = module
+        .functions
+        .iter()
+        .zip(&reachable)
+        .filter(|(_, is_reachable)| **is_reachable)
+        .flat_map(|(function, _)| function.blocks.iter().flat_map(|block| &block.instructions))
+        .any(|instruction| {
+            matches!(
+                instruction.operation,
+                intermediate_representation::Operation::GpuRun { .. }
+                    | intermediate_representation::Operation::GpuDraw { .. }
+            )
+        });
+    if has_video_card_work {
+        eprintln!(
+            "warning: the built program runs its kernels and drawing on the processor (the video card is not supported in built programs yet)"
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// Пишет исполняемый файл (на Linux — с правом запуска).
+fn write_executable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// Запуск готовой программы: если в этом файле есть машинный код программы
+/// (`flick build`), он выполняется со словами командной строки. `None` — это компилятор.
+fn run_built_program() -> Option<ExitCode> {
+    let path = std::env::current_exe().ok()?;
+    let image = executable_image::find_in_file(&path).ok()??;
+    if !native_execution::own_code_runs_here() {
+        eprintln!("error: this program needs an x86-64 processor with AVX2 (x86-64-v3)");
+        return Some(ExitCode::FAILURE);
+    }
+    let program = match CompiledProgram::from_image(&image) {
+        Ok(program) => program,
+        Err(error) => {
+            eprintln!("error: the program inside this file cannot be loaded: {error}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let arguments: Vec<NativeValue> = if program.takes_texts() {
+        vec![NativeValue::Texts(std::env::args().skip(1).collect())]
+    } else {
+        Vec::new()
+    };
+    match program.run(&arguments) {
+        Ok(NativeValue::Integer(code)) => Some(ExitCode::from((code & 0xFF) as u8)),
+        Ok(_) => Some(ExitCode::SUCCESS),
+        Err(error) => {
+            eprintln!("error: {error}");
+            Some(ExitCode::FAILURE)
+        }
     }
 }
 
