@@ -33,6 +33,7 @@ mod bounds_checks;
 mod branch_selects;
 mod constant_folding;
 mod dead_code;
+mod field_accesses;
 mod inlining;
 mod loop_invariants;
 mod loop_rotation;
@@ -40,6 +41,7 @@ mod memory_to_registers;
 mod region_usage;
 mod repeated_computations;
 mod repeated_loads;
+mod struct_parameters;
 #[cfg(test)]
 mod tests;
 
@@ -197,6 +199,7 @@ pub fn optimize_function_with_types(function: &mut Function, types: TypeTable) {
     // до них (генератор SPIR-V берёт неоптимизированный IR).
     function.constructs.clear();
     simplify_control_flow(function);
+    field_accesses::split_field_accesses(function, types.structs);
     promote_memory_to_registers(function);
     simplify_repeatedly(function, types);
     // Поворот циклов — после остальных оптимизаций: так начала циклов уже короткие.
@@ -218,6 +221,7 @@ fn simplify_repeatedly(function: &mut Function, types: TypeTable) {
         let mut is_changed = remove_redundant_block_parameters(function);
         is_changed |= fold_constants(function);
         is_changed |= simplify_aggregate_fields(function);
+        is_changed |= struct_parameters::split_struct_parameters(function, types.structs);
         is_changed |= remove_repeated_loads(function, types);
         is_changed |= remove_repeated_computations(function);
         is_changed |= hoist_loop_invariants(function, types);

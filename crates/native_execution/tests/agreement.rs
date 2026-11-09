@@ -5563,3 +5563,47 @@ fn repeated_float_compares_agree() {
     }
     assert_eq!(assert_agreement(&module, "game.Kinds", &pairs), 20);
 }
+
+/// Переменная-структура в цикле рядом с простыми переменными: поле читается и пишется
+/// (оптимизатор переводит её в параметры-поля), а собранная структура и числа идут по
+/// одним переходам (свой генератор пишет адрес места структуры в регистр только после
+/// пересылки чисел).
+#[test]
+fn structure_variables_in_loops_agree() {
+    let module = compile_one(&[
+        "struct Pair",
+        "{",
+        "    uint64 first",
+        "    uint64 second",
+        "}",
+        "function uint64 Mix(uint64 seed)",
+        "{",
+        "    var state = Pair{first: seed, second: 1}",
+        "    mutable uint64 count = 0",
+        "    for (let _ in 0..10)",
+        "    {",
+        "        state.first = state.first.MultiplyWrapping(3).AddWrapping(1)",
+        "        if (state.first % 2 == 0)",
+        "        {",
+        "            count = count + 1",
+        "            state.second = state.second + state.first % 7",
+        "        }",
+        "    }",
+        "    return count + state.first % 1000 + state.second",
+        "}",
+        "function uint64 Escapes(uint64 seed)",
+        "{",
+        "    var state = Pair{first: seed, second: 2}",
+        "    mutable uint64 total = 0",
+        "    for (let step in 0..5)",
+        "    {",
+        "        state = Pair{first: state.second, second: state.first + uint64.FromWrapping(step)}",
+        "        total = total + state.first",
+        "    }",
+        "    return total + state.second",
+        "}",
+    ]);
+    let seeds = integers(&[0, 1, 7, 12345, i128::from(u32::MAX)]);
+    assert_eq!(assert_agreement(&module, "game.Mix", &seeds), 5);
+    assert_eq!(assert_agreement(&module, "game.Escapes", &seeds), 5);
+}

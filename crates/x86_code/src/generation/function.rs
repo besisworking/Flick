@@ -1437,6 +1437,7 @@ impl<'a> FunctionGenerator<'a> {
         }
         // Составные: сначала все — в промежуточное место, потом — в места параметров.
         let mut temporaries = Vec::new();
+        let mut composite_registers = Vec::new();
         let mut offset = self.frame.jump_temporary;
         for (argument, parameter) in &composite {
             let size = self.type_layout(self.function.value_type(*parameter)).size;
@@ -1461,26 +1462,21 @@ impl<'a> FunctionGenerator<'a> {
                 Memory::at(Register::Rsi, 0),
                 size,
             );
+            // Адрес места параметра — в его регистр после всех пересылок: регистр может
+            // держать простой аргумент, который ещё не переслан.
             if self.register_of(parameter).is_some() {
-                self.store(parameter, Register::Rdi)?;
+                composite_registers.push(parameter);
             }
         }
-        // Векторы — через рабочие регистры SIMD (`xmm0`–`xmm3`; в остальных — значения),
-        // больше четырёх — через стек.
-        if vectors.len() <= 4 {
-            for (number, (argument, _)) in vectors.iter().enumerate() {
-                self.load_vector_value(VectorRegister(number as u8), *argument)?;
-            }
-            for (number, (_, parameter)) in vectors.iter().enumerate() {
-                self.store_vector_value(*parameter, VectorRegister(number as u8))?;
-            }
-        } else {
-            let size = 16 * vectors.len() as i32;
+        // Векторы — на время пересылок в стек (рабочие регистры SIMD нужны пересылкам),
+        // в параметры — после.
+        let vector_area = 16 * vectors.len() as i32;
+        if !vectors.is_empty() {
             self.assembler.arithmetic_immediate(
                 ArithmeticOperation::Subtract,
                 Width::Quad,
                 Register::Rsp,
-                size,
+                vector_area,
             );
             for (number, (argument, _)) in vectors.iter().enumerate() {
                 self.load_vector_value(VectorRegister(0), *argument)?;
@@ -1489,6 +1485,9 @@ impl<'a> FunctionGenerator<'a> {
                     VectorRegister(0),
                 );
             }
+        }
+        self.move_simple_arguments(simple)?;
+        if !vectors.is_empty() {
             for (number, (_, parameter)) in vectors.iter().enumerate() {
                 self.assembler.load_vector(
                     VectorRegister(0),
@@ -1500,9 +1499,22 @@ impl<'a> FunctionGenerator<'a> {
                 ArithmeticOperation::Add,
                 Width::Quad,
                 Register::Rsp,
-                size,
+                vector_area,
             );
         }
+        for parameter in composite_registers {
+            let storage = self.storage(parameter)?;
+            self.assembler.load_address(Register::Rdi, storage);
+            self.store(parameter, Register::Rdi)?;
+        }
+        Ok(())
+    }
+
+    /// Пересылки простых аргументов перехода в параметры.
+    fn move_simple_arguments(
+        &mut self,
+        mut simple: Vec<(ValueId, ValueId)>,
+    ) -> GenerationResult<()> {
         // Пересылки по одной, пока есть такая, чьё назначение не читает ни одна оставшаяся
         // (цепочка `c <- b <- a` идёт с конца). Остаток — циклы — разом через рабочие.
         loop {

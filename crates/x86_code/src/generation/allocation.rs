@@ -78,6 +78,23 @@ pub(super) fn allocate_registers(
     let value_count = classes.len();
     let (intervals, calls) = live_intervals(function, classes, value_count);
     let preservable = preservable_values(function, classes, &intervals, &calls);
+    // Вызовы, которые читают все свои аргументы до перехода и без раскладки по регистрам
+    // среды: свои функции (аргументы — в стек) и `keep`.
+    let places = instruction_places(function);
+    let reads_before_call: Vec<usize> = calls
+        .iter()
+        .copied()
+        .filter(|call| {
+            places.get(call).is_some_and(|(block, number)| {
+                matches!(
+                    function.blocks[*block].instructions[*number].operation,
+                    Operation::Call { .. }
+                        | Operation::CallIndirect { .. }
+                        | Operation::KeepValue { .. }
+                )
+            })
+        })
+        .collect();
     let registers = allocate_class(
         &intervals,
         classes,
@@ -96,6 +113,7 @@ pub(super) fn allocate_registers(
         },
         &calls,
         &preservable,
+        &reads_before_call,
     );
     let vector_registers = allocate_class(
         &intervals,
@@ -112,9 +130,9 @@ pub(super) fn allocate_registers(
         },
         &calls,
         &preservable,
+        &reads_before_call,
     );
     // Где что сохранять: по командам с вызовом внутри отрезка значения.
-    let places = instruction_places(function);
     let mut preserved: std::collections::HashMap<(usize, usize), Vec<ValueId>> =
         std::collections::HashMap::new();
     for (value, interval) in intervals.iter().enumerate() {
@@ -255,6 +273,7 @@ fn allocate_class<R: Copy + PartialEq>(
     suits: impl Fn(ValueClass) -> bool,
     calls: &[usize],
     preservable: &[bool],
+    reads_before_call: &[usize],
 ) -> Vec<Option<R>> {
     let value_count = classes.len();
     let mut registers = vec![None; value_count];
@@ -279,7 +298,13 @@ fn allocate_class<R: Copy + PartialEq>(
         .enumerate()
         .filter_map(|(value, interval)| {
             let (start, end) = (*interval)?;
-            let crosses_call = calls.iter().any(|call| start < *call && *call <= end);
+            // Вызов, который значение читает последним, — не помеха, если вызов читает
+            // аргументы до самого вызова и не раскладывает их по регистрам по очереди
+            // (свои функции и `keep`).
+            let crosses_call = calls.iter().any(|call| {
+                start < *call
+                    && (*call < end || (*call == end && !reads_before_call.contains(call)))
+            });
             let suitable = suits(classes[value]) && !needs_memory[value] && !excluded[value];
             let possible = !crosses_call || !safe.is_empty() || preservable[value];
             (suitable && possible).then_some((start, end, value, crosses_call))
