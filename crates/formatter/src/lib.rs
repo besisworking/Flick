@@ -653,6 +653,7 @@ mod tests {
         let mut folders = vec![
             std::path::PathBuf::from(root).join("library"),
             std::path::PathBuf::from(root).join("examples"),
+            std::path::PathBuf::from(root).join("compiler"),
         ];
         let mut checked = 0;
         while let Some(folder) = folders.pop() {

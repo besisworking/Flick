@@ -1,0 +1,283 @@
+module compiler
+
+import compiler.lexer.KeywordName
+import compiler.lexer.KindName
+import compiler.lexer.LexedFile
+import compiler.lexer.Tokenize
+import standard.text.TextBuilder
+
+/// Компилятор Flick на самом Flick (этап 9 плана генератора). Пока — лексер:
+/// `flick run compiler -- tokens <файл>...` печатает токены так же, как `flick tokens
+/// <файл>` (лексер на Rust), а затем сообщения лексера — по одному на строку. Файлов
+/// несколько — перед каждым строка `== <путь>`. Код выхода — 1, если были ошибки.
+public may_block function int32 Main(Array<Text> arguments)
+{
+    if (arguments.count < 2 || arguments[0] != "tokens")
+    {
+        Console.PrintLine("usage: flick run compiler -- tokens <file>...")
+        return 2
+    }
+    mutable int32 exitCode = 0
+    for (let number in 1..arguments.count)
+    {
+        let path = arguments[number]
+        if (arguments.count > 2)
+        {
+            Console.PrintLine($"== {path}")
+        }
+        let fileCode = ShowTokensOfFile(path)
+        if (fileCode > exitCode)
+        {
+            exitCode = fileCode
+        }
+    }
+    return exitCode
+}
+
+/// Токены одного файла: 0 — без ошибок, 1 — с ошибками лексера, 2 — файл не прочитан,
+/// 3 — не хватило памяти.
+may_block function int32 ShowTokensOfFile(Text path)
+{
+    region work capacity 512 * 1024 * 1024
+    {
+        match (work.ReadFileText(path))
+        {
+            Ok(text) =>
+            {
+                let source = WithoutByteOrderMark(text)
+                match (Tokenize(work, source))
+                {
+                    Ok(lexed) =>
+                    {
+                        match (PrintTokens(work, source, lexed))
+                        {
+                            Ok(errorCount) =>
+                            {
+                                if (errorCount > 0)
+                                {
+                                    return 1
+                                }
+                                return 0
+                            }
+                            Error(_) => return 3
+                        }
+                    }
+                    Error(_) => return 3
+                }
+            }
+            Error(_) =>
+            {
+                Console.PrintLine($"error: cannot read `{path}`")
+                return 2
+            }
+        }
+    }
+}
+
+/// Текст без метки порядка байтов UTF-8 в начале (её убирает и `SourceFile`).
+realtime function Text WithoutByteOrderMark(Text text)
+{
+    let bytes = text.Bytes()
+    if (bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+    {
+        return text.Part(3, text.byteCount)
+    }
+    return text
+}
+
+/// Печатает токены (`  12:5   Identifier                   "name"`) и сообщения; ответ —
+/// число ошибок.
+may_block function Result<index, MemoryError> PrintTokens(
+    shared Region frame,
+    Text source,
+    LexedFile lexed
+)
+{
+    let bytes = source.Bytes()
+    var line = try TextBuilder.Create(frame, 64 * 1024)
+    // Строка и столбец (в символах) — по ходу, от токена к токену.
+    mutable index lineNumber = 1
+    mutable index column = 1
+    mutable index scanned = 0
+    for (let number in 0..lexed.tokenCount)
+    {
+        let token = lexed.tokens[number]
+        while (scanned < token.start)
+        {
+            let byte = bytes[scanned]
+            if (byte == 0x0A)
+            {
+                lineNumber = lineNumber + 1
+                column = 1
+            }
+            else if (byte < 0x80 || byte >= 0xC0)
+            {
+                column = column + 1
+            }
+            scanned = scanned + 1
+        }
+        line.Clear()
+        AppendPadded(line, lineNumber, 4, true)
+        let _ = line.Append(":")
+        AppendPadded(line, column, 3, false)
+        let _ = line.Append(" ")
+        let kindStart = line.ByteCount()
+        let _ = line.Append(KindName(token.kind))
+        match (token.kind)
+        {
+            Keyword(keyword) =>
+            {
+                let _ = line.Append("(")
+                let _ = line.Append(KeywordName(keyword))
+                let _ = line.Append(")")
+            }
+            _ => {}
+        }
+        // Вид — по левому краю на 28 знаков (имена видов — ASCII).
+        while (line.ByteCount() - kindStart < 28)
+        {
+            let _ = line.Append(" ")
+        }
+        let _ = line.Append(" ")
+        AppendQuoted(line, source.Part(token.start, token.end))
+        match (line.ToText(frame))
+        {
+            Ok(shown) => Console.PrintLine(shown)
+            Error(_) => return error(MemoryError.RegionFull)
+        }
+    }
+    mutable index errorCount = 0
+    for (let number in 0..lexed.messageCount)
+    {
+        let message = lexed.messages[number]
+        match (message.severity)
+        {
+            Error =>
+            {
+                errorCount = errorCount + 1
+                Console.Print("error: ")
+            }
+            Warning => Console.Print("warning: ")
+        }
+        Console.PrintLine($"{message.message} [{message.start}..{message.end}]")
+        if (message.help.byteCount > 0)
+        {
+            Console.PrintLine($"  help: {message.help}")
+        }
+    }
+    return ok(errorCount)
+}
+
+/// Число `value`, дополненное пробелами до `width` знаков: справа (`atRight`) или слева.
+realtime function void AppendPadded(
+    exclusive TextBuilder line,
+    index value,
+    index width,
+    boolean atRight
+)
+{
+    mutable index digits = 1
+    mutable index rest = value / 10
+    while (rest > 0) maximum_iterations 20
+    {
+        digits = digits + 1
+        rest = rest / 10
+    }
+    if (atRight)
+    {
+        for (let _ in digits..width)
+        {
+            let _ = line.Append(" ")
+        }
+    }
+    let _ = line.AppendUnsigned(uint64.From(value))
+    if (!atRight)
+    {
+        for (let _ in digits..width)
+        {
+            let _ = line.Append(" ")
+        }
+    }
+}
+
+/// Текст в кавычках, как его показывает Rust (`{:?}` у `str`): `\"`, `\\`, `\n`, `\r`,
+/// `\t`, `\0`, невидимые символы — `\u{a0}`.
+realtime function void AppendQuoted(exclusive TextBuilder line, Text text)
+{
+    let _ = line.Append("\"")
+    for (let character in text.Characters())
+    {
+        if (character == 0x22)
+        {
+            let _ = line.Append("\\\"")
+        }
+        else if (character == 0x5C)
+        {
+            let _ = line.Append("\\\\")
+        }
+        else if (character == 0x0A)
+        {
+            let _ = line.Append("\\n")
+        }
+        else if (character == 0x0D)
+        {
+            let _ = line.Append("\\r")
+        }
+        else if (character == 0x09)
+        {
+            let _ = line.Append("\\t")
+        }
+        else if (character == 0x00)
+        {
+            let _ = line.Append("\\0")
+        }
+        else if (IsHiddenCharacter(character))
+        {
+            let _ = line.Append("\\u{")
+            AppendHexadecimal(line, character)
+            let _ = line.Append("}")
+        }
+        else
+        {
+            let _ = line.AppendCharacter(character)
+        }
+    }
+    let _ = line.Append("\"")
+}
+
+realtime function void AppendHexadecimal(exclusive TextBuilder line, uint32 value)
+{
+    mutable boolean started = false
+    for (let step in 0..8)
+    {
+        let digit = (value >> uint32.FromWrapping(28 - 4 * step)) & 0xF
+        if (digit != 0 || started || step == 7)
+        {
+            started = true
+            if (digit < 10)
+            {
+                let _ = line.AppendCharacter(0x30 + digit)
+            }
+            else
+            {
+                let _ = line.AppendCharacter(0x61 + digit - 10)
+            }
+        }
+    }
+}
+
+/// Символы, которые Rust показывает кодом (`\u{a0}`): управляющие, невидимые форматные,
+/// пробелы кроме обычного, разделители строк и абзацев, знаки, которые садятся на
+/// предыдущую букву. Основные области Unicode — для сверки вывода с лексером на Rust.
+realtime function boolean IsHiddenCharacter(uint32 code)
+{
+    return code < 0x20 || (code >= 0x7F && code <= 0xA0) || code == 0xAD ||
+        (code >= 0x300 && code <= 0x36F) || (code >= 0x483 && code <= 0x489) ||
+        (code >= 0x600 && code <= 0x605) || code == 0x61C || code == 0x6DD || code == 0x70F ||
+        code == 0x1680 || code == 0x180E || (code >= 0x1AB0 && code <= 0x1AFF) ||
+        (code >= 0x1DC0 && code <= 0x1DFF) || (code >= 0x2000 && code <= 0x200F) ||
+        (code >= 0x2028 && code <= 0x202F) || (code >= 0x205F && code <= 0x206F) ||
+        (code >= 0x20D0 && code <= 0x20FF) || code == 0x3000 ||
+        (code >= 0xFE00 && code <= 0xFE0F) || (code >= 0xFE20 && code <= 0xFE2F) ||
+        code == 0xFEFF || (code >= 0xFFF9 && code <= 0xFFFB)
+}

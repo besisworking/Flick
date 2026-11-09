@@ -377,6 +377,19 @@ impl<'a> FunctionChecker<'a> {
         }
     }
 
+    /// Число, `boolean` или `distinct` над ними.
+    fn is_number_like(&self, value_type: &Type) -> bool {
+        match value_type {
+            Type::Primitive(_) => true,
+            Type::Named { symbol, .. } => self
+                .typed
+                .distinct_bases
+                .get(symbol)
+                .is_some_and(|base| self.is_number_like(base)),
+            _ => false,
+        }
+    }
+
     fn is_region_type(&self, value_type: Option<&Type>) -> bool {
         let region = self
             .program
@@ -1324,12 +1337,24 @@ impl<'a> FunctionChecker<'a> {
                 );
             }
             all_origins.extend(origins.iter().copied());
-            let place = place_of(value).and_then(|syntax| {
-                self.place_root(&syntax).map(|root| Place {
-                    root,
-                    path: syntax.path,
+            // Число или `boolean`, переданное без слова, — копия в регистре: оно ни на что не
+            // указывает, и `this.Report(this.position)` — не второе имя `this` (правило C).
+            // Составные значения передаются адресом, поэтому для них правило остаётся.
+            let is_plain_copy = passing.is_none()
+                && !is_region
+                && self
+                    .expression_type(value)
+                    .is_some_and(|value_type| self.is_number_like(value_type));
+            let place = if is_plain_copy {
+                None
+            } else {
+                place_of(value).and_then(|syntax| {
+                    self.place_root(&syntax).map(|root| Place {
+                        root,
+                        path: syntax.path,
+                    })
                 })
-            });
+            };
             checked.push(PassedArgument {
                 place,
                 origins,

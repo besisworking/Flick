@@ -1,0 +1,320 @@
+module compiler.lexer
+
+/// Ключевые слова Flick. Порядок и имена — как у лексера на Rust (`crates/lexer`): так
+/// вывод `tokens` обоих совпадает буква в букву.
+public enum Keyword
+{
+    Module
+    Import
+    Function
+    Struct
+    Enum
+    Type
+    Distinct
+    Registers
+    Let
+    Var
+    Mutable
+    Constant
+    Void
+    Shared
+    Exclusive
+    Owned
+    Realtime
+    MayBlock
+    TouchesHardware
+    CompileTime
+    InterruptHandler
+    If
+    Else
+    For
+    In
+    While
+    Loop
+    Match
+    Return
+    Break
+    Continue
+    MaximumIterations
+    Try
+    Ok
+    Error
+    Hardware
+    Region
+    Parallel
+    HardwarePermissions
+    ReadOnly
+    WriteOnly
+    WriteOneToClear
+    Public
+    Extend
+    Contract
+    Fulfills
+    This
+    Task
+    Dynamic
+    True
+    False
+}
+
+/// Вид токена. Само значение лексер не хранит: его можно взять из текста по диапазону.
+public enum TokenKind
+{
+    Identifier
+    Keyword(Keyword)
+    IntegerLiteral
+    FloatLiteral
+    StringLiteral
+    /// Текст со значениями `$"Счёт: {score} из {total}"` режется на части: начало до
+    /// первого `{`, середины между значениями и конец; между ними — обычные токены.
+    TextTemplateStart
+    TextTemplateMiddle
+    TextTemplateEnd
+    LeftBrace
+    RightBrace
+    LeftParenthesis
+    RightParenthesis
+    LeftBracket
+    RightBracket
+    Comma
+    Colon
+    Dot
+    DotDot
+    FatArrow
+    Plus
+    Minus
+    Asterisk
+    Slash
+    Percent
+    Assign
+    EqualTo
+    NotEqualTo
+    LessThan
+    LessThanOrEqualTo
+    GreaterThan
+    GreaterThanOrEqualTo
+    /// Сдвига вправо нет намеренно: два `>` подряд могут закрывать вложенные обобщения
+    /// (`Array<Array<int32>>`), их склеивает парсер.
+    LogicalAnd
+    LogicalOr
+    LogicalNot
+    BitwiseAnd
+    BitwiseOr
+    BitwiseXor
+    BitwiseNot
+    ShiftLeft
+    /// `// ...` до конца строки, без перевода строки.
+    Comment
+    /// `/// ...`.
+    DocumentationComment
+    /// Один или несколько переводов строки подряд: команда кончается концом строки.
+    Newline
+    /// Текст, который не удалось разобрать; причина — в сообщении.
+    Invalid
+    EndOfFile
+}
+
+/// Токен: вид и байты `start..end` текста.
+public struct Token
+{
+    public TokenKind kind
+    public index start
+    public index end
+}
+
+public enum Severity
+{
+    Error
+    Warning
+}
+
+/// Сообщение лексера о байтах `start..end`. `help` — подсказка или пустой текст.
+public struct LexerMessage
+{
+    public Severity severity
+    public Text message
+    public Text help
+    public index start
+    public index end
+}
+
+/// Токены и сообщения файла: первые `tokenCount` и `messageCount` элементов массивов.
+/// Последний токен — всегда `EndOfFile`.
+public struct LexedFile
+{
+    public Array<Token> tokens
+    public index tokenCount
+    public Array<LexerMessage> messages
+    public index messageCount
+}
+
+/// Ключевое слово, если `word` — оно целиком.
+public realtime function Option<Keyword> KeywordOf(Text word)
+{
+    return match (word)
+    {
+        "module" => Option.Some(Keyword.Module)
+        "import" => Option.Some(Keyword.Import)
+        "function" => Option.Some(Keyword.Function)
+        "struct" => Option.Some(Keyword.Struct)
+        "enum" => Option.Some(Keyword.Enum)
+        "type" => Option.Some(Keyword.Type)
+        "distinct" => Option.Some(Keyword.Distinct)
+        "registers" => Option.Some(Keyword.Registers)
+        "let" => Option.Some(Keyword.Let)
+        "var" => Option.Some(Keyword.Var)
+        "mutable" => Option.Some(Keyword.Mutable)
+        "constant" => Option.Some(Keyword.Constant)
+        "void" => Option.Some(Keyword.Void)
+        "shared" => Option.Some(Keyword.Shared)
+        "exclusive" => Option.Some(Keyword.Exclusive)
+        "owned" => Option.Some(Keyword.Owned)
+        "realtime" => Option.Some(Keyword.Realtime)
+        "may_block" => Option.Some(Keyword.MayBlock)
+        "touches_hardware" => Option.Some(Keyword.TouchesHardware)
+        "compile_time" => Option.Some(Keyword.CompileTime)
+        "interrupt_handler" => Option.Some(Keyword.InterruptHandler)
+        "if" => Option.Some(Keyword.If)
+        "else" => Option.Some(Keyword.Else)
+        "for" => Option.Some(Keyword.For)
+        "in" => Option.Some(Keyword.In)
+        "while" => Option.Some(Keyword.While)
+        "loop" => Option.Some(Keyword.Loop)
+        "match" => Option.Some(Keyword.Match)
+        "return" => Option.Some(Keyword.Return)
+        "break" => Option.Some(Keyword.Break)
+        "continue" => Option.Some(Keyword.Continue)
+        "maximum_iterations" => Option.Some(Keyword.MaximumIterations)
+        "try" => Option.Some(Keyword.Try)
+        "ok" => Option.Some(Keyword.Ok)
+        "error" => Option.Some(Keyword.Error)
+        "hardware" => Option.Some(Keyword.Hardware)
+        "region" => Option.Some(Keyword.Region)
+        "parallel" => Option.Some(Keyword.Parallel)
+        "hardware_permissions" => Option.Some(Keyword.HardwarePermissions)
+        "read_only" => Option.Some(Keyword.ReadOnly)
+        "write_only" => Option.Some(Keyword.WriteOnly)
+        "write_one_to_clear" => Option.Some(Keyword.WriteOneToClear)
+        "public" => Option.Some(Keyword.Public)
+        "extend" => Option.Some(Keyword.Extend)
+        "contract" => Option.Some(Keyword.Contract)
+        "fulfills" => Option.Some(Keyword.Fulfills)
+        "this" => Option.Some(Keyword.This)
+        "task" => Option.Some(Keyword.Task)
+        "dynamic" => Option.Some(Keyword.Dynamic)
+        "true" => Option.Some(Keyword.True)
+        "false" => Option.Some(Keyword.False)
+        _ => Option.None
+    }
+}
+
+/// Имя ключевого слова в выводе `tokens` (`MayBlock`).
+public realtime function Text KeywordName(Keyword keyword)
+{
+    return match (keyword)
+    {
+        Module => "Module"
+        Import => "Import"
+        Function => "Function"
+        Struct => "Struct"
+        Enum => "Enum"
+        Type => "Type"
+        Distinct => "Distinct"
+        Registers => "Registers"
+        Let => "Let"
+        Var => "Var"
+        Mutable => "Mutable"
+        Constant => "Constant"
+        Void => "Void"
+        Shared => "Shared"
+        Exclusive => "Exclusive"
+        Owned => "Owned"
+        Realtime => "Realtime"
+        MayBlock => "MayBlock"
+        TouchesHardware => "TouchesHardware"
+        CompileTime => "CompileTime"
+        InterruptHandler => "InterruptHandler"
+        If => "If"
+        Else => "Else"
+        For => "For"
+        In => "In"
+        While => "While"
+        Loop => "Loop"
+        Match => "Match"
+        Return => "Return"
+        Break => "Break"
+        Continue => "Continue"
+        MaximumIterations => "MaximumIterations"
+        Try => "Try"
+        Ok => "Ok"
+        Error => "Error"
+        Hardware => "Hardware"
+        Region => "Region"
+        Parallel => "Parallel"
+        HardwarePermissions => "HardwarePermissions"
+        ReadOnly => "ReadOnly"
+        WriteOnly => "WriteOnly"
+        WriteOneToClear => "WriteOneToClear"
+        Public => "Public"
+        Extend => "Extend"
+        Contract => "Contract"
+        Fulfills => "Fulfills"
+        This => "This"
+        Task => "Task"
+        Dynamic => "Dynamic"
+        True => "True"
+        False => "False"
+    }
+}
+
+/// Имя вида токена в выводе `tokens`; у ключевого слова — `Keyword` (имя слова — отдельно).
+public realtime function Text KindName(TokenKind kind)
+{
+    return match (kind)
+    {
+        Identifier => "Identifier"
+        Keyword(_) => "Keyword"
+        IntegerLiteral => "IntegerLiteral"
+        FloatLiteral => "FloatLiteral"
+        StringLiteral => "StringLiteral"
+        TextTemplateStart => "TextTemplateStart"
+        TextTemplateMiddle => "TextTemplateMiddle"
+        TextTemplateEnd => "TextTemplateEnd"
+        LeftBrace => "LeftBrace"
+        RightBrace => "RightBrace"
+        LeftParenthesis => "LeftParenthesis"
+        RightParenthesis => "RightParenthesis"
+        LeftBracket => "LeftBracket"
+        RightBracket => "RightBracket"
+        Comma => "Comma"
+        Colon => "Colon"
+        Dot => "Dot"
+        DotDot => "DotDot"
+        FatArrow => "FatArrow"
+        Plus => "Plus"
+        Minus => "Minus"
+        Asterisk => "Asterisk"
+        Slash => "Slash"
+        Percent => "Percent"
+        Assign => "Assign"
+        EqualTo => "EqualTo"
+        NotEqualTo => "NotEqualTo"
+        LessThan => "LessThan"
+        LessThanOrEqualTo => "LessThanOrEqualTo"
+        GreaterThan => "GreaterThan"
+        GreaterThanOrEqualTo => "GreaterThanOrEqualTo"
+        LogicalAnd => "LogicalAnd"
+        LogicalOr => "LogicalOr"
+        LogicalNot => "LogicalNot"
+        BitwiseAnd => "BitwiseAnd"
+        BitwiseOr => "BitwiseOr"
+        BitwiseXor => "BitwiseXor"
+        BitwiseNot => "BitwiseNot"
+        ShiftLeft => "ShiftLeft"
+        Comment => "Comment"
+        DocumentationComment => "DocumentationComment"
+        Newline => "Newline"
+        Invalid => "Invalid"
+        EndOfFile => "EndOfFile"
+    }
+}

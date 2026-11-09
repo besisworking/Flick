@@ -1,0 +1,1044 @@
+module compiler.lexer
+
+import standard.text.TextBuilder
+
+// Сканер читает текст слева направо и выдаёт токены — так же, как лексер на Rust
+// (`crates/lexer/src/scanner.rs`):
+// - на ошибке не останавливается: пишет сообщение, выдаёт `Invalid` и идёт дальше;
+// - последний токен — всегда `EndOfFile`;
+// - диапазоны токенов не пересекаются и идут по порядку (пробелы между ними пропускаются).
+
+constant uint8 Space = 0x20
+constant uint8 Tab = 0x09
+constant uint8 LineFeed = 0x0A
+constant uint8 CarriageReturn = 0x0D
+constant uint8 Quote = 0x22
+constant uint8 Backslash = 0x5C
+constant uint8 OpeningBrace = 0x7B
+constant uint8 ClosingBrace = 0x7D
+constant uint8 Underscore = 0x5F
+
+/// Какие цифры читает `ConsumeDigits`.
+enum Digits
+{
+    Decimal
+    Hexadecimal
+    Binary
+}
+
+struct Scanner
+{
+    Text source
+    index position
+    Array<Token> tokens
+    index tokenCount
+    Array<LexerMessage> messages
+    index messageCount
+    /// Значения текста `$"…{`, внутри которых идёт чтение: сколько `{` открыто внутри
+    /// каждого. `}` при нуле продолжает текст.
+    Array<index> openTemplates
+    index openTemplateCount
+}
+
+/// Токены и сообщения текста `source` (без метки BOM) в регионе `frame`.
+public may_block function Result<LexedFile, MemoryError> Tokenize(shared Region frame, Text source)
+{
+    let byteCount = source.byteCount
+    let tokens = try frame.NewArray(
+        byteCount + 1,
+        Token{kind: TokenKind.EndOfFile, start: 0, end: 0}
+    )
+    let noMessage = LexerMessage{
+        severity: Severity.Error,
+        message: "",
+        help: "",
+        start: 0,
+        end: 0
+    }
+    let messages = try frame.NewArray(byteCount + 2, noMessage)
+    index zero = 0
+    let openTemplates = try frame.NewArray(byteCount + 1, zero)
+    var scanner = Scanner{
+        source: source,
+        position: 0,
+        tokens: tokens,
+        tokenCount: 0,
+        messages: messages,
+        messageCount: 0,
+        openTemplates: openTemplates,
+        openTemplateCount: 0
+    }
+    try scanner.ScanAllTokens(frame)
+    return ok(LexedFile{
+        tokens: scanner.tokens,
+        tokenCount: scanner.tokenCount,
+        messages: scanner.messages,
+        messageCount: scanner.messageCount
+    })
+}
+
+realtime function boolean IsDigit(uint8 byte)
+{
+    return byte >= 0x30 && byte <= 0x39
+}
+
+realtime function boolean IsLetter(uint8 byte)
+{
+    return (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+}
+
+realtime function boolean IsWordByte(uint8 byte)
+{
+    return IsLetter(byte) || IsDigit(byte) || byte == Underscore
+}
+
+realtime function boolean IsDigitOf(Digits digits, uint8 byte)
+{
+    return match (digits)
+    {
+        Decimal => IsDigit(byte)
+        Hexadecimal => IsDigit(byte) ||
+            (byte >= 0x41 && byte <= 0x46) ||
+            (byte >= 0x61 && byte <= 0x66)
+        Binary => byte == 0x30 || byte == 0x31
+    }
+}
+
+/// Буква ли символ вне ASCII. Лексеру это нужно только, чтобы слово не на латинице
+/// стало одной ошибкой, а не ошибкой на каждую букву; здесь — основные алфавиты.
+realtime function boolean IsOtherLetter(uint32 code)
+{
+    return code == 0xAA || code == 0xB5 || code == 0xBA || (code >= 0xC0 && code <= 0xD6) ||
+        (code >= 0xD8 && code <= 0xF6) || (code >= 0xF8 && code <= 0x2C1) ||
+        (code >= 0x370 && code <= 0x3FF && code != 0x37E && code != 0x387) ||
+        (code >= 0x400 && code <= 0x481) || (code >= 0x48A && code <= 0x52F) ||
+        (code >= 0x531 && code <= 0x587) || (code >= 0x5D0 && code <= 0x5EA) ||
+        (code >= 0x620 && code <= 0x64A) || (code >= 0x3041 && code <= 0x30FF) ||
+        (code >= 0x4E00 && code <= 0x9FFF) || (code >= 0xAC00 && code <= 0xD7A3)
+}
+
+/// Цифра ли символ вне ASCII (продолжение слова).
+realtime function boolean IsOtherDigit(uint32 code)
+{
+    return (code >= 0x660 && code <= 0x669) || (code >= 0xFF10 && code <= 0xFF19)
+}
+
+extend Scanner
+{
+    function index ByteCount(this)
+    {
+        return this.source.byteCount
+    }
+
+    /// Есть ли байт на `distance` дальше места чтения.
+    function boolean HasByte(this, index distance)
+    {
+        return this.position + distance < this.source.byteCount
+    }
+
+    /// Байт на `distance` дальше места чтения или 0 за концом текста.
+    function uint8 ByteAt(this, index distance)
+    {
+        if (this.position + distance < this.source.byteCount)
+        {
+            return this.source.Bytes()[this.position + distance]
+        }
+        return 0
+    }
+
+    /// Число байтов UTF-8 символа, который начинается с `first`.
+    function index CharacterLength(this, uint8 first)
+    {
+        if (first < 0x80)
+        {
+            return 1
+        }
+        if (first < 0xE0)
+        {
+            return 2
+        }
+        if (first < 0xF0)
+        {
+            return 3
+        }
+        return 4
+    }
+
+    /// Код символа на месте чтения.
+    function uint32 CharacterAt(this, index start)
+    {
+        let first = uint32.From(this.source.Bytes()[start])
+        if (first < 0x80)
+        {
+            return first
+        }
+        let length = this.CharacterLength(this.source.Bytes()[start])
+        mutable uint32 code = 0
+        if (length == 2)
+        {
+            code = first & 0x1F
+        }
+        else if (length == 3)
+        {
+            code = first & 0x0F
+        }
+        else
+        {
+            code = first & 0x07
+        }
+        for (let offset in 1..length)
+        {
+            code = (code << 6) | (uint32.From(this.source.Bytes()[start + offset]) & 0x3F)
+        }
+        return code
+    }
+
+    function void PushToken(exclusive this, TokenKind kind, index start)
+    {
+        this.tokens[this.tokenCount] = Token{kind: kind, start: start, end: this.position}
+        this.tokenCount = this.tokenCount + 1
+    }
+
+    function void Report(
+        exclusive this,
+        Severity severity,
+        index start,
+        index end,
+        Text message,
+        Text help
+    )
+    {
+        if (this.messageCount < this.messages.count)
+        {
+            this.messages[this.messageCount] = LexerMessage{
+                severity: severity,
+                message: message,
+                help: help,
+                start: start,
+                end: end
+            }
+            this.messageCount = this.messageCount + 1
+        }
+    }
+
+    /// Ошибка во всём тексте от `start` до места чтения и токен `Invalid` на его месте.
+    function void Reject(exclusive this, index start, Text message, Text help)
+    {
+        this.Report(Severity.Error, start, this.position, message, help)
+        this.PushToken(TokenKind.Invalid, start)
+    }
+
+    may_block function Result<void, MemoryError> ScanAllTokens(exclusive this, shared Region frame)
+    {
+        while (this.position < this.source.byteCount)
+        {
+            let byte = this.source.Bytes()[this.position]
+            if (byte == Space || byte == Tab)
+            {
+                this.SkipHorizontalWhitespace()
+            }
+            else if ((byte == LineFeed || byte == CarriageReturn) && this.openTemplateCount > 0)
+            {
+                this.openTemplateCount = 0
+                this.Report(
+                    Severity.Error,
+                    this.position,
+                    this.position,
+                    "a value in a text ends with `}` on the same line",
+                    "close the value: `$\"Счёт: {score}\"`"
+                )
+            }
+            else if (byte == LineFeed)
+            {
+                let start = this.position
+                this.position = this.position + 1
+                this.PushLineBreak(start)
+            }
+            else if (byte == CarriageReturn)
+            {
+                this.ScanCarriageReturn()
+            }
+            else if (byte == 0x2F)
+            {
+                this.ScanSlash()
+            }
+            else if (byte == Quote)
+            {
+                let start = this.position
+                this.position = this.position + 1
+                try this.ScanTextPart(frame, start, false, false)
+            }
+            else if (byte == 0x24 && this.ByteAt(1) == Quote)
+            {
+                let start = this.position
+                this.position = this.position + 2
+                try this.ScanTextPart(frame, start, false, true)
+            }
+            else if (byte == OpeningBrace && this.openTemplateCount > 0)
+            {
+                let last = this.openTemplateCount - 1
+                this.openTemplates[last] = this.openTemplates[last] + 1
+                try this.ScanPunctuation(frame, byte)
+            }
+            else if (byte == ClosingBrace && this.openTemplateCount > 0 &&
+                this.openTemplates[this.openTemplateCount - 1] == 0)
+            {
+                this.openTemplateCount = this.openTemplateCount - 1
+                let start = this.position
+                this.position = this.position + 1
+                try this.ScanTextPart(frame, start, true, true)
+            }
+            else if (byte == ClosingBrace && this.openTemplateCount > 0)
+            {
+                let last = this.openTemplateCount - 1
+                this.openTemplates[last] = this.openTemplates[last] - 1
+                try this.ScanPunctuation(frame, byte)
+            }
+            else if (IsDigit(byte))
+            {
+                this.ScanNumberLiteral()
+            }
+            else if (IsLetter(byte) || byte == Underscore)
+            {
+                this.ScanWord()
+            }
+            else if (byte < 0x80)
+            {
+                try this.ScanPunctuation(frame, byte)
+            }
+            else
+            {
+                try this.ScanNonAsciiCharacter(frame)
+            }
+        }
+        let endOfFile = this.source.byteCount
+        if (this.openTemplateCount > 0)
+        {
+            this.openTemplateCount = 0
+            this.Report(
+                Severity.Error,
+                endOfFile,
+                endOfFile,
+                "a value in a text ends with `}` on the same line",
+                "close the value: `$\"Счёт: {score}\"`"
+            )
+        }
+        this.PushToken(TokenKind.EndOfFile, endOfFile)
+        return ok()
+    }
+
+    function void SkipHorizontalWhitespace(exclusive this)
+    {
+        let start = this.position
+        mutable boolean containsTab = false
+        while ((this.ByteAt(0) == Space || this.ByteAt(0) == Tab) && this.HasByte(0))
+        {
+            if (this.ByteAt(0) == Tab)
+            {
+                containsTab = true
+            }
+            this.position = this.position + 1
+        }
+        if (containsTab)
+        {
+            this.Report(
+                Severity.Warning,
+                start,
+                this.position,
+                "tab character in source code",
+                "Flick indents with 4 spaces; replace the tab with spaces"
+            )
+        }
+    }
+
+    function void ScanCarriageReturn(exclusive this)
+    {
+        let start = this.position
+        if (this.ByteAt(1) == LineFeed)
+        {
+            this.position = this.position + 2
+            this.PushLineBreak(start)
+        }
+        else
+        {
+            this.position = this.position + 1
+            this.Reject(
+                start,
+                "stray carriage return (`\\r` without `\\n`)",
+                "use `\\n` or `\\r\\n` as the line ending"
+            )
+        }
+    }
+
+    /// Переводы строк подряд сливаются в один токен; в самом начале файла их нет.
+    function void PushLineBreak(exclusive this, index start)
+    {
+        if (this.tokenCount == 0)
+        {
+            return
+        }
+        let last = this.tokenCount - 1
+        if (this.tokens[last].kind == TokenKind.Newline)
+        {
+            let previous = this.tokens[last]
+            this.tokens[last] = Token{
+                kind: TokenKind.Newline,
+                start: previous.start,
+                end: this.position
+            }
+        }
+        else
+        {
+            this.PushToken(TokenKind.Newline, start)
+        }
+    }
+
+    function void ScanSlash(exclusive this)
+    {
+        let start = this.position
+        let next = this.ByteAt(1)
+        if (next == 0x2F)
+        {
+            this.ScanLineComment()
+        }
+        else if (next == 0x2A)
+        {
+            this.ScanBlockCommentAttempt()
+        }
+        else
+        {
+            this.position = this.position + 1
+            this.PushToken(TokenKind.Slash, start)
+        }
+    }
+
+    function void ScanLineComment(exclusive this)
+    {
+        let start = this.position
+        // Ровно три косые черты — документирующий комментарий; четыре и больше — обычный.
+        mutable TokenKind kind = TokenKind.Comment
+        if (this.ByteAt(2) == 0x2F && this.ByteAt(3) != 0x2F)
+        {
+            kind = TokenKind.DocumentationComment
+        }
+        mutable index end = start
+        while (end < this.source.byteCount && this.source.Bytes()[end] != LineFeed)
+        {
+            end = end + 1
+        }
+        // `\r` из `\r\n` в комментарий не входит.
+        if (end > start && this.source.Bytes()[end - 1] == CarriageReturn)
+        {
+            end = end - 1
+        }
+        this.position = end
+        this.PushToken(kind, start)
+    }
+
+    /// Блочных комментариев нет: всё до `*/` пропускается с одной ошибкой.
+    function void ScanBlockCommentAttempt(exclusive this)
+    {
+        let start = this.position
+        mutable index end = start + 2
+        mutable boolean closed = false
+        while (end + 1 < this.source.byteCount && !closed)
+        {
+            if (this.source.Bytes()[end] == 0x2A && this.source.Bytes()[end + 1] == 0x2F)
+            {
+                closed = true
+            }
+            else
+            {
+                end = end + 1
+            }
+        }
+        if (closed)
+        {
+            this.position = end + 2
+        }
+        else
+        {
+            this.position = this.source.byteCount
+        }
+        this.Report(
+            Severity.Error,
+            start,
+            start + 2,
+            "block comments do not exist in Flick",
+            "start every comment line with `//`"
+        )
+        this.PushToken(TokenKind.Invalid, start)
+    }
+
+    function void ScanWord(exclusive this)
+    {
+        let start = this.position
+        while (this.HasByte(0) && IsWordByte(this.ByteAt(0)))
+        {
+            this.position = this.position + 1
+        }
+        let word = this.source.Part(start, this.position)
+        match (KeywordOf(word))
+        {
+            Some(keyword) => this.PushToken(TokenKind.Keyword(keyword), start)
+            None => this.PushToken(TokenKind.Identifier, start)
+        }
+    }
+
+    /// Цифры с разделителем `_` строго между двумя цифрами (`1_000_000`); число цифр.
+    function index ConsumeDigits(exclusive this, Digits digits)
+    {
+        mutable index digitCount = 0
+        loop
+        {
+            if (!this.HasByte(0))
+            {
+                break
+            }
+            let byte = this.ByteAt(0)
+            if (IsDigitOf(digits, byte))
+            {
+                this.position = this.position + 1
+                digitCount = digitCount + 1
+            }
+            else if (byte == Underscore && digitCount > 0 && this.HasByte(1) &&
+                IsDigitOf(digits, this.ByteAt(1)))
+            {
+                this.position = this.position + 1
+            }
+            else
+            {
+                break
+            }
+        }
+        return digitCount
+    }
+
+    function void ScanNumberLiteral(exclusive this)
+    {
+        let start = this.position
+        mutable TokenKind kind = TokenKind.IntegerLiteral
+        let first = this.ByteAt(0)
+        let second = this.ByteAt(1)
+        if (first == 0x30 && second == 0x78)
+        {
+            this.position = this.position + 2
+            if (this.ConsumeDigits(Digits.Hexadecimal) == 0)
+            {
+                this.Report(
+                    Severity.Error,
+                    start,
+                    this.position,
+                    "hexadecimal literal has no digits",
+                    "write at least one digit after `0x`, for example `0x1C`"
+                )
+                kind = TokenKind.Invalid
+            }
+        }
+        else if (first == 0x30 && second == 0x62)
+        {
+            this.position = this.position + 2
+            if (this.ConsumeDigits(Digits.Binary) == 0)
+            {
+                this.Report(
+                    Severity.Error,
+                    start,
+                    this.position,
+                    "binary literal has no digits",
+                    "write at least one digit after `0b`, for example `0b1010`"
+                )
+                kind = TokenKind.Invalid
+            }
+            else if (this.HasByte(0) && IsDigit(this.ByteAt(0)))
+            {
+                let wrongDigitsStart = this.position
+                let _ = this.ConsumeDigits(Digits.Decimal)
+                this.Report(
+                    Severity.Error,
+                    wrongDigitsStart,
+                    this.position,
+                    "binary literal can only contain the digits 0 and 1",
+                    ""
+                )
+                kind = TokenKind.Invalid
+            }
+        }
+        else
+        {
+            let _ = this.ConsumeDigits(Digits.Decimal)
+            // Точка — часть числа, только если за ней цифра: `16..19` — не дробь `16.`.
+            if (this.ByteAt(0) == 0x2E && this.HasByte(1) && IsDigit(this.ByteAt(1)))
+            {
+                this.position = this.position + 1
+                let _ = this.ConsumeDigits(Digits.Decimal)
+                kind = TokenKind.FloatLiteral
+            }
+            // Порядок: `e` или `E`, необязательный знак, цифры.
+            let exponent = this.ByteAt(0)
+            if (this.HasByte(0) && (exponent == 0x65 || exponent == 0x45))
+            {
+                mutable index digitsDistance = 1
+                let sign = this.ByteAt(1)
+                if (sign == 0x2B || sign == 0x2D)
+                {
+                    digitsDistance = 2
+                }
+                if (this.HasByte(digitsDistance) && IsDigit(this.ByteAt(digitsDistance)))
+                {
+                    this.position = this.position + digitsDistance
+                    let _ = this.ConsumeDigits(Digits.Decimal)
+                    kind = TokenKind.FloatLiteral
+                }
+            }
+        }
+        // Буквы вплотную к числу (`12abc`, `0xFFg`, `1_`) — почти всегда опечатка.
+        let trailing = this.ByteAt(0)
+        if (kind != TokenKind.Invalid &&
+            this.HasByte(0) &&
+            (IsLetter(trailing) || trailing == Underscore))
+        {
+            let trailingStart = this.position
+            while (this.HasByte(0) && IsWordByte(this.ByteAt(0)))
+            {
+                this.position = this.position + 1
+            }
+            if (trailing == Underscore)
+            {
+                this.Report(
+                    Severity.Error,
+                    trailingStart,
+                    this.position,
+                    "digit separator `_` must be placed between two digits",
+                    "remove the `_` or put a digit after it"
+                )
+            }
+            else
+            {
+                this.Report(
+                    Severity.Error,
+                    trailingStart,
+                    this.position,
+                    "a number cannot be directly followed by letters",
+                    "put a space or an operator between the number and the name"
+                )
+            }
+            kind = TokenKind.Invalid
+        }
+        this.PushToken(kind, start)
+    }
+
+    /// Часть текста от `start` (кавычка или скобка уже прочитаны) до закрывающей кавычки
+    /// или, в тексте со значениями (`hasValues`), до `{`; `{{` и `}}` — сами скобки.
+    /// `continuation` — часть после значения.
+    may_block function Result<void, MemoryError> ScanTextPart(
+        exclusive this,
+        shared Region frame,
+        index start,
+        boolean continuation,
+        boolean hasValues
+    )
+    {
+        loop
+        {
+            if (!this.HasByte(0))
+            {
+                break
+            }
+            let byte = this.ByteAt(0)
+            if (byte == Quote)
+            {
+                this.position = this.position + 1
+                if (continuation)
+                {
+                    this.PushToken(TokenKind.TextTemplateEnd, start)
+                }
+                else
+                {
+                    this.PushToken(TokenKind.StringLiteral, start)
+                }
+                return ok()
+            }
+            if (hasValues &&
+                (byte == OpeningBrace || byte == ClosingBrace) &&
+                this.ByteAt(1) == byte)
+            {
+                this.position = this.position + 2
+            }
+            else if (hasValues && byte == ClosingBrace)
+            {
+                let brace = this.position
+                this.position = this.position + 1
+                this.Report(
+                    Severity.Error,
+                    brace,
+                    this.position,
+                    "a lone `}` in a text with values",
+                    "write `}}` for the brace itself, or open a value with `{`"
+                )
+            }
+            else if (hasValues && byte == OpeningBrace)
+            {
+                this.position = this.position + 1
+                if (continuation)
+                {
+                    this.PushToken(TokenKind.TextTemplateMiddle, start)
+                }
+                else
+                {
+                    this.PushToken(TokenKind.TextTemplateStart, start)
+                }
+                this.openTemplates[this.openTemplateCount] = 0
+                this.openTemplateCount = this.openTemplateCount + 1
+                return ok()
+            }
+            else if (byte == Backslash)
+            {
+                try this.ScanEscapeSequence(frame)
+            }
+            else if (byte == LineFeed || (byte == CarriageReturn && this.ByteAt(1) == LineFeed))
+            {
+                // Строка не может переходить на следующую строку файла.
+                break
+            }
+            else
+            {
+                // Байты продолжения UTF-8 не совпадают с кавычкой, чертой и переводом строки.
+                this.position = this.position + 1
+            }
+        }
+        this.openTemplateCount = 0
+        this.Reject(
+            start,
+            "unterminated string literal",
+            "close the string with `\"` on the same line"
+        )
+        return ok()
+    }
+
+    may_block function Result<void, MemoryError> ScanEscapeSequence(
+        exclusive this,
+        shared Region frame
+    )
+    {
+        let start = this.position
+        this.position = this.position + 1
+        if (!this.HasByte(0))
+        {
+            return ok()
+        }
+        let byte = this.ByteAt(0)
+        if (byte == 0x6E || byte == 0x72 || byte == 0x74 || byte == Backslash || byte == Quote ||
+            byte == 0x30)
+        {
+            this.position = this.position + 1
+        }
+        else if (byte != LineFeed && byte != CarriageReturn)
+        {
+            let code = this.CharacterAt(this.position)
+            let characterStart = this.position
+            this.position = this.position + this.CharacterLength(byte)
+            let shown = try ShownCharacter(
+                frame,
+                code,
+                this.source.Part(characterStart, this.position)
+            )
+            let message = try frame.TextOf($"unknown escape sequence `\\{shown}`")
+            this.Report(
+                Severity.Error,
+                start,
+                this.position,
+                message,
+                "supported escape sequences: \\n \\r \\t \\\\ \\\" \\0; values go into `$\"…{value}…\"`"
+            )
+        }
+        // Конец строки: об этом сообщит ошибка незакрытой строки.
+        return ok()
+    }
+
+    may_block function Result<void, MemoryError> ScanPunctuation(
+        exclusive this,
+        shared Region frame,
+        uint8 byte
+    )
+    {
+        let start = this.position
+        if (byte == 0x3B)
+        {
+            this.position = this.position + 1
+            this.Reject(
+                start,
+                "Flick does not use semicolons",
+                "a statement ends at the end of the line; remove the `;`"
+            )
+            return ok()
+        }
+        let next = this.ByteAt(1)
+        mutable index length = 1
+        mutable Option<TokenKind> found = Option.None
+        if (byte == 0x7B)
+        {
+            found = Option.Some(TokenKind.LeftBrace)
+        }
+        else if (byte == 0x7D)
+        {
+            found = Option.Some(TokenKind.RightBrace)
+        }
+        else if (byte == 0x28)
+        {
+            found = Option.Some(TokenKind.LeftParenthesis)
+        }
+        else if (byte == 0x29)
+        {
+            found = Option.Some(TokenKind.RightParenthesis)
+        }
+        else if (byte == 0x5B)
+        {
+            found = Option.Some(TokenKind.LeftBracket)
+        }
+        else if (byte == 0x5D)
+        {
+            found = Option.Some(TokenKind.RightBracket)
+        }
+        else if (byte == 0x2C)
+        {
+            found = Option.Some(TokenKind.Comma)
+        }
+        else if (byte == 0x3A)
+        {
+            found = Option.Some(TokenKind.Colon)
+        }
+        else if (byte == 0x2E && next == 0x2E)
+        {
+            found = Option.Some(TokenKind.DotDot)
+            length = 2
+        }
+        else if (byte == 0x2E)
+        {
+            found = Option.Some(TokenKind.Dot)
+        }
+        else if (byte == 0x2B)
+        {
+            found = Option.Some(TokenKind.Plus)
+        }
+        else if (byte == 0x2D)
+        {
+            found = Option.Some(TokenKind.Minus)
+        }
+        else if (byte == 0x2A)
+        {
+            found = Option.Some(TokenKind.Asterisk)
+        }
+        else if (byte == 0x25)
+        {
+            found = Option.Some(TokenKind.Percent)
+        }
+        else if (byte == 0x3D && next == 0x3D)
+        {
+            found = Option.Some(TokenKind.EqualTo)
+            length = 2
+        }
+        else if (byte == 0x3D && next == 0x3E)
+        {
+            found = Option.Some(TokenKind.FatArrow)
+            length = 2
+        }
+        else if (byte == 0x3D)
+        {
+            found = Option.Some(TokenKind.Assign)
+        }
+        else if (byte == 0x21 && next == 0x3D)
+        {
+            found = Option.Some(TokenKind.NotEqualTo)
+            length = 2
+        }
+        else if (byte == 0x21)
+        {
+            found = Option.Some(TokenKind.LogicalNot)
+        }
+        else if (byte == 0x3C && next == 0x3D)
+        {
+            found = Option.Some(TokenKind.LessThanOrEqualTo)
+            length = 2
+        }
+        else if (byte == 0x3C && next == 0x3C)
+        {
+            found = Option.Some(TokenKind.ShiftLeft)
+            length = 2
+        }
+        else if (byte == 0x3C)
+        {
+            found = Option.Some(TokenKind.LessThan)
+        }
+        else if (byte == 0x3E && next == 0x3D)
+        {
+            found = Option.Some(TokenKind.GreaterThanOrEqualTo)
+            length = 2
+        }
+        else if (byte == 0x3E)
+        {
+            found = Option.Some(TokenKind.GreaterThan)
+        }
+        else if (byte == 0x26 && next == 0x26)
+        {
+            found = Option.Some(TokenKind.LogicalAnd)
+            length = 2
+        }
+        else if (byte == 0x26)
+        {
+            found = Option.Some(TokenKind.BitwiseAnd)
+        }
+        else if (byte == 0x7C && next == 0x7C)
+        {
+            found = Option.Some(TokenKind.LogicalOr)
+            length = 2
+        }
+        else if (byte == 0x7C)
+        {
+            found = Option.Some(TokenKind.BitwiseOr)
+        }
+        else if (byte == 0x5E)
+        {
+            found = Option.Some(TokenKind.BitwiseXor)
+        }
+        else if (byte == 0x7E)
+        {
+            found = Option.Some(TokenKind.BitwiseNot)
+        }
+        match (found)
+        {
+            Some(kind) =>
+            {
+                this.position = this.position + length
+                this.PushToken(kind, start)
+            }
+            None =>
+            {
+                this.position = this.position + 1
+                let shown = try ShownCharacter(
+                    frame,
+                    uint32.From(byte),
+                    this.source.Part(start, this.position)
+                )
+                let message = try frame.TextOf($"unexpected character `{shown}`")
+                this.Reject(start, message, "")
+            }
+        }
+        return ok()
+    }
+
+    may_block function Result<void, MemoryError> ScanNonAsciiCharacter(
+        exclusive this,
+        shared Region frame
+    )
+    {
+        let start = this.position
+        let code = this.CharacterAt(start)
+        if (IsOtherLetter(code))
+        {
+            // Слово целиком: одна ошибка вместо ошибки на каждую букву.
+            loop
+            {
+                if (!this.HasByte(0))
+                {
+                    break
+                }
+                let next = this.ByteAt(0)
+                if (next < 0x80)
+                {
+                    if (!IsWordByte(next))
+                    {
+                        break
+                    }
+                    this.position = this.position + 1
+                }
+                else
+                {
+                    let nextCode = this.CharacterAt(this.position)
+                    if (!IsOtherLetter(nextCode) && !IsOtherDigit(nextCode))
+                    {
+                        break
+                    }
+                    this.position = this.position + this.CharacterLength(next)
+                }
+            }
+            this.Reject(
+                start,
+                "identifiers can only contain ASCII letters, digits and `_`",
+                "rename it using English letters"
+            )
+            return ok()
+        }
+        this.position = this.position + this.CharacterLength(this.source.Bytes()[start])
+        let character = this.source.Part(start, this.position)
+        let message = try frame.TextOf($"unexpected character `{character}`")
+        if (code == 0x201C || code == 0x201D)
+        {
+            this.Reject(
+                start,
+                message,
+                "typographic quotes are not allowed; use the plain quote `\"`"
+            )
+        }
+        else
+        {
+            this.Reject(start, message, "")
+        }
+        return ok()
+    }
+}
+
+/// Символ в сообщении — как его показывает Rust (`char::escape_debug`): особые — `\n`,
+/// `\'`…, управляющие — `\u{1b}`, остальные — как есть (`text` — его байты в файле).
+may_block function Result<Text, MemoryError> ShownCharacter(
+    shared Region frame,
+    uint32 code,
+    Text text
+)
+{
+    let special = match (code)
+    {
+        0x00 => "\\0"
+        0x09 => "\\t"
+        0x0A => "\\n"
+        0x0D => "\\r"
+        0x22 => "\\\""
+        0x27 => "\\'"
+        0x5C => "\\\\"
+        _ => ""
+    }
+    if (special.byteCount > 0)
+    {
+        return ok(special)
+    }
+    if (code < 0x20 || (code >= 0x7F && code < 0xA0))
+    {
+        var builder = try TextBuilder.Create(frame, 16)
+        let _ = builder.Append("\\u{")
+        mutable boolean started = false
+        for (let step in 0..8)
+        {
+            let digit = (code >> uint32.FromWrapping(28 - 4 * step)) & 0xF
+            if (digit != 0 || started || step == 7)
+            {
+                started = true
+                let _ = builder.AppendCharacter(HexadecimalDigit(digit))
+            }
+        }
+        let _ = builder.Append("}")
+        return match (builder.ToText(frame))
+        {
+            Ok(shown) => ok(shown)
+            Error(_) => error(MemoryError.RegionFull)
+        }
+    }
+    return ok(text)
+}
+
+realtime function uint32 HexadecimalDigit(uint32 digit)
+{
+    if (digit < 10)
+    {
+        return 0x30 + digit
+    }
+    return 0x61 + digit - 10
+}
