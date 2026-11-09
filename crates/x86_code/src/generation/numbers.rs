@@ -789,7 +789,16 @@ impl FunctionGenerator<'_> {
             }
             other => return Err(format!("`{other:?}` of floats")),
         };
-        // Три операнда AVX: прямо из регистров значений в регистр результата.
+        // Три операнда AVX: прямо из регистров значений в регистр результата. У `+` и `×`
+        // операнд из памяти — вторым (команда читает его сама, без загрузки).
+        let (left, right) = if matches!(operation, FloatOperation::Add | FloatOperation::Multiply)
+            && self.vector_register_of(left).is_none()
+            && self.vector_register_of(right).is_some()
+        {
+            (right, left)
+        } else {
+            (left, right)
+        };
         let destination = self.vector_register_of(result).unwrap_or(XMM0);
         let left = match self.vector_register_of(left) {
             Some(register) => register,
@@ -972,10 +981,9 @@ impl FunctionGenerator<'_> {
                     .set_condition_to_register(zero, Register::Rax);
                 self.assembler
                     .set_condition_to_register(parity, Register::Rcx);
+                // Оба уже 0 или 1 во всём регистре (`set_condition_to_register`).
                 self.assembler
-                    .arithmetic(combine, Width::Byte, Register::Rax, Register::Rcx);
-                self.assembler
-                    .zero_extend(Width::Byte, Register::Rax, Register::Rax);
+                    .arithmetic(combine, Width::Double, Register::Rax, Register::Rcx);
                 self.store(result, Register::Rax)
             }
         }

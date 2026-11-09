@@ -766,16 +766,29 @@ impl<'a> FunctionGenerator<'a> {
                             let when_true = self.flags_of_fused(*condition)?;
                             self.assembler
                                 .set_condition_to_register(when_true, Register::Rcx);
-                        } else {
-                            self.load(Register::Rcx, *condition)?;
+                            let target = match self.register_of(result) {
+                                Some(register) => register,
+                                None => Register::Rax,
+                            };
+                            self.load(target, other)?;
+                            self.assembler.arithmetic(
+                                operation,
+                                Width::Quad,
+                                target,
+                                Register::Rcx,
+                            );
+                            return self.store(result, target);
                         }
+                        // Условие — прямо из своего регистра или ячейки; результат не
+                        // в регистре условия (его прочитали бы уже испорченным).
                         let target = match self.register_of(result) {
-                            Some(register) if register != Register::Rcx => register,
+                            Some(register) if self.register_of(*condition) != Some(register) => {
+                                register
+                            }
                             _ => Register::Rax,
                         };
                         self.load(target, other)?;
-                        self.assembler
-                            .arithmetic(operation, Width::Quad, target, Register::Rcx);
+                        self.apply_operand(operation, target, *condition)?;
                         return self.store(result, target);
                     }
                 }
