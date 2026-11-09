@@ -121,6 +121,43 @@ fn region_data_cannot_escape() {
 }
 
 #[test]
+fn numbers_passed_as_copies_are_not_second_names() {
+    assert_eq!(
+        messages(&[
+            "struct Counter",
+            "{",
+            "    Array<uint32> values",
+            "    index position",
+            "    boolean isDone",
+            "}",
+            "",
+            "extend Counter",
+            "{",
+            "    function void Move(exclusive this, index to, boolean done)",
+            "    {",
+            "        this.position = to",
+            "        this.isDone = done",
+            "    }",
+            "",
+            "    function void Keep(exclusive this, shared Array<uint32> values)",
+            "    {",
+            "        this.values[0] = values[0]",
+            "    }",
+            "}",
+            "",
+            "function void Use(exclusive Counter counter)",
+            "{",
+            "    counter.Move(counter.position + 1, counter.isDone)",
+            "    counter.Keep(counter.values)",
+            "}",
+        ]),
+        vec![
+            "27: `counter` is passed as `exclusive` and also as another argument of the same call"
+        ]
+    );
+}
+
+#[test]
 fn one_changing_name_at_a_time() {
     assert_eq!(
         messages(&[
