@@ -219,3 +219,95 @@ benchmark TextureWrites
     }
     Benchmark.Keep(1)
 }
+
+public struct Corner
+{
+    vector4_float32 place
+    vector4_float32 tint
+}
+
+public struct Painted
+{
+    vector4_float32 position
+    vector4_float32 tint
+}
+
+vertex function Painted Pass(Corner corner, float32 lift)
+{
+    let place = corner.place
+    return Painted{
+        position: vector4_float32{x: place.x, y: place.y - lift * place.w, z: place.z, w: place.w},
+        tint: corner.tint
+    }
+}
+
+/// Свет с одной стороны: яркость по цвету вершин, перемешанному по треугольнику.
+fragment function vector4_float32 Shade(Painted pixel)
+{
+    let light = 0.25 + 0.75 * pixel.tint.x
+    return vector4_float32{
+        x: pixel.tint.x * light,
+        y: pixel.tint.y * light,
+        z: pixel.tint.z * light,
+        w: 1.0
+    }
+}
+
+function Corner Spot(float32 x, float32 y, float32 z, vector4_float32 tint)
+{
+    return Corner{place: vector4_float32{x: x, y: y, z: z, w: 1.0}, tint: tint}
+}
+
+/// Сетка из 2 × 16 × 16 треугольников с буфером глубины в цель 320 × 240 (без видеокарты —
+/// эталонный растеризатор на процессоре, как в примере `model`).
+benchmark Drawing
+{
+    uint32 side = 16
+    var frame = match (Gpu.NewTextureSrgb(320, 240, vector4_float32.Filled(0.0)))
+    {
+        Ok(texture) => texture
+        Error(_) => return
+    }
+    var depth = match (Gpu.NewDepthBuffer(320, 240))
+    {
+        Ok(buffer) => buffer
+        Error(_) => return
+    }
+    let first = Corner{place: vector4_float32.Filled(0.0), tint: vector4_float32.Filled(0.0)}
+    var corners = match (Gpu.NewArray(side * side * 6, first))
+    {
+        Ok(array) => array
+        Error(_) => return
+    }
+    mutable uint32 written = 0
+    for (let row in 0..side)
+    {
+        for (let column in 0..side)
+        {
+            let left = float32.FromNearest(column) / 8.0 - 1.0
+            let bottom = float32.FromNearest(row) / 8.0 - 1.0
+            let right = left + 0.125
+            let top = bottom + 0.125
+            let tint = vector4_float32{
+                x: float32.FromNearest(column) / 16.0,
+                y: float32.FromNearest(row) / 16.0,
+                z: 0.5,
+                w: 1.0
+            }
+            let depthValue = 0.25 + float32.FromNearest(row + column) / 64.0
+            let at = written
+            corners.Write(at, Spot(left, bottom, depthValue, tint))
+            corners.Write(at + 1, Spot(right, bottom, depthValue, tint))
+            corners.Write(at + 2, Spot(right, top, depthValue, tint))
+            corners.Write(at + 3, Spot(left, bottom, depthValue, tint))
+            corners.Write(at + 4, Spot(right, top, depthValue, tint))
+            corners.Write(at + 5, Spot(left, top, depthValue, tint))
+            written = written + 6
+        }
+    }
+    if (Gpu.DrawWithDepth(Pass, Shade, corners, frame, depth, 0.0).IsError())
+    {
+        return
+    }
+    Benchmark.Keep(1)
+}

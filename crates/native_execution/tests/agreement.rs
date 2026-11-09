@@ -5504,3 +5504,28 @@ fn division_by_powers_of_two_rounds_toward_zero() {
         7
     );
 }
+
+/// `&&` и `||` над сравнениями и готовыми `boolean` (свой генератор — `and`/`or` вместо
+/// выбора).
+#[test]
+fn boolean_logic_agrees() {
+    let module = compile_one(&[
+        "function boolean Both(int32 first, int32 second) { return first > 0 && second > 0 }",
+        "function boolean Either(int32 first, int32 second) { return first > 0 || second == first }",
+        "function boolean Mixed(int32 first, int32 second) { return (first > second || first == 0) && second != 3 }",
+        "function boolean Stored(int32 first, int32 second)",
+        "{",
+        "    let small = first < 2",
+        "    let large = second > 5",
+        "    return small || (large && !small)",
+        "}",
+    ]);
+    let pairs = integer_pairs(&[-3, 0, 1, 3, 7]);
+    for function in ["game.Both", "game.Either", "game.Mixed", "game.Stored"] {
+        assert_eq!(
+            assert_agreement(&module, function, &pairs),
+            25,
+            "{function}"
+        );
+    }
+}

@@ -35,7 +35,7 @@ pub(super) enum RuntimeArgument {
     /// Значение из регистра значений (`rbx`, `r12`–`r15`: ни одна система не передаёт в них
     /// аргументы, поэтому порядок пересылок не важен).
     Register(Register),
-    /// Дробное из регистра SIMD значений (`xmm6`–`xmm15`) — в регистр SIMD.
+    /// Дробное из регистра SIMD значений (`xmm4`–`xmm15`) — в регистр SIMD.
     FloatRegister(VectorRegister),
     /// 64 бита регистра SIMD значений — в целый регистр.
     FloatBits(VectorRegister),
@@ -124,6 +124,9 @@ pub(super) struct FunctionGenerator<'a> {
     /// Дробные константы: метка их битов в таблице после кода функции (дробные команды
     /// берут число прямо из памяти, регистр константа не занимает).
     float_constants: std::collections::HashMap<ValueId, Label>,
+    /// Значения в меняемых вызовом регистрах, живущие через команду с вызовом (блок,
+    /// номер команды): до команды — в свою ячейку, после — обратно.
+    preserved: std::collections::HashMap<(usize, usize), Vec<ValueId>>,
     /// Куда на деле ведёт переход в каждый блок: пустой блок без параметров, чей переход
     /// ничего не пересылает, не выводится — переходы в него идут сразу дальше.
     forwarded: Vec<usize>,
@@ -161,6 +164,7 @@ impl<'a> FunctionGenerator<'a> {
         let allocation = super::allocation::allocate_registers(function, &classes, &excluded);
         frame.registers = allocation.registers;
         frame.vector_registers = allocation.vector_registers;
+        let preserved = allocation.preserved;
         let mut assembler = Assembler::new();
         let float_constants = (0..classes.len())
             .filter(|value| {
@@ -191,6 +195,7 @@ impl<'a> FunctionGenerator<'a> {
             fused,
             folded,
             float_constants,
+            preserved,
             forwarded: Vec::new(),
         })
     }
@@ -229,7 +234,7 @@ impl<'a> FunctionGenerator<'a> {
             let next = order.get(place + 1).map(|later| self.blocks[*later]);
             self.position = entry_positions[index];
             self.assembler.bind(self.blocks[index]);
-            for instruction in &block.instructions {
+            for (number, instruction) in block.instructions.iter().enumerate() {
                 if instruction.position.is_some() {
                     self.position = instruction.position;
                 }
@@ -240,7 +245,14 @@ impl<'a> FunctionGenerator<'a> {
                 {
                     continue;
                 }
+                let preserved = self.preserved.get(&(index, number)).cloned();
+                if let Some(values) = &preserved {
+                    self.preserve_registers(values, true)?;
+                }
                 self.generate_operation(instruction.result, &instruction.operation)?;
+                if let Some(values) = &preserved {
+                    self.preserve_registers(values, false)?;
+                }
             }
             if block.position.is_some() {
                 self.position = block.position;
@@ -740,6 +752,33 @@ impl<'a> FunctionGenerator<'a> {
                     }
                     _ => {}
                 }
+                // `boolean` с постоянной ветвью — логика без выбора: `c ? true : x` — это
+                // `c | x`, `c ? x : false` — `c & x` (так выглядят `||` и `&&`).
+                if self.classes[result.0] == ValueClass::Boolean {
+                    let operation = match (self.constant_of(*if_true), self.constant_of(*if_false))
+                    {
+                        (Some(1), _) => Some((ArithmeticOperation::Or, *if_false)),
+                        (_, Some(0)) => Some((ArithmeticOperation::And, *if_true)),
+                        _ => None,
+                    };
+                    if let Some((operation, other)) = operation {
+                        if self.fused[condition.0] {
+                            let when_true = self.flags_of_fused(*condition)?;
+                            self.assembler
+                                .set_condition_to_register(when_true, Register::Rcx);
+                        } else {
+                            self.load(Register::Rcx, *condition)?;
+                        }
+                        let target = match self.register_of(result) {
+                            Some(register) if register != Register::Rcx => register,
+                            _ => Register::Rax,
+                        };
+                        self.load(target, other)?;
+                        self.assembler
+                            .arithmetic(operation, Width::Quad, target, Register::Rcx);
+                        return self.store(result, target);
+                    }
+                }
                 // Слитое сравнение: флаги, затем `cmov` по его условию (пересылки флагов
                 // не трогают).
                 if self.fused[condition.0] {
@@ -980,6 +1019,36 @@ impl<'a> FunctionGenerator<'a> {
     }
 
     // ----- Переходы -----
+
+    /// Сохраняет (`save`) значения из меняемых вызовом регистров в их ячейки или читает их
+    /// обратно.
+    fn preserve_registers(&mut self, values: &[ValueId], save: bool) -> GenerationResult<()> {
+        for value in values {
+            let home = Memory::at(
+                Register::Rbp,
+                self.frame.homes[value.0]
+                    .ok_or_else(|| format!("v{} has no cell to keep it over a call", value.0))?,
+            );
+            if let Some(register) = self.frame.registers[value.0] {
+                if save {
+                    self.assembler.store(Width::Quad, home, register);
+                } else {
+                    self.assembler.load(Width::Quad, register, home);
+                }
+            } else if let Some(register) = self.frame.vector_registers[value.0] {
+                let is_vector = matches!(self.classes[value.0], ValueClass::Vector(_));
+                match (is_vector, save) {
+                    (true, true) => self.assembler.store_vector(home, register),
+                    (true, false) => self.assembler.load_vector(register, home),
+                    (false, true) => self
+                        .assembler
+                        .store_float(FloatKind::Double, home, register),
+                    (false, false) => self.assembler.load_float(FloatKind::Double, register, home),
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// Метка, куда на деле ведёт переход в блок (мимо пропущенных пустых блоков).
     fn block_label(&self, block: BlockId) -> Label {
@@ -1287,15 +1356,43 @@ impl<'a> FunctionGenerator<'a> {
                 self.store(parameter, Register::Rdi)?;
             }
         }
-        // Векторы — через рабочие регистры SIMD (`xmm0`–`xmm5`; в остальных — значения).
-        if vectors.len() > 6 {
-            return Err("a jump with more than 6 vectors".to_string());
-        }
-        for (number, (argument, _)) in vectors.iter().enumerate() {
-            self.load_vector_value(VectorRegister(number as u8), *argument)?;
-        }
-        for (number, (_, parameter)) in vectors.iter().enumerate() {
-            self.store_vector_value(*parameter, VectorRegister(number as u8))?;
+        // Векторы — через рабочие регистры SIMD (`xmm0`–`xmm3`; в остальных — значения),
+        // больше четырёх — через стек.
+        if vectors.len() <= 4 {
+            for (number, (argument, _)) in vectors.iter().enumerate() {
+                self.load_vector_value(VectorRegister(number as u8), *argument)?;
+            }
+            for (number, (_, parameter)) in vectors.iter().enumerate() {
+                self.store_vector_value(*parameter, VectorRegister(number as u8))?;
+            }
+        } else {
+            let size = 16 * vectors.len() as i32;
+            self.assembler.arithmetic_immediate(
+                ArithmeticOperation::Subtract,
+                Width::Quad,
+                Register::Rsp,
+                size,
+            );
+            for (number, (argument, _)) in vectors.iter().enumerate() {
+                self.load_vector_value(VectorRegister(0), *argument)?;
+                self.assembler.store_vector(
+                    Memory::at(Register::Rsp, 16 * number as i32),
+                    VectorRegister(0),
+                );
+            }
+            for (number, (_, parameter)) in vectors.iter().enumerate() {
+                self.assembler.load_vector(
+                    VectorRegister(0),
+                    Memory::at(Register::Rsp, 16 * number as i32),
+                );
+                self.store_vector_value(*parameter, VectorRegister(0))?;
+            }
+            self.assembler.arithmetic_immediate(
+                ArithmeticOperation::Add,
+                Width::Quad,
+                Register::Rsp,
+                size,
+            );
         }
         // Пересылки по одной, пока есть такая, чьё назначение не читает ни одна оставшаяся
         // (цепочка `c <- b <- a` идёт с конца). Остаток — циклы — разом через рабочие.

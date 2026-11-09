@@ -2,7 +2,7 @@
 //!
 //! Значения целых, `boolean`, адресов и составных (в регистре — адрес содержимого)
 //! получают регистры `rbx`, `r12`–`r15` (живут и через вызовы) и `r8`–`r10` (только между
-//! вызовами); дробные и векторы — `xmm6`–`xmm15` (только между вызовами). Это регистры,
+//! вызовами); дробные и векторы — `xmm4`–`xmm15` (между вызовами). Это регистры,
 //! которые сохраняют обе системы (System V и Windows) — значит, их сохраняют и функции
 //! среды выполнения; свои функции сохраняют те из них, которые используют. Поэтому значение
 //! в регистре переживает любой вызов. Остальные регистры — рабочие у команд (`rax`, `rcx`,
@@ -13,6 +13,12 @@
 //! хватает, в памяти остаётся значение с самой редкой работой на длину жизни. Результат
 //! берёт, если можно, регистр операнда, который на нём кончается (`add r, x` без `mov`), или
 //! регистр, где его ждёт параметр блока (переход тогда ничего не пересылает).
+//!
+//! Значение, которое живёт через вызовы, может взять и регистр, который вызов меняет
+//! (`r8`–`r10`, `xmm4`–`xmm15`): тогда перед каждым таким вызовом оно сохраняется в свою
+//! ячейку, а после — читается обратно (`preserved`). Так бывает, только если значение
+//! используется чаще, чем стоят эти сохранения (с весом циклов), и не читается самими
+//! этими вызовами (команда с вызовом внутри могла бы прочитать регистр уже после вызова).
 
 use intermediate_representation::{
     BinaryOperator, Comparison, ConversionMode, Function, IrType, Operation, Terminator, ValueId,
@@ -34,8 +40,10 @@ pub(super) const ALLOCATABLE: [Register; 5] = [
 /// поменять. Команды их как рабочие не используют.
 pub(super) const CALL_CLOBBERED: [Register; 3] = [Register::R8, Register::R9, Register::R10];
 
-/// Регистры SIMD для дробных значений. `xmm0`–`xmm5` — рабочие у команд.
-pub(super) const VECTOR_ALLOCATABLE: [VectorRegister; 10] = [
+/// Регистры SIMD для дробных значений. `xmm0`–`xmm3` — рабочие у команд.
+pub(super) const VECTOR_ALLOCATABLE: [VectorRegister; 12] = [
+    VectorRegister(4),
+    VectorRegister(5),
     VectorRegister(6),
     VectorRegister(7),
     VectorRegister(8),
@@ -52,6 +60,9 @@ pub(super) const VECTOR_ALLOCATABLE: [VectorRegister; 10] = [
 pub(super) struct Allocation {
     pub(super) registers: Vec<Option<Register>>,
     pub(super) vector_registers: Vec<Option<VectorRegister>>,
+    /// Для команды с вызовом (блок, номер команды) — значения в меняемых вызовом
+    /// регистрах, которые живут через неё: сохранить до, прочитать после.
+    pub(super) preserved: std::collections::HashMap<(usize, usize), Vec<ValueId>>,
 }
 
 /// Раскладывает значения по регистрам. Значения из `excluded` (константы, слитые
@@ -64,6 +75,7 @@ pub(super) fn allocate_registers(
 ) -> Allocation {
     let value_count = classes.len();
     let (intervals, calls) = live_intervals(function, classes, value_count);
+    let preservable = preservable_values(function, classes, &intervals, &calls);
     let registers = allocate_class(
         &intervals,
         classes,
@@ -81,6 +93,7 @@ pub(super) fn allocate_registers(
             )
         },
         &calls,
+        &preservable,
     );
     let vector_registers = allocate_class(
         &intervals,
@@ -96,11 +109,111 @@ pub(super) fn allocate_registers(
             )
         },
         &calls,
+        &preservable,
     );
+    // Где что сохранять: по командам с вызовом внутри отрезка значения.
+    let places = instruction_places(function);
+    let mut preserved: std::collections::HashMap<(usize, usize), Vec<ValueId>> =
+        std::collections::HashMap::new();
+    for (value, interval) in intervals.iter().enumerate() {
+        let Some((start, end)) = *interval else {
+            continue;
+        };
+        let in_clobbered = registers[value]
+            .is_some_and(|register| CALL_CLOBBERED.contains(&register))
+            || vector_registers[value].is_some();
+        if !in_clobbered {
+            continue;
+        }
+        for call in calls.iter().filter(|call| start < **call && **call < end) {
+            if let Some(place) = places.get(call) {
+                preserved.entry(*place).or_default().push(ValueId(value));
+            }
+        }
+    }
     Allocation {
         registers,
         vector_registers,
+        preserved,
     }
+}
+
+/// Номер каждой команды в порядке `live_intervals` → (блок, номер команды в блоке).
+fn instruction_places(function: &Function) -> std::collections::HashMap<usize, (usize, usize)> {
+    let mut places = std::collections::HashMap::new();
+    let mut position = 0;
+    for (index, block) in function.blocks.iter().enumerate() {
+        for number in 0..block.instructions.len() {
+            places.insert(position + 1 + number, (index, number));
+        }
+        position += 2 + block.instructions.len();
+    }
+    places
+}
+
+/// Может ли значение, живущее через вызовы, держаться в меняемом вызовом регистре: ни
+/// один вызов в его отрезке его не читает, и использований (с весом циклов) больше, чем
+/// стоят сохранение и чтение у каждого вызова.
+fn preservable_values(
+    function: &Function,
+    classes: &[ValueClass],
+    intervals: &[Option<(usize, usize)>],
+    calls: &[usize],
+) -> Vec<bool> {
+    let value_count = classes.len();
+    let weights = use_weights(function, value_count);
+    let depth = loop_depths(function);
+    let places = instruction_places(function);
+    // Вес каждого вызова и кого он читает.
+    let mut call_weight = std::collections::HashMap::new();
+    let mut read_by_call = vec![false; value_count];
+    for call in calls {
+        let Some((block, number)) = places.get(call) else {
+            continue;
+        };
+        call_weight.insert(*call, 8u64.saturating_pow(depth[*block].min(6)));
+        for operand in function.blocks[*block].instructions[*number]
+            .operation
+            .operands()
+        {
+            read_by_call[operand.0] = true;
+        }
+    }
+    (0..value_count)
+        .map(|value| {
+            let Some((start, end)) = intervals[value] else {
+                return false;
+            };
+            let crossed: Vec<usize> = calls
+                .iter()
+                .copied()
+                .filter(|call| start < *call && *call <= end)
+                .collect();
+            if crossed.is_empty() {
+                return false;
+            }
+            // Читает ли его какой-то вызов из отрезка (грубо: любой вызов функции).
+            if read_by_call[value]
+                && crossed.iter().any(|call| {
+                    places.get(call).is_some_and(|(block, number)| {
+                        function.blocks[*block].instructions[*number]
+                            .operation
+                            .operands()
+                            .contains(&ValueId(value))
+                    })
+                })
+            {
+                return false;
+            }
+            let cost: u64 = crossed
+                .iter()
+                .map(|call| call_weight.get(call).copied().unwrap_or(1))
+                .fold(0u64, |sum, weight| {
+                    sum.saturating_add(weight.saturating_mul(2))
+                });
+            weights[value] > cost
+        })
+        .collect()
 }
 
 /// Линейное сканирование одного вида регистров. Регистры `safe` переживают вызовы,
@@ -118,6 +231,7 @@ fn allocate_class<R: Copy + PartialEq>(
     clobbered: &[R],
     suits: impl Fn(ValueClass) -> bool,
     calls: &[usize],
+    preservable: &[bool],
 ) -> Vec<Option<R>> {
     let value_count = classes.len();
     let mut registers = vec![None; value_count];
@@ -144,7 +258,7 @@ fn allocate_class<R: Copy + PartialEq>(
             let (start, end) = (*interval)?;
             let crosses_call = calls.iter().any(|call| start < *call && *call <= end);
             let suitable = suits(classes[value]) && !needs_memory[value] && !excluded[value];
-            let possible = !crosses_call || !safe.is_empty();
+            let possible = !crosses_call || !safe.is_empty() || preservable[value];
             (suitable && possible).then_some((start, end, value, crosses_call))
         })
         .collect();
@@ -173,19 +287,32 @@ fn allocate_class<R: Copy + PartialEq>(
             .iter()
             .chain(dying)
             .filter_map(|other| registers[*other])
-            .find(|register| free.contains(register) && (!crosses_call || safe.contains(register)));
+            .find(|register| {
+                free.contains(register)
+                    && (!crosses_call
+                        || safe.contains(register)
+                        || (preservable[value] && clobbered.contains(register)))
+            });
         if let Some(register) = preferred {
             free.retain(|known| *known != register);
             registers[value] = Some(register);
             active.push((end, value, register));
             continue;
         }
-        let allowed = |register: &R| !crosses_call || safe.contains(register);
-        // Свободный разрешённый: сначала из тех, что не переживают вызовы.
-        let choice = clobbered
-            .iter()
-            .chain(safe)
-            .copied()
+        let allowed = |register: &R| {
+            !crosses_call
+                || safe.contains(register)
+                || (preservable[value] && clobbered.contains(register))
+        };
+        // Свободный разрешённый: живущему через вызов — сначала сохраняемые всеми (их
+        // не нужно сохранять у вызовов), иначе — сначала меняемые вызовом.
+        let order: Vec<R> = if crosses_call {
+            safe.iter().chain(clobbered).copied().collect()
+        } else {
+            clobbered.iter().chain(safe).copied().collect()
+        };
+        let choice = order
+            .into_iter()
             .find(|register| allowed(register) && free.contains(register));
         if let Some(register) = choice {
             free.retain(|known| *known != register);
@@ -305,9 +432,9 @@ fn jump_partners(function: &Function, classes: &[ValueClass]) -> Vec<Vec<usize>>
 
 /// Вес использований каждого значения: использование в блоке глубины цикла `d` весит
 /// `8^d` (глубина — сколько обратных переходов накрывают блок в порядке блоков).
-fn use_weights(function: &Function, value_count: usize) -> Vec<u64> {
-    let block_count = function.blocks.len();
-    let mut depth = vec![0u32; block_count];
+/// Глубина циклов каждого блока (грубо: блоки между началом и обратным переходом).
+fn loop_depths(function: &Function) -> Vec<u32> {
+    let mut depth = vec![0u32; function.blocks.len()];
     for (source, block) in function.blocks.iter().enumerate() {
         for target in block.terminator.targets() {
             if target.0 <= source {
@@ -317,6 +444,11 @@ fn use_weights(function: &Function, value_count: usize) -> Vec<u64> {
             }
         }
     }
+    depth
+}
+
+fn use_weights(function: &Function, value_count: usize) -> Vec<u64> {
+    let depth = loop_depths(function);
     let mut weights = vec![0u64; value_count];
     for (index, block) in function.blocks.iter().enumerate() {
         let weight = 8u64.saturating_pow(depth[index].min(6));
