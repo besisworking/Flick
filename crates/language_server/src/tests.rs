@@ -156,6 +156,23 @@ fn paths_and_uris_convert_both_ways() {
     );
 }
 
+/// В Windows имя файла из адреса редактора совпадает текстом с именем из папки: файлы
+/// программы сверяются по имени.
+#[cfg(windows)]
+#[test]
+fn windows_paths_from_the_editor_match_the_folder() {
+    let path = path_of_uri("file:///c%3A/Users/me/game/main.flick").unwrap();
+    assert_eq!(path.display().to_string(), r"C:\Users\me\game\main.flick");
+    let folder = std::env::temp_dir().join("game").join("main.flick");
+    assert_eq!(
+        path_of_uri(&uri_of_path(&folder))
+            .unwrap()
+            .display()
+            .to_string(),
+        folder.display().to_string()
+    );
+}
+
 #[test]
 fn completion_offers_members_and_names() {
     let folder = std::env::temp_dir().join(format!("flick-completion-{}", std::process::id()));

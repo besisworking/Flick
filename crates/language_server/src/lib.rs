@@ -897,7 +897,22 @@ fn path_of_uri(uri: &str) -> Option<PathBuf> {
     if path.len() > 2 && path.as_bytes()[0] == b'/' && path.as_bytes()[2] == b':' {
         path.remove(0);
     }
-    Some(PathBuf::from(path))
+    Some(PathBuf::from(native_path_text(path)))
+}
+
+/// Путь в том виде, в каком его дают папки системы: файлы программы сверяются по имени
+/// текстом, а редактор пишет `c:/game/main.flick`, когда в папке — `C:\game\main.flick`.
+/// В Windows — обратные косые черты и заглавная буква диска; в других системах — как есть.
+fn native_path_text(path: String) -> String {
+    if cfg!(windows) {
+        let mut path = path.replace('/', "\\");
+        if path.len() > 1 && path.as_bytes()[1] == b':' {
+            path[..1].make_ascii_uppercase();
+        }
+        path
+    } else {
+        path
+    }
 }
 
 fn uri_of_path(path: &Path) -> String {
