@@ -142,7 +142,17 @@ impl<'a> FunctionGenerator<'a> {
             .map(class_of)
             .collect::<GenerationResult<Vec<_>>>()?;
         let mut frame = plan_frame(module, layout, function, &classes)?;
-        let constants = integer_constants(function, &classes);
+        let mut constants = integer_constants(function, &classes);
+        // Аргументы ядер и рисования передаются адресом ячейки: константе там нужна ячейка.
+        for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+            if let Operation::GpuRun { arguments, .. } | Operation::GpuDraw { arguments, .. } =
+                &instruction.operation
+            {
+                for argument in arguments {
+                    constants[argument.0] = None;
+                }
+            }
+        }
         let fused = fused_compares(function, &classes);
         let folded = folded_addresses(function, layout, &classes);
         let excluded: Vec<bool> = (0..classes.len())

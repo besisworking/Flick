@@ -73,10 +73,44 @@ pub enum ExecutionError {
 /// Чем переводить IR в машинный код.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodeGenerator {
-    /// Cranelift (`machine_code`) — пока основной.
+    /// Cranelift (`machine_code`): для сравнения и там, где своего генератора нет.
     Cranelift,
-    /// Свой генератор x86-64 (`x86_code`, шаг 2 плана).
+    /// Свой генератор x86-64 (`x86_code`) — основной.
     Own,
+}
+
+impl CodeGenerator {
+    /// Основной генератор для этой машины: свой — на x86-64 (Linux, Windows) с процессором
+    /// не старше x86-64-v3 (AVX2, FMA, BMI1, LZCNT, POPCNT), иначе Cranelift.
+    pub fn default_for_this_machine() -> CodeGenerator {
+        if own_code_runs_here() {
+            CodeGenerator::Own
+        } else {
+            CodeGenerator::Cranelift
+        }
+    }
+}
+
+/// Может ли здесь работать код своего генератора.
+pub fn own_code_runs_here() -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("lzcnt")
+            && std::arch::is_x86_feature_detected!("popcnt")
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )))]
+    {
+        false
+    }
 }
 
 impl std::fmt::Display for ExecutionError {

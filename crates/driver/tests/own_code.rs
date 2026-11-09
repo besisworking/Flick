@@ -1,4 +1,4 @@
-//! `flick run --own-code`: программа идёт через свой генератор машинного кода (`x86_code`)
+//! `flick run --own-code` (основной) и `--cranelift`: программа идёт через свой генератор машинного кода (`x86_code`)
 //! и отвечает так же, как через Cranelift, — и ответом, и остановкой с цепочкой вызовов.
 
 use std::process::{Command, Output};
@@ -28,10 +28,9 @@ fn run_both(test_name: &str, arguments: &[&str]) -> (Output, Output) {
     std::fs::write(folder.join("main.flick"), PROGRAM).expect("файл программы пишется");
     let run = |own: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_flick"));
-        command.arg("run");
-        if own {
-            command.arg("--own-code");
-        }
+        command
+            .arg("run")
+            .arg(if own { "--own-code" } else { "--cranelift" });
         command
             .arg(&folder)
             .args(arguments)

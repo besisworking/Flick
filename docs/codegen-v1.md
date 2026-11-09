@@ -50,8 +50,8 @@
 | 3 | Дробные числа и векторы, преобразования. | готово |
 | 4 | Составные значения: структуры, перечисления, `Option`, текст, массивы. | готово |
 | 5 | Регионы, вызовы среды выполнения (вывод, файлы, экран, звук, сеть), `parallel`. | готово: все 220 функций тестов согласия и все 169 проверок библиотеки проходят своим кодом |
-| 6 | Раскладка значений по регистрам (линейное сканирование по живости), слияние копий. | |
-| 7 | Оптимизации под язык; замеры против Cranelift; переключение. | |
+| 6 | Раскладка значений по регистрам (линейное сканирование по живости), слияние копий. | готово: целые — `rbx`, `r12`–`r15` (через вызовы) и `r8`–`r10`; дробные и векторы — `xmm6`–`xmm15`; результат берёт регистр умирающего операнда и параметра блока; выгрузка по плотности использований |
+| 7 | Оптимизации под язык; замеры против Cranelift; переключение. | готово (9.11.2026): не медленнее Cranelift на всех замерах `examples/speed`, Мандельброт в 1,7 раза быстрее, перевод в ~20 раз быстрее; свой генератор — основной |
 | 8 | `flick build`: свой PE-файл (`.exe`) без компоновщика. | |
 | 9 | Генератор на самом Flick (компилятор пишет себя сам). | |
 
@@ -117,7 +117,14 @@ cargo test -p x86_code                      # кодирование коман�
 python3 crates/x86_code/tests/check_encoding.py   # сверка с `as` (нужен GNU binutils)
 FLICK_OWN_CODE_REPORT=1 cargo test -p native_execution --test agreement -- --nocapture
                                             # что свой генератор уже переводит
-flick run --own-code examples/program engine.math.SumOfSquares 10
-flick test --own-code library/standard      # проверки библиотеки своим кодом
-flick benchmark --own-code <путь>
+flick run examples/program engine.math.SumOfSquares 10
+flick test library/standard                 # проверки библиотеки своим кодом
+flick test --cranelift library/standard     # то же через Cranelift
+flick benchmark <путь>                      # и `flick benchmark --cranelift <путь>`
+FLICK_OWN_CODE_DUMP=файл flick run …        # байты своего кода (objdump -D -b binary -m i386:x86-64)
+FLICK_CRANELIFT_CODE_DUMP=файл flick run --cranelift …   # байты Cranelift по функциям
 ```
+
+С 9.11.2026 свой генератор — основной на x86-64 (Linux, Windows) с процессором уровня
+x86-64-v3 (AVX2, FMA, BMI1, LZCNT, POPCNT); на других машинах — Cranelift. Флаг `--cranelift`
+выбирает Cranelift явно (для сравнения), `--own-code` — свой.

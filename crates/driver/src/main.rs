@@ -56,14 +56,14 @@ Usage:
                          --cpu runs them on the processor, --gpu requires a video card,
                          --time prints how long compiling and running took,
                          --repeat N runs it N times and reports the best time,
-                         --own-code uses our own x86-64 code generator (in progress)
-                         instead of Cranelift
-  flick test [--interpreter] [--own-code] <path> [name]
+                         --cranelift translates with Cranelift instead of our own
+                         x86-64 code generator (the default on x86-64 with AVX2)
+  flick test [--interpreter] [--cranelift] <path> [name]
                          run every `test` of the program with the interpreter and as
                          machine code; the answers must agree
                          name: only tests whose full name contains it
                          --interpreter runs the tests with the interpreter only,
-                         --own-code uses our own x86-64 code generator
+                         --cranelift translates with Cranelift
   flick gpu <path> <output.spv>
                          translate the program's kernels (`kernel(...) function`) and
                          shaders (`vertex`/`fragment function`) to a SPIR-V module for
@@ -81,11 +81,21 @@ Usage:
   flick lsp              serve an editor (Language Server Protocol over standard input
                          and output): errors while typing, types under the cursor,
                          going to declarations, formatting
-  flick benchmark [--own-code] <path> [name]
+  flick benchmark [--cranelift] <path> [name]
                          compile every `benchmark` of the program to machine code and
                          report its best and median time
                          name: only benchmarks whose full name contains it;
-                         --own-code uses our own x86-64 code generator";
+                         --cranelift translates with Cranelift";
+
+/// Генератор, который выбирает флаг: `--cranelift` — Cranelift, `--own-code` — свой
+/// (он и так основной; флаг оставлен для старых команд).
+fn chosen_generator(flag: &str) -> Option<CodeGenerator> {
+    match flag {
+        "--cranelift" => Some(CodeGenerator::Cranelift),
+        "--own-code" => Some(CodeGenerator::Own),
+        _ => None,
+    }
+}
 
 fn main() -> ExitCode {
     // Всё — на потоке с большим стеком: у главного потока Windows лишь 1 МБ (у Linux — 8),
@@ -146,9 +156,11 @@ fn main_on_a_large_stack() -> ExitCode {
             format_files(path, true)
         }
         [command, rest @ ..] if command == "benchmark" => {
-            let (generator, rest) = match rest {
-                [flag, rest @ ..] if flag == "--own-code" => (CodeGenerator::Own, rest),
-                rest => (CodeGenerator::Cranelift, rest),
+            let (generator, rest) = match rest.split_first() {
+                Some((flag, tail)) if chosen_generator(flag).is_some() => {
+                    (chosen_generator(flag).unwrap_or(CodeGenerator::Own), tail)
+                }
+                _ => (CodeGenerator::default_for_this_machine(), rest),
             };
             match rest {
                 [path] => run_on_program(
@@ -183,15 +195,15 @@ fn main_on_a_large_stack() -> ExitCode {
                 }
             }
         }
-        [command, flag, path, names @ ..] if command == "native-tests" && flag == "--own-code" => {
-            run_on_program(
-                path,
-                &ProgramOutput::NativeTests(names.to_vec(), CodeGenerator::Own),
-            )
+        [command, flag, path, names @ ..]
+            if command == "native-tests" && chosen_generator(flag).is_some() =>
+        {
+            let generator = chosen_generator(flag).unwrap_or(CodeGenerator::Cranelift);
+            run_on_program(path, &ProgramOutput::NativeTests(names.to_vec(), generator))
         }
         [command, path, names @ ..] if command == "native-tests" => run_on_program(
             path,
-            &ProgramOutput::NativeTests(names.to_vec(), CodeGenerator::Cranelift),
+            &ProgramOutput::NativeTests(names.to_vec(), CodeGenerator::default_for_this_machine()),
         ),
         [command, rest @ ..] if command == "run" => match parse_run_options(rest) {
             Some((path, run)) => run_on_program(path, &ProgramOutput::Run(run)),
@@ -288,7 +300,7 @@ enum ProgramOutput {
     /// Перевести в IR и запустить все проверки.
     Test {
         use_interpreter_only: bool,
-        /// Чем переводить в машинный код (`--own-code` — своим генератором).
+        /// Чем переводить в машинный код (основной — свой генератор, `--cranelift` — Cranelift).
         generator: CodeGenerator,
         /// Только проверки, в полном имени которых есть этот текст.
         name_filter: Option<String>,
@@ -296,7 +308,7 @@ enum ProgramOutput {
     /// Перевести в IR и в машинный код и замерить все `benchmark`.
     Benchmark {
         name_filter: Option<String>,
-        /// Чем переводить в машинный код (`--own-code` — своим генератором).
+        /// Чем переводить в машинный код (основной — свой генератор, `--cranelift` — Cranelift).
         generator: CodeGenerator,
     },
     /// Внутренняя команда `flick test`: выполнить названные проверки машинным кодом в этом
@@ -307,12 +319,14 @@ enum ProgramOutput {
 /// `flick test [--interpreter] <путь> [часть имени]`.
 fn parse_test_options(arguments: &[String]) -> Option<(&str, ProgramOutput)> {
     let mut use_interpreter_only = false;
-    let mut generator = CodeGenerator::Cranelift;
+    let mut generator = CodeGenerator::default_for_this_machine();
     let mut rest = arguments;
     while let Some((first, remaining)) = rest.split_first() {
         match first.as_str() {
             "--interpreter" => use_interpreter_only = true,
-            "--own-code" => generator = CodeGenerator::Own,
+            flag if chosen_generator(flag).is_some() => {
+                generator = chosen_generator(flag).unwrap_or(generator);
+            }
             _ => break,
         }
         rest = remaining;
@@ -1260,10 +1274,10 @@ fn native_test_outputs(
     let mut remaining: &[String] = names;
     while !remaining.is_empty() {
         let mut command = std::process::Command::new(&executable);
-        command.arg("native-tests");
-        if generator == CodeGenerator::Own {
-            command.arg("--own-code");
-        }
+        command.arg("native-tests").arg(match generator {
+            CodeGenerator::Own => "--own-code",
+            CodeGenerator::Cranelift => "--cranelift",
+        });
         let output = match command.arg(path).args(remaining).output() {
             Ok(output) => output,
             Err(error) => {
@@ -1399,7 +1413,7 @@ struct RunOptions {
     repeat: u32,
     /// Где выполняется `Gpu.Run`.
     processor: KernelPlace,
-    /// Чем переводить в машинный код (`--own-code` — своим генератором).
+    /// Чем переводить в машинный код (основной — свой генератор, `--cranelift` — Cranelift).
     generator: CodeGenerator,
 }
 
@@ -1419,7 +1433,7 @@ fn parse_run_options(written: &[String]) -> Option<(&str, RunOptions)> {
     let mut show_time = false;
     let mut repeat = 1;
     let mut processor = KernelPlace::Automatic;
-    let mut generator = CodeGenerator::Cranelift;
+    let mut generator = CodeGenerator::default_for_this_machine();
     let mut rest = written;
     while let Some((first, remaining)) = rest.split_first() {
         match first.as_str() {
@@ -1427,7 +1441,9 @@ fn parse_run_options(written: &[String]) -> Option<(&str, RunOptions)> {
             "--time" => show_time = true,
             "--cpu" => processor = KernelPlace::Processor,
             "--gpu" => processor = KernelPlace::VideoCard,
-            "--own-code" => generator = CodeGenerator::Own,
+            flag if chosen_generator(flag).is_some() => {
+                generator = chosen_generator(flag).unwrap_or(generator);
+            }
             "--repeat" => {
                 let (count, after_count) = remaining.split_first()?;
                 repeat = count.parse().ok().filter(|count| *count > 0)?;
