@@ -23,6 +23,8 @@ use gpu_device::{
 use intermediate_representation::{DataLayout, IrType, Module};
 use machine_code::RuntimeTrap;
 
+mod image;
+
 /// Видеокарта программы и что нужно знать о каждом ядре.
 pub struct GpuRunner {
     device: GpuDevice,
@@ -118,15 +120,25 @@ enum ParameterPlan {
     },
 }
 
-impl GpuRunner {
+/// Всё, что видеокарте нужно знать о программе, без IR: модуль SPIR-V и планы ядер и
+/// шейдеров (где в памяти программы их массивы, текстуры и значения). Его можно сохранить
+/// в готовую программу (`flick build`): `encode` и `decode`.
+pub struct GpuSetup {
+    program: GpuProgram,
+    kernels: HashMap<usize, KernelPlan>,
+    shaders: HashMap<usize, ShaderPlan>,
+    texture_fields: Option<ImageFields>,
+    depth_fields: Option<ImageFields>,
+}
+
+impl GpuSetup {
     /// Связывает модуль SPIR-V программы с её функциями IR (ядра и шейдеры — по полным
     /// именам). `fragment_settings` — смешивание и стороны пиксельных шейдеров по именам.
     pub fn new(
-        device: GpuDevice,
         program: GpuProgram,
         module: &Module,
         fragment_settings: &[(String, Blending, Faces)],
-    ) -> Result<GpuRunner, String> {
+    ) -> Result<GpuSetup, String> {
         let layout = DataLayout::new(module);
         let image_fields = |name: &str| {
             module
@@ -370,17 +382,55 @@ impl GpuRunner {
                 },
             );
         }
-        Ok(GpuRunner {
-            device,
-            failed: false,
+        Ok(GpuSetup {
             program,
             kernels,
             shaders,
             texture_fields,
             depth_fields,
+        })
+    }
+
+    /// Байты плана (для готовой программы).
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        image::encode(self)
+    }
+
+    /// План из байтов `encode`.
+    pub fn decode(bytes: &[u8]) -> Result<GpuSetup, String> {
+        image::decode(bytes)
+    }
+}
+
+impl GpuRunner {
+    /// Связывает модуль SPIR-V программы с её функциями IR (ядра и шейдеры — по полным
+    /// именам) и открывает выполнение на видеокарте `device`. `fragment_settings` —
+    /// смешивание и стороны пиксельных шейдеров по именам.
+    pub fn new(
+        device: GpuDevice,
+        program: GpuProgram,
+        module: &Module,
+        fragment_settings: &[(String, Blending, Faces)],
+    ) -> Result<GpuRunner, String> {
+        Ok(GpuRunner::with_setup(
+            device,
+            GpuSetup::new(program, module, fragment_settings)?,
+        ))
+    }
+
+    /// Выполнение на видеокарте `device` по готовому плану (`GpuSetup`).
+    pub fn with_setup(device: GpuDevice, setup: GpuSetup) -> GpuRunner {
+        GpuRunner {
+            device,
+            failed: false,
+            program: setup.program,
+            kernels: setup.kernels,
+            shaders: setup.shaders,
+            texture_fields: setup.texture_fields,
+            depth_fields: setup.depth_fields,
             presenter: None,
             present_failed: false,
-        })
+        }
     }
 
     /// Имя видеокарты.

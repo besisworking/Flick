@@ -38,9 +38,10 @@ use machine_code::{
 
 mod code_memory;
 mod gpu_runtime;
+mod image_bytes;
 mod program_image;
 
-pub use gpu_runtime::{GpuRunner, attach_gpu, detach_gpu};
+pub use gpu_runtime::{GpuRunner, GpuSetup, attach_gpu, detach_gpu};
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1441,13 +1442,29 @@ impl CompiledProgram {
 
     /// Программа своего генератора байтами — для готового исполняемого файла
     /// (`flick build`); обратно — `from_image`.
-    pub fn image(module: &Module, function: FunctionId) -> Result<Vec<u8>, ExecutionError> {
-        program_image::encode(&own_parts(module, function)?)
+    /// `gpu` — план видеокарты, если у программы есть ядра или шейдеры.
+    pub fn image(
+        module: &Module,
+        function: FunctionId,
+        gpu: Option<&GpuSetup>,
+    ) -> Result<Vec<u8>, ExecutionError> {
+        let mut parts = own_parts(module, function)?;
+        parts.gpu = gpu
+            .map(GpuSetup::encode)
+            .transpose()
+            .map_err(ExecutionError::Setup)?;
+        program_image::encode(&parts)
     }
 
-    /// Программа из байтов `image` (из исполняемого файла), готовая к запуску.
-    pub fn from_image(image: &[u8]) -> Result<CompiledProgram, ExecutionError> {
-        CompiledProgram::load(program_image::decode(image).map_err(ExecutionError::Setup)?)
+    /// Программа из байтов `image` (из исполняемого файла), готовая к запуску, и план
+    /// видеокарты, если он там есть.
+    pub fn from_image(image: &[u8]) -> Result<(CompiledProgram, Option<GpuSetup>), ExecutionError> {
+        let mut parts = program_image::decode(image).map_err(ExecutionError::Setup)?;
+        let gpu = match parts.gpu.take() {
+            Some(bytes) => Some(GpuSetup::decode(&bytes).map_err(ExecutionError::Setup)?),
+            None => None,
+        };
+        Ok((CompiledProgram::load(parts)?, gpu))
     }
 
     /// Код в исполняемую память, адреса функций среды — в таблицу.
@@ -1547,6 +1564,8 @@ pub(crate) struct OwnProgram {
     pub(crate) parameter_types: Vec<IrType>,
     pub(crate) return_type: IrType,
     pub(crate) name: String,
+    /// План видеокарты (`GpuSetup::encode`) — у готовой программы с ядрами или шейдерами.
+    pub(crate) gpu: Option<Vec<u8>>,
 }
 
 /// Переводит функцию и всё, что она вызывает, своим генератором.
@@ -1585,6 +1604,7 @@ fn own_parts(module: &Module, function: FunctionId) -> Result<OwnProgram, Execut
         return_type: ir_function.return_type.clone(),
         name: ir_function.name.clone(),
         bytes: generated.bytes,
+        gpu: None,
     })
 }
 

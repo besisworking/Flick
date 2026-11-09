@@ -108,3 +108,53 @@ fn only_programs_with_a_main_are_built() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("no `Main`"));
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// Ядро видеокарты в готовой программе: на видеокарте (если она есть) или на процессоре —
+/// ответ один и тот же.
+#[test]
+fn built_programs_run_their_kernels() {
+    if !native_execution::own_code_runs_here() {
+        return;
+    }
+    let folder = program_folder(
+        "kernel",
+        &[
+            "kernel(64) function void Square(GpuThread thread, exclusive GpuArray<uint32> values)",
+            "{",
+            "    values[thread.index] = thread.x * thread.x",
+            "}",
+            "",
+            "may_block function Result<uint64, GpuError> Total()",
+            "{",
+            "    uint32 zero = 0",
+            "    uint32 count = 256",
+            "    var values = try Gpu.NewArray(count, zero)",
+            "    try Gpu.Run(Square, count, values)",
+            "    mutable uint64 total = 0",
+            "    for (let i in 0..count)",
+            "    {",
+            "        total = total + uint64.From(values.Read(i))",
+            "    }",
+            "    return ok(total)",
+            "}",
+            "",
+            "public may_block function int32 Main()",
+            "{",
+            "    match (Total())",
+            "    {",
+            "        Ok(total) => Console.PrintLine(total)",
+            "        Error(_) => Console.PrintLine(\"no video card\")",
+            "    }",
+            "    return 0",
+            "}",
+        ],
+    );
+    let executable = build(&folder);
+    let output = Command::new(&executable)
+        .output()
+        .expect("программа запускается");
+    // 0² + 1² + … + 255² = 255·256·511/6.
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "5559680\n");
+    assert_eq!(output.status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&folder);
+}

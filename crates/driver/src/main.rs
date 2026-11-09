@@ -27,7 +27,9 @@ use intermediate_representation::{IrType, Module, render_module, verify_function
 use interpreter::{Machine, Value};
 use lowering::lower_program;
 use name_resolution::render_resolutions;
-use native_execution::{CodeGenerator, CompiledProgram, NativeValue, TRAP_EXIT_CODE};
+use native_execution::{
+    CodeGenerator, CompiledProgram, GpuRunner, GpuSetup, NativeValue, TRAP_EXIT_CODE,
+};
 use source_files::SourceFile;
 use std::collections::HashMap;
 use type_checking::render_types;
@@ -530,9 +532,6 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         print_region_usage(&module, &source_files);
         return ExitCode::SUCCESS;
     }
-    let tests = lowered.tests;
-    let tests_that_stop = lowered.tests_that_stop;
-    let benchmarks = lowered.benchmarks;
     if let ProgramOutput::Gpu { output } = output_kind {
         return write_gpu_module(
             &lowered.module,
@@ -544,45 +543,23 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
         );
     }
     // Ядра и шейдеры для видеокарты — из IR до оптимизаций (драйвер видеокарты оптимизирует
-    // сам); с ними — смешивание и стороны пиксельных шейдеров по именам.
+    // сам); с ними — смешивание и стороны пиксельных шейдеров по именам. Готовой программе
+    // (`flick build`) — тоже: план видеокарты сохраняется в файл.
+    let has_video_card_code = !(lowered.kernels.is_empty() && lowered.shaders.is_empty());
     let gpu_program = match &output_kind {
         ProgramOutput::Run(options)
             if !options.use_interpreter
                 && options.processor != KernelPlace::Processor
-                && !(lowered.kernels.is_empty() && lowered.shaders.is_empty()) =>
+                && has_video_card_code =>
         {
-            let settings: Vec<(String, gpu_device::Blending, gpu_device::Faces)> = lowered
-                .fragment_settings
-                .iter()
-                .map(|(function, blending, faces)| {
-                    let blending = match blending {
-                        syntax_tree::Blending::Replace => gpu_device::Blending::Replace,
-                        syntax_tree::Blending::Alpha => gpu_device::Blending::Alpha,
-                        syntax_tree::Blending::Add => gpu_device::Blending::Add,
-                    };
-                    let faces = match faces {
-                        syntax_tree::Faces::Both => gpu_device::Faces::Both,
-                        syntax_tree::Faces::Front => gpu_device::Faces::Front,
-                    };
-                    (
-                        lowered.module.functions[function.0].name.clone(),
-                        blending,
-                        faces,
-                    )
-                })
-                .collect();
-            Some((
-                gpu_code::generate(
-                    &lowered.module,
-                    &lowered.kernels,
-                    &lowered.shaders,
-                    &lowered.group_kernels,
-                ),
-                settings,
-            ))
+            Some(gpu_module(&lowered))
         }
+        ProgramOutput::Build { .. } if has_video_card_code => Some(gpu_module(&lowered)),
         _ => None,
     };
+    let tests = lowered.tests;
+    let tests_that_stop = lowered.tests_that_stop;
+    let benchmarks = lowered.benchmarks;
     let mut module = lowered.module;
     // Структура ветвлений (для генератора SPIR-V) — свойство перевода; в отладочной
     // сборке она проверяется у каждой программы, включая библиотеку и проверки.
@@ -638,7 +615,9 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     }
     match output_kind {
         ProgramOutput::Memory => ExitCode::SUCCESS,
-        ProgramOutput::Build { output } => build_executable(&module, path, output.as_deref()),
+        ProgramOutput::Build { output } => {
+            build_executable(&module, gpu_program, path, output.as_deref())
+        }
         ProgramOutput::Run(options) => {
             if let Err(exit_code) = attach_video_card(&module, gpu_program, options) {
                 return exit_code;
@@ -839,6 +818,38 @@ type GpuModule = (
     Vec<(String, gpu_device::Blending, gpu_device::Faces)>,
 );
 
+/// Модуль SPIR-V ядер и шейдеров программы и смешивание и стороны пиксельных шейдеров
+/// по именам.
+fn gpu_module(lowered: &lowering::LoweredProgram) -> GpuModule {
+    let settings = lowered
+        .fragment_settings
+        .iter()
+        .map(|(function, blending, faces)| {
+            let blending = match blending {
+                syntax_tree::Blending::Replace => gpu_device::Blending::Replace,
+                syntax_tree::Blending::Alpha => gpu_device::Blending::Alpha,
+                syntax_tree::Blending::Add => gpu_device::Blending::Add,
+            };
+            let faces = match faces {
+                syntax_tree::Faces::Both => gpu_device::Faces::Both,
+                syntax_tree::Faces::Front => gpu_device::Faces::Front,
+            };
+            (
+                lowered.module.functions[function.0].name.clone(),
+                blending,
+                faces,
+            )
+        })
+        .collect();
+    let program = gpu_code::generate(
+        &lowered.module,
+        &lowered.kernels,
+        &lowered.shaders,
+        &lowered.group_kernels,
+    );
+    (program, settings)
+}
+
 /// Подключает видеокарту к машинному коду программы (`Gpu.Run` идёт на ней). Без
 /// видеокарты ядра идут на процессоре; с `--gpu` это ошибка.
 fn attach_video_card(
@@ -897,7 +908,12 @@ fn attach_video_card(
 
 /// `flick build`: машинный код `Main` своим генератором — внутрь копии этого же файла
 /// (`executable_image`): готовый файл при запуске выполняет программу.
-fn build_executable(module: &Module, path: &str, output: Option<&str>) -> ExitCode {
+fn build_executable(
+    module: &Module,
+    gpu_program: Option<GpuModule>,
+    path: &str,
+    output: Option<&str>,
+) -> ExitCode {
     let mains: Vec<usize> = (0..module.functions.len())
         .filter(|index| module.functions[*index].name.rsplit('.').next() == Some("Main"))
         .collect();
@@ -933,7 +949,23 @@ fn build_executable(module: &Module, path: &str, output: Option<&str>) -> ExitCo
         );
         return ExitCode::from(2);
     }
-    let image = match CompiledProgram::image(module, main) {
+    // План видеокарты: ядра и шейдеры, которые она не примет, идут на процессоре (как у
+    // `flick run`), об этом — предупреждение.
+    let gpu_setup = match gpu_program {
+        None => None,
+        Some((program, settings)) => {
+            match program.and_then(|program| GpuSetup::new(program, module, &settings)) {
+                Ok(setup) => Some(setup),
+                Err(error) => {
+                    eprintln!(
+                        "warning: the built program runs its kernels and drawing on the processor: {error}"
+                    );
+                    None
+                }
+            }
+        }
+    };
+    let image = match CompiledProgram::image(module, main, gpu_setup.as_ref()) {
         Ok(image) => image,
         Err(error) => {
             eprintln!("error: {error}");
@@ -975,26 +1007,6 @@ fn build_executable(module: &Module, path: &str, output: Option<&str>) -> ExitCo
         output.display(),
         image.len().div_ceil(1024)
     );
-    // Работа видеокарты (`Gpu.Run`, рисование) где-то в программе.
-    let reachable = module.reachable_from(&[main]);
-    let has_video_card_work = module
-        .functions
-        .iter()
-        .zip(&reachable)
-        .filter(|(_, is_reachable)| **is_reachable)
-        .flat_map(|(function, _)| function.blocks.iter().flat_map(|block| &block.instructions))
-        .any(|instruction| {
-            matches!(
-                instruction.operation,
-                intermediate_representation::Operation::GpuRun { .. }
-                    | intermediate_representation::Operation::GpuDraw { .. }
-            )
-        });
-    if has_video_card_work {
-        eprintln!(
-            "warning: the built program runs its kernels and drawing on the processor (the video card is not supported in built programs yet)"
-        );
-    }
     ExitCode::SUCCESS
 }
 
@@ -1018,13 +1030,25 @@ fn run_built_program() -> Option<ExitCode> {
         eprintln!("error: this program needs an x86-64 processor with AVX2 (x86-64-v3)");
         return Some(ExitCode::FAILURE);
     }
-    let program = match CompiledProgram::from_image(&image) {
-        Ok(program) => program,
+    let (program, gpu_setup) = match CompiledProgram::from_image(&image) {
+        Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("error: the program inside this file cannot be loaded: {error}");
             return Some(ExitCode::FAILURE);
         }
     };
+    // Видеокарта, если программа с ней работает и она есть; иначе ядра и рисование идут на
+    // процессоре (тот же ответ, медленнее).
+    if let Some(setup) = gpu_setup {
+        match gpu_device::GpuDevice::open() {
+            Ok(device) => native_execution::attach_gpu(GpuRunner::with_setup(device, setup)),
+            Err(error) => {
+                eprintln!(
+                    "warning: kernels and drawing run on the processor: no video card: {error}"
+                );
+            }
+        }
+    }
     let arguments: Vec<NativeValue> = if program.takes_texts() {
         vec![NativeValue::Texts(std::env::args().skip(1).collect())]
     } else {
