@@ -11,6 +11,7 @@
 //! остановит.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use intermediate_representation::{Function, Operation, ValueId, visit_operands_mut};
 
@@ -33,6 +34,7 @@ pub fn remove_repeated_computations(function: &mut Function) -> bool {
     let mut known: HashMap<String, ValueId> = HashMap::new();
     // Обход дерева доминаторов без рекурсии: (блок, вошли ли уже в него, добавленные записи).
     let mut stack: Vec<(usize, bool, Vec<String>)> = vec![(0, false, Vec::new())];
+    let mut key = String::new();
     while let Some((block, is_entered, added)) = stack.pop() {
         if is_entered {
             for key in added {
@@ -51,18 +53,22 @@ pub fn remove_repeated_computations(function: &mut Function) -> bool {
             if !is_pure(&instruction.operation) {
                 continue;
             }
-            let key = format!(
+            // Запись — в один и тот же буфер: новая строка выделяется, только когда
+            // вычисление встретилось впервые.
+            key.clear();
+            let _ = write!(
+                key,
                 "{:?}: {:?}",
                 instruction.operation, function.value_types[instruction.result.0]
             );
-            match known.get(&key) {
+            match known.get(key.as_str()) {
                 Some(existing) => {
                     replacements.insert(instruction.result, *existing);
                     removed.push(index);
                 }
                 None => {
                     known.insert(key.clone(), instruction.result);
-                    added_here.push(key);
+                    added_here.push(key.clone());
                 }
             }
         }

@@ -29,15 +29,22 @@ impl std::fmt::Display for VerificationError {
 
 /// Проверяет весь модуль. Пустой список — IR корректен.
 pub fn verify_module(module: &Module) -> Vec<VerificationError> {
+    let everything: Vec<usize> = (0..module.functions.len()).collect();
+    verify_functions(module, &everything)
+}
+
+/// Проверяет названные функции модуля (например, только нужные программе).
+pub fn verify_functions(module: &Module, indices: &[usize]) -> Vec<VerificationError> {
     // Функции проверяются независимо — на всех ядрах, кусками подряд (ошибки — по порядку
     // функций).
-    let count = module.functions.len();
+    let count = indices.len();
     let thread_count = std::thread::available_parallelism()
         .map_or(1, std::num::NonZero::get)
         .min(count.div_ceil(64).max(1));
     if thread_count <= 1 {
-        return (0..count)
-            .flat_map(|index| verify_function(module, index))
+        return indices
+            .iter()
+            .flat_map(|index| verify_function(module, *index))
             .collect();
     }
     let chunk = count.div_ceil(thread_count);
@@ -45,8 +52,9 @@ pub fn verify_module(module: &Module) -> Vec<VerificationError> {
         let workers: Vec<_> = (0..thread_count)
             .map(|part| {
                 scope.spawn(move || {
-                    (part * chunk..((part + 1) * chunk).min(count))
-                        .flat_map(|index| verify_function(module, index))
+                    indices[part * chunk..((part + 1) * chunk).min(count)]
+                        .iter()
+                        .flat_map(|index| verify_function(module, *index))
                         .collect::<Vec<_>>()
                 })
             })

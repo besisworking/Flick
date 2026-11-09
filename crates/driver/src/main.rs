@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 mod documentation;
 
 use diagnostics::{Diagnostic, Severity, has_errors};
-use intermediate_representation::{IrType, Module, render_module, verify_module};
+use intermediate_representation::{IrType, Module, render_module, verify_functions, verify_module};
 use interpreter::{Machine, Value};
 use lowering::lower_program;
 use name_resolution::render_resolutions;
@@ -482,8 +482,14 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     if !is_lowered {
         return ExitCode::FAILURE;
     }
-    // Ошибка в IR — это ошибка компилятора, а не программы.
-    let verification_errors = verify_module(&lowered.module);
+    // Ошибка в IR — это ошибка компилятора, а не программы. Весь модуль до оптимизаций
+    // проверяет отладочная сборка (ею идут тесты компилятора); после оптимизаций нужные
+    // программе функции проверяются всегда (ниже).
+    let verification_errors = if cfg!(debug_assertions) {
+        verify_module(&lowered.module)
+    } else {
+        Vec::new()
+    };
     if !verification_errors.is_empty() {
         eprintln!("internal compiler error: the generated IR is malformed");
         for error in &verification_errors {
@@ -571,7 +577,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
             is_optimized: false
         }
     ) {
-        match optimization_roots(
+        let roots = optimization_roots(
             output_kind,
             &module,
             &tests,
@@ -580,11 +586,22 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
             &lowered.kernels,
             &lowered.shaders,
             &user_modules,
-        ) {
-            Some(roots) => optimization::optimize_module_from(&mut module, &roots),
-            None => optimization::optimize_module(&mut module),
-        }
-        let verification_errors = verify_module(&module);
+        );
+        let needed: Vec<usize> = match roots {
+            Some(roots) => {
+                optimization::optimize_module_from(&mut module, &roots);
+                let reachable = module.reachable_from(&roots);
+                (0..module.functions.len())
+                    .filter(|index| reachable[*index])
+                    .collect()
+            }
+            None => {
+                optimization::optimize_module(&mut module);
+                (0..module.functions.len()).collect()
+            }
+        };
+        // Проверяются функции, которые будут выполняться (остальные не менялись).
+        let verification_errors = verify_functions(&module, &needed);
         if !verification_errors.is_empty() {
             eprintln!("internal compiler error: an optimization produced malformed IR");
             for error in &verification_errors {
