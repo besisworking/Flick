@@ -256,3 +256,51 @@ test MergedCellsSpanColumnsAndWidenThem
         }
     }
 }
+
+test CellsMergedDownSpanRowsAndLines
+{
+    region frame capacity 64 * 1024
+    {
+        match (Table.Create(frame, 10, 1024))
+        {
+            Ok(created) =>
+            {
+                var table = created
+                table.AddRow("Род | Машина | Цена")
+                table.AddRow("Танки | Т-34 | 300")
+                // Столбец 0 занят «Танками»: значения строки — со столбца 1.
+                table.AddRow("КВ-1 | 450")
+                table.AddLine()
+                table.AddRow("ИС-2 | 500")
+                table.AddRow("Авиация | Ил-2 | 200")
+                table.MergeCellsDown(TableArea.Rows(1, 3).InColumn(0))
+                Test.Expect(Shows(
+                    table,
+                    frame,
+                    "┌─────────┬────────┬──────┐\n│ Род     │ Машина │ Цена │\n├─────────┼────────┼──────┤\n│ Танки   │ Т-34   │  300 │\n│         │ КВ-1   │  450 │\n│         ├────────┼──────┤\n│         │ ИС-2   │  500 │\n│ Авиация │ Ил-2   │  200 │\n└─────────┴────────┴──────┘\n"
+                ))
+                table.SetStyle(TableStyle.Simple)
+                Test.Expect(Shows(
+                    table,
+                    frame,
+                    "Род      Машина  Цена\n-------  ------  ----\nТанки    Т-34     300\n         КВ-1     450\n         ------  ----\n         ИС-2     500\nАвиация  Ил-2     200\n"
+                ))
+                // Вместе с объединением по столбцам — ячейка на два столбца и две строки.
+                table.Clear()
+                table.ClearLayout()
+                table.SetStyle(TableStyle.Lines)
+                table.AddRow("a | b | c")
+                table.AddRow("big | 1")
+                table.AddRow("2")
+                table.MergeCells(TableArea.Row(1).InColumns(0, 1))
+                table.MergeCellsDown(TableArea.Rows(1, 2).InColumns(0, 1))
+                Test.Expect(Shows(
+                    table,
+                    frame,
+                    "┌───┬───┬───┐\n│ a │ b │ c │\n├───┴───┼───┤\n│ big   │ 1 │\n│       │ 2 │\n└───────┴───┘\n"
+                ))
+            }
+            Error(_) => Test.Expect(false)
+        }
+    }
+}

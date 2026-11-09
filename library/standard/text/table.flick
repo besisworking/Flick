@@ -26,7 +26,8 @@ public enum TableAlignment
 public constant index TableMostColumns = 32
 /// Правил цвета (`SetTextColor`, `SetBackgroundColor`) не больше; лишние не запоминаются.
 public constant index TableMostColorRules = 64
-/// Правил выравнивания (`SetAlignment`) и объединения (`MergeCells`) не больше.
+/// Правил выравнивания (`SetAlignment`) и объединения (`MergeCells`, `MergeCellsDown`) не
+/// больше.
 public constant index TableMostLayoutRules = 32
 
 /// Цвета для консоли: `0xRRGGBB` — красный, зелёный, синий по байту. Подойдёт любой.
@@ -191,6 +192,9 @@ public struct Table
     /// Объединённые ячейки: в каждой строке части её столбцы — одна ячейка.
     Array<TableArea> mergeAreas
     index mergeCount
+    /// Объединённые вниз: ячейка верхней строки части занимает и строки под ней.
+    Array<TableArea> downMergeAreas
+    index downMergeCount
     /// Ширины столбцов при выводе и выравнивание `Automatic` каждого (считаются перед ним).
     Array<index> widths
     Array<TableAlignment> automaticAlignments
@@ -238,6 +242,7 @@ extend Table
         let alignmentAreas = try frame.NewArray(TableMostLayoutRules, TableArea.All())
         let alignmentValues = try frame.NewArray(TableMostLayoutRules, TableAlignment.Automatic)
         let mergeAreas = try frame.NewArray(TableMostLayoutRules, TableArea.All())
+        let downMergeAreas = try frame.NewArray(TableMostLayoutRules, TableArea.All())
         let widths = try frame.NewArray(TableMostColumns, zero)
         let automaticAlignments = try frame.NewArray(TableMostColumns, TableAlignment.Left)
         let columnHasNumber = try frame.NewArray(TableMostColumns, false)
@@ -263,6 +268,8 @@ extend Table
                 alignmentCount: 0,
                 mergeAreas: mergeAreas,
                 mergeCount: 0,
+                downMergeAreas: downMergeAreas,
+                downMergeCount: 0,
                 widths: widths,
                 automaticAlignments: automaticAlignments,
                 columnHasNumber: columnHasNumber,
@@ -545,10 +552,26 @@ extend Table
         }
     }
 
+    /// Объединяет ячейки вниз: каждая ячейка верхней строки части (в её столбцах) занимает и
+    /// строки части под ней (`MergeCellsDown(TableArea.Rows(1, 3).InColumn(0))` — «Танки» на
+    /// три строки). Значение — в верхней строке, ниже ячейка пустая и линии `AddLine` её не
+    /// пересекают; значения нижних строк заполняют их остальные ячейки по порядку: под
+    /// `"Танки | Т-34 | 300"` пишется `"КВ-1 | 450"`. Вместе с `MergeCells` верхней строки —
+    /// ячейка на несколько столбцов и строк. В Markdown ячейки не объединяются.
+    public realtime function void MergeCellsDown(exclusive this, TableArea area)
+    {
+        if (this.downMergeCount < TableMostLayoutRules && area.lastRow > area.firstRow)
+        {
+            this.downMergeAreas[this.downMergeCount] = area
+            this.downMergeCount = this.downMergeCount + 1
+        }
+    }
+
     /// Убирает объединения и выравнивания, заданные вручную.
     public realtime function void ClearLayout(exclusive this)
     {
         this.mergeCount = 0
+        this.downMergeCount = 0
         this.alignmentCount = 0
     }
 
@@ -636,6 +659,71 @@ extend Table
         return column
     }
 
+    /// Строка, ячейка которой занимает и место строки `number`, начиная со столбца `column`
+    /// (объединение вниз), или `NoRow`. Ячейка верхней строки должна начинаться в `column`.
+    realtime function index CoveringRow(this, index number, index column)
+    {
+        if (this.style == TableStyle.Markdown)
+        {
+            return NoRow
+        }
+        for (let rule in 0..this.downMergeCount)
+        {
+            let area = this.downMergeAreas[rule]
+            if (number > area.firstRow && area.Contains(number, column) &&
+                this.IsCellStart(area.firstRow, column))
+            {
+                return area.firstRow
+            }
+        }
+        return NoRow
+    }
+
+    /// Начинается ли ячейка строки `number` (без объединения вниз) в столбце `column`.
+    realtime function boolean IsCellStart(this, index number, index column)
+    {
+        mutable index start = 0
+        while (start < column) maximum_iterations 32
+        {
+            start = this.SpanEnd(number, start) + 1
+        }
+        return start == column
+    }
+
+    /// Последний столбец ячейки строки `number` с начала `column`: и объединения вниз (тогда
+    /// — как у ячейки строки сверху), и по столбцам.
+    realtime function index CellLast(this, index number, index column)
+    {
+        let covering = this.CoveringRow(number, column)
+        if (covering != NoRow)
+        {
+            return this.SpanEnd(covering, column)
+        }
+        return this.SpanEnd(number, column)
+    }
+
+    /// Продолжается ли через линию между строками `above` и `below` (номера в `TableArea`)
+    /// ячейка, в которой лежит столбец `column`: тогда линии в этом столбце нет.
+    realtime function boolean IsJoinedAcross(this, index above, index below, index column)
+    {
+        if (above == NoRow || below == NoRow)
+        {
+            return false
+        }
+        mutable index start = 0
+        while (start < this.columnCount) maximum_iterations 32
+        {
+            let last = this.CellLast(below, start)
+            if (start <= column && column <= last)
+            {
+                let covering = this.CoveringRow(below, start)
+                return covering != NoRow && covering <= above
+            }
+            start = last + 1
+        }
+        return false
+    }
+
     /// Места между значениями в ячейке на несколько столбцов: ` │ ` у рамки, два пробела без.
     realtime function index ColumnGap(this)
     {
@@ -681,6 +769,13 @@ extend Table
                     mutable index column = 0
                     while (column < this.columnCount) maximum_iterations 32
                     {
+                        // Место ячейки сверху (объединение вниз): значения строки — дальше.
+                        let covering = this.CoveringRow(number, column)
+                        if (covering != NoRow)
+                        {
+                            column = this.SpanEnd(covering, column) + 1
+                            continue
+                        }
                         let last = this.SpanEnd(number, column)
                         let cellEnd = ValueEnd(this.bytes, cellStart, end)
                         let width = CellCharacterCount(this.bytes, cellStart, cellEnd)
@@ -852,7 +947,7 @@ extend Table
         mutable index column = 0
         while (column < this.columnCount) maximum_iterations 32
         {
-            let last = this.SpanEnd(number, column)
+            let last = this.CellLast(number, column)
             if (column < boundary && boundary <= last)
             {
                 return false
@@ -917,6 +1012,8 @@ extend Table
         else if (this.style == TableStyle.Simple)
         {
             let colored = this.BeginBorder()
+            let aboveNumber = this.NumberOf(above)
+            let belowNumber = this.NumberOf(below)
             for (let column in 0..this.columnCount)
             {
                 if (column > 0)
@@ -924,15 +1021,33 @@ extend Table
                     this.Repeat(Space, 2)
                 }
                 let width = this.widths[column]
-                this.Repeat(0x2D, width)
+                if (this.IsJoinedAcross(aboveNumber, belowNumber, column))
+                {
+                    this.Repeat(Space, width)
+                }
+                else
+                {
+                    this.Repeat(0x2D, width)
+                }
             }
             this.EndColor(colored)
         }
     }
 
+    /// Номер строки `row` в `TableArea` (у `NoRow` — `NoRow`).
+    realtime function index NumberOf(this, index row)
+    {
+        if (row == NoRow)
+        {
+            return NoRow
+        }
+        return this.rowNumbers[row]
+    }
+
     /// Линия рамки: `left`, `─` на ширину столбцов с полями, `right`. На границах столбцов —
     /// `┼`, `┴`, `┬` или `─`: смотря, есть ли граница у строки выше (`above`) и ниже
-    /// (`below`) — внутри объединённой ячейки её нет.
+    /// (`below`) — внутри объединённой ячейки её нет. Ячейку, объединённую вниз через эту
+    /// линию, линия обходит: там пробелы, а по краям — `┤`, `├` или `│`.
     realtime function void RenderBorder(
         exclusive this,
         uint32 left,
@@ -941,33 +1056,46 @@ extend Table
         index below
     )
     {
+        let aboveNumber = this.NumberOf(above)
+        let belowNumber = this.NumberOf(below)
         let colored = this.BeginBorder()
-        let _ = this.line.AppendCharacter(left)
+        mutable boolean before = !this.IsJoinedAcross(aboveNumber, belowNumber, 0)
+        if (before)
+        {
+            let _ = this.line.AppendCharacter(left)
+        }
+        else
+        {
+            let _ = this.line.AppendCharacter(0x2502)
+        }
         for (let column in 0..this.columnCount)
         {
+            let segment = !this.IsJoinedAcross(aboveNumber, belowNumber, column)
             if (column > 0)
             {
                 let up = this.HasBoundary(above, column)
                 let down = this.HasBoundary(below, column)
-                mutable uint32 joint = 0x2500
-                if (up && down)
-                {
-                    joint = 0x253C
-                }
-                else if (up)
-                {
-                    joint = 0x2534
-                }
-                else if (down)
-                {
-                    joint = 0x252C
-                }
-                let _ = this.line.AppendCharacter(joint)
+                let _ = this.line.AppendCharacter(Joint(before, segment, up, down))
             }
             let width = this.widths[column] + 2
-            this.Repeat(0x2500, width)
+            if (segment)
+            {
+                this.Repeat(0x2500, width)
+            }
+            else
+            {
+                this.Repeat(Space, width)
+            }
+            before = segment
         }
-        let _ = this.line.AppendCharacter(right)
+        if (before)
+        {
+            let _ = this.line.AppendCharacter(right)
+        }
+        else
+        {
+            let _ = this.line.AppendCharacter(0x2502)
+        }
         this.EndColor(colored)
     }
 
@@ -985,6 +1113,15 @@ extend Table
         mutable index column = 0
         while (column < this.columnCount) maximum_iterations 32
         {
+            // Место ячейки сверху (объединение вниз): пусто, в её цвете фона.
+            let covering = this.CoveringRow(number, column)
+            if (covering != NoRow)
+            {
+                let coveredLast = this.SpanEnd(covering, column)
+                this.RenderCovered(covering, column, coveredLast)
+                column = coveredLast + 1
+                continue
+            }
             let last = this.SpanEnd(number, column)
             let cellEnd = ValueEnd(this.bytes, cellStart, end)
             let width = CellCharacterCount(this.bytes, cellStart, cellEnd)
@@ -1060,6 +1197,39 @@ extend Table
         }
     }
 
+    /// Пустое место ячейки строки `covering` в столбцах `first..last` в строке под ней.
+    realtime function void RenderCovered(exclusive this, index covering, index first, index last)
+    {
+        if (this.style == TableStyle.Lines)
+        {
+            this.AppendBorder("│")
+        }
+        else if (first > 0)
+        {
+            this.Repeat(Space, 2)
+        }
+        mutable boolean colored = false
+        if (this.isColored)
+        {
+            match (this.CellColor(covering, first, true))
+            {
+                Some(color) =>
+                {
+                    this.AppendColor(color, true)
+                    colored = true
+                }
+                None => {}
+            }
+        }
+        mutable index width = this.SpanWidth(first, last)
+        if (this.style == TableStyle.Lines)
+        {
+            width = width + 2
+        }
+        this.Repeat(Space, width)
+        this.EndColor(colored)
+    }
+
     /// Как стоит значение ячейки строки `number` в столбцах `first..last`: правило
     /// `SetAlignment`, иначе — как у столбца (числовой — справа). У объединённой ячейки без
     /// правила — `Automatic`: число справа, остальное слева.
@@ -1095,6 +1265,31 @@ extend Table
 
 /// «Строки нет» (над верхней и под нижней линией рамки).
 constant index NoRow = 0xFFFFFFFFFFFFFFFF
+
+/// Знак рамки на стыке линии с границей столбцов: есть ли линия слева и справа, граница
+/// сверху и снизу.
+realtime compile_time function uint32 Joint(boolean left, boolean right, boolean up, boolean down)
+{
+    return match (left, right, up, down)
+    {
+        (true, true, true, true) => 0x253C
+        (true, true, true, false) => 0x2534
+        (true, true, false, true) => 0x252C
+        (true, true, false, false) => 0x2500
+        (true, false, true, true) => 0x2524
+        (false, true, true, true) => 0x251C
+        (false, false, true, true) => 0x2502
+        (true, false, true, false) => 0x2518
+        (true, false, false, true) => 0x2510
+        (false, true, true, false) => 0x2514
+        (false, true, false, true) => 0x250C
+        (true, false, false, false) => 0x2500
+        (false, true, false, false) => 0x2500
+        (false, false, true, false) => 0x2502
+        (false, false, false, true) => 0x2502
+        (false, false, false, false) => Space
+    }
+}
 
 /// Конец значения с места `start`: до `CellEnd` или конца строки `end`.
 realtime function index ValueEnd(Array<uint8> bytes, index start, index end)
