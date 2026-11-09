@@ -63,6 +63,8 @@ pub(super) struct Allocation {
     /// Для команды с вызовом (блок, номер команды) — значения в меняемых вызовом
     /// регистрах, которые живут через неё: сохранить до, прочитать после.
     pub(super) preserved: std::collections::HashMap<(usize, usize), Vec<ValueId>>,
+    /// Значения из памяти с регистром на время цикла (`loop_registers`).
+    pub(super) loop_registers: Vec<super::loop_registers::LoopRegister>,
 }
 
 /// Раскладывает значения по регистрам. Значения из `excluded` (константы, слитые
@@ -131,10 +133,31 @@ pub(super) fn allocate_registers(
             }
         }
     }
+    let mut unsuitable = excluded.to_vec();
+    for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        if let Operation::GpuRun { arguments, .. } | Operation::GpuDraw { arguments, .. } =
+            &instruction.operation
+        {
+            for argument in arguments {
+                unsuitable[argument.0] = true;
+            }
+        }
+    }
+    let loop_registers =
+        super::loop_registers::assign_loop_registers(&super::loop_registers::Inputs {
+            function,
+            classes,
+            unsuitable: &unsuitable,
+            registers: &registers,
+            vector_registers: &vector_registers,
+            intervals: &intervals,
+            calls: &calls,
+        });
     Allocation {
         registers,
         vector_registers,
         preserved,
+        loop_registers,
     }
 }
 
@@ -433,7 +456,7 @@ fn jump_partners(function: &Function, classes: &[ValueClass]) -> Vec<Vec<usize>>
 /// Вес использований каждого значения: использование в блоке глубины цикла `d` весит
 /// `8^d` (глубина — сколько обратных переходов накрывают блок в порядке блоков).
 /// Глубина циклов каждого блока (грубо: блоки между началом и обратным переходом).
-fn loop_depths(function: &Function) -> Vec<u32> {
+pub(super) fn loop_depths(function: &Function) -> Vec<u32> {
     let mut depth = vec![0u32; function.blocks.len()];
     for (source, block) in function.blocks.iter().enumerate() {
         for target in block.terminator.targets() {

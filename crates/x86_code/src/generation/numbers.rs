@@ -820,6 +820,13 @@ impl FunctionGenerator<'_> {
         left: ValueId,
         right: ValueId,
     ) -> GenerationResult<()> {
+        // Любое сравнение, кроме дробного, меняет флаги.
+        if !matches!(
+            self.classes[left.0],
+            ValueClass::Float32 | ValueClass::Float64
+        ) {
+            self.float_flags = None;
+        }
         let is_signed = match self.classes[left.0] {
             ValueClass::Integer(integer) => integer.is_signed,
             ValueClass::Boolean | ValueClass::Address => false,
@@ -919,14 +926,31 @@ impl FunctionGenerator<'_> {
             Comparison::Less | Comparison::LessOrEqual => (right, left),
             _ => (left, right),
         };
-        let first = self.float_register_or(kind, first, XMM0)?;
-        // Второе — прямо из регистра, ячейки или таблицы констант.
-        let second = self.float_operand(second)?;
-        self.assembler.compare_floats(kind, first, second);
+        self.compare_floats_once(kind, first, second)?;
         Ok(match comparison {
             Comparison::Less | Comparison::Greater => Condition::Above,
             _ => Condition::AboveOrEqual,
         })
+    }
+
+    /// `vucomis*` первого и второго; если флаги этой же пары уже стоят (прошлая команда —
+    /// сравнение тех же чисел: `w > 0 || w == 0`), сравнение не повторяется.
+    fn compare_floats_once(
+        &mut self,
+        kind: FloatKind,
+        first: ValueId,
+        second: ValueId,
+    ) -> GenerationResult<()> {
+        if self.float_flags == Some((first, second)) {
+            return Ok(());
+        }
+        let first_register = self.float_register_or(kind, first, XMM0)?;
+        // Второе — прямо из регистра, ячейки или таблицы констант.
+        let second_operand = self.float_operand(second)?;
+        self.assembler
+            .compare_floats(kind, first_register, second_operand);
+        self.float_flags = Some((first, second));
+        Ok(())
     }
 
     /// Дробное в регистре SIMD: его собственный или `scratch` (туда оно грузится).
@@ -962,9 +986,7 @@ impl FunctionGenerator<'_> {
             }
             Comparison::Equal | Comparison::NotEqual => {
                 let kind = float_kind(self.classes[left.0])?;
-                let first = self.float_register_or(kind, left, XMM0)?;
-                let second = self.float_operand(right)?;
-                self.assembler.compare_floats(kind, first, second);
+                self.compare_floats_once(kind, left, right)?;
                 // Равны: ZF и не PF. Не равны: не ZF или PF.
                 let (zero, parity, combine) = if comparison == Comparison::Equal {
                     (
@@ -986,6 +1008,8 @@ impl FunctionGenerator<'_> {
                 // Оба уже 0 или 1 во всём регистре (`set_condition_to_register`).
                 self.assembler
                     .arithmetic(combine, Width::Double, Register::Rax, Register::Rcx);
+                // `and`/`or` меняют флаги: следующее сравнение их не возьмёт.
+                self.float_flags = None;
                 self.store(result, Register::Rax)
             }
         }

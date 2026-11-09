@@ -5529,3 +5529,37 @@ fn boolean_logic_agrees() {
         );
     }
 }
+
+/// Два сравнения одних дробных подряд (своё машинное — одним `vucomiss`): ребро
+/// треугольника `w > 0 || (w == 0 && верх)`, а также `<` и `==` с NaN и нулями.
+#[test]
+fn repeated_float_compares_agree() {
+    let module = compile_one(&[
+        "function boolean Edge(float32 w, boolean isTopLeft) { return w > 0.0 || (w == 0.0 && isTopLeft) }",
+        "function int32 Kinds(float64 a, float64 b)",
+        "{",
+        "    let below = a < b",
+        "    let same = a == b",
+        "    let above = a > b",
+        "    mutable int32 bits = 0",
+        "    if (below) { bits = bits + 1 }",
+        "    if (same) { bits = bits + 2 }",
+        "    if (above) { bits = bits + 4 }",
+        "    return bits",
+        "}",
+    ]);
+    let mut edges = Vec::new();
+    for w in [-1.0, -0.0, 0.0, 2.5, f64::NAN] {
+        for flag in [false, true] {
+            edges.push(vec![Value::Float(w), Value::Boolean(flag)]);
+        }
+    }
+    assert_eq!(assert_agreement(&module, "game.Edge", &edges), 10);
+    let mut pairs = Vec::new();
+    for a in [-1.0, -0.0, 0.0, 3.0, f64::NAN] {
+        for b in [-0.0, 0.0, 3.0, f64::NAN] {
+            pairs.push(vec![Value::Float(a), Value::Float(b)]);
+        }
+    }
+    assert_eq!(assert_agreement(&module, "game.Kinds", &pairs), 20);
+}

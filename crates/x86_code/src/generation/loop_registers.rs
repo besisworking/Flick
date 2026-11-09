@@ -1,0 +1,337 @@
+//! Регистры для значений из памяти внутри циклов.
+//!
+//! Линейное сканирование даёт значению один регистр на всю жизнь или не даёт никакого. Долго
+//! живущее значение (например, вынесенное из цикла) часто остаётся в памяти, хотя в горячем
+//! цикле читается на каждом шаге. Значения SSA не меняются, а у значения в памяти ячейка
+//! всегда верна, поэтому ему можно дать регистр только на время цикла: при входе в цикл
+//! значение читается из ячейки в регистр, внутри цикла команды берут его из регистра, после
+//! вызова (если регистр вызов меняет) — читается снова, а при выходе ничего делать не нужно.
+//!
+//! Цикл здесь — отрезок блоков подряд `[начало, конец]`, куда снаружи входят только
+//! в начало и только из блоков раньше него; регистр занят от перехода в цикл до конца
+//! отрезка, и на этом отрезке его не должен занимать никто другой.
+
+use std::collections::HashMap;
+
+use intermediate_representation::{Function, ValueId};
+
+use super::ValueClass;
+use super::allocation::{ALLOCATABLE, CALL_CLOBBERED, VECTOR_ALLOCATABLE};
+use crate::encoding::{Register, VectorRegister};
+
+/// Где значение живёт внутри цикла.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoopPlace {
+    General(Register),
+    Vector(VectorRegister),
+}
+
+/// Значение из памяти с регистром на время цикла.
+#[derive(Debug, Clone)]
+pub(super) struct LoopRegister {
+    pub(super) value: ValueId,
+    pub(super) place: LoopPlace,
+    /// Блоки цикла (подряд, включительно).
+    pub(super) first_block: usize,
+    pub(super) last_block: usize,
+    /// Блоки снаружи, которые переходят в начало цикла: перед их переходом — чтение.
+    pub(super) entries: Vec<usize>,
+    /// Команды с вызовом в цикле (блок, номер), после которых регистр читается снова.
+    pub(super) reloads: Vec<(usize, usize)>,
+}
+
+pub(super) struct Inputs<'a> {
+    pub(super) function: &'a Function,
+    pub(super) classes: &'a [ValueClass],
+    /// Значения, которым регистр не нужен или нельзя (константы, слитые, аргументы ядер).
+    pub(super) unsuitable: &'a [bool],
+    pub(super) registers: &'a [Option<Register>],
+    pub(super) vector_registers: &'a [Option<VectorRegister>],
+    pub(super) intervals: &'a [Option<(usize, usize)>],
+    pub(super) calls: &'a [usize],
+}
+
+/// Отрезок блоков подряд, похожий на цикл: обратный переход в `first`, все входы снаружи —
+/// в `first` и из блоков раньше.
+struct Region {
+    first: usize,
+    last: usize,
+    entries: Vec<usize>,
+    depth: u32,
+}
+
+pub(super) fn assign_loop_registers(inputs: &Inputs) -> Vec<LoopRegister> {
+    let function = inputs.function;
+    let block_count = function.blocks.len();
+    if block_count < 2 {
+        return Vec::new();
+    }
+    // Номера команд — как у `live_intervals`: начало блока, команды, переход.
+    let mut starts = Vec::with_capacity(block_count);
+    let mut ends = Vec::with_capacity(block_count);
+    let mut position = 0;
+    for block in &function.blocks {
+        starts.push(position);
+        position += 1 + block.instructions.len();
+        ends.push(position);
+        position += 1;
+    }
+    let depth = super::allocation::loop_depths(function);
+    let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); block_count];
+    for (source, block) in function.blocks.iter().enumerate() {
+        for target in block.terminator.targets() {
+            predecessors[target.0].push(source);
+        }
+    }
+    let regions = find_regions(function, &predecessors, &depth);
+    if regions.is_empty() {
+        return Vec::new();
+    }
+    let places: HashMap<usize, (usize, usize)> = {
+        let mut places = HashMap::new();
+        for (index, block) in function.blocks.iter().enumerate() {
+            for number in 0..block.instructions.len() {
+                places.insert(starts[index] + 1 + number, (index, number));
+            }
+        }
+        places
+    };
+    // Занятость регистров: (начало, конец) значений с регистром на всю жизнь.
+    let mut general_busy: HashMap<Register, Vec<(usize, usize)>> = HashMap::new();
+    let mut vector_busy: HashMap<VectorRegister, Vec<(usize, usize)>> = HashMap::new();
+    for (value, interval) in inputs.intervals.iter().enumerate() {
+        let Some(interval) = *interval else { continue };
+        if let Some(register) = inputs.registers[value] {
+            general_busy.entry(register).or_default().push(interval);
+        }
+        if let Some(register) = inputs.vector_registers[value] {
+            vector_busy.entry(register).or_default().push(interval);
+        }
+    }
+    // Кандидаты: (выгода, значение, область, начало, конец, вызовы внутри).
+    let mut candidates = Vec::new();
+    for region in &regions {
+        let start = region
+            .entries
+            .iter()
+            .map(|entry| ends[*entry])
+            .min()
+            .unwrap_or(starts[region.first]);
+        let end = ends[region.last];
+        let inside = |position: usize| position >= starts[region.first] && position <= end;
+        // Вес использований каждого значения внутри области; кто читается вызовами.
+        let mut weights: HashMap<usize, u64> = HashMap::new();
+        let mut read_by_call: Vec<usize> = Vec::new();
+        for index in region.first..=region.last {
+            let block = &function.blocks[index];
+            let weight = 8u64.saturating_pow(depth[index].min(6));
+            for (number, instruction) in block.instructions.iter().enumerate() {
+                let at = starts[index] + 1 + number;
+                let is_call = inputs.calls.binary_search(&at).is_ok();
+                for operand in instruction.operation.operands() {
+                    *weights.entry(operand.0).or_default() += weight;
+                    if is_call {
+                        read_by_call.push(operand.0);
+                    }
+                }
+            }
+            for operand in block.terminator.operands() {
+                *weights.entry(operand.0).or_default() += weight;
+            }
+        }
+        let calls_inside: Vec<usize> = inputs
+            .calls
+            .iter()
+            .copied()
+            .filter(|call| *call > start && *call <= end)
+            .collect();
+        let call_cost: u64 = calls_inside
+            .iter()
+            .filter_map(|call| places.get(call))
+            .map(|(block, _)| 8u64.saturating_pow(depth[*block].min(6)))
+            .fold(0, u64::saturating_add);
+        let entry_weight = 8u64.saturating_pow(region.depth.saturating_sub(1).min(6));
+        for (value, weight) in weights {
+            if inputs.unsuitable[value]
+                || inputs.registers[value].is_some()
+                || inputs.vector_registers[value].is_some()
+            {
+                continue;
+            }
+            let suitable_class = matches!(
+                inputs.classes[value],
+                ValueClass::Integer(_)
+                    | ValueClass::Boolean
+                    | ValueClass::Address
+                    | ValueClass::Float32
+                    | ValueClass::Float64
+                    | ValueClass::Vector(_)
+            );
+            // Значение определено до цикла (иначе его ячейку пишут внутри).
+            let Some((defined, _)) = inputs.intervals[value] else {
+                continue;
+            };
+            if !suitable_class || inside(defined) || defined > start {
+                continue;
+            }
+            // Чтение при входе — один раз на вход в цикл.
+            if weight <= entry_weight.saturating_mul(2) {
+                continue;
+            }
+            let is_read_by_call = read_by_call.contains(&value);
+            candidates.push((
+                weight,
+                value,
+                region.first,
+                region.last,
+                start,
+                end,
+                region.entries.clone(),
+                calls_inside.clone(),
+                call_cost,
+                is_read_by_call,
+            ));
+        }
+    }
+    // Сначала — самые полезные.
+    candidates.sort_by(|first, second| second.0.cmp(&first.0).then(first.1.cmp(&second.1)));
+    let mut taken_values: Vec<bool> = vec![false; inputs.classes.len()];
+    let mut assigned = Vec::new();
+    let overlaps = |busy: &[(usize, usize)], start: usize, end: usize| {
+        busy.iter()
+            .any(|(other_start, other_end)| *other_start <= end && start <= *other_end)
+    };
+    for (
+        weight,
+        value,
+        first,
+        last,
+        start,
+        end,
+        entries,
+        calls_inside,
+        call_cost,
+        is_read_by_call,
+    ) in candidates
+    {
+        if taken_values[value] {
+            continue;
+        }
+        // Меняемый вызовом регистр: после каждого вызова — чтение; вызов не должен
+        // читать значение сам.
+        let clobbered_allowed =
+            calls_inside.is_empty() || (!is_read_by_call && weight > call_cost.saturating_mul(2));
+        let is_vector = matches!(
+            inputs.classes[value],
+            ValueClass::Float32 | ValueClass::Float64 | ValueClass::Vector(_)
+        );
+        let place = if is_vector {
+            if !clobbered_allowed {
+                continue;
+            }
+            VECTOR_ALLOCATABLE
+                .iter()
+                .copied()
+                .find(|register| {
+                    !overlaps(
+                        vector_busy.get(register).map_or(&[][..], Vec::as_slice),
+                        start,
+                        end,
+                    )
+                })
+                .map(LoopPlace::Vector)
+        } else {
+            let mut order: Vec<Register> = ALLOCATABLE.to_vec();
+            if clobbered_allowed {
+                order.extend(CALL_CLOBBERED);
+            }
+            order
+                .into_iter()
+                .find(|register| {
+                    !overlaps(
+                        general_busy.get(register).map_or(&[][..], Vec::as_slice),
+                        start,
+                        end,
+                    )
+                })
+                .map(LoopPlace::General)
+        };
+        let Some(place) = place else { continue };
+        match place {
+            LoopPlace::General(register) => {
+                general_busy.entry(register).or_default().push((start, end));
+            }
+            LoopPlace::Vector(register) => {
+                vector_busy.entry(register).or_default().push((start, end));
+            }
+        }
+        taken_values[value] = true;
+        let needs_reload = match place {
+            LoopPlace::General(register) => CALL_CLOBBERED.contains(&register),
+            LoopPlace::Vector(_) => true,
+        };
+        let reloads = if needs_reload {
+            calls_inside
+                .iter()
+                .filter_map(|call| places.get(call).copied())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assigned.push(LoopRegister {
+            value: ValueId(value),
+            place,
+            first_block: first,
+            last_block: last,
+            entries,
+            reloads,
+        });
+    }
+    assigned
+}
+
+/// Отрезки-циклы: начало — цель обратного перехода, конец — самый дальний блок, который
+/// туда возвращается; снаружи входят только в начало и только из блоков раньше.
+fn find_regions(function: &Function, predecessors: &[Vec<usize>], depth: &[u32]) -> Vec<Region> {
+    let mut last_of: HashMap<usize, usize> = HashMap::new();
+    for (source, block) in function.blocks.iter().enumerate() {
+        for target in block.terminator.targets() {
+            if target.0 <= source {
+                let last = last_of.entry(target.0).or_insert(source);
+                *last = (*last).max(source);
+            }
+        }
+    }
+    let mut regions = Vec::new();
+    for (first, last) in last_of {
+        if first == 0 {
+            continue;
+        }
+        let mut entries = Vec::new();
+        let mut is_single_entry = true;
+        for (block, block_predecessors) in
+            predecessors.iter().enumerate().take(last + 1).skip(first)
+        {
+            for predecessor in block_predecessors {
+                let is_outside = *predecessor < first || *predecessor > last;
+                if !is_outside {
+                    continue;
+                }
+                if block != first || *predecessor > first {
+                    is_single_entry = false;
+                } else if !entries.contains(predecessor) {
+                    entries.push(*predecessor);
+                }
+            }
+        }
+        if is_single_entry && !entries.is_empty() {
+            regions.push(Region {
+                first,
+                last,
+                entries,
+                depth: depth[first],
+            });
+        }
+    }
+    regions
+}

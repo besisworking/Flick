@@ -31,6 +31,7 @@
 mod allocation;
 mod arrays;
 mod function;
+mod loop_registers;
 mod numbers;
 mod services;
 mod values;

@@ -6,6 +6,7 @@ use intermediate_representation::{
 };
 use runtime_interface::{RuntimeTrap, TRAP_HANDLER_NAME};
 
+use super::loop_registers::LoopPlace;
 use super::{GenerationResult, MINIMUM_CALL_AREA, Piece, ProgramState, ValueClass, class_of};
 use crate::encoding::{
     ArithmeticOperation, Assembler, Condition, FloatKind, Label, Memory, Register, Symbol,
@@ -127,6 +128,16 @@ pub(super) struct FunctionGenerator<'a> {
     /// Значения в меняемых вызовом регистрах, живущие через команду с вызовом (блок,
     /// номер команды): до команды — в свою ячейку, после — обратно.
     preserved: std::collections::HashMap<(usize, usize), Vec<ValueId>>,
+    /// Значения из памяти с регистром на время цикла (`loop_registers`): по блокам — где
+    /// они в этом блоке; блоки перед циклом читают их в регистр перед переходом; после
+    /// команды с вызовом внутри цикла регистр читается снова.
+    loop_places: Vec<Vec<(ValueId, LoopPlace)>>,
+    entry_loads: Vec<Vec<(ValueId, LoopPlace)>>,
+    loop_reloads: std::collections::HashMap<(usize, usize), Vec<(ValueId, LoopPlace)>>,
+    /// Места текущего блока (`loop_places` выводимого блока).
+    current_loop_places: Vec<(ValueId, LoopPlace)>,
+    /// Флаги сейчас — от сравнения этих дробных (первое, второе); `None` — неизвестно.
+    pub(super) float_flags: Option<(ValueId, ValueId)>,
     /// Куда на деле ведёт переход в каждый блок: пустой блок без параметров, чей переход
     /// ничего не пересылает, не выводится — переходы в него идут сразу дальше.
     forwarded: Vec<usize>,
@@ -165,6 +176,26 @@ impl<'a> FunctionGenerator<'a> {
         frame.registers = allocation.registers;
         frame.vector_registers = allocation.vector_registers;
         let preserved = allocation.preserved;
+        // Регистры на время циклов: по блокам — какие значения где, где читать при входе и
+        // после вызовов.
+        let mut loop_places = vec![Vec::new(); function.blocks.len()];
+        let mut entry_loads = vec![Vec::new(); function.blocks.len()];
+        let mut loop_reloads: std::collections::HashMap<(usize, usize), Vec<(ValueId, LoopPlace)>> =
+            std::collections::HashMap::new();
+        for assigned in &allocation.loop_registers {
+            for places in &mut loop_places[assigned.first_block..=assigned.last_block] {
+                places.push((assigned.value, assigned.place));
+            }
+            for entry in &assigned.entries {
+                entry_loads[*entry].push((assigned.value, assigned.place));
+            }
+            for place in &assigned.reloads {
+                loop_reloads
+                    .entry(*place)
+                    .or_default()
+                    .push((assigned.value, assigned.place));
+            }
+        }
         let mut assembler = Assembler::new();
         let float_constants = (0..classes.len())
             .filter(|value| {
@@ -196,6 +227,11 @@ impl<'a> FunctionGenerator<'a> {
             folded,
             float_constants,
             preserved,
+            loop_places,
+            entry_loads,
+            loop_reloads,
+            current_loop_places: Vec::new(),
+            float_flags: None,
             forwarded: Vec::new(),
         })
     }
@@ -233,6 +269,8 @@ impl<'a> FunctionGenerator<'a> {
             let block = &self.function.blocks[index];
             let next = order.get(place + 1).map(|later| self.blocks[*later]);
             self.position = entry_positions[index];
+            self.current_loop_places = self.loop_places[index].clone();
+            self.float_flags = None;
             self.assembler.bind(self.blocks[index]);
             for (number, instruction) in block.instructions.iter().enumerate() {
                 if instruction.position.is_some() {
@@ -245,6 +283,10 @@ impl<'a> FunctionGenerator<'a> {
                 {
                     continue;
                 }
+                // Флаги дробного сравнения переживают только следующее сравнение.
+                if !matches!(instruction.operation, Operation::Compare { .. }) {
+                    self.float_flags = None;
+                }
                 let preserved = self.preserved.get(&(index, number)).cloned();
                 if let Some(values) = &preserved {
                     self.preserve_registers(values, true)?;
@@ -253,10 +295,17 @@ impl<'a> FunctionGenerator<'a> {
                 if let Some(values) = &preserved {
                     self.preserve_registers(values, false)?;
                 }
+                if let Some(places) = self.loop_reloads.get(&(index, number)).cloned() {
+                    self.load_loop_places(&places)?;
+                }
             }
             if block.position.is_some() {
                 self.position = block.position;
             }
+            // Переход в цикл: значения, которые там живут в регистрах, — в регистры
+            // (`mov` флагов не трогает: слитое сравнение перехода идёт после).
+            let entering = self.entry_loads[index].clone();
+            self.load_loop_places(&entering)?;
             self.generate_terminator(index, &block.terminator, next)?;
         }
         // Остановки — в конце функции, вне пути выполнения.
@@ -365,13 +414,45 @@ impl<'a> FunctionGenerator<'a> {
         Ok(())
     }
 
-    /// Регистры значений, которые получила функция (по порядку).
+    /// Регистры значений, которые получила функция (по порядку; и на время циклов).
     fn used_registers(&self) -> Vec<Register> {
         super::allocation::ALLOCATABLE
             .iter()
             .copied()
-            .filter(|register| self.frame.registers.contains(&Some(*register)))
+            .filter(|register| {
+                self.frame.registers.contains(&Some(*register))
+                    || self
+                        .loop_places
+                        .iter()
+                        .flatten()
+                        .any(|(_, place)| *place == LoopPlace::General(*register))
+            })
             .collect()
+    }
+
+    /// Значения с регистром на время цикла — из ячеек в регистры.
+    fn load_loop_places(&mut self, places: &[(ValueId, LoopPlace)]) -> GenerationResult<()> {
+        for (value, place) in places {
+            let home = Memory::at(
+                Register::Rbp,
+                self.frame.homes[value.0]
+                    .ok_or_else(|| format!("v{} has no cell to read in a loop", value.0))?,
+            );
+            match place {
+                LoopPlace::General(register) => {
+                    self.assembler.load(Width::Quad, *register, home);
+                }
+                LoopPlace::Vector(register) => {
+                    if matches!(self.classes[value.0], ValueClass::Vector(_)) {
+                        self.assembler.load_vector(*register, home);
+                    } else {
+                        self.assembler
+                            .load_float(FloatKind::Double, *register, home);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn emit_epilogue(&mut self) {
@@ -405,6 +486,7 @@ impl<'a> FunctionGenerator<'a> {
         {
             return Err(format!("v{} is in a register, not in memory", value.0));
         }
+        // У значения с регистром на время цикла ячейка верна всегда (оно её не меняет).
         self.frame.homes[value.0]
             .map(|offset| Memory::at(Register::Rbp, offset))
             .ok_or_else(|| format!("v{} has no place", value.0))
@@ -412,7 +494,14 @@ impl<'a> FunctionGenerator<'a> {
 
     /// Регистр значения, если оно в регистре.
     pub(super) fn register_of(&self, value: ValueId) -> Option<Register> {
-        self.frame.registers[value.0]
+        self.frame.registers[value.0].or_else(|| {
+            self.current_loop_places
+                .iter()
+                .find_map(|(known, place)| match place {
+                    LoopPlace::General(register) if *known == value => Some(*register),
+                    _ => None,
+                })
+        })
     }
 
     /// Регистр с адресом-значением: его собственный или `scratch` (туда адрес загружается).
@@ -440,7 +529,14 @@ impl<'a> FunctionGenerator<'a> {
 
     /// Регистр SIMD дробного значения, если оно в регистре.
     pub(super) fn vector_register_of(&self, value: ValueId) -> Option<VectorRegister> {
-        self.frame.vector_registers[value.0]
+        self.frame.vector_registers[value.0].or_else(|| {
+            self.current_loop_places
+                .iter()
+                .find_map(|(known, place)| match place {
+                    LoopPlace::Vector(register) if *known == value => Some(*register),
+                    _ => None,
+                })
+        })
     }
 
     /// Дробное значение как операнд команды: регистр или ячейка.
