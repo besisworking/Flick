@@ -113,13 +113,18 @@ fn optimize_needed(module: &mut Module, needed: &[bool]) {
 /// себе (общие только описания типов, их никто не меняет). Поток берёт следующую
 /// функцию, когда закончил свою, — большие и маленькие функции так делятся ровно.
 fn optimize_in_parallel(module: &mut Module, indices: &[usize]) {
+    let quiet = loop_invariants::quiet_functions(&module.functions);
     let Module {
         functions,
         structs,
         enums,
         ..
     } = module;
-    let types = TypeTable { structs, enums };
+    let types = TypeTable {
+        structs,
+        enums,
+        quiet_functions: &quiet,
+    };
     let mut wanted = vec![false; functions.len()];
     for index in indices {
         wanted[*index] = true;
@@ -179,6 +184,7 @@ pub fn optimize_function(function: &mut Function) {
         TypeTable {
             structs: &[],
             enums: &[],
+            quiet_functions: &[],
         },
     );
 }

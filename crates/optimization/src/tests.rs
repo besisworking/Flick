@@ -2,8 +2,8 @@
 //! сравнение ответов до и после оптимизаций — в тестах `lowering`.
 
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, Comparison, Constant, Function, FunctionBuilder, IrType,
-    Module, Operation, Terminator, render_module, verify_module,
+    ArithmeticMode, BinaryOperator, Comparison, Constant, Function, FunctionBuilder, HostAccess,
+    IrType, Module, Operation, Terminator, render_module, verify_module,
 };
 
 use crate::optimize_function;
@@ -186,6 +186,65 @@ fn variables_read_only_inside_a_loop_are_promoted() {
     let text = render(function);
     assert!(!text.contains("stack_slot"), "{text}");
     assert!(text.contains("return v0"), "{text}");
+}
+
+/// Цикл, который пишет точки, но не трогает видеокарту: доступ к точкам — один, до цикла.
+/// С вызовом функции, о которой ничего не известно, доступ остаётся в цикле.
+#[test]
+fn host_accesses_leave_quiet_loops() {
+    let build = |with_call: bool| {
+        let array = IrType::Array(Box::new(int32()));
+        let mut builder = FunctionBuilder::new(
+            "Fill".to_string(),
+            vec![array, IrType::Boolean],
+            IrType::Unit,
+        );
+        let (texels, condition) = (builder.parameters()[0], builder.parameters()[1]);
+        let header = builder.create_block();
+        let body = builder.create_block();
+        let exit = builder.create_block();
+        builder.jump(header, Vec::new());
+        builder.switch_to(header);
+        builder.terminate(Terminator::Branch {
+            condition,
+            if_true: body,
+            if_false: exit,
+        });
+        builder.switch_to(body);
+        builder.append(
+            Operation::GpuHostAccess {
+                texels,
+                mode: HostAccess::Write,
+            },
+            IrType::Boolean,
+        );
+        if with_call {
+            // Сама себя: неизвестно, что она делает.
+            builder.append(
+                Operation::Call {
+                    function: intermediate_representation::FunctionId(0),
+                    arguments: vec![texels, condition],
+                },
+                IrType::Unit,
+            );
+        }
+        builder.jump(header, Vec::new());
+        builder.switch_to(exit);
+        builder.terminate(Terminator::Return(None));
+        builder.finish()
+    };
+    let mut quiet = build(false);
+    optimize_function(&mut quiet);
+    let text = render(quiet);
+    let access = text.find("gpu_host_access").expect("the access stays");
+    let branch = text.find("branch").expect("the loop stays");
+    assert!(access < branch, "{text}");
+    let mut busy = build(true);
+    optimize_function(&mut busy);
+    let text = render(busy);
+    let access = text.find("gpu_host_access").expect("the access stays");
+    let branch = text.find("branch").expect("the loop stays");
+    assert!(access > branch, "{text}");
 }
 
 #[test]

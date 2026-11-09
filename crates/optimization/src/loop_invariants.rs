@@ -18,12 +18,18 @@
 //!   всегда можно читать), если в цикле нет вызовов и записей «куда угодно», а ни одна
 //!   запись цикла не может изменить прочитанное (по типам адресов, как в `repeated_loads`).
 //!
+//! - доступ процессора к точкам картинки или массиву видеокарты (`gpu_host_access`
+//!   чтение и запись), если цикл не вызывает функций, которые могут её тронуть, и сам не
+//!   обращается к ней:
+//!   тогда видеокарта во время цикла с этими точками ничего не делает, и одного доступа
+//!   до цикла достаточно (так эталонный растеризатор не спрашивает среду на каждой точке).
+//!
 //! Блок перед циклом выполняется, только когда цикл начинается, поэтому лишней работы
 //! в обход цикла нет.
 
 use std::collections::{HashMap, HashSet};
 
-use intermediate_representation::{Function, Operation, Terminator, ValueId};
+use intermediate_representation::{Function, HostAccess, Operation, Terminator, ValueId};
 
 use crate::dead_code::is_removable;
 use crate::repeated_loads::{
@@ -57,7 +63,47 @@ pub fn hoist_loop_invariants(function: &mut Function, types: TypeTable) -> bool 
     for (header, blocks) in loops {
         is_changed |= hoist_from_loop(function, types, header, &blocks, &facts);
     }
+    if is_changed {
+        remove_repeated_host_accesses(function, types);
+    }
     is_changed
+}
+
+/// Вынесенные доступы к одним точкам ложатся подряд: второй такой же доступ без работы
+/// видеокарты между ними ничего не делает — его ответ тот же, что у первого.
+fn remove_repeated_host_accesses(function: &mut Function, types: TypeTable) {
+    let mut replacements = HashMap::new();
+    for block in &mut function.blocks {
+        let mut seen: Vec<(ValueId, HostAccess, ValueId)> = Vec::new();
+        block
+            .instructions
+            .retain(|instruction| match &instruction.operation {
+                Operation::GpuHostAccess {
+                    texels,
+                    mode: mode @ (HostAccess::Read | HostAccess::Write),
+                } => {
+                    if let Some((_, _, earlier)) = seen
+                        .iter()
+                        .find(|(known, known_mode, _)| known == texels && known_mode == mode)
+                    {
+                        replacements.insert(instruction.result, *earlier);
+                        false
+                    } else {
+                        seen.push((*texels, *mode, instruction.result));
+                        true
+                    }
+                }
+                operation => {
+                    if may_reach_video_card(operation, types) {
+                        seen.clear();
+                    }
+                    true
+                }
+            });
+    }
+    if !replacements.is_empty() {
+        function.replace_uses(&replacements);
+    }
 }
 
 /// Что о функции нужно каждому циклу (вынос этого не меняет).
@@ -161,6 +207,13 @@ fn hoist_from_loop(
         }
     }
     let valid_pointers = &facts.valid_pointers;
+    // Может ли что-то в цикле отдать точки видеокарте или запустить её работу.
+    let touches_video_card = ordered.iter().any(|block| {
+        function.blocks[*block]
+            .instructions
+            .iter()
+            .any(|instruction| may_reach_video_card(&instruction.operation, types))
+    });
 
     let mut hoisted = Vec::new();
     let mut is_changed = true;
@@ -183,6 +236,10 @@ fn hoist_from_loop(
                         Operation::StackSlot { .. }
                         | Operation::ExtractVariantField { .. }
                         | Operation::ArrayElementAddressInside { .. } => false,
+                        Operation::GpuHostAccess {
+                            mode: HostAccess::Read | HostAccess::Write,
+                            ..
+                        } => !touches_video_card,
                         Operation::Load { pointer } => {
                             !writes_anything
                                 && valid_pointers.contains(pointer)
@@ -206,6 +263,86 @@ fn hoist_from_loop(
     let moved = !hoisted.is_empty();
     function.blocks[preheader].instructions.extend(hoisted);
     moved
+}
+
+/// Вызов функции (она может что угодно), работа видеокарты (запуск, рисование), показ
+/// кадра или регион (его память может жить у видеокарты).
+fn may_reach_video_card(operation: &Operation, types: TypeTable) -> bool {
+    match operation {
+        Operation::GpuHostAccess { .. } => false,
+        Operation::Call { function, .. } => !types
+            .quiet_functions
+            .get(function.0)
+            .copied()
+            .unwrap_or(false),
+        Operation::CallIndirect { .. }
+        | Operation::Parallel { .. }
+        | Operation::GpuRun { .. }
+        | Operation::GpuDraw { .. }
+        | Operation::Screen { .. } => true,
+        // Регионы: память видеокарты создаётся и освобождается вместе с ними.
+        Operation::RegionCreate { .. }
+        | Operation::RegionRelease { .. }
+        | Operation::RegionRewind { .. }
+        | Operation::RegionMark { .. }
+        | Operation::RegionPartition { .. }
+        | Operation::RegionAllocateArray { .. }
+        | Operation::RegionCopyArray { .. } => true,
+        _ => false,
+    }
+}
+
+/// Какие функции (со всеми, кого вызывают) не трогают видеокарту: по графу вызовов, пока
+/// что-то меняется (сначала все «тихие», громкость расходится от вызовов).
+pub(crate) fn quiet_functions(functions: &[Function]) -> Vec<bool> {
+    let nobody_known = TypeTable {
+        structs: &[],
+        enums: &[],
+        quiet_functions: &[],
+    };
+    // Сначала — по своим командам (вызовы пока считаются тихими).
+    let mut quiet: Vec<bool> = functions
+        .iter()
+        .map(|function| {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .all(|instruction| {
+                    matches!(instruction.operation, Operation::Call { .. })
+                        || !may_reach_video_card(&instruction.operation, nobody_known)
+                })
+        })
+        .collect();
+    let callees: Vec<Vec<usize>> = functions
+        .iter()
+        .map(|function| {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .filter_map(|instruction| match &instruction.operation {
+                    Operation::Call { function, .. } => Some(function.0),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    let mut is_changed = true;
+    while is_changed {
+        is_changed = false;
+        for index in 0..functions.len() {
+            if quiet[index]
+                && callees[index]
+                    .iter()
+                    .any(|callee| !quiet.get(*callee).copied().unwrap_or(false))
+            {
+                quiet[index] = false;
+                is_changed = true;
+            }
+        }
+    }
+    quiet
 }
 
 /// Адреса, которые всегда можно читать: параметры функции, места в стеке и их поля.

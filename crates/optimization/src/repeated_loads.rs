@@ -29,6 +29,9 @@ use intermediate_representation::{EnumLayout, Function, IrType, Operation, Struc
 pub struct TypeTable<'a> {
     pub structs: &'a [StructLayout],
     pub enums: &'a [EnumLayout],
+    /// Функции, которые (со всеми, кого вызывают) не трогают видеокарту и регионы
+    /// (`loop_invariants::may_reach_video_card`); по номеру функции, пусто — неизвестно.
+    pub quiet_functions: &'a [bool],
 }
 
 impl TypeTable<'_> {
