@@ -127,7 +127,7 @@ function Sum(v0: i32) -> i32
     jump block2(v1, v1)
   block2(v4: i32, v5: i32):
     v6 = add v4, v5 : i32
-    v7 = add v5, v2 : i32
+    v7 = add.wrapping v5, v2 : i32
     v8 = less v7, v0 : bool
     branch v8, block3, block4
   block3():

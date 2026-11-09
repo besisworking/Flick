@@ -564,12 +564,17 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
             }
         }
     }
-    if !matches!(
-        output_kind,
-        ProgramOutput::Ir {
-            is_optimized: false
-        }
-    ) {
+    // `FLICK_UNOPTIMIZED=1` — программа выполняется как переведена, без оптимизаций: так
+    // `tools/fuzz` сверяет оптимизатор с ним самим выключенным.
+    let is_unoptimized = std::env::var_os("FLICK_UNOPTIMIZED").is_some();
+    if !is_unoptimized
+        && !matches!(
+            output_kind,
+            ProgramOutput::Ir {
+                is_optimized: false
+            }
+        )
+    {
         let roots = optimization_roots(
             output_kind,
             &module,

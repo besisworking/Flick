@@ -41,6 +41,7 @@ mod memory_to_registers;
 mod region_usage;
 mod repeated_computations;
 mod repeated_loads;
+mod simplification;
 mod struct_parameters;
 #[cfg(test)]
 mod tests;
@@ -220,6 +221,8 @@ fn simplify_repeatedly(function: &mut Function, types: TypeTable) {
     for _ in 0..MAXIMUM_ROUNDS {
         let mut is_changed = remove_redundant_block_parameters(function);
         is_changed |= fold_constants(function);
+        is_changed |= simplification::simplify_instructions(function);
+        is_changed |= simplification::propagate_branch_conditions(function);
         is_changed |= simplify_aggregate_fields(function);
         is_changed |= struct_parameters::split_struct_parameters(function, types.structs);
         is_changed |= remove_repeated_loads(function, types);
@@ -227,6 +230,7 @@ fn simplify_repeatedly(function: &mut Function, types: TypeTable) {
         is_changed |= hoist_loop_invariants(function, types);
         is_changed |= remove_dead_code(function);
         is_changed |= convert_branches_to_selects(function);
+        is_changed |= simplification::thread_jumps(function);
         let block_count = function.blocks.len();
         simplify_control_flow(function);
         is_changed |= function.blocks.len() != block_count;

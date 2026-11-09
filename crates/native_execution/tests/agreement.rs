@@ -5690,3 +5690,118 @@ fn structure_variables_in_loops_agree() {
     assert_eq!(assert_agreement(&module, "game.Mix", &seeds), 5);
     assert_eq!(assert_agreement(&module, "game.Escapes", &seeds), 5);
 }
+
+/// Сколько проверяемых сложений и вычитаний целых осталось в функции и сколько блоков
+/// получают `boolean` параметром.
+fn checked_and_boolean_parameters(module: &Module, name: &str) -> (usize, usize) {
+    use intermediate_representation::{ArithmeticMode, BinaryOperator, IrType, Operation};
+    let id = module.function_by_name(name).expect(name);
+    let function = &module.functions[id.0];
+    let mut checked = 0;
+    let mut boolean_parameters = 0;
+    for block in function.blocks.iter().skip(1) {
+        boolean_parameters += block
+            .parameters
+            .iter()
+            .filter(|parameter| function.value_types[parameter.0] == IrType::Boolean)
+            .count();
+    }
+    for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        if matches!(
+            instruction.operation,
+            Operation::Binary {
+                operator: BinaryOperator::Add | BinaryOperator::Subtract,
+                mode: ArithmeticMode::Checked,
+                ..
+            }
+        ) {
+            checked += 1;
+        }
+    }
+    (checked, boolean_parameters)
+}
+
+/// Под условием `i < n` шаг `i + 1` переполниться не может — проверка снимается; условие
+/// `a && b` цикла — два прямых перехода, без сборки `boolean`. Там, где доказательства
+/// нет (`i + 2`, шаг вне условия), проверка остаётся, и ответы прежние.
+#[test]
+fn known_conditions_remove_checks_only_where_proven() {
+    let module = compile_one(&[
+        "function uint32 CountUp(uint32 limit)",
+        "{",
+        "    mutable uint32 count = 0",
+        "    mutable uint32 total = 0",
+        "    while (count < limit && total.AddWrapping(count) != 1000)",
+        "    {",
+        "        total = total.AddWrapping(count)",
+        "        count = count + 1",
+        "    }",
+        "    return total",
+        "}",
+        "",
+        "function uint8 StepTwo(uint8 limit)",
+        "{",
+        "    mutable uint8 count = 0",
+        "    while (count < limit)",
+        "    {",
+        "        count = count + 2",
+        "    }",
+        "    return count",
+        "}",
+        "",
+        "function int32 Last(int32 first, int32 count)",
+        "{",
+        "    if (first < count)",
+        "    {",
+        "        return count - 1",
+        "    }",
+        "    return first + 1",
+        "}",
+        "",
+        "function int32 Known(int32 value)",
+        "{",
+        "    if (value > 10)",
+        "    {",
+        "        if (value > 10)",
+        "        {",
+        "            return (value ^ value) + value * 1",
+        "        }",
+        "        return 77",
+        "    }",
+        "    return 0 - 1",
+        "}",
+    ]);
+    assert_eq!(
+        checked_and_boolean_parameters(&module, "game.CountUp"),
+        (0, 0)
+    );
+    // `count + 2` при `count < limit` может переполниться (254 + 2).
+    assert_eq!(checked_and_boolean_parameters(&module, "game.StepTwo").0, 1);
+    // `count - 1` под `first < count` — без проверки; `first + 1` вне условия — с ней.
+    assert_eq!(checked_and_boolean_parameters(&module, "game.Last").0, 1);
+    let text = intermediate_representation::render_module(&module);
+    let known = text
+        .split("function game.Known")
+        .nth(1)
+        .and_then(|rest| rest.split("\nfunction ").next())
+        .expect("функция напечатана");
+    assert!(!known.contains("77"), "повторное условие известно: {known}");
+    assert!(!known.contains("xor"), "`x ^ x` — ноль: {known}");
+
+    let small: Vec<i128> = vec![0, 1, 2, 3, 7, 45, 46, 100, 253, 254, 255];
+    assert!(assert_agreement(&module, "game.CountUp", &integers(&small)) > 0);
+    assert!(assert_agreement(&module, "game.StepTwo", &integers(&small)) > 0);
+    let edges: Vec<i128> = vec![
+        i128::from(i32::MIN),
+        i128::from(i32::MIN) + 1,
+        -1,
+        0,
+        1,
+        10,
+        11,
+        i128::from(i32::MAX) - 1,
+        i128::from(i32::MAX),
+    ];
+    assert!(assert_agreement(&module, "game.Last", &integer_pairs(&edges)) > 0);
+    assert!(assert_agreement(&module, "game.Known", &integers(&edges)) > 0);
+}

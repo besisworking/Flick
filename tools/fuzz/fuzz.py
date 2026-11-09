@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Случайные программы Flick, выполненные тремя способами: интерпретатор, Cranelift и свой
-генератор кода. Ответы (вывод, место остановки, код выхода) должны совпасть.
+"""Случайные программы Flick, выполненные четырьмя способами: интерпретатор без оптимизаций и с ними,
+Cranelift и свой генератор кода. Ответы (вывод, место остановки, код выхода) должны совпасть.
 
     python3 tools/fuzz/fuzz.py --flick target/release/flick --count 500 --seed 1 --out /tmp/fuzz
 
@@ -952,9 +952,14 @@ class Generator:
 
 
 def run(flick, mode, path, timeout):
+    environment = dict(os.environ)
+    if "--unoptimized" in mode:
+        # Без оптимизаций: ошибка оптимизатора видна как расхождение с остальными.
+        mode = [flag for flag in mode if flag != "--unoptimized"]
+        environment["FLICK_UNOPTIMIZED"] = "1"
     command = [flick, "run"] + mode + [path]
     try:
-        done = subprocess.run(command, capture_output=True, timeout=timeout)
+        done = subprocess.run(command, capture_output=True, timeout=timeout, env=environment)
     except subprocess.TimeoutExpired:
         return "TIMEOUT"
     output = done.stdout.decode("utf-8", "replace")
@@ -964,16 +969,21 @@ def run(flick, mode, path, timeout):
     stops = []
     for line in errors.splitlines():
         if "stopped" in line:
-            # Слова у интерпретатора подробнее; сверяется место.
+            # Слова у интерпретатора подробнее; сверяется место. Цепочка вызовов не
+            # сверяется: встроенная функция в ней не видна.
             stops.append("stopped" + (line[line.rindex(" at ") :] if " at " in line else line))
-        elif "called from" in line:
-            stops.append(line)
+
     if done.returncode not in (0, 101) and not stops:
         return f"CRASH code {done.returncode}\n{output}\n{errors[-3000:]}"
     return f"code {done.returncode}\n{output}" + "\n".join(stops)
 
 
-MODES = {"interpreter": ["--interpreter"], "cranelift": ["--cranelift"], "own": []}
+MODES = {
+    "plain": ["--interpreter", "--unoptimized"],
+    "interpreter": ["--interpreter"],
+    "cranelift": ["--cranelift"],
+    "own": [],
+}
 
 
 def check(arguments, seed):
@@ -983,7 +993,7 @@ def check(arguments, seed):
         file.write(text)
     answers = {name: run(arguments.flick, mode, path, arguments.timeout) for name, mode in MODES.items()}
     values = list(answers.values())
-    is_same = values[0] == values[1] == values[2]
+    is_same = all(value == values[0] for value in values)
     is_bad = not is_same or values[0].startswith(("COMPILE", "CRASH", "TIMEOUT"))
     if not is_bad:
         os.remove(path)

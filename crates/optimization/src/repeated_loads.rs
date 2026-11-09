@@ -245,9 +245,22 @@ pub fn remove_repeated_loads(function: &mut Function, types: TypeTable) -> bool 
 
     // `None` — «ещё не известно ничего, кроме того, что ограничений нет».
     let mut exits: Vec<Option<Known>> = vec![None; block_count];
+    // Блоки — в порядке «сначала те, откуда приходят» (обратный обход в глубину): тогда
+    // известное сходится за число кругов порядка вложенности циклов, а не числа блоков.
+    let order: Vec<usize> = function
+        .reverse_postorder()
+        .into_iter()
+        .map(|block| block.0)
+        .collect();
+    let mut rounds = 0;
     loop {
+        // Не сошлось за разумное число кругов — ничего не убираем (ответ был бы не доказан).
+        rounds += 1;
+        if rounds > 64 {
+            return false;
+        }
         let mut is_changed = false;
-        for block in 0..block_count {
+        for &block in &order {
             let Some(entry) = entry_of(block, &predecessors, &exits) else {
                 continue;
             };
