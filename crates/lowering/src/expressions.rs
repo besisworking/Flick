@@ -1279,8 +1279,25 @@ impl Lowerer<'_> {
             else {
                 return unsupported(callee.span, "a type without the contract's method");
             };
+            // Свои параметры типа метода (`Pick<T>`) — по порядку: `T` контракта становится
+            // `T` реализации.
+            let mut method_substitution = Substitution::new();
+            if let (Some(wanted), Some(written)) = (
+                self.typed.functions.get(&target),
+                self.typed.functions.get(&implementation),
+            ) {
+                for (wanted, written) in wanted
+                    .explicit_parameters
+                    .iter()
+                    .zip(&written.explicit_parameters)
+                {
+                    if let Some(argument) = substitution.get(wanted) {
+                        method_substitution.insert(*written, argument.clone());
+                    }
+                }
+            }
             target = implementation;
-            substitution = Substitution::new();
+            substitution = method_substitution;
             for (index, argument) in concrete_arguments.into_iter().enumerate() {
                 substitution.insert(
                     type_checking::TypeParameter {

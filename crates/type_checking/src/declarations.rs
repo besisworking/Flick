@@ -56,6 +56,21 @@ impl<'a> Checker<'a> {
                 if let ItemKind::Extend(declaration) = &item.kind {
                     self.register_extend(declaration, FileId(index));
                 }
+                // Методы контракта со своими параметрами типа: `T Pick<Comparable T>(…)`.
+                if let ItemKind::Contract(declaration) = &item.kind {
+                    for function in &declaration.methods {
+                        let Some(method_symbol) = self.symbol_at(function.name.span) else {
+                            continue;
+                        };
+                        self.type_parameter_counts
+                            .insert(method_symbol, function.type_parameters.len());
+                        self.register_type_parameters(
+                            method_symbol,
+                            &function.type_parameters,
+                            false,
+                        );
+                    }
+                }
             }
         }
 
@@ -817,18 +832,50 @@ impl<'a> Checker<'a> {
                 }
                 _ => false,
             };
-            let same_parameters = wanted.parameters.len() == written.parameters.len()
+            // Свои параметры типа метода сравниваются по порядку: `T` реализации — это `T`
+            // контракта, с теми же контрактами.
+            let as_contract_parameters: Vec<Type> = wanted
+                .explicit_parameters
+                .iter()
+                .map(|parameter| Type::Parameter(*parameter))
+                .collect();
+            let renamed = |written_type: &Type| {
+                written_type.substitute(implementation, &as_contract_parameters)
+            };
+            let same_type_parameters = wanted.explicit_parameters.len()
+                == written.explicit_parameters.len()
                 && wanted
-                    .parameters
+                    .explicit_parameters
                     .iter()
-                    .zip(&written.parameters)
+                    .zip(&written.explicit_parameters)
                     .all(|(wanted, written)| {
-                        wanted.passing == written.passing && wanted.field_type == written.field_type
+                        let wanted_contracts = self
+                            .type_parameter_contracts
+                            .get(wanted)
+                            .cloned()
+                            .unwrap_or_default();
+                        let written_contracts = self
+                            .type_parameter_contracts
+                            .get(written)
+                            .cloned()
+                            .unwrap_or_default();
+                        wanted_contracts.len() == written_contracts.len()
+                            && wanted_contracts
+                                .iter()
+                                .all(|contract| written_contracts.contains(contract))
                     });
+            let same_parameters =
+                wanted.parameters.len() == written.parameters.len()
+                    && wanted.parameters.iter().zip(&written.parameters).all(
+                        |(wanted, written)| {
+                            wanted.passing == written.passing
+                                && wanted.field_type == renamed(&written.field_type)
+                        },
+                    );
             if !same_receiver
                 || !same_parameters
-                || wanted.return_type != written.return_type
-                || !written.explicit_parameters.is_empty()
+                || wanted.return_type != renamed(&written.return_type)
+                || !same_type_parameters
             {
                 let location = self.program.symbol(implementation).location;
                 let span = location.map_or(contract_name.span, |location| location.span);
@@ -875,8 +922,36 @@ impl<'a> Checker<'a> {
                 parameter.name.clone().unwrap_or_default()
             ));
         }
+        // Свои параметры типа: `Pick<Comparable T>`.
+        let type_parameters: Vec<String> = signature
+            .explicit_parameters
+            .iter()
+            .map(|parameter| {
+                let contracts: Vec<String> = self
+                    .type_parameter_contracts
+                    .get(parameter)
+                    .map(|contracts| {
+                        contracts
+                            .iter()
+                            .map(|contract| self.contract_name(*contract))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let name = self.describe(&Type::Parameter(*parameter));
+                if contracts.is_empty() {
+                    name
+                } else {
+                    format!("{} {name}", contracts.join(" + "))
+                }
+            })
+            .collect();
+        let generic = if type_parameters.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", type_parameters.join(", "))
+        };
         format!(
-            "function {} {name}({})",
+            "function {} {name}{generic}({})",
             self.describe(&signature.return_type),
             parts.join(", ")
         )
@@ -1320,11 +1395,34 @@ impl<'a> Checker<'a> {
         };
         if type_reference.is_dynamic {
             // Не контракт — об этом сообщил анализ имён.
-            return if self.symbol_kind(*symbol) == SymbolKind::Contract {
-                Type::Dynamic(*symbol)
-            } else {
-                Type::Error
-            };
+            if self.symbol_kind(*symbol) != SymbolKind::Contract {
+                return Type::Error;
+            }
+            // У метода со своими параметрами типа нет одного адреса: копия — на каждый тип.
+            let generic_method = self.program.methods.get(symbol).and_then(|methods| {
+                methods
+                    .iter()
+                    .filter(|(_, method)| {
+                        self.type_parameter_counts.get(method).copied().unwrap_or(0) > 0
+                    })
+                    .map(|(name, _)| name.clone())
+                    .min()
+            });
+            if let Some(method_name) = generic_method {
+                let contract_name = self.symbol_name(*symbol).to_string();
+                self.error(
+                    type_reference.span,
+                    format!(
+                        "`dynamic {contract_name}` is not possible: its method `{method_name}` has type parameters"
+                    ),
+                    Some(
+                        "use a type parameter instead (`<Contract T>`), or a contract without generic methods"
+                            .to_string(),
+                    ),
+                );
+                return Type::Error;
+            }
+            return Type::Dynamic(*symbol);
         }
         self.named_type(*symbol, arguments, type_reference.span)
     }

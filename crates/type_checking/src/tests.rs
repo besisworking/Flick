@@ -2153,6 +2153,63 @@ fn structs_and_enums_are_equatable_when_their_parts_are() {
 }
 
 #[test]
+fn contract_methods_may_have_type_parameters() {
+    let analysis = analyze_one(&[
+        "contract Store",
+        "{",
+        "    function T Pick<Comparable T>(this, T first, T second)",
+        "}",
+        "",
+        "struct Shelf",
+        "{",
+        "    int32 items",
+        "}",
+        "",
+        "struct Box",
+        "{",
+        "    int32 items",
+        "}",
+        "",
+        "extend Shelf fulfills Store",
+        "{",
+        "    function U Pick<Comparable U>(this, U first, U second)",
+        "    {",
+        "        return first",
+        "    }",
+        "}",
+        "",
+        "extend Box fulfills Store",
+        "{",
+        "    function T Pick<T>(this, T first, T second)",
+        "    {",
+        "        return first",
+        "    }",
+        "}",
+        "",
+        "function int32 Use<Store S>(S store)",
+        "{",
+        "    let number = store.Pick(1, 2)",
+        "    let flag = store.Pick(true, false)",
+        "    return number",
+        "}",
+    ]);
+    assert_eq!(
+        analysis.messages(),
+        vec![
+            "error: method `Pick` of `Box` does not match contract `Store`",
+            "error: `boolean` is not `Comparable`, which `T` of `Store.Pick` requires",
+        ]
+    );
+    assert!(
+        analysis.messages_with_help()[0].ends_with(
+            "(help: the contract wants `function T Pick<Comparable T>(this, T first, T second)`)"
+        ),
+        "{:?}",
+        analysis.messages_with_help()
+    );
+}
+
+#[test]
 fn contracts_are_fulfilled_explicitly_and_completely() {
     let analysis = analyze_one(&[
         "contract Shape",

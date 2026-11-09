@@ -177,14 +177,9 @@ impl Resolver<'_> {
     }
 
     /// Подпись метода контракта: тела нет, поэтому параметры не бывают «неиспользованными».
+    /// Параметры типа метода (`function T Pick<Comparable T>(this, T a, T b)`) видны в его
+    /// подписи.
     fn resolve_contract_method(&mut self, declaration: &FunctionDeclaration) {
-        if let Some(first) = declaration.type_parameters.first() {
-            self.error(
-                first.name.span,
-                "a method of a contract cannot have type parameters yet".to_string(),
-                Some("give the contract a method with concrete types".to_string()),
-            );
-        }
         if declaration.receiver.is_none() {
             self.error(
                 declaration.name.span,
@@ -199,6 +194,7 @@ impl Resolver<'_> {
             );
         }
         self.push_scope();
+        self.declare_type_parameters(&declaration.type_parameters);
         self.resolve_type(&declaration.return_type);
         if let Some(receiver) = &declaration.receiver {
             let this = Name {
