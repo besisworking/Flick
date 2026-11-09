@@ -29,9 +29,37 @@ impl std::fmt::Display for VerificationError {
 
 /// Проверяет весь модуль. Пустой список — IR корректен.
 pub fn verify_module(module: &Module) -> Vec<VerificationError> {
-    (0..module.functions.len())
-        .flat_map(|index| verify_function(module, index))
-        .collect()
+    // Функции проверяются независимо — на всех ядрах, кусками подряд (ошибки — по порядку
+    // функций).
+    let count = module.functions.len();
+    let thread_count = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(count.div_ceil(64).max(1));
+    if thread_count <= 1 {
+        return (0..count)
+            .flat_map(|index| verify_function(module, index))
+            .collect();
+    }
+    let chunk = count.div_ceil(thread_count);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..thread_count)
+            .map(|part| {
+                scope.spawn(move || {
+                    (part * chunk..((part + 1) * chunk).min(count))
+                        .flat_map(|index| verify_function(module, index))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
 }
 
 /// Проверяет одну функцию модуля (номер `index`): после её изменения не нужно проверять

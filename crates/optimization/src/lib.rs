@@ -75,9 +75,8 @@ pub fn optimize_module(module: &mut Module) {
 /// Оптимизирует каждую функцию отдельно, без встраивания: вызовы остаются вызовами (так
 /// `flick memory` показывает строку своей программы, а не строку внутри библиотеки).
 pub fn optimize_module_without_inlining(module: &mut Module) {
-    for index in 0..module.functions.len() {
-        optimize_in_module(module, index);
-    }
+    let everything: Vec<usize> = (0..module.functions.len()).collect();
+    optimize_in_parallel(module, &everything);
 }
 
 /// Оптимизирует только функции, нужные программе, которая начинается с `roots` (точка
@@ -92,9 +91,7 @@ fn optimize_needed(module: &mut Module, needed: &[bool]) {
     let chosen: Vec<usize> = (0..module.functions.len())
         .filter(|&index| needed[index])
         .collect();
-    for index in chosen {
-        optimize_in_module(module, index);
-    }
+    optimize_in_parallel(module, &chosen);
     // `FLICK_PROFILE` (профиль интерпретатора по функциям): без встраивания, иначе всё
     // время досталось бы функции, в которую встроено.
     let rounds = if std::env::var_os("FLICK_PROFILE").is_some() {
@@ -107,13 +104,15 @@ fn optimize_needed(module: &mut Module, needed: &[bool]) {
         if changed.is_empty() {
             break;
         }
-        for function in changed {
-            optimize_in_module(module, function.0);
-        }
+        let changed: Vec<usize> = changed.into_iter().map(|function| function.0).collect();
+        optimize_in_parallel(module, &changed);
     }
 }
 
-fn optimize_in_module(module: &mut Module, index: usize) {
+/// Оптимизирует названные функции на всех ядрах: каждая функция оптимизируется сама по
+/// себе (общие только описания типов, их никто не меняет). Поток берёт следующую
+/// функцию, когда закончил свою, — большие и маленькие функции так делятся ровно.
+fn optimize_in_parallel(module: &mut Module, indices: &[usize]) {
     let Module {
         functions,
         structs,
@@ -121,8 +120,40 @@ fn optimize_in_module(module: &mut Module, index: usize) {
         ..
     } = module;
     let types = TypeTable { structs, enums };
-    optimize_function_with_types(&mut functions[index], types);
-    check_in_debug_builds(module, index);
+    let mut wanted = vec![false; functions.len()];
+    for index in indices {
+        wanted[*index] = true;
+    }
+    let chosen: Vec<&mut Function> = functions
+        .iter_mut()
+        .zip(&wanted)
+        .filter_map(|(function, is_wanted)| is_wanted.then_some(function))
+        .collect();
+    let thread_count = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(chosen.len());
+    if thread_count <= 1 {
+        for function in chosen {
+            optimize_function_with_types(function, types);
+        }
+    } else {
+        let queue = std::sync::Mutex::new(chosen.into_iter());
+        std::thread::scope(|scope| {
+            for _ in 0..thread_count {
+                scope.spawn(|| {
+                    loop {
+                        // Замок держится только на время взятия следующей функции.
+                        let next = queue.lock().map_or(None, |mut queue| queue.next());
+                        let Some(function) = next else { break };
+                        optimize_function_with_types(function, types);
+                    }
+                });
+            }
+        });
+    }
+    for index in indices {
+        check_in_debug_builds(module, *index);
+    }
 }
 
 /// В отладочной сборке (и в тестах) IR проверяется после каждой оптимизированной функции —

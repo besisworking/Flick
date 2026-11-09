@@ -35,15 +35,37 @@ pub fn hoist_loop_invariants(function: &mut Function, types: TypeTable) -> bool 
     if function.blocks.len() < 2 {
         return false;
     }
-    let untyped_memory = has_untyped_memory(function);
+    let mut loops = find_loops(function);
+    if loops.is_empty() {
+        return false;
+    }
+    // Вынос только переставляет команды: переходы, места памяти и годные адреса (они — по
+    // значениям) одни на все циклы функции.
+    let facts = FunctionFacts {
+        untyped_memory: has_untyped_memory(function),
+        predecessors: function
+            .predecessors()
+            .into_iter()
+            .map(|blocks| blocks.into_iter().map(|block| block.0).collect())
+            .collect(),
+        places: places_of(function),
+        valid_pointers: valid_pointers(function),
+    };
     let mut is_changed = false;
     // Сначала маленькие (внутренние) циклы: вынесенное из них может уйти и из внешних.
-    let mut loops = find_loops(function);
     loops.sort_by_key(|(_, blocks)| blocks.len());
     for (header, blocks) in loops {
-        is_changed |= hoist_from_loop(function, types, header, &blocks, untyped_memory);
+        is_changed |= hoist_from_loop(function, types, header, &blocks, &facts);
     }
     is_changed
+}
+
+/// Что о функции нужно каждому циклу (вынос этого не меняет).
+struct FunctionFacts {
+    untyped_memory: bool,
+    predecessors: Vec<Vec<usize>>,
+    places: HashMap<ValueId, Place>,
+    valid_pointers: HashSet<ValueId>,
 }
 
 /// Циклы: начало и все блоки цикла.
@@ -91,12 +113,11 @@ fn hoist_from_loop(
     types: TypeTable,
     header: usize,
     blocks: &HashSet<usize>,
-    untyped_memory: bool,
+    facts: &FunctionFacts,
 ) -> bool {
-    let predecessors = function.predecessors();
-    let outside: Vec<usize> = predecessors[header]
+    let outside: Vec<usize> = facts.predecessors[header]
         .iter()
-        .map(|block| block.0)
+        .copied()
         .filter(|block| !blocks.contains(block))
         .collect();
     let [preheader] = outside.as_slice() else {
@@ -124,8 +145,8 @@ fn hoist_from_loop(
     }
 
     // Записи цикла: можно ли выносить чтения.
-    let places = places_of(function);
-    let mut writes_anything = untyped_memory;
+    let places = &facts.places;
+    let mut writes_anything = facts.untyped_memory;
     let mut written: Vec<Place> = Vec::new();
     for &block in &ordered {
         for instruction in &function.blocks[block].instructions {
@@ -139,23 +160,22 @@ fn hoist_from_loop(
             }
         }
     }
-    let valid_pointers = valid_pointers(function);
+    let valid_pointers = &facts.valid_pointers;
 
     let mut hoisted = Vec::new();
     let mut is_changed = true;
     while is_changed {
         is_changed = false;
         for &block in &ordered {
-            let mut position = 0;
-            while position < function.blocks[block].instructions.len() {
-                let instruction = &function.blocks[block].instructions[position];
-                let mut operands_outside = true;
-                let mut operation = instruction.operation.clone();
-                intermediate_representation::visit_operands_mut(&mut operation, |operand| {
-                    if defined_inside.contains(operand) {
-                        operands_outside = false;
-                    }
-                });
+            // Проход по блоку: вынесенное — в `hoisted`, остальное остаётся по порядку.
+            let instructions = std::mem::take(&mut function.blocks[block].instructions);
+            let mut kept = Vec::with_capacity(instructions.len());
+            for instruction in instructions {
+                let operands_outside = instruction
+                    .operation
+                    .operands()
+                    .iter()
+                    .all(|operand| !defined_inside.contains(operand));
                 let movable = operands_outside
                     && match &instruction.operation {
                         // Данные варианта берутся только после проверки варианта.
@@ -173,14 +193,14 @@ fn hoist_from_loop(
                         operation => is_removable(operation, &function.value_types),
                     };
                 if movable {
-                    let instruction = function.blocks[block].instructions.remove(position);
                     defined_inside.remove(&instruction.result);
                     hoisted.push(instruction);
                     is_changed = true;
                 } else {
-                    position += 1;
+                    kept.push(instruction);
                 }
             }
+            function.blocks[block].instructions = kept;
         }
     }
     let moved = !hoisted.is_empty();
