@@ -11,6 +11,7 @@ name_resolution = { path = "../name_resolution" }
 type_checking = { path = "../type_checking" }
 intermediate_representation = { path = "../intermediate_representation" }
 interpreter = { path = "../interpreter" }
+x86_assembly = { path = "../x86_assembly" }
 
 [dev-dependencies]
 parser = { path = "../parser" }

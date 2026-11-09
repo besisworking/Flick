@@ -130,6 +130,7 @@ pub(crate) fn is_removable(operation: &Operation, value_types: &[IrType]) -> boo
         | Operation::GpuRun { .. }
         | Operation::GpuDraw { .. }
         | Operation::PortWrite { .. }
+        | Operation::Assembly { .. }
         | Operation::ReadTimestampCounter
         | Operation::PauseProcessor
         | Operation::MemoryBarrier

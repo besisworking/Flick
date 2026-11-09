@@ -206,14 +206,9 @@ impl Lowerer<'_> {
             // Аргументы всех задач вычисляются по порядку записи, затем одна команда
             // `parallel` запускает задачи одновременно (проверка памяти гарантирует, что
             // они не мешают друг другу).
-            // Команды процессора как есть умеет вставлять только свой генератор кода
-            // (этап 2); временный генератор (Cranelift) и интерпретатор их не выполняют.
-            StatementKind::Assembly(_) => {
-                return unsupported(
-                    statement.span,
-                    "`assembly` (it needs the Flick code generator of stage 2)",
-                );
-            }
+            // Команды процессора как есть выполняет только свой генератор кода; Cranelift и
+            // интерпретатор сообщают об этом, дойдя до вставки.
+            StatementKind::Assembly(assembly) => self.lower_assembly(state, assembly)?,
             StatementKind::Parallel(body) => self.lower_parallel(state, body)?,
             StatementKind::Region(region) => {
                 let capacity = self.lower_expression(state, &region.capacity)?;
@@ -369,6 +364,60 @@ impl Lowerer<'_> {
             IrType::Unit,
         );
         Local::Pointer(slot)
+    }
+
+    /// `assembly (...) { ... }`: входы (`in`, `inout`) вычисляются по порядку записи, выходы
+    /// (`out`, `inout`) — адреса мест, куда генератор кода запишет регистры после команд.
+    fn lower_assembly(
+        &mut self,
+        state: &mut FunctionState,
+        assembly: &syntax_tree::AssemblyStatement,
+    ) -> LoweringResult<()> {
+        use syntax_tree::AssemblyOperandKind as Kind;
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        let mut clobbers = Vec::new();
+        for operand in &assembly.operands {
+            let Some(register) = x86_assembly::register_number(&operand.register.text) else {
+                return unsupported(operand.register.span, "this register in `assembly`");
+            };
+            match (operand.kind, &operand.value) {
+                (Kind::Clobber, _) => clobbers.push(register),
+                (Kind::In, Some(value)) => {
+                    inputs.push((register, self.lower_expression(state, value)?));
+                }
+                (Kind::Out | Kind::InOut, Some(place)) => {
+                    if operand.kind == Kind::InOut {
+                        inputs.push((register, self.lower_expression(state, place)?));
+                    }
+                    let Some(pointer) = self.place_if_in_memory(state, place)? else {
+                        return unsupported(
+                            place.span,
+                            "an `assembly` output that is not a variable or a field",
+                        );
+                    };
+                    outputs.push((register, pointer));
+                }
+                (_, None) => {
+                    return unsupported(operand.register.span, "an operand without a value");
+                }
+            }
+        }
+        let commands = assembly
+            .instructions
+            .iter()
+            .map(|(command, _)| command.clone())
+            .collect();
+        state.builder.append(
+            Operation::Assembly {
+                commands,
+                inputs,
+                outputs,
+                clobbers,
+            },
+            IrType::Unit,
+        );
+        Ok(())
     }
 
     fn lower_if(

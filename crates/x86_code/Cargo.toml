@@ -8,6 +8,7 @@ edition.workspace = true
 [dependencies]
 intermediate_representation = { path = "../intermediate_representation" }
 runtime_interface = { path = "../runtime_interface" }
+x86_assembly = { path = "../x86_assembly" }
 
 [lints]
 workspace = true

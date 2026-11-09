@@ -1274,6 +1274,17 @@ pub enum Operation {
     /// Барьер памяти (`mfence` на x86-64): все чтения и записи до него видны другим ядрам и
     /// устройствам раньше любых после него. Оптимизатор не переносит обращения сквозь него.
     MemoryBarrier,
+    /// Ассемблерная вставка (`assembly`; выполняет только свой генератор x86-64): входы
+    /// кладутся в регистры (номера кодирования x86-64: 0 — `rax`, 15 — `r15`), выполняются
+    /// команды (синтаксис Intel, проверены `x86_assembly`), затем регистры выходов пишутся
+    /// по указателям на целые. `clobbers` — что команды ещё портят. Команды могут менять
+    /// память и состояние процессора: оптимизатор вставку не переносит и не убирает.
+    Assembly {
+        commands: Vec<String>,
+        inputs: Vec<(u8, ValueId)>,
+        outputs: Vec<(u8, ValueId)>,
+        clobbers: Vec<u8>,
+    },
     /// `Benchmark.Keep(value)`: значение считается использованным — ни оптимизатор, ни
     /// генератор кода не убирают вычисления, которые его дали. Само по себе ничего не делает.
     KeepValue {
@@ -1565,6 +1576,13 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::PortWrite { port, value } => {
             visit(port);
             visit(value);
+        }
+        Operation::Assembly {
+            inputs, outputs, ..
+        } => {
+            for (_, value) in inputs.iter_mut().chain(outputs.iter_mut()) {
+                visit(value);
+            }
         }
         Operation::RegionPartition {
             region, capacity, ..

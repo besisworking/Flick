@@ -2771,10 +2771,52 @@ fn assembly_names_registers_once_and_writes_changeable_places() {
         .messages(),
         vec![
             "error: `rsp` cannot be an operand of `assembly`",
+            "error: `out rax` is never written by the commands",
             "error: `assembly` writes the register into it, but `fixed` is declared with `let`",
             "error: a register of `assembly` holds an integer, not `float32`",
             "error: register `rcx` is named twice in `assembly`",
             "error: `assembly` has no commands",
+        ]
+    );
+}
+
+#[test]
+fn assembly_commands_touch_only_declared_registers() {
+    assert_eq!(
+        analyze_one(&[
+            "touches_hardware function uint64 Identify(uint32 leaf)",
+            "{",
+            "    mutable uint64 vendor = 0",
+            "    hardware",
+            "    {",
+            "        assembly (in rax = leaf, out rbx = vendor, clobber rcx, clobber rdx)",
+            "        {",
+            "            \"xor ecx, ecx\"",
+            "            \"cpuid\"",
+            "        }",
+            "    }",
+            "    return vendor",
+            "}",
+            "",
+            "touches_hardware function void Bad(uint64 value)",
+            "{",
+            "    hardware",
+            "    {",
+            "        assembly (in rax = value, clobber rdx)",
+            "        {",
+            "            \"cpuid\"",
+            "            \"shl rdx, cl\"",
+            "            \"jmp somewhere\"",
+            "        }",
+            "    }",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `cpuid` reads `rcx`, which has no value here",
+            "error: `cpuid` changes `rcx`, which `assembly` does not declare",
+            "error: `cpuid` changes `rbx`, which `assembly` does not declare",
+            "error: cannot assemble `jmp somewhere`: unknown command `jmp`",
         ]
     );
 }

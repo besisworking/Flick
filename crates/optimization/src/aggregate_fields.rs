@@ -116,6 +116,7 @@ fn may_write_memory(operation: &Operation) -> bool {
             | Operation::GpuRun { .. }
             | Operation::GpuDraw { .. }
             | Operation::PortWrite { .. }
+            | Operation::Assembly { .. }
             | Operation::RegionCopyArray { .. }
             | Operation::AtomicStore { .. }
             | Operation::AtomicUpdate { .. }

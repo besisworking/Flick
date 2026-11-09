@@ -206,6 +206,7 @@ pub(crate) fn has_untyped_memory(function: &Function) -> bool {
                     | Operation::DeviceWrite { .. }
                     | Operation::PortRead { .. }
                     | Operation::PortWrite { .. }
+                    | Operation::Assembly { .. }
                     | Operation::DmaAllocate { .. }
                     | Operation::DmaRelease { .. }
             )

@@ -30,6 +30,7 @@
 
 mod allocation;
 mod arrays;
+mod assembly;
 mod function;
 mod loop_registers;
 mod numbers;

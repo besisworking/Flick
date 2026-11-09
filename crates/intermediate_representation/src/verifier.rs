@@ -1216,6 +1216,25 @@ impl FunctionVerifier<'_> {
             Operation::PauseProcessor | Operation::MemoryBarrier => {
                 self.expect_result(&result_type, &IrType::Unit)
             }
+            Operation::Assembly {
+                inputs, outputs, ..
+            } => {
+                for (_, value) in inputs {
+                    if !matches!(self.value_type(*value), IrType::Integer(_)) {
+                        self.error(format!("assembly input v{} is not an integer", value.0));
+                    }
+                }
+                for (_, place) in outputs {
+                    if !matches!(self.value_type(*place), IrType::Pointer(target) if matches!(**target, IrType::Integer(_)))
+                    {
+                        self.error(format!(
+                            "assembly output v{} is not a pointer to an integer",
+                            place.0
+                        ));
+                    }
+                }
+                self.expect_result(&result_type, &IrType::Unit);
+            }
             Operation::KeepValue { value } => {
                 if !matches!(
                     self.value_type(*value),

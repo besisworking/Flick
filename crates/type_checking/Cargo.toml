@@ -8,6 +8,7 @@ source_files = { path = "../source_files" }
 diagnostics = { path = "../diagnostics" }
 syntax_tree = { path = "../syntax_tree" }
 name_resolution = { path = "../name_resolution" }
+x86_assembly = { path = "../x86_assembly" }
 
 [dev-dependencies]
 parser = { path = "../parser" }

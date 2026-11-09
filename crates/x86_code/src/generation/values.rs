@@ -181,6 +181,12 @@ impl FunctionGenerator<'_> {
                 self.assembler.memory_fence();
                 Ok(())
             }
+            Operation::Assembly {
+                commands,
+                inputs,
+                outputs,
+                clobbers,
+            } => self.generate_assembly(commands, inputs, outputs, clobbers),
             Operation::PauseProcessor => {
                 self.assembler.pause();
                 Ok(())

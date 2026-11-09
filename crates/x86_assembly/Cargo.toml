@@ -1,0 +1,12 @@
+[package]
+name = "x86_assembly"
+version.workspace = true
+edition.workspace = true
+
+# Ассемблерные вставки (`assembly`): команды x86-64 в синтаксисе Intel → байты, с тем,
+# какие регистры каждая команда читает и пишет. Проверку делает проверка типов, байты
+# вставляет свой генератор кода.
+[dependencies]
+
+[lints]
+workspace = true

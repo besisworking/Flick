@@ -445,6 +445,41 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::ProcessorFeatures => "processor_features".to_string(),
         Operation::PauseProcessor => "pause_processor".to_string(),
         Operation::MemoryBarrier => "memory_barrier".to_string(),
+        Operation::Assembly {
+            commands,
+            inputs,
+            outputs,
+            clobbers,
+        } => {
+            const NAMES: [&str; 16] = [
+                "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11",
+                "r12", "r13", "r14", "r15",
+            ];
+            let name = |register: &u8| NAMES.get(usize::from(*register)).copied().unwrap_or("?");
+            let operands: Vec<String> = inputs
+                .iter()
+                .map(|(register, value)| format!("in {} = v{}", name(register), value.0))
+                .chain(
+                    outputs
+                        .iter()
+                        .map(|(register, place)| format!("out {} -> v{}", name(register), place.0)),
+                )
+                .chain(
+                    clobbers
+                        .iter()
+                        .map(|register| format!("clobber {}", name(register))),
+                )
+                .collect();
+            let commands: Vec<String> = commands
+                .iter()
+                .map(|command| format!("{command:?}"))
+                .collect();
+            format!(
+                "assembly ({}) {{ {} }}",
+                operands.join(", "),
+                commands.join("; ")
+            )
+        }
         Operation::KeepValue { value } => format!("keep v{}", value.0),
         Operation::FunctionAddress { function } => format!(
             "function_address {}",

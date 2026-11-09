@@ -583,6 +583,83 @@ impl Checker<'_> {
                 Some("write the commands in quotes, one per line".to_string()),
             );
         }
+        self.check_assembly_commands(assembly);
+    }
+
+    /// Команды вставки: каждая собирается (`x86_assembly`), читает только регистры со
+    /// значением (`in`, `inout` или записанные раньше) и пишет только объявленные (любым
+    /// словом: вход `in` команды тоже могут менять — после вставки он не нужен) — иначе
+    /// вставка испортила бы значения компилятора. Каждый `out` команды обязаны записать.
+    fn check_assembly_commands(&mut self, assembly: &syntax_tree::AssemblyStatement) {
+        use syntax_tree::AssemblyOperandKind as Kind;
+        use x86_assembly::{REGISTER_NAMES, RegisterSet, register_number};
+        let declared = |kinds: &[Kind]| {
+            let numbers: Vec<u8> = assembly
+                .operands
+                .iter()
+                .filter(|operand| kinds.contains(&operand.kind))
+                .filter_map(|operand| register_number(&operand.register.text))
+                .collect();
+            RegisterSet::of(&numbers)
+        };
+        let changeable = declared(&[Kind::In, Kind::Out, Kind::InOut, Kind::Clobber]);
+        let mut defined = declared(&[Kind::In, Kind::InOut]);
+        let mut written = RegisterSet::default();
+        let mut is_complete = true;
+        for (text, span) in &assembly.instructions {
+            let command = match x86_assembly::assemble(text) {
+                Ok(command) => command,
+                Err(error) => {
+                    self.error(*span, format!("cannot assemble `{text}`: {error}"), None);
+                    is_complete = false;
+                    continue;
+                }
+            };
+            for register in command.reads.registers() {
+                if !defined.contains(register) {
+                    let name = REGISTER_NAMES[register as usize];
+                    self.error(
+                        *span,
+                        format!("`{text}` reads `{name}`, which has no value here"),
+                        Some(format!(
+                            "give it a value with `in {name} = …` or set it in an earlier command"
+                        )),
+                    );
+                }
+            }
+            for register in command.writes.registers() {
+                if !changeable.contains(register) {
+                    let name = REGISTER_NAMES[register as usize];
+                    self.error(
+                        *span,
+                        format!("`{text}` changes `{name}`, which `assembly` does not declare"),
+                        Some(format!(
+                            "declare it with `out {name} = place` or `clobber {name}`: the compiler keeps its own values in registers"
+                        )),
+                    );
+                }
+            }
+            defined = defined.union(command.writes);
+            written = written.union(command.writes);
+        }
+        if !is_complete {
+            return;
+        }
+        for operand in &assembly.operands {
+            if operand.kind == Kind::Out
+                && let Some(register) = register_number(&operand.register.text)
+                && !written.contains(register)
+            {
+                self.error(
+                    operand.register.span,
+                    format!(
+                        "`out {}` is never written by the commands",
+                        operand.register.text
+                    ),
+                    Some("use `in` or `inout` for a register the commands only read".to_string()),
+                );
+            }
+        }
     }
 
     /// Обработчик прерывания получает то, что процессор кладёт в стек: `InterruptFrame`

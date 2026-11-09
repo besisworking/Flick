@@ -530,7 +530,7 @@ impl Lowerer<'_> {
 
     /// Указатель на место, если выражение уже лежит в памяти (изменяемая переменная,
     /// `exclusive`-параметр, их поля, элемент массива). Иначе `None`.
-    fn place_if_in_memory(
+    pub(crate) fn place_if_in_memory(
         &mut self,
         state: &mut FunctionState,
         expression: &Expression,

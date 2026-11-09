@@ -16,6 +16,7 @@ members = [
     "crates/optimization",
     "crates/interpreter",
     "crates/runtime_interface",
+    "crates/x86_assembly",
     "crates/x86_code",
     "crates/machine_code",
     "crates/gpu_code",

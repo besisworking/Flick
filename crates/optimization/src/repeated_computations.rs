@@ -154,6 +154,7 @@ fn is_pure(operation: &Operation) -> bool {
         | Operation::GpuRun { .. }
         | Operation::GpuDraw { .. }
         | Operation::PortWrite { .. }
+        | Operation::Assembly { .. }
         | Operation::ReadTimestampCounter
         | Operation::PauseProcessor
         | Operation::MemoryBarrier

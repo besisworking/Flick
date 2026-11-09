@@ -61,6 +61,9 @@ pub enum Trap {
     TooDeepRecursion,
     /// Ошибка в самом IR (её не должен пропускать компилятор).
     MalformedProgram(String),
+    /// Ассемблерная вставка: её команды выполняет только процессор (машинный код своего
+    /// генератора), интерпретатор их не изображает.
+    AssemblyNeedsMachineCode,
 }
 
 impl fmt::Display for Trap {
@@ -120,6 +123,10 @@ impl fmt::Display for Trap {
             Trap::ExpectationFailed => write!(formatter, "an expectation of a test failed"),
             Trap::TooDeepRecursion => write!(formatter, "calls are nested too deeply"),
             Trap::MalformedProgram(message) => write!(formatter, "malformed IR: {message}"),
+            Trap::AssemblyNeedsMachineCode => write!(
+                formatter,
+                "`assembly` runs only in machine code (`flick run` without `--interpreter`)"
+            ),
         }
     }
 }
@@ -1204,6 +1211,7 @@ impl<'module> Machine<'module> {
             Operation::GroupTile { .. } | Operation::GroupShare { .. } => Err(
                 Trap::MalformedProgram("group memory exists only on the GPU".to_string()),
             ),
+            Operation::Assembly { .. } => Err(Trap::AssemblyNeedsMachineCode),
             // У интерпретатора нет настоящих тактов: счётчик — число выполненных шагов.
             // Он, как и настоящий, только растёт.
             Operation::ReadTimestampCounter => Ok(Value::Integer(i128::from(self.steps))),

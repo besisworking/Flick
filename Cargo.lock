@@ -434,6 +434,7 @@ dependencies = [
  "source_files",
  "syntax_tree",
  "type_checking",
+ "x86_assembly",
 ]
 
 [[package]]
@@ -706,6 +707,7 @@ dependencies = [
  "parser",
  "source_files",
  "syntax_tree",
+ "x86_assembly",
 ]
 
 [[package]]
@@ -824,9 +826,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
+name = "x86_assembly"
+version = "0.1.0"
+
+[[package]]
 name = "x86_code"
 version = "0.1.0"
 dependencies = [
  "intermediate_representation",
  "runtime_interface",
+ "x86_assembly",
 ]
