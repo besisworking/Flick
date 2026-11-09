@@ -849,9 +849,10 @@ impl FunctionGenerator<'_> {
         result: ValueId,
         condition: Condition,
     ) -> GenerationResult<()> {
-        self.assembler
-            .set_condition_to_register(condition, Register::Rax);
-        self.store(result, Register::Rax)
+        // Прямо в регистр результата, если он есть.
+        let target = self.register_of(result).unwrap_or(Register::Rax);
+        self.assembler.set_condition_to_register(condition, target);
+        self.store(result, target)
     }
 
     /// `select` дробных без перехода и без пересылок через целые регистры: маска условия
@@ -919,7 +920,8 @@ impl FunctionGenerator<'_> {
             _ => (left, right),
         };
         let first = self.float_register_or(kind, first, XMM0)?;
-        let second = self.float_register_or(kind, second, XMM1)?;
+        // Второе — прямо из регистра, ячейки или таблицы констант.
+        let second = self.float_operand(second)?;
         self.assembler.compare_floats(kind, first, second);
         Ok(match comparison {
             Comparison::Less | Comparison::Greater => Condition::Above,
@@ -961,7 +963,7 @@ impl FunctionGenerator<'_> {
             Comparison::Equal | Comparison::NotEqual => {
                 let kind = float_kind(self.classes[left.0])?;
                 let first = self.float_register_or(kind, left, XMM0)?;
-                let second = self.float_register_or(kind, right, XMM1)?;
+                let second = self.float_operand(right)?;
                 self.assembler.compare_floats(kind, first, second);
                 // Равны: ZF и не PF. Не равны: не ZF или PF.
                 let (zero, parity, combine) = if comparison == Comparison::Equal {

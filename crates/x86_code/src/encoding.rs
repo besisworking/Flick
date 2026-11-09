@@ -1518,8 +1518,17 @@ impl Assembler {
     }
 
     /// `vucomiss`/`vucomisd`: сравнение двух чисел во флаги (ZF, PF, CF; PF — «не число»).
-    pub fn compare_floats(&mut self, kind: FloatKind, left: VectorRegister, right: VectorRegister) {
+    pub fn compare_floats(
+        &mut self,
+        kind: FloatKind,
+        left: VectorRegister,
+        right: impl Into<VectorLocation>,
+    ) {
         let prefix = if kind == FloatKind::Double { 1 } else { 0 };
+        let right = match right.into() {
+            VectorLocation::Register(register) => VectorOrGeneral::Vector(register),
+            VectorLocation::Memory(memory) => VectorOrGeneral::Memory(memory),
+        };
         self.encode_vex(
             OpcodeMap::Map0F,
             prefix,
@@ -1528,7 +1537,7 @@ impl Assembler {
             0x2E,
             left.0,
             0,
-            VectorOrGeneral::Vector(right),
+            right,
             &[],
         );
     }
