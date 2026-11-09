@@ -1,0 +1,2592 @@
+// Тексты проверок `crates/parser/src/tests.rs` и другие неправильные: парсер на Flick
+// печатает для каждого то же дерево и те же сообщения. Тексты разделены строкой ниже.
+==== case ====
+module test
+function void F()
+{
+    let value = a
+        + b
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a > b
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a >= b
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a > > 2
+}
+
+==== case ====
+module test
+struct Grid
+{
+    Array<Array<int32>> cells
+}
+
+==== case ====
+module game.simulation
+
+import engine.collections.Array
+
+struct Projectile
+{
+    vector3_float32 position
+    vector3_float32 velocity
+    float32 remainingLifetimeSeconds
+}
+
+/// Двигает все снаряды и уменьшает их оставшееся время жизни.
+realtime function void AdvanceProjectiles(
+    exclusive Array<Projectile> projectiles,
+    float32 elapsedSeconds
+)
+{
+    for (exclusive Projectile projectile in projectiles)
+    {
+        projectile.position = projectile.position + projectile.velocity * elapsedSeconds
+        projectile.remainingLifetimeSeconds = projectile.remainingLifetimeSeconds - elapsedSeconds
+    }
+}
+
+// Ищем расстояние до ближайшего снаряда
+function float32 DistanceToNearestProjectile(
+    shared Array<Projectile> projectiles,
+    vector3_float32 origin
+)
+{
+    var nearestDistance = MaximumSearchDistance
+
+    for (let projectile in projectiles)
+    {
+        float32 distance = Length(projectile.position - origin)
+
+        if (distance < nearestDistance)
+        {
+            nearestDistance = distance
+        }
+    }
+
+    return nearestDistance
+}
+
+realtime function void DrainQueue(exclusive Queue<Projectile> queue)
+{
+    // Перебираем не более 4096 элементов за вызов
+    while (queue.count > 0) maximum_iterations 4096
+    {
+        let next = queue.Pop()
+        mutable int32 spent = 0
+        spent = spent + 1
+    }
+}
+
+==== case ====
+module game.levels
+
+function Result<Level, LoadError> LoadLevel(exclusive Region levelRegion, Path path)
+{
+    let file = try OpenFile(path)
+    let header = try file.ReadValue<LevelHeader>()
+
+    if (header.formatVersion != SupportedFormatVersion)
+    {
+        return error(LoadError.UnsupportedVersion(header.formatVersion))
+    }
+
+    let level = try Level.BuildIn(levelRegion, file, header)
+    return ok(level)
+}
+
+function Text DescribeInput(InputEvent event)
+{
+    return match (event)
+    {
+        KeyPressed(keyCode) => DescribeKey(keyCode)
+        MouseMoved(deltaX, deltaY) => DescribeMouse(deltaX, deltaY)
+        WindowLostFocus => "focus lost"
+    }
+}
+
+distinct type Nanoseconds = uint64
+
+function Result<Array<Level>, LoadError> LoadAllLevels(Path directory)
+{
+    let timeout = Microseconds{500}
+    let ratio = 1.5e-3
+    let mask = 0xFF_00 + 0b1010_0101
+    let message = "loaded \"all\" levels\n"
+    return ok(EmptyLevels())
+}
+
+==== case ====
+module drivers.nvme
+
+hardware_permissions
+{
+    map_device_registers
+    dma_memory
+}
+
+registers NvmeControllerRegisters
+{
+    uint32 controllerConfiguration at 0x14
+    {
+        bit enable at 0
+        bits ioSubmissionEntrySize at 16..19
+        bits ioCompletionEntrySize at 20..23
+    }
+
+    read_only uint32 controllerStatus at 0x1C
+    {
+        bit ready at 0
+        bit fatalError at 1
+    }
+}
+
+touches_hardware function Result<void, WaitError> EnableController(exclusive DeviceRegisters<NvmeControllerRegisters> controller)
+{
+    hardware
+    {
+        controller.controllerConfiguration.Modify(enable: true)
+        try Processor.WaitUntil(controller.controllerStatus.Read().ready, timeoutMicroseconds: 500)
+    }
+
+    return ok()
+}
+
+==== case ====
+module game.input
+
+import engine.collections.Array
+
+constant uint32 SupportedFormatVersion = 3
+
+distinct type Pixels = int32
+type FrameCounter = uint64
+
+/// Событие ввода от игрока.
+public enum InputEvent
+{
+    KeyPressed(KeyCode)
+    MouseMoved(int32 deltaX, int32 deltaY)
+    WindowLostFocus
+}
+
+public struct ControllerState
+{
+    uint32 buttons
+    Array<float32> axes
+}
+
+/// Применяет события ввода к состоянию контроллера.
+realtime task void UpdateInput(exclusive ControllerState state, shared Array<InputEvent> events)
+{
+    for (let event in events)
+    {
+        match (event)
+        {
+            KeyPressed(keyCode) => RegisterKey(state, keyCode)
+            MouseMoved(deltaX, deltaY) =>
+            {
+                state.buttons = state.buttons | 0b1
+                RegisterMouse(state, deltaX, deltaY)
+            }
+            _ => Ignore()
+        }
+    }
+
+    if (state.buttons & 0xFF == 0)
+    {
+        return
+    }
+    else if (state.buttons >> 8 != 0)
+    {
+        state.axes[0] = -1.0
+    }
+    else
+    {
+        loop
+        {
+            break
+        }
+    }
+}
+
+==== case ====
+module test
+function void F()
+{
+    spent = spent + 1
+    state.buttons = 0
+    values[index] = Compute(index)
+    Tick()
+    try Save(data)
+}
+
+==== case ====
+module test
+function void F()
+{
+    return
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a - b - c
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a / b * c
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = flags & mask == 0
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a | b ^ c & d
+}
+
+==== case ====
+module test
+function void F()
+{
+    if (ready)
+    {
+        Start()
+    }
+}
+
+==== case ====
+module test
+function void Broken(int32 )
+{
+    let a = 1
+}
+
+function void Good()
+{
+}
+
+==== case ====
+module test
+function void F()
+{
+if x
+{
+    let inner = 1
+}
+let after = 2
+}
+
+==== case ====
+module test
+extend Point
+{
+    function void Broken(int32 )
+    {
+    }
+    function void Good(this)
+    {
+    }
+}
+function void After()
+{
+}
+
+==== case ====
+module test
+function void F()
+{
+    // leading comment
+    let a = 1   // trailing comment
+    
+    
+    /// a documentation comment on a statement is just a comment
+    let b = 2
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a < b < c
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a == b != c
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a < b == c
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a..b..c
+}
+
+==== case ====
+module test
+realtime realtime function void A()
+{
+}
+
+==== case ====
+module test
+enum InputEvent
+{
+    KeyPressed(KeyCode)
+    MouseMoved(int32 deltaX, int32 deltaY)
+    WindowLostFocus
+}
+
+==== case ====
+module test
+function void F()
+{
+let a = )
+let b = 2
+let c = (1
+let d = 4
+}
+
+==== case ====
+module test
+function void F()
+{
+    if x
+    {
+    }
+}
+
+==== case ====
+module test
+function void F()
+{
+    int32 x
+}
+
+==== case ====
+module test
+function void F()
+{
+    let = 5
+}
+
+==== case ====
+module test
+function void F()
+{
+    Foo() = 5
+}
+
+==== case ====
+module test
+function void F()
+{
+    else
+}
+
+==== case ====
+module test
+function void F()
+{
+    Foo(a
+}
+
+==== case ====
+module test
+extend Box<T>
+{
+    /// documented method
+    public function T Get(this)
+    {
+        return this.value
+    }
+
+    realtime function void Set(exclusive this, T value)
+    {
+        this.value = value
+    }
+
+    function Box<T> Wrap(T value)
+    {
+        return Box{value}
+    }
+}
+
+==== case ====
+module test
+public extend Point
+{
+    struct Inner
+    {
+    }
+    extend Other
+    {
+    }
+}
+
+==== case ====
+module test
+function void F()
+{
+    for (let x in values)
+    {
+    }
+    for (var y in values)
+    {
+    }
+    for (exclusive Projectile projectile in projectiles)
+    {
+    }
+    for (int32 i in 0..10)
+    {
+    }
+}
+
+==== case ====
+module test
+function void F()
+{
+    let a = 1
+    var b = 2
+    int32 c = 3
+    mutable int32 d = 4
+    Array<Array<int32>> grid = MakeGrid()
+}
+
+==== case ====
+module game
+fragment(blend: alpha, faces: front) function vector4_float32 Glass(Pixel pixel)
+{
+    return pixel.tint
+}
+fragment(blend: replace) function vector4_float32 Plain(Pixel pixel)
+{
+    return pixel.tint
+}
+vertex(instance: unit) function Pixel Stamp(Corner corner, Unit unit)
+{
+    return Pixel{}
+}
+==== case ====
+module game
+fragment(blend: alfa, faces: front, faces: both, depth: less) function vector4_float32 A(Pixel pixel)
+{
+}
+vertex(faces: front) function Pixel B(Corner corner)
+{
+}
+==== case ====
+module test
+realtime may_block function void A()
+{
+}
+interrupt_handler function void B()
+{
+}
+compile_time function int32 C()
+{
+    return 1
+}
+realtime task void D(exclusive Array<Body> bodies, shared Array<Collider> colliders)
+{
+}
+
+==== case ====
+module test
+garbage tokens here
+function void Good()
+{
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = file.ReadValue<LevelHeader>()
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = Make<int32, Array<float32>>()
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = Count<int32>(x) + 1
+}
+
+==== case ====
+module test
+struct Box<>
+{
+}
+
+==== case ====
+module test
+struct Box<T,>
+{
+}
+
+==== case ====
+module test
+struct Box<Comparable T Extra>
+{
+}
+
+==== case ====
+module test
+struct Pair<First, Second>
+{
+    First first
+    Second second
+}
+enum Option<T>
+{
+    Some(T)
+    None
+}
+type Grid<T> = Array<Array<T>>
+function T Max<T>(T a, T b)
+{
+    return a
+}
+realtime task void Update<Item>(exclusive Array<Item> items)
+{
+}
+
+==== case ====
+module test
+function void F()
+{
+    if (a < b)
+    {
+        Tick()
+    }
+    else if (a == b)
+    {
+        Tock()
+    }
+    else
+    {
+        Done()
+    }
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a < b
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = index < count
+}
+
+==== case ====
+module test
+function void F()
+{
+    let имя = 1
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = 1_000
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = 2.5
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = "text with \"quotes\""
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = true && false
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a < b && c > d
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a == b || c != d
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a && b && c
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a || b || c
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = !a && b
+}
+
+==== case ====
+module test
+function void F()
+{
+    loop
+    {
+        if (done)
+        {
+            break
+        }
+        continue
+    }
+    hardware
+    {
+        controller.Reset()
+    }
+    return value + 1
+}
+
+==== case ====
+module test
+function void F()
+{
+    let name = match (kind)
+    {
+        Square => "square"
+        _ => "other"
+    }
+    Use(name)
+}
+
+==== case ====
+module test
+function void F()
+{
+    match (value)
+    {
+        0 => Zero()
+        -1 => Negative()
+        "text" => Text()
+        true => Yes()
+        Pair(First(1), _) => Nested()
+    }
+}
+
+==== case ====
+module test
+function void F()
+{
+    match (event)
+    {
+        KeyPressed(keyCode) => Press(keyCode)
+        MouseMoved(deltaX, deltaY) =>
+        {
+            Move(deltaX, deltaY)
+            Redraw()
+        }
+        InputEvent.Quit => Quit()
+        WindowLostFocus => Pause()
+        _ => Ignore()
+    }
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = match (level, player)
+    {
+        (Ok(map), Some(_)) => 1
+        (_, None) => 2
+        _ => 3
+    }
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = controller.controllerStatus.Read().ready
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = grid[row][column]
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = values[i + 1]
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = f(a)(b)
+}
+
+==== case ====
+module test
+function void F()
+{
+    state.buttons = 0
+    state.Reset()
+    controller.flags.done = true
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a && b || c
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a || b && c
+}
+
+==== case ====
+function void F()
+{
+}
+
+==== case ====
+module a
+module b
+
+==== case ====
+module test
+function void F()
+{
+    let value = a + b * c
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a * b + c
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = Modify(enable: true, level: 3)
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = Length(a + b, scale)
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = Nothing()
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = Length(
+        a,
+        b
+    )
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = values[
+        0
+    ]
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = Projectile{
+        position: origin,
+        velocity: direction
+    }
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = (
+        a + b
+    ) * c
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = (a + b) * c
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = ((a))
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = (a && b) || c
+}
+
+==== case ====
+module test
+
+/// first line
+/// second line
+public struct Point
+{
+    int32 x
+    int32 y
+}
+
+// an ordinary comment
+struct Hidden
+{
+}
+
+==== case ====
+module test
+public import a.b
+
+==== case ====
+module test
+function void F()
+{
+    let value = 0..count + 1
+}
+
+==== case ====
+module device
+
+registers Status
+{
+    read_only uint32 state at 0x04
+    {
+        bit ready at 0
+        bits mode at 1..3
+    }
+}
+
+function uint32 Count(uint32 bits, uint32 at)
+{
+    let bit = bits >> at
+    return bit & 1
+}
+==== case ====
+module device
+
+registers Status
+{
+    uint32 state 0x04
+}
+==== case ====
+module test
+registers Device
+{
+    uint32 plainRegister at 0x00
+    write_one_to_clear uint32 flags at 0x04
+    {
+        bit done at 3
+    }
+    write_only uint32 command at 0x08
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = ok()
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = ok(a + b)
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = error(LoadError.Bad(1))
+}
+
+==== case ====
+module test
+function void F()
+{
+    return match (event)
+    {
+        WindowLostFocus => "focus lost"
+        _ => "other"
+    }
+}
+
+==== case ====
+module test
+function void F()
+{
+    let a = 5;
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a << 2 + 1
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a & b << 2
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a >> 2
+}
+
+==== case ====
+module test
+function void F()
+{
+    if (a)
+    {
+        Tick()
+    }
+    Tock()
+}
+
+==== case ====
+module test
+function void F()
+{
+    Check(a < b)
+    bool ready = a < b
+}
+
+==== case ====
+module test
+}
+function void Good()
+{
+}
+
+==== case ====
+module test
+function void F(shared this)
+{
+}
+
+==== case ====
+module test
+extend Point
+{
+    function void F(int32 a, this)
+    {
+    }
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = f(a, )
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = T{a: 1,}
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a +
+        b
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = a &&
+        b
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = file.
+        Read()
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = try Read() + 1
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = try a.b.Run(c)
+}
+
+==== case ====
+module test
+function void F()
+{
+    let a = 1 let b = 2
+}
+
+==== case ====
+module test
+function T Max<Comparable T, U>(T first, U second)
+{
+}
+function T Key<Comparable + Hashable + Shape T>(T value)
+{
+}
+
+==== case ====
+module test
+struct Body
+{
+    engine.math.Vector3 position
+    engine.collections.Array<physics.Collider> colliders
+}
+function engine.math.Vector3 Center(shared engine.collections.Array<Body> bodies)
+{
+    engine.math.Vector3 sum = engine.math.Vector3{0.0, 0.0, 0.0}
+    let empty = engine.collections.Array<Body>{}
+    return sum
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = -a * b
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = -a.b
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = ~mask & 1
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = - -a
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = -1.5e3
+}
+
+==== case ====
+module test
+function void F()
+{
+    let a = 1
+
+==== case ====
+module test
+function void F()
+{
+    let value = Point{x: 1, 2}
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = Microseconds{500}
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = Projectile{position: origin, velocity: direction}
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = Box<int32>{5}
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = Empty{}
+}
+
+==== case ====
+module test
+function void F()
+{
+    let value = Timeout{ 500 }
+}
+
+==== case ====
+module test
+function void F()
+{
+    while (running)
+    {
+    }
+    while (queue.count > 0) maximum_iterations 4096
+    {
+        Pop()
+    }
+}
+
+==== case ====
+module m
+vertex(instance: unit, blend: alpha) function Vector4 A(Point point)
+{
+}
+
+==== case ====
+module m
+fragment(blend: alpha, blend: add, faces: sideways, glow: on, instance: x) function Vector4 B()
+{
+}
+
+==== case ====
+module m
+fragment(blend: purple, faces: front) function Vector4 C()
+{
+}
+
+==== case ====
+module m
+fragment(faces both) function Vector4 D()
+{
+}
+
+==== case ====
+module m
+fragment(: x) function void E()
+{
+}
+
+==== case ====
+module m
+fragment(blend: add,) function void E()
+{
+}
+
+==== case ====
+module m
+vertex function Vector4 V(Point point)
+{
+}
+
+==== case ====
+module m
+kernel(0, 0x10, 99999999999, 8_0) function void K(GpuThread thread)
+{
+}
+
+==== case ====
+module m
+kernel() function void L()
+{
+}
+
+==== case ====
+module m
+kernel(1, 2, 3, 4) function void M()
+{
+}
+
+==== case ====
+module m
+kernel(x) function void N()
+{
+}
+
+==== case ====
+module m
+kernel(64) realtime function void O()
+{
+}
+
+==== case ====
+module m
+operator(%) function V Mod(this)
+{
+}
+
+==== case ====
+module m
+operator(-) function V Negate(this)
+{
+}
+
+==== case ====
+module m
+realtime realtime may_block function void Twice()
+{
+}
+
+==== case ====
+module m
+cleanup may_block function void Close(owned this)
+{
+}
+
+==== case ====
+module m
+may_block cleanup function void Shut(owned this)
+{
+}
+
+==== case ====
+module m
+realtime struct
+{
+}
+
+==== case ====
+module m
+function void F(index a, this)
+{
+}
+
+==== case ====
+module m
+function Result<void, Error> Fail(shared this)
+{
+}
+
+==== case ====
+module m
+function void Generic<>()
+{
+}
+
+==== case ====
+module m
+function void Generic<Comparable +>()
+{
+}
+
+==== case ====
+module m
+function void Generic<Comparable + Hashable>()
+{
+}
+
+==== case ====
+module m
+function void Generic<Comparable + Hashable T, U>(T a, U b)
+{
+}
+
+==== case ====
+module m
+task void Run(exclusive Worker worker, owned Item item, shared Item other)
+{
+}
+
+==== case ====
+module m
+function dynamic Shape Make(function boolean(int32, shared Item) less, realtime may_block function void() tick)
+{
+}
+
+==== case ====
+module m
+function void F(dynamic function void() callback)
+{
+}
+
+==== case ====
+module m
+function engine.math.Vector3 Up(engine.math.Matrix4<float32, Array<Array<int32>>> m)
+{
+}
+
+==== case ====
+module m
+function void F(int32)
+{
+}
+
+==== case ====
+module m
+function void F(int32 a,)
+{
+}
+
+==== case ====
+module m
+function F()
+{
+}
+
+==== case ====
+module m
+function void ()
+{
+}
+
+==== case ====
+module m
+function void F
+{
+}
+
+==== case ====
+module m
+function void F()
+
+==== case ====
+module m
+function void F()
+{
+    let x = 1
+
+==== case ====
+module m
+public extend V<T> fulfills A, B
+{
+    /// Метод
+    public operator(*) function V Multiply(this, V other)
+    {
+        return other
+    }
+    function void Second(index a, this)
+    {
+    }
+    struct Inner
+    {
+        int32 x
+    }
+    extend W
+    {
+    }
+    function void After(exclusive this)
+    {
+        this.x = 1
+    }
+}
+
+==== case ====
+module m
+extend V fulfills
+{
+}
+
+==== case ====
+module m
+extend V fulfills A,
+{
+}
+
+==== case ====
+module m
+extend V
+{
+    function void F(this)
+    {
+
+==== case ====
+module m
+extend V
+{
+    junk here
+    function void F(this)
+    {
+    }
+    more junk
+}
+function void G()
+{
+}
+
+==== case ====
+module m
+resource contract Holder
+{
+    function void Release(owned this)
+    public function Text Name<T>(this, T value)
+    function
+    function void Wait(this) junk
+}
+contract Shape
+{
+    function float32 Area(this)
+
+==== case ====
+module m
+registers Device
+{
+    read_only uint32 status at 0x00
+    {
+        bit ready at 0
+        bits code at 4..7
+        bits wrong at 8
+        field x at 1
+        bit late 3
+        bit early at
+    }
+    write_only uint32 command at 0x04
+    write_one_to_clear uint32 interrupts at 0x08
+    {
+        bit done at x
+    }
+    uint32 data
+    uint32 tail at
+    uint32 last at 0x10 junk
+}
+
+==== case ====
+module m
+public hardware_permissions
+{
+    ports
+    memory_mapped 5
+    interrupts
+}
+hardware_permissions
+
+==== case ====
+module m
+registers
+{
+}
+
+==== case ====
+module m
+function void F()
+{
+    region frame 1024
+    {
+    }
+    let after = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    region frame capacity 64 in parent
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    region scratch capacity 8 in
+    {
+    }
+    let after = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    region capacity 8
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    for x in items
+    {
+    }
+    let after = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    for (shared let item in items) maximum_iterations 4
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    for (exclusive var item in items)
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    for (owned Item item of items)
+    {
+    }
+    let after = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    for (let in items)
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    for (
+        let item
+        in items
+    )
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    while (true) maximum_iterations
+    {
+    }
+    let after = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    while x
+    {
+    }
+    let after = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    while (a
+        && b)
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    loop
+    {
+        break
+        continue
+        return
+        return 1 +
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    hardware
+    {
+        assembly (in rcx = index, out rax = low, inout rdx = high, clobber r8)
+        {
+            "rdmsr"
+            "mov rax, \"x\"\n"
+            rcx
+            "after"
+        }
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    assembly (out rax)
+    {
+    }
+    let after = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    assembly (sideways rax = 1)
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    assembly (in rax 1)
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    assembly
+    {
+        "cli"
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    assembly ()
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    assembly(x)
+}
+
+==== case ====
+module m
+function void F()
+{
+    assembly (in rax = 1, out = 2)
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    parallel
+    {
+        Task(split bodies, count: 4)
+        Task(split)
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    mutable int32 counter = 0
+    mutable = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    var name
+    let after = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    let = 4
+    let after = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    function boolean(int32, shared Item) less = IsLess
+}
+
+==== case ====
+module m
+function void F()
+{
+    realtime function void() tick = Tick
+}
+
+==== case ====
+module m
+function void F()
+{
+    dynamic Shape shape = circle
+}
+
+==== case ====
+module m
+function void F()
+{
+    compile_time function int32() size = Size
+}
+
+==== case ====
+module m
+function void F()
+{
+    interrupt_handler x = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    a.b[c] = d
+    f() = 1
+    (x) = 2
+    x =
+        3
+}
+
+==== case ====
+module m
+function void F()
+{
+    int32 x = 1
+    Array<int32> y = z
+    engine.Vector3 v = w
+    x.y z = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    Array<int32 x = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    x < y
+}
+
+==== case ====
+module m
+function void F()
+{
+    if (a) { }
+}
+
+==== case ====
+module m
+function void F()
+{
+    if (a)
+    {
+    }
+    else if (b)
+    {
+    }
+    else
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    if (c)
+    {
+    }
+    
+    else
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    if (c)
+    {
+    }
+    else
+        let x = 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    if
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    let x = 1; let y = 2
+}
+
+==== case ====
+module m
+function void F()
+{
+    let x = 1 2
+}
+
+==== case ====
+module m
+function void F()
+{
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    {
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    let x = (1 + (2
+    let y = 3
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = a && b || c
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = a || b && c
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = (a && b) || c
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = 1..2..3
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = a == b == c
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = a < b > c
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = x >> 2 >> 1
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = x > > 2
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = -~!x
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = try Read() + try Write(1)
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = try try x
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = Vector3{1.0, y: 2.0}
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = Array<int32>{1, 2}
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = engine.math.Vector3{x: 1}
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = value.Read<Header>()
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = a < b
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = Box<int32>.Create()
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = Box<int32> < c
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = a < b, c > (d)
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = f(a, b,)
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = [1, 2, [3]]
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = []
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = [1,]
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = $"{a:2} and {b:x} {{c}}"
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = $"plain {{text}} }}"
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = $"{a}{b}"
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = $"{a"
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = $"{ }"
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = ok()
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = ok(1, 2)
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = error()
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = ok
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = error(x
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = match (x, y) { (Ok(a), _) => a; _ => 0 }
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = match (x)
+    {
+        A => 1
+        B => match (y) { C => 2 }
+    }
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = (a
+        + b)
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = a.
+        b
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = items[
+        1]
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = f(
+        name:
+            1,
+        split
+    )
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = 'x'
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = ;
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = f(name: split items)
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = Point{x: 1, y: 2}
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = Point {x: 1}
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = a.b.c<T>(d)
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = this.x[0].y(1)<2
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = 1_000 + 0x1F * 0b10 % 3.5e2
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = "text\n"
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = true && false
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = match
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = match x
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = match (x
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = match (x) junk
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = x.5
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = x.
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = f(a b)
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = -
+}
+
+==== case ====
+module m
+function void F()
+{
+    let value = !
+}
+
+==== case ====
+module m
+function int32 F(int32 value)
+{
+    match (value)
+    {
+        1 | 2 | 3 => return 1
+        -4 => total = 4
+        -x => 0
+        "text" => 1
+        true => 2
+        Some(speed) if speed > limit =>
+        {
+            return speed
+        }
+        Circle(_) | Square(_) => break
+        game.Kind.Fast => continue
+        (Ok(a), Some(b)) => a + b
+        A |
+            B => 3
+        _ => 0
+        => 1
+        Bad(
+        Good => 5
+        Other => 6 junk
+        Late => {
+            x = 1
+        }
+    }
+    let shown = match (value)
+    {
+        Ok(x) => x
+        Error(_) =>
+        {
+            return 0
+        }
+    }
+    return match value { _ => 1 }
+}
+
+==== case ====
+module m
+function void G()
+{
+    match (x)
+    {
+        A => 1
+
+==== case ====
+module m
+module again
+public public struct S
+{
+}
+struct Point<T, Comparable + Hashable U, V W>
+{
+    public T x
+    U
+    float32 y z
+    public Array<T> items
+}
+resource struct File
+{
+    owned Handle handle
+}
+resource enum Event<T>
+{
+    Pressed(KeyCode, int32 deltaX)
+    Released
+    Moved(int32 x, )
+    Bad(
+}
+resource
+resource type X = int32
+distinct type Meters = float32
+type Pair<A, B> = Tuple<A, B>
+type = int32
+distinct Meters = float32
+constant int32 Size = 16 * 1024
+constant int32 Missing
+constant Size = 1
+/// Документ
+/// в две строки
+public function void Documented()
+{
+}
+/// Один
+test Works
+{
+}
+test Stops stops
+{
+}
+benchmark Speed stops
+{
+}
+benchmark
+test
+public import a.b
+public extend Q
+{
+}
+
+==== case ====
+
+// без module
+struct S
+{
+    int32 x
+
+==== case ====
+module
+
+==== case ====
+module a.b.
+function void F()
+{
+}
+
+==== case ====
+module a b
+function void F()
+{
+}
+
+==== case ====
+﻿module game
+function void F() { let x = 1 }
+function void G()
+{ return 1 + }
+import x.y z
+
+==== case ====
+module m
+/// висит в конце
+
+==== case ====
+module m
+function void F()
+{
+}
+    function void Indented()
+    {
+        junk junk
+    }
+function void G()
+{
+    junk (
+}
+  struct S
+  {
+  }
+
+==== case ====
+module m
+struct S
+{
+    int32 x
+    junk {
+        more
+    }
+    int32 y
+}
+
+==== case ====
+
+==== case ====
+module m
+==== case ====
+module m
+
+

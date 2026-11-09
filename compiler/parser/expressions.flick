@@ -1,0 +1,862 @@
+module compiler.parser
+
+import compiler.lexer.Keyword
+import compiler.lexer.Token
+import compiler.lexer.TokenKind
+import compiler.syntax.BinaryOperator
+import compiler.syntax.Blank
+import compiler.syntax.NodeKind
+import compiler.syntax.NoNode
+import compiler.syntax.UnaryOperator
+
+// Выражения — так же, как `crates/parser/src/expressions.rs`. Бинарные операции — по
+// уровням приоритета: оператор с более высоким уровнем связывает операнды раньше.
+
+constant uint8 LevelRange = 1
+constant uint8 LevelLogicalOr = 2
+constant uint8 LevelLogicalAnd = 3
+constant uint8 LevelComparison = 4
+constant uint8 LevelBitwiseOr = 5
+constant uint8 LevelBitwiseXor = 6
+constant uint8 LevelBitwiseAnd = 7
+constant uint8 LevelShift = 8
+constant uint8 LevelAdditive = 9
+constant uint8 LevelMultiplicative = 10
+
+/// Бинарный оператор в начале оставшихся токенов: `>>` — два токена `>`.
+struct BinaryOperatorToken
+{
+    BinaryOperator operator
+    uint8 level
+    index tokenCount
+}
+
+realtime function Option<BinaryOperatorToken> OperatorOf(BinaryOperator operator, uint8 level)
+{
+    return Option.Some(BinaryOperatorToken{operator: operator, level: level, tokenCount: 1})
+}
+
+extend Parser
+{
+    function Result<index, ParseAbort> ParseExpression(exclusive this)
+    {
+        return this.ParseBinaryExpression(LevelRange)
+    }
+
+    // ----- Бинарные операции -----
+
+    function Option<BinaryOperatorToken> PeekBinaryOperator(this)
+    {
+        let token = this.Current()
+        return match (token.kind)
+        {
+            Asterisk => OperatorOf(BinaryOperator.Multiply, LevelMultiplicative)
+            Slash => OperatorOf(BinaryOperator.Divide, LevelMultiplicative)
+            Percent => OperatorOf(BinaryOperator.Remainder, LevelMultiplicative)
+            Plus => OperatorOf(BinaryOperator.Add, LevelAdditive)
+            Minus => OperatorOf(BinaryOperator.Subtract, LevelAdditive)
+            ShiftLeft => OperatorOf(BinaryOperator.ShiftLeft, LevelShift)
+            GreaterThan => this.PeekGreaterThan(token)
+            BitwiseAnd => OperatorOf(BinaryOperator.BitwiseAnd, LevelBitwiseAnd)
+            BitwiseXor => OperatorOf(BinaryOperator.BitwiseXor, LevelBitwiseXor)
+            BitwiseOr => OperatorOf(BinaryOperator.BitwiseOr, LevelBitwiseOr)
+            EqualTo => OperatorOf(BinaryOperator.Equal, LevelComparison)
+            NotEqualTo => OperatorOf(BinaryOperator.NotEqual, LevelComparison)
+            LessThan => OperatorOf(BinaryOperator.Less, LevelComparison)
+            LessThanOrEqualTo => OperatorOf(BinaryOperator.LessOrEqual, LevelComparison)
+            GreaterThanOrEqualTo => OperatorOf(BinaryOperator.GreaterOrEqual, LevelComparison)
+            LogicalAnd => OperatorOf(BinaryOperator.LogicalAnd, LevelLogicalAnd)
+            LogicalOr => OperatorOf(BinaryOperator.LogicalOr, LevelLogicalOr)
+            DotDot => OperatorOf(BinaryOperator.Range, LevelRange)
+            _ => Option.None
+        }
+    }
+
+    /// Лексер не выдаёт `>>`, чтобы не ломать `Array<Array<int32>>`: в выражении два `>`
+    /// вплотную — сдвиг вправо.
+    function Option<BinaryOperatorToken> PeekGreaterThan(this, Token token)
+    {
+        let next = this.Nth(1)
+        if (next.kind == TokenKind.GreaterThan && next.start == token.end)
+        {
+            return Option.Some(BinaryOperatorToken{
+                operator: BinaryOperator.ShiftRight,
+                level: LevelShift,
+                tokenCount: 2
+            })
+        }
+        return OperatorOf(BinaryOperator.Greater, LevelComparison)
+    }
+
+    /// Цепочка операций уровня не ниже `minimumLevel`: левая часть копится в цикле, правая
+    /// разбирается с уровнем на единицу выше — `a - b - c` читается как `(a - b) - c`.
+    function Result<index, ParseAbort> ParseBinaryExpression(exclusive this, uint8 minimumLevel)
+    {
+        mutable index left = try this.ParseUnaryExpression()
+        loop
+        {
+            match (this.PeekBinaryOperator())
+            {
+                Some(found) =>
+                {
+                    if (found.level < minimumLevel)
+                    {
+                        break
+                    }
+                    left = try this.ParseBinaryRest(left, found)
+                }
+                None => break
+            }
+        }
+        return ok(left)
+    }
+
+    /// Оператор `found` после левой части `left`: правая часть и проверки смешения.
+    function Result<index, ParseAbort> ParseBinaryRest(
+        exclusive this,
+        index left,
+        BinaryOperatorToken found
+    )
+    {
+        let operatorToken = this.Current()
+        for (let _ in 0..found.tokenCount)
+        {
+            this.Skip()
+        }
+        // Строка, оканчивающаяся оператором, продолжается на следующей.
+        this.SkipLineBreaks()
+        let right = try this.ParseBinaryExpression(found.level + 1)
+        if (found.operator == BinaryOperator.LogicalOr &&
+            (this.IsLogicalAnd(left) || this.IsLogicalAnd(right)))
+        {
+            this.Report(
+                operatorToken.start,
+                operatorToken.end,
+                "`&&` and `||` cannot be mixed without parentheses",
+                "add parentheses to show the intended grouping, for example `(a && b) || c`"
+            )
+        }
+        var binary = Blank(
+            NodeKind.Binary(found.operator),
+            this.nodes[left].start,
+            this.nodes[right].end
+        )
+        binary.first = left
+        binary.second = right
+        let combined = this.Push(binary)
+
+        // Сравнения и диапазоны цепочкой не пишутся: `a < b < c` читается неочевидно.
+        if (found.level == LevelComparison || found.level == LevelRange)
+        {
+            match (this.PeekBinaryOperator())
+            {
+                Some(next) =>
+                {
+                    if (next.level == found.level)
+                    {
+                        mutable Text message = "range operators cannot be chained"
+                        if (found.level == LevelComparison)
+                        {
+                            message = "comparison operators cannot be chained"
+                        }
+                        let current = this.Current()
+                        this.Report(
+                            current.start,
+                            current.end,
+                            message,
+                            "add parentheses to show the intended order"
+                        )
+                    }
+                }
+                None => {}
+            }
+        }
+        return ok(combined)
+    }
+
+    function boolean IsLogicalAnd(this, index expression)
+    {
+        return match (this.nodes[expression].kind)
+        {
+            Binary(operator) => operator == BinaryOperator.LogicalAnd
+            _ => false
+        }
+    }
+
+    // ----- Префиксные операции -----
+
+    function Result<index, ParseAbort> ParseUnaryExpression(exclusive this)
+    {
+        let token = this.Current()
+        mutable Option<UnaryOperator> operator = Option.None
+        match (token.kind)
+        {
+            Minus => operator = Option.Some(UnaryOperator.Negate)
+            LogicalNot => operator = Option.Some(UnaryOperator.LogicalNot)
+            BitwiseNot => operator = Option.Some(UnaryOperator.BitwiseNot)
+            _ => {}
+        }
+        match (operator)
+        {
+            Some(found) =>
+            {
+                this.Skip()
+                let operand = try this.ParseUnaryExpression()
+                var unary = Blank(NodeKind.Unary(found), token.start, this.nodes[operand].end)
+                unary.first = operand
+                return ok(this.Push(unary))
+            }
+            None => {}
+        }
+        // `try` относится только к следующему выражению с вызовами и точками:
+        // `try Read() + 1` — это `(try Read()) + 1`.
+        if (IsKeyword(token.kind, Keyword.Try))
+        {
+            this.Skip()
+            let operand = try this.ParseUnaryExpression()
+            var tried = Blank(NodeKind.Try, token.start, this.nodes[operand].end)
+            tried.first = operand
+            return ok(this.Push(tried))
+        }
+        return this.ParsePostfixExpression()
+    }
+
+    // ----- Точка, вызов, номер, литерал значения -----
+
+    function Result<index, ParseAbort> ParsePostfixExpression(exclusive this)
+    {
+        mutable index expression = try this.ParsePrimaryExpression()
+        loop
+        {
+            let token = this.Current()
+            let start = this.nodes[expression].start
+            if (token.kind == TokenKind.Dot)
+            {
+                this.Skip()
+                this.SkipLineBreaks()
+                let member = try this.ExpectIdentifier()
+                var access = Blank(NodeKind.Member, start, this.nodes[member].end)
+                access.first = expression
+                access.second = member
+                expression = this.Push(access)
+            }
+            else if (token.kind == TokenKind.LeftParenthesis)
+            {
+                expression = try this.ParseCall(expression, NoNode)
+            }
+            else if (token.kind == TokenKind.LeftBracket)
+            {
+                this.Skip()
+                this.newlineInsensitiveDepth = this.newlineInsensitiveDepth + 1
+                let result = this.ParseExpressionBeforeClose(TokenKind.RightBracket, "`]`")
+                this.newlineInsensitiveDepth = this.newlineInsensitiveDepth - 1
+                let number = try result
+                var element = Blank(NodeKind.Index, start, this.PreviousEnd())
+                element.first = expression
+                element.second = number
+                expression = this.Push(element)
+            }
+            else if (token.kind == TokenKind.LessThan && this.IsNameOrMember(expression))
+            {
+                // `value.ReadValue<LevelHeader>()` или `Array<int32>{...}`: угловая скобка
+                // после имени бывает и знаком «меньше». Пробуем список типов и смотрим, идёт
+                // ли за ним вызов или литерал; иначе откатываемся — это сравнение.
+                let allowLiteral = this.IsPathExpression(expression)
+                let checkpoint = this.TakeCheckpoint()
+                mutable boolean isTypeList = false
+                mutable index typeArguments = NoNode
+                match (this.ParseTypeArgumentList())
+                {
+                    Ok(arguments) =>
+                    {
+                        let next = this.Current()
+                        let isCall = next.kind == TokenKind.LeftParenthesis
+                        let isLiteral = allowLiteral &&
+                            next.kind == TokenKind.LeftBrace &&
+                            this.IsAttachedToPrevious(next)
+                        isTypeList = isCall || isLiteral
+                        typeArguments = arguments
+                    }
+                    Error(_) => {}
+                }
+                if (!isTypeList)
+                {
+                    this.Restore(checkpoint)
+                    break
+                }
+                if (this.At(TokenKind.LeftBrace))
+                {
+                    let path = this.ExpressionAsPath(expression)
+                    var reference = Blank(NodeKind.TypeReference(false), start, this.PreviousEnd())
+                    reference.first = path
+                    reference.list = typeArguments
+                    expression = try this.ParseValueLiteral(this.Push(reference))
+                }
+                else
+                {
+                    expression = try this.ParseCall(expression, typeArguments)
+                }
+            }
+            else if (token.kind == TokenKind.LeftBrace && this.IsAttachedToPrevious(token))
+            {
+                // `Microseconds{500}`: скобка вплотную к имени типа начинает литерал значения
+                // (скобка блока всегда первая на своей строке).
+                if (!this.IsPathExpression(expression))
+                {
+                    break
+                }
+                let path = this.ExpressionAsPath(expression)
+                var reference = Blank(
+                    NodeKind.TypeReference(false),
+                    start,
+                    this.nodes[expression].end
+                )
+                reference.first = path
+                expression = try this.ParseValueLiteral(this.Push(reference))
+            }
+            else
+            {
+                break
+            }
+        }
+        return ok(expression)
+    }
+
+    function Result<index, ParseAbort> ParseCall(
+        exclusive this,
+        index callee,
+        index typeArguments
+    )
+    {
+        let arguments = try this.ParseParenthesized(ListElement.Argument)
+        var call = Blank(NodeKind.Call, this.nodes[callee].start, arguments.end)
+        call.first = callee
+        call.second = typeArguments
+        call.list = arguments.first
+        return ok(this.Push(call))
+    }
+
+    function Result<index, ParseAbort> ParseValueLiteral(exclusive this, index reference)
+    {
+        let fields = try this.ParseBracketed(
+            TokenKind.LeftBrace,
+            "`{`",
+            TokenKind.RightBrace,
+            "`}`",
+            ListElement.Argument
+        )
+        mutable boolean hasNamed = false
+        mutable boolean hasPositional = false
+        mutable index field = fields.first
+        while (field != NoNode)
+        {
+            if (this.nodes[field].first != NoNode)
+            {
+                hasNamed = true
+            }
+            else
+            {
+                hasPositional = true
+            }
+            field = this.nodes[field].next
+        }
+        if (hasNamed && hasPositional)
+        {
+            this.Report(
+                fields.start,
+                fields.end,
+                "value fields must be either all named or all positional",
+                "write `Type{name: value, ...}` or `Type{value, ...}`"
+            )
+        }
+        var literal = Blank(NodeKind.ValueLiteral, this.nodes[reference].start, fields.end)
+        literal.first = reference
+        literal.list = fields.first
+        return ok(this.Push(literal))
+    }
+
+    /// Аргумент вызова или поле значения: `value` или `name: value`.
+    function Result<index, ParseAbort> ParseArgument(exclusive this)
+    {
+        let start = this.Current().start
+        let isNamed = this.At(TokenKind.Identifier) && this.Nth(1).kind == TokenKind.Colon
+        mutable index name = NoNode
+        if (isNamed)
+        {
+            name = try this.ExpectIdentifier()
+            this.Skip()
+            this.SkipLineBreaks()
+        }
+        // `split bodies`: слово `split` перед именем (а не имя `split` само по себе).
+        let isSplit = this.AtWord("split") && this.Nth(1).kind == TokenKind.Identifier
+        if (isSplit)
+        {
+            this.Skip()
+        }
+        let value = try this.ParseExpression()
+        var argument = Blank(NodeKind.Argument(isSplit), start, this.PreviousEnd())
+        argument.first = name
+        argument.second = value
+        return ok(this.Push(argument))
+    }
+
+    // ----- Простые выражения -----
+
+    function Result<index, ParseAbort> ParsePrimaryExpression(exclusive this)
+    {
+        let token = this.Current()
+        mutable NodeKind kind = NodeKind.Nothing
+        mutable index inner = NoNode
+        match (token.kind)
+        {
+            IntegerLiteral =>
+            {
+                this.Skip()
+                kind = NodeKind.IntegerLiteral
+            }
+            FloatLiteral =>
+            {
+                this.Skip()
+                kind = NodeKind.FloatLiteral
+            }
+            StringLiteral =>
+            {
+                this.Skip()
+                kind = NodeKind.StringLiteral
+            }
+            TextTemplateStart => return this.ParseTextTemplate()
+            Identifier =>
+            {
+                this.Skip()
+                kind = NodeKind.Name
+            }
+            LeftParenthesis =>
+            {
+                this.Skip()
+                this.newlineInsensitiveDepth = this.newlineInsensitiveDepth + 1
+                let result = this.ParseExpressionBeforeClose(TokenKind.RightParenthesis, "`)`")
+                this.newlineInsensitiveDepth = this.newlineInsensitiveDepth - 1
+                inner = try result
+                kind = NodeKind.Parenthesized
+            }
+            LeftBracket =>
+            {
+                let elements = try this.ParseBracketed(
+                    TokenKind.LeftBracket,
+                    "`[`",
+                    TokenKind.RightBracket,
+                    "`]`",
+                    ListElement.Expression
+                )
+                var array = Blank(NodeKind.ArrayLiteral, elements.start, elements.end)
+                array.list = elements.first
+                return ok(this.Push(array))
+            }
+            Keyword(keyword) =>
+            {
+                match (keyword)
+                {
+                    True =>
+                    {
+                        this.Skip()
+                        kind = NodeKind.BooleanLiteral(true)
+                    }
+                    False =>
+                    {
+                        this.Skip()
+                        kind = NodeKind.BooleanLiteral(false)
+                    }
+                    This =>
+                    {
+                        this.Skip()
+                        kind = NodeKind.This
+                    }
+                    Ok =>
+                    {
+                        this.Skip()
+                        let _ = try this.Expect(TokenKind.LeftParenthesis, "`(` after `ok`")
+                        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth + 1
+                        let result = this.ParseSuccessValue()
+                        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth - 1
+                        inner = try result
+                        kind = NodeKind.Success
+                    }
+                    Error =>
+                    {
+                        this.Skip()
+                        let _ = try this.Expect(TokenKind.LeftParenthesis, "`(` after `error`")
+                        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth + 1
+                        let result = this.ParseExpressionBeforeClose(
+                            TokenKind.RightParenthesis,
+                            "`)`"
+                        )
+                        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth - 1
+                        inner = try result
+                        kind = NodeKind.Failure
+                    }
+                    Match => return this.ParseMatchExpression()
+                    _ => return error(this.ErrorExpected("an expression"))
+                }
+            }
+            _ => return error(this.ErrorExpected("an expression"))
+        }
+        var expression = Blank(kind, token.start, this.PreviousEnd())
+        expression.first = inner
+        return ok(this.Push(expression))
+    }
+
+    /// После `ok(`: `)` (без значения) или значение и `)`.
+    function Result<index, ParseAbort> ParseSuccessValue(exclusive this)
+    {
+        if (this.Eat(TokenKind.RightParenthesis))
+        {
+            return ok(NoNode)
+        }
+        return this.ParseExpressionBeforeClose(TokenKind.RightParenthesis, "`)`")
+    }
+
+    /// `$"Счёт: {score} из {total}"`: лексер уже разрезал текст на `TextTemplateStart`,
+    /// `TextTemplateMiddle` и `TextTemplateEnd`, между ними — выражения.
+    function Result<index, ParseAbort> ParseTextTemplate(exclusive this)
+    {
+        let opening = this.Advance()
+        var parts = NodeList{first: NoNode, last: NoNode}
+        // `$"…{`: без `$"` и `{`.
+        this.Append(
+            parts,
+            this.Push(Blank(NodeKind.TemplateText, opening.start + 2, opening.end - 1))
+        )
+        loop
+        {
+            let valueStart = this.Current().start
+            let value = try this.ParseExpression()
+            // `{time:2}`: цифр после точки.
+            mutable index digits = NoNode
+            if (this.Eat(TokenKind.Colon))
+            {
+                let digitsToken = this.Current()
+                if (digitsToken.kind != TokenKind.IntegerLiteral)
+                {
+                    return error(this.ErrorExpected(
+                        "the number of digits after the point, like `{time:2}`"
+                    ))
+                }
+                this.Skip()
+                digits = this.Push(Blank(
+                    NodeKind.NumberLiteral,
+                    digitsToken.start,
+                    digitsToken.end
+                ))
+            }
+            var part = Blank(NodeKind.TemplateValue, valueStart, this.PreviousEnd())
+            part.first = value
+            part.second = digits
+            this.Append(parts, this.Push(part))
+            let token = this.Current()
+            if (token.kind == TokenKind.TextTemplateMiddle ||
+                token.kind == TokenKind.TextTemplateEnd)
+            {
+                this.Skip()
+                this.Append(
+                    parts,
+                    this.Push(Blank(NodeKind.TemplateText, token.start + 1, token.end - 1))
+                )
+                if (token.kind == TokenKind.TextTemplateEnd)
+                {
+                    var template = Blank(NodeKind.TextTemplate, opening.start, token.end)
+                    template.list = parts.first
+                    return ok(this.Push(template))
+                }
+            }
+            else
+            {
+                return error(this.ErrorExpected("`}` to end the value in the text"))
+            }
+        }
+    }
+
+    // ----- match -----
+
+    function Result<index, ParseAbort> ParseMatchExpression(exclusive this)
+    {
+        let matchToken = this.Advance()
+        if (!this.At(TokenKind.LeftParenthesis))
+        {
+            return error(this.ErrorExpected("`(` after `match`"))
+        }
+        this.Skip()
+        // `match (value)` или несколько значений: `match (level, player)`.
+        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth + 1
+        let result = this.ParseScrutinees()
+        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth - 1
+        let scrutinees = try result
+        this.SkipLineBreaks()
+        let _ = try this.Expect(TokenKind.LeftBrace, "`{`")
+        var arms = NodeList{first: NoNode, last: NoNode}
+        mutable index end = 0
+        loop
+        {
+            this.SkipLineBreaks()
+            let token = this.Current()
+            if (token.kind == TokenKind.RightBrace)
+            {
+                end = this.Advance().end
+                break
+            }
+            if (token.kind == TokenKind.EndOfFile)
+            {
+                this.ReportExpected("`}` to close the `match`")
+                end = token.end
+                break
+            }
+            let checkpoint = this.TakeCheckpoint()
+            match (this.ParseMatchArm())
+            {
+                Ok(arm) => this.Append(arms, arm)
+                Error(_) => this.RecoverFromStatementError(checkpoint)
+            }
+        }
+        var expression = Blank(NodeKind.Match, matchToken.start, end)
+        expression.second = scrutinees
+        expression.list = arms.first
+        return ok(this.Push(expression))
+    }
+
+    function Result<index, ParseAbort> ParseScrutinees(exclusive this)
+    {
+        var scrutinees = NodeList{first: NoNode, last: NoNode}
+        let first = try this.ParseExpression()
+        this.Append(scrutinees, first)
+        while (this.Eat(TokenKind.Comma))
+        {
+            let next = try this.ParseExpression()
+            this.Append(scrutinees, next)
+        }
+        let _ = try this.Expect(TokenKind.RightParenthesis, "`,` or `)`")
+        return ok(scrutinees.first)
+    }
+
+    /// `Шаблон => выражение` или `Шаблон =>` и блок на следующей строке.
+    function Result<index, ParseAbort> ParseMatchArm(exclusive this)
+    {
+        mutable index pattern = try this.ParsePattern()
+        // `Circle(_) | Square(_) =>`: несколько шаблонов одной ветки.
+        if (this.At(TokenKind.BitwiseOr))
+        {
+            var choices = NodeList{first: NoNode, last: NoNode}
+            this.Append(choices, pattern)
+            while (this.At(TokenKind.BitwiseOr))
+            {
+                this.Skip()
+                this.SkipLineBreaks()
+                let choice = try this.ParsePattern()
+                this.Append(choices, choice)
+            }
+            var alternatives = Blank(
+                NodeKind.AlternativesPattern,
+                this.nodes[choices.first].start,
+                this.nodes[choices.last].end
+            )
+            alternatives.list = choices.first
+            pattern = this.Push(alternatives)
+        }
+        // `Some(speed) if speed > limit =>`.
+        mutable index guard = NoNode
+        if (this.AtKeyword(Keyword.If))
+        {
+            this.Skip()
+            guard = try this.ParseExpression()
+        }
+        let _ = try this.Expect(TokenKind.FatArrow, "`=>`")
+        this.SkipLineBreaks()
+        mutable index body = NoNode
+        let current = this.Current()
+        if (current.kind == TokenKind.LeftBrace)
+        {
+            body = try this.ParseBlock()
+        }
+        else if (IsKeyword(current.kind, Keyword.Return) ||
+            IsKeyword(current.kind, Keyword.Break) ||
+            IsKeyword(current.kind, Keyword.Continue))
+        {
+            // `Error(_) => return 0`: ветка — блок из одной команды выхода.
+            let exit = try this.ParseExit()
+            body = this.SingleStatementBlock(exit, current.start)
+        }
+        else
+        {
+            // `Ok(value) => total = value`: присваивание — тоже блок из одной команды.
+            let statement = try this.ParseExpressionOrAssignment()
+            match (this.nodes[statement].kind)
+            {
+                ExpressionStatement => body = this.nodes[statement].first
+                _ => body = this.SingleStatementBlock(statement, current.start)
+            }
+        }
+        let start = this.nodes[pattern].start
+        let end = this.PreviousEnd()
+        try this.ExpectEndOfLine()
+        var arm = Blank(NodeKind.MatchArm, start, end)
+        arm.first = pattern
+        arm.second = guard
+        arm.third = body
+        return ok(this.Push(arm))
+    }
+
+    /// Блок из одной команды `statement`, которая начинается на `start`.
+    function index SingleStatementBlock(exclusive this, index statement, index start)
+    {
+        let end = this.PreviousEnd()
+        this.nodes[statement].start = start
+        this.nodes[statement].end = end
+        var block = Blank(NodeKind.Block, start, end)
+        block.list = statement
+        return this.Push(block)
+    }
+
+    function Result<index, ParseAbort> ParsePattern(exclusive this)
+    {
+        let token = this.Current()
+        match (token.kind)
+        {
+            Identifier =>
+            {
+                if (this.TextOf(token) == "_")
+                {
+                    this.Skip()
+                    return ok(this.Push(Blank(NodeKind.Wildcard, token.start, token.end)))
+                }
+                let path = try this.ParsePath()
+                if (this.At(TokenKind.LeftParenthesis))
+                {
+                    let arguments = try this.ParseParenthesized(ListElement.Pattern)
+                    var constructor = Blank(
+                        NodeKind.ConstructorPattern,
+                        this.nodes[path].start,
+                        arguments.end
+                    )
+                    constructor.first = path
+                    constructor.list = arguments.first
+                    return ok(this.Push(constructor))
+                }
+                var name = Blank(NodeKind.NamePattern, this.nodes[path].start, this.nodes[path].end)
+                name.first = path
+                return ok(this.Push(name))
+            }
+            IntegerLiteral => return this.ParseLiteralPattern()
+            FloatLiteral => return this.ParseLiteralPattern()
+            StringLiteral => return this.ParseLiteralPattern()
+            Keyword(keyword) =>
+            {
+                if (keyword == Keyword.True || keyword == Keyword.False)
+                {
+                    return this.ParseLiteralPattern()
+                }
+                return error(this.ErrorExpected("a pattern"))
+            }
+            Minus =>
+            {
+                this.Skip()
+                let next = this.Current().kind
+                if (next != TokenKind.IntegerLiteral && next != TokenKind.FloatLiteral)
+                {
+                    return error(this.ErrorExpected("a number after `-`"))
+                }
+                let number = try this.ParsePrimaryExpression()
+                var negated = Blank(
+                    NodeKind.Unary(UnaryOperator.Negate),
+                    token.start,
+                    this.nodes[number].end
+                )
+                negated.first = number
+                let negatedNode = this.Push(negated)
+                var literal = Blank(NodeKind.LiteralPattern, token.start, this.nodes[number].end)
+                literal.first = negatedNode
+                return ok(this.Push(literal))
+            }
+            // Шаблоны нескольких значений: `(Ok(level), _)`.
+            LeftParenthesis =>
+            {
+                let parts = try this.ParseParenthesized(ListElement.Pattern)
+                var tuple = Blank(NodeKind.TuplePattern, parts.start, parts.end)
+                tuple.list = parts.first
+                return ok(this.Push(tuple))
+            }
+            _ => return error(this.ErrorExpected("a pattern"))
+        }
+    }
+
+    function Result<index, ParseAbort> ParseLiteralPattern(exclusive this)
+    {
+        let literal = try this.ParsePrimaryExpression()
+        var pattern = Blank(
+            NodeKind.LiteralPattern,
+            this.nodes[literal].start,
+            this.nodes[literal].end
+        )
+        pattern.first = literal
+        return ok(this.Push(pattern))
+    }
+
+    function boolean IsNameOrMember(this, index expression)
+    {
+        return match (this.nodes[expression].kind)
+        {
+            Name => true
+            Member => true
+            _ => false
+        }
+    }
+
+    /// Состоит ли выражение только из имён через точку (`engine.math.Vector3`).
+    function boolean IsPathExpression(this, index expression)
+    {
+        mutable index current = expression
+        loop
+        {
+            match (this.nodes[current].kind)
+            {
+                Name => return true
+                Member => current = this.nodes[current].first
+                _ => return false
+            }
+        }
+    }
+
+    /// Путь к типу из выражения-имён через точку: новые узлы `Name` и `Path`.
+    function index ExpressionAsPath(exclusive this, index expression)
+    {
+        // Имена — справа налево, от последнего члена к первому имени.
+        mutable index first = NoNode
+        mutable index current = expression
+        loop
+        {
+            let node = this.nodes[current]
+            mutable index nameStart = node.start
+            mutable index nameEnd = node.end
+            mutable index object = NoNode
+            match (node.kind)
+            {
+                Member =>
+                {
+                    nameStart = this.nodes[node.second].start
+                    nameEnd = this.nodes[node.second].end
+                    object = node.first
+                }
+                _ => {}
+            }
+            var segment = Blank(NodeKind.Name, nameStart, nameEnd)
+            segment.next = first
+            first = this.Push(segment)
+            if (object == NoNode)
+            {
+                break
+            }
+            current = object
+        }
+        let whole = this.nodes[expression]
+        var path = Blank(NodeKind.Path, whole.start, whole.end)
+        path.list = first
+        return this.Push(path)
+    }
+}

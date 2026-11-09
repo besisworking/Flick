@@ -1,0 +1,1353 @@
+module compiler.syntax
+
+import standard.text.TextBuilder
+
+// Печать дерева текстом — так же, как `crates/syntax_tree/src/printer.rs` (её показывает
+// `flick parse`). Объявления и команды — по строкам с отступом в два пробела. Выражения —
+// в одну строку и со всеми скобками, чтобы порядок операций был виден: `a + b * c`
+// становится `(a + (b * c))`. Внешние скобки выражения на уровне команды, аргумента или
+// условия не пишутся.
+
+/// Текст дерева `tree` файла `source` в регионе `frame`.
+public function Result<Text, MemoryError> RenderTree(
+    shared Region frame,
+    SyntaxTree tree,
+    Text source
+)
+{
+    let output = try TextBuilder.Create(frame, 16 * source.byteCount + 65536)
+    var printer = TreePrinter{
+        tree: tree,
+        source: source,
+        output: output,
+        depth: 0,
+        isOverflowing: false
+    }
+    printer.WriteFile()
+    if (printer.isOverflowing)
+    {
+        return error(MemoryError.RegionFull)
+    }
+    return match (printer.output.ToText(frame))
+    {
+        Ok(text) => ok(text)
+        Error(_) => error(MemoryError.RegionFull)
+    }
+}
+
+struct TreePrinter
+{
+    SyntaxTree tree
+    Text source
+    TextBuilder output
+    index depth
+    /// Текст не поместился в сборщик.
+    boolean isOverflowing
+}
+
+extend TreePrinter
+{
+    // ----- Основа -----
+
+    function Node At(this, index node)
+    {
+        return this.tree.nodes[node]
+    }
+
+    function Text TextOf(this, index node)
+    {
+        let found = this.tree.nodes[node]
+        return this.source.Part(found.start, found.end)
+    }
+
+    function void Write(exclusive this, Text text)
+    {
+        if (!this.output.Append(text))
+        {
+            this.isOverflowing = true
+        }
+    }
+
+    function void WriteNodeText(exclusive this, index node)
+    {
+        this.Write(this.TextOf(node))
+    }
+
+    function void StartLine(exclusive this)
+    {
+        for (let _ in 0..this.depth)
+        {
+            this.Write("  ")
+        }
+    }
+
+    function void EndLine(exclusive this)
+    {
+        this.Write("\n")
+    }
+
+    /// Слово способа передачи и пробел (ничего — без слова).
+    function void WritePassing(exclusive this, Passing passing)
+    {
+        if (passing != Passing.Default)
+        {
+            this.Write(PassingWord(passing))
+            this.Write(" ")
+        }
+    }
+
+    /// Путь через точки.
+    function void WritePath(exclusive this, index path)
+    {
+        mutable index segment = this.At(path).list
+        mutable boolean isFirst = true
+        while (segment != NoNode)
+        {
+            if (!isFirst)
+            {
+                this.Write(".")
+            }
+            isFirst = false
+            this.WriteNodeText(segment)
+            segment = this.At(segment).next
+        }
+    }
+
+    /// Имена списка через `separator`.
+    function void WriteNames(exclusive this, index first, Text separator)
+    {
+        mutable index name = first
+        while (name != NoNode)
+        {
+            if (name != first)
+            {
+                this.Write(separator)
+            }
+            this.WriteNodeText(name)
+            name = this.At(name).next
+        }
+    }
+
+    // ----- Типы -----
+
+    function void WriteType(exclusive this, index reference)
+    {
+        let node = this.At(reference)
+        match (node.kind)
+        {
+            FunctionType =>
+            {
+                mutable index effect = node.modifiers
+                while (effect != NoNode)
+                {
+                    match (this.At(effect).kind)
+                    {
+                        Effect(kind) => this.Write(EffectWord(kind))
+                        _ => {}
+                    }
+                    this.Write(" ")
+                    effect = this.At(effect).next
+                }
+                this.Write("function ")
+                this.WriteType(node.first)
+                this.Write("(")
+                mutable index parameter = node.list
+                while (parameter != NoNode)
+                {
+                    if (parameter != node.list)
+                    {
+                        this.Write(", ")
+                    }
+                    match (this.At(parameter).kind)
+                    {
+                        FunctionTypeParameter(passing) => this.WritePassing(passing)
+                        _ => {}
+                    }
+                    this.WriteType(this.At(parameter).first)
+                    parameter = this.At(parameter).next
+                }
+                this.Write(")")
+            }
+            TypeReference(isDynamic) =>
+            {
+                if (isDynamic)
+                {
+                    this.Write("dynamic ")
+                    this.WritePath(node.first)
+                    return
+                }
+                this.WritePath(node.first)
+                if (node.list != NoNode)
+                {
+                    this.Write("<")
+                    this.WriteTypeList(node.list)
+                    this.Write(">")
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Типы через запятую.
+    function void WriteTypeList(exclusive this, index first)
+    {
+        mutable index argument = first
+        while (argument != NoNode)
+        {
+            if (argument != first)
+            {
+                this.Write(", ")
+            }
+            this.WriteType(argument)
+            argument = this.At(argument).next
+        }
+    }
+
+    /// `<T, Comparable + Hashable Item>` после имени обобщённого объявления.
+    function void WriteTypeParameters(exclusive this, index first)
+    {
+        if (first == NoNode)
+        {
+            return
+        }
+        this.Write("<")
+        mutable index parameter = first
+        while (parameter != NoNode)
+        {
+            if (parameter != first)
+            {
+                this.Write(", ")
+            }
+            let node = this.At(parameter)
+            if (node.list != NoNode)
+            {
+                this.WriteNames(node.list, " + ")
+                this.Write(" ")
+            }
+            this.WriteNodeText(node.first)
+            parameter = node.next
+        }
+        this.Write(">")
+    }
+
+    // ----- Выражения -----
+
+    /// Выражение; `isTopLevel` — без внешних скобок.
+    function void WriteExpression(exclusive this, index expression, boolean isTopLevel)
+    {
+        let node = this.At(expression)
+        match (node.kind)
+        {
+            StringLiteral =>
+            {
+                let written = this.TextOf(expression)
+                // `$"…"` без значений — обычный текст, `{{` и `}}` в нём — сами скобки.
+                if (written.byteCount > 0 && written.Bytes()[0] == 0x24)
+                {
+                    this.WriteSingleBraces(written.Part(1, written.byteCount))
+                }
+                else
+                {
+                    this.Write(written)
+                }
+            }
+            BooleanLiteral(value) =>
+            {
+                if (value)
+                {
+                    this.Write("true")
+                }
+                else
+                {
+                    this.Write("false")
+                }
+            }
+            This => this.Write("this")
+            Member =>
+            {
+                this.WriteExpression(node.first, false)
+                this.Write(".")
+                this.WriteNodeText(node.second)
+            }
+            Call =>
+            {
+                this.WriteExpression(node.first, false)
+                if (node.second != NoNode)
+                {
+                    this.Write("<")
+                    this.WriteTypeList(node.second)
+                    this.Write(">")
+                }
+                this.Write("(")
+                this.WriteArguments(node.list)
+                this.Write(")")
+            }
+            Index =>
+            {
+                this.WriteExpression(node.first, false)
+                this.Write("[")
+                this.WriteExpression(node.second, true)
+                this.Write("]")
+            }
+            Unary(operator) =>
+            {
+                if (!isTopLevel)
+                {
+                    this.Write("(")
+                }
+                this.Write(UnaryOperatorSymbol(operator))
+                this.WriteExpression(node.first, false)
+                if (!isTopLevel)
+                {
+                    this.Write(")")
+                }
+            }
+            Binary(operator) =>
+            {
+                if (!isTopLevel)
+                {
+                    this.Write("(")
+                }
+                this.WriteExpression(node.first, false)
+                this.Write(" ")
+                this.Write(BinaryOperatorSymbol(operator))
+                this.Write(" ")
+                this.WriteExpression(node.second, false)
+                if (!isTopLevel)
+                {
+                    this.Write(")")
+                }
+            }
+            Try =>
+            {
+                if (!isTopLevel)
+                {
+                    this.Write("(")
+                }
+                this.Write("try ")
+                this.WriteExpression(node.first, false)
+                if (!isTopLevel)
+                {
+                    this.Write(")")
+                }
+            }
+            // Скобки уже видны по порядку вычисления: узел печатается прозрачно.
+            Parenthesized => this.WriteExpression(node.first, isTopLevel)
+            ValueLiteral =>
+            {
+                this.WriteType(node.first)
+                this.Write("{")
+                this.WriteArguments(node.list)
+                this.Write("}")
+            }
+            Success =>
+            {
+                this.Write("ok(")
+                if (node.first != NoNode)
+                {
+                    this.WriteExpression(node.first, true)
+                }
+                this.Write(")")
+            }
+            Failure =>
+            {
+                this.Write("error(")
+                this.WriteExpression(node.first, true)
+                this.Write(")")
+            }
+            Match => this.WriteMatchInline(expression)
+            ArrayLiteral =>
+            {
+                this.Write("[")
+                this.WriteExpressionList(node.list)
+                this.Write("]")
+            }
+            TextTemplate =>
+            {
+                this.Write("$\"")
+                mutable index part = node.list
+                while (part != NoNode)
+                {
+                    let partNode = this.At(part)
+                    match (partNode.kind)
+                    {
+                        TemplateText => this.WriteTemplateText(this.TextOf(part))
+                        _ =>
+                        {
+                            this.Write("{")
+                            this.WriteExpression(partNode.first, true)
+                            if (partNode.second != NoNode)
+                            {
+                                this.Write(":")
+                                this.WriteNodeText(partNode.second)
+                            }
+                            this.Write("}")
+                        }
+                    }
+                    part = partNode.next
+                }
+                this.Write("\"")
+            }
+            // Числа и имена — как написаны.
+            _ => this.WriteNodeText(expression)
+        }
+    }
+
+    /// Выражения через запятую, каждое без внешних скобок.
+    function void WriteExpressionList(exclusive this, index first)
+    {
+        mutable index element = first
+        while (element != NoNode)
+        {
+            if (element != first)
+            {
+                this.Write(", ")
+            }
+            this.WriteExpression(element, true)
+            element = this.At(element).next
+        }
+    }
+
+    /// `{{` и `}}` — одной скобкой.
+    function void WriteSingleBraces(exclusive this, Text written)
+    {
+        let bytes = written.Bytes()
+        mutable index start = 0
+        mutable index position = 0
+        while (position < bytes.count)
+        {
+            let byte = bytes[position]
+            if ((byte == 0x7B || byte == 0x7D) && position + 1 < bytes.count &&
+                bytes[position + 1] == byte)
+            {
+                this.Write(written.Part(start, position + 1))
+                position = position + 2
+                start = position
+            }
+            else
+            {
+                position = position + 1
+            }
+        }
+        this.Write(written.Part(start, bytes.count))
+    }
+
+    /// Кусок текста со значениями: парные скобки сводятся к одной и снова удваиваются,
+    /// так что любая скобка (`{`, `{{`) печатается двумя.
+    function void WriteTemplateText(exclusive this, Text written)
+    {
+        let bytes = written.Bytes()
+        mutable index start = 0
+        mutable index position = 0
+        while (position < bytes.count)
+        {
+            let byte = bytes[position]
+            if (byte == 0x7B || byte == 0x7D)
+            {
+                this.Write(written.Part(start, position))
+                if (byte == 0x7B)
+                {
+                    this.Write("{{")
+                }
+                else
+                {
+                    this.Write("}}")
+                }
+                if (position + 1 < bytes.count && bytes[position + 1] == byte)
+                {
+                    position = position + 2
+                }
+                else
+                {
+                    position = position + 1
+                }
+                start = position
+            }
+            else
+            {
+                position = position + 1
+            }
+        }
+        this.Write(written.Part(start, bytes.count))
+    }
+
+    function void WriteArguments(exclusive this, index first)
+    {
+        mutable index argument = first
+        while (argument != NoNode)
+        {
+            if (argument != first)
+            {
+                this.Write(", ")
+            }
+            let node = this.At(argument)
+            if (node.first != NoNode)
+            {
+                this.WriteNodeText(node.first)
+                this.Write(": ")
+            }
+            match (node.kind)
+            {
+                Argument(isSplit) =>
+                {
+                    if (isSplit)
+                    {
+                        this.Write("split ")
+                    }
+                }
+                _ => {}
+            }
+            this.WriteExpression(node.second, true)
+            argument = node.next
+        }
+    }
+
+    function void WritePattern(exclusive this, index pattern)
+    {
+        let node = this.At(pattern)
+        match (node.kind)
+        {
+            Wildcard => this.Write("_")
+            LiteralPattern => this.WriteExpression(node.first, true)
+            NamePattern => this.WritePath(node.first)
+            ConstructorPattern =>
+            {
+                this.WritePath(node.first)
+                this.Write("(")
+                this.WritePatternList(node.list, ", ")
+                this.Write(")")
+            }
+            TuplePattern =>
+            {
+                this.Write("(")
+                this.WritePatternList(node.list, ", ")
+                this.Write(")")
+            }
+            AlternativesPattern => this.WritePatternList(node.list, " | ")
+            _ => {}
+        }
+    }
+
+    function void WritePatternList(exclusive this, index first, Text separator)
+    {
+        mutable index pattern = first
+        while (pattern != NoNode)
+        {
+            if (pattern != first)
+            {
+                this.Write(separator)
+            }
+            this.WritePattern(pattern)
+            pattern = this.At(pattern).next
+        }
+    }
+
+    /// Шаблон ветки с условием: `Some(speed) if speed > limit`.
+    function void WriteArmPattern(exclusive this, index arm)
+    {
+        let node = this.At(arm)
+        this.WritePattern(node.first)
+        if (node.second != NoNode)
+        {
+            this.Write(" if ")
+            this.WriteExpression(node.second, true)
+        }
+    }
+
+    /// Краткая запись `match` внутри другого выражения: по строкам `match` печатается
+    /// только командой или значением переменной.
+    function void WriteMatchInline(exclusive this, index expression)
+    {
+        let node = this.At(expression)
+        this.Write("match (")
+        this.WriteExpressionList(node.second)
+        this.Write(") { ")
+        mutable index arm = node.list
+        while (arm != NoNode)
+        {
+            if (arm != node.list)
+            {
+                this.Write("; ")
+            }
+            this.WriteArmPattern(arm)
+            this.Write(" => ")
+            let body = this.At(arm).third
+            match (this.At(body).kind)
+            {
+                Block => this.Write("{...}")
+                _ => this.WriteExpression(body, true)
+            }
+            arm = this.At(arm).next
+        }
+        this.Write(" }")
+    }
+
+    // ----- Объявления -----
+
+    function void WriteFile(exclusive this)
+    {
+        let file = this.At(this.tree.root)
+        if (file.first != NoNode)
+        {
+            this.StartLine()
+            this.Write("module ")
+            this.WritePath(file.first)
+            this.EndLine()
+        }
+        mutable index item = file.list
+        while (item != NoNode)
+        {
+            this.WriteItem(item)
+            item = this.At(item).next
+        }
+    }
+
+    function void WritePublic(exclusive this, boolean isPublic)
+    {
+        if (isPublic)
+        {
+            this.Write("public ")
+        }
+    }
+
+    function void WriteResource(exclusive this, boolean isResource)
+    {
+        if (isResource)
+        {
+            this.Write("resource ")
+        }
+    }
+
+    function void WriteDocumented(exclusive this, boolean isDocumented)
+    {
+        if (isDocumented)
+        {
+            this.Write(" [documented]")
+        }
+    }
+
+    function void WriteItem(exclusive this, index item)
+    {
+        let itemNode = this.At(item)
+        let isPublic = match (itemNode.kind)
+        {
+            Item(isPublic) => isPublic
+            _ => false
+        }
+        let isDocumented = itemNode.second != NoNode
+        let declaration = this.At(itemNode.first)
+        this.StartLine()
+        match (declaration.kind)
+        {
+            Import =>
+            {
+                this.WritePublic(isPublic)
+                this.Write("import ")
+                this.WritePath(declaration.first)
+                this.WriteDocumented(isDocumented)
+                this.EndLine()
+            }
+            Struct(isResource) =>
+            {
+                this.WritePublic(isPublic)
+                this.WriteResource(isResource)
+                this.Write("struct ")
+                this.WriteNodeText(declaration.first)
+                this.WriteTypeParameters(declaration.second)
+                this.WriteDocumented(isDocumented)
+                this.EndLine()
+                this.depth = this.depth + 1
+                mutable index field = declaration.list
+                while (field != NoNode)
+                {
+                    let fieldNode = this.At(field)
+                    this.StartLine()
+                    match (fieldNode.kind)
+                    {
+                        Field(isPublicField) => this.WritePublic(isPublicField)
+                        _ => {}
+                    }
+                    this.Write("field ")
+                    this.WriteType(fieldNode.first)
+                    this.Write(" ")
+                    this.WriteNodeText(fieldNode.second)
+                    this.EndLine()
+                    field = fieldNode.next
+                }
+                this.depth = this.depth - 1
+            }
+            Enum(isResource) =>
+            {
+                this.WritePublic(isPublic)
+                this.WriteResource(isResource)
+                this.Write("enum ")
+                this.WriteNodeText(declaration.first)
+                this.WriteTypeParameters(declaration.second)
+                this.WriteDocumented(isDocumented)
+                this.EndLine()
+                this.depth = this.depth + 1
+                mutable index variant = declaration.list
+                while (variant != NoNode)
+                {
+                    this.WriteVariant(variant)
+                    variant = this.At(variant).next
+                }
+                this.depth = this.depth - 1
+            }
+            TypeAlias(isDistinct) =>
+            {
+                this.WritePublic(isPublic)
+                if (isDistinct)
+                {
+                    this.Write("distinct ")
+                }
+                this.Write("type ")
+                this.WriteNodeText(declaration.first)
+                this.WriteTypeParameters(declaration.second)
+                this.Write(" = ")
+                this.WriteType(declaration.third)
+                this.WriteDocumented(isDocumented)
+                this.EndLine()
+            }
+            Constant =>
+            {
+                this.WritePublic(isPublic)
+                this.Write("constant ")
+                this.WriteType(declaration.first)
+                this.Write(" ")
+                this.WriteNodeText(declaration.second)
+                this.Write(" = ")
+                this.WriteExpression(declaration.third, true)
+                this.WriteDocumented(isDocumented)
+                this.EndLine()
+            }
+            Function(_, _, _) =>
+            {
+                this.WritePublic(isPublic)
+                this.WriteSignature(itemNode.first)
+                this.WriteDocumented(isDocumented)
+                this.EndLine()
+                this.depth = this.depth + 1
+                this.WriteBlock(declaration.third)
+                this.depth = this.depth - 1
+            }
+            Registers =>
+            {
+                this.WritePublic(isPublic)
+                this.Write("registers ")
+                this.WriteNodeText(declaration.first)
+                this.WriteDocumented(isDocumented)
+                this.EndLine()
+                this.depth = this.depth + 1
+                mutable index register = declaration.list
+                while (register != NoNode)
+                {
+                    this.WriteRegister(register)
+                    register = this.At(register).next
+                }
+                this.depth = this.depth - 1
+            }
+            HardwarePermissions =>
+            {
+                this.Write("hardware_permissions ")
+                this.WriteNames(declaration.list, ", ")
+                this.EndLine()
+            }
+            Extend =>
+            {
+                this.Write("extend ")
+                this.WriteNodeText(declaration.first)
+                this.WriteTypeParameters(declaration.second)
+                if (declaration.third != NoNode)
+                {
+                    this.Write(" fulfills ")
+                    this.WriteNames(declaration.third, ", ")
+                }
+                this.EndLine()
+                this.depth = this.depth + 1
+                mutable index method = declaration.list
+                while (method != NoNode)
+                {
+                    this.WriteItem(method)
+                    method = this.At(method).next
+                }
+                this.depth = this.depth - 1
+            }
+            Contract(isResource) =>
+            {
+                this.WritePublic(isPublic)
+                this.WriteResource(isResource)
+                this.Write("contract ")
+                this.WriteNodeText(declaration.first)
+                this.WriteDocumented(isDocumented)
+                this.EndLine()
+                this.depth = this.depth + 1
+                mutable index method = declaration.list
+                while (method != NoNode)
+                {
+                    this.StartLine()
+                    this.WriteSignature(method)
+                    this.EndLine()
+                    method = this.At(method).next
+                }
+                this.depth = this.depth - 1
+            }
+            _ => this.EndLine()
+        }
+    }
+
+    function void WriteVariant(exclusive this, index variant)
+    {
+        let node = this.At(variant)
+        this.StartLine()
+        this.Write("variant ")
+        this.WriteNodeText(node.first)
+        if (node.list != NoNode)
+        {
+            this.Write("(")
+            mutable index field = node.list
+            while (field != NoNode)
+            {
+                if (field != node.list)
+                {
+                    this.Write(", ")
+                }
+                let fieldNode = this.At(field)
+                this.WriteType(fieldNode.first)
+                if (fieldNode.second != NoNode)
+                {
+                    this.Write(" ")
+                    this.WriteNodeText(fieldNode.second)
+                }
+                field = fieldNode.next
+            }
+            this.Write(")")
+        }
+        this.EndLine()
+    }
+
+    function void WriteRegister(exclusive this, index register)
+    {
+        let node = this.At(register)
+        this.StartLine()
+        this.Write("register ")
+        match (node.kind)
+        {
+            Register(access) =>
+            {
+                if (access != RegisterAccess.ReadWrite)
+                {
+                    this.Write(RegisterAccessWord(access))
+                    this.Write(" ")
+                }
+            }
+            _ => {}
+        }
+        this.WriteType(node.first)
+        this.Write(" ")
+        this.WriteNodeText(node.second)
+        this.Write(" at ")
+        this.WriteNodeText(node.third)
+        this.EndLine()
+        this.depth = this.depth + 1
+        mutable index field = node.list
+        while (field != NoNode)
+        {
+            let fieldNode = this.At(field)
+            this.StartLine()
+            match (fieldNode.kind)
+            {
+                BitField(isRange) =>
+                {
+                    if (isRange)
+                    {
+                        this.Write("bits ")
+                    }
+                    else
+                    {
+                        this.Write("bit ")
+                    }
+                }
+                _ => {}
+            }
+            this.WriteNodeText(fieldNode.first)
+            this.Write(" at ")
+            this.WriteNodeText(fieldNode.second)
+            if (fieldNode.third != NoNode)
+            {
+                this.Write("..")
+                this.WriteNodeText(fieldNode.third)
+            }
+            this.EndLine()
+            field = fieldNode.next
+        }
+        this.depth = this.depth - 1
+    }
+
+    /// Подпись функции: особые слова, эффекты, вид, тип результата, имя, параметры.
+    function void WriteSignature(exclusive this, index declaration)
+    {
+        let node = this.At(declaration)
+        mutable FunctionKind functionKind = FunctionKind.Function
+        mutable boolean isCleanup = false
+        match (node.kind)
+        {
+            Function(kind, expectsStop, cleanup) =>
+            {
+                functionKind = kind
+                isCleanup = cleanup
+                if (kind == FunctionKind.Test)
+                {
+                    this.Write("test ")
+                    this.WriteNodeText(node.second)
+                    if (expectsStop)
+                    {
+                        this.Write(" stops")
+                    }
+                    return
+                }
+                if (kind == FunctionKind.Benchmark)
+                {
+                    this.Write("benchmark ")
+                    this.WriteNodeText(node.second)
+                    return
+                }
+            }
+            _ => return
+        }
+        // Сначала `kernel`, `vertex`/`fragment`, `operator`, затем `cleanup` и эффекты.
+        mutable index modifier = node.modifiers
+        while (modifier != NoNode)
+        {
+            this.WriteSpecialWord(modifier)
+            modifier = this.At(modifier).next
+        }
+        if (isCleanup)
+        {
+            this.Write("cleanup ")
+        }
+        modifier = node.modifiers
+        while (modifier != NoNode)
+        {
+            match (this.At(modifier).kind)
+            {
+                Effect(effect) =>
+                {
+                    this.Write(EffectWord(effect))
+                    this.Write(" ")
+                }
+                _ => {}
+            }
+            modifier = this.At(modifier).next
+        }
+        if (functionKind == FunctionKind.Task)
+        {
+            this.Write("task ")
+        }
+        else
+        {
+            this.Write("function ")
+        }
+        this.WriteType(node.first)
+        this.Write(" ")
+        this.WriteNodeText(node.second)
+        this.WriteTypeParameters(node.fourth)
+        this.Write("(")
+        mutable index parameter = node.list
+        while (parameter != NoNode)
+        {
+            if (parameter != node.list)
+            {
+                this.Write(", ")
+            }
+            let parameterNode = this.At(parameter)
+            match (parameterNode.kind)
+            {
+                Receiver(passing) =>
+                {
+                    this.WritePassing(passing)
+                    this.Write("this")
+                }
+                Parameter(passing) =>
+                {
+                    this.WritePassing(passing)
+                    this.WriteType(parameterNode.first)
+                    this.Write(" ")
+                    this.WriteNodeText(parameterNode.second)
+                }
+                _ => {}
+            }
+            parameter = parameterNode.next
+        }
+        this.Write(")")
+    }
+
+    /// `kernel(8, 8) `, `fragment(blend: alpha) `, `operator(*) ` (эффекты — не здесь).
+    function void WriteSpecialWord(exclusive this, index modifier)
+    {
+        let node = this.At(modifier)
+        match (node.kind)
+        {
+            Kernel =>
+            {
+                this.Write("kernel(")
+                mutable index size = node.list
+                while (size != NoNode)
+                {
+                    if (size != node.list)
+                    {
+                        this.Write(", ")
+                    }
+                    match (this.At(size).kind)
+                    {
+                        KernelSize(value) =>
+                        {
+                            let _ = this.output.AppendUnsigned(uint64.From(value))
+                        }
+                        _ => {}
+                    }
+                    size = this.At(size).next
+                }
+                this.Write(") ")
+            }
+            Shader(stage, blending, faces) =>
+            {
+                this.Write(ShaderStageWord(stage))
+                let hasSettings = node.first != NoNode || blending != Blending.Replace ||
+                    faces != Faces.Both
+                if (hasSettings)
+                {
+                    this.Write("(")
+                    mutable boolean isFirst = true
+                    if (node.first != NoNode)
+                    {
+                        this.Write("instance: ")
+                        this.WriteNodeText(node.first)
+                        isFirst = false
+                    }
+                    if (blending != Blending.Replace)
+                    {
+                        if (!isFirst)
+                        {
+                            this.Write(", ")
+                        }
+                        this.Write("blend: ")
+                        this.Write(BlendingWord(blending))
+                        isFirst = false
+                    }
+                    if (faces != Faces.Both)
+                    {
+                        if (!isFirst)
+                        {
+                            this.Write(", ")
+                        }
+                        this.Write("faces: ")
+                        this.Write(FacesWord(faces))
+                    }
+                    this.Write(")")
+                }
+                this.Write(" ")
+            }
+            Operator(operator) =>
+            {
+                this.Write("operator(")
+                this.Write(OverloadedOperatorSymbol(operator))
+                this.Write(") ")
+            }
+            _ => {}
+        }
+    }
+
+    // ----- Команды -----
+
+    function void WriteBlock(exclusive this, index block)
+    {
+        if (block == NoNode)
+        {
+            return
+        }
+        mutable index statement = this.At(block).list
+        while (statement != NoNode)
+        {
+            this.WriteStatement(statement)
+            statement = this.At(statement).next
+        }
+    }
+
+    /// Блок с отступом.
+    function void WriteIndentedBlock(exclusive this, index block)
+    {
+        this.depth = this.depth + 1
+        this.WriteBlock(block)
+        this.depth = this.depth - 1
+    }
+
+    /// `maximum_iterations N` после заголовка цикла (если есть).
+    function void WriteLimit(exclusive this, index limit)
+    {
+        if (limit != NoNode)
+        {
+            this.Write(" maximum_iterations ")
+            this.WriteExpression(limit, true)
+        }
+    }
+
+    function void WriteStatement(exclusive this, index statement)
+    {
+        let node = this.At(statement)
+        match (node.kind)
+        {
+            If =>
+            {
+                this.WriteIf(statement, "if")
+                return
+            }
+            _ => {}
+        }
+        this.StartLine()
+        match (node.kind)
+        {
+            VariableDeclaration(isMutable) =>
+            {
+                if (node.first == NoNode)
+                {
+                    if (isMutable)
+                    {
+                        this.Write("var ")
+                    }
+                    else
+                    {
+                        this.Write("let ")
+                    }
+                }
+                else
+                {
+                    if (isMutable)
+                    {
+                        this.Write("mutable ")
+                    }
+                    this.WriteType(node.first)
+                    this.Write(" ")
+                }
+                this.WriteNodeText(node.second)
+                this.Write(" = ")
+                this.WriteExpressionLines(node.third)
+            }
+            Assignment =>
+            {
+                this.WriteExpression(node.first, false)
+                this.Write(" = ")
+                this.WriteExpressionLines(node.second)
+            }
+            ExpressionStatement => this.WriteExpressionLines(node.first)
+            For =>
+            {
+                let variable = this.At(node.first)
+                this.Write("for (")
+                match (variable.kind)
+                {
+                    LoopVariable(passing, isMutable) =>
+                    {
+                        this.WritePassing(passing)
+                        if (variable.first != NoNode)
+                        {
+                            this.WriteType(variable.first)
+                            this.Write(" ")
+                        }
+                        else if (isMutable)
+                        {
+                            this.Write("var ")
+                        }
+                        else
+                        {
+                            this.Write("let ")
+                        }
+                    }
+                    _ => {}
+                }
+                this.WriteNodeText(variable.second)
+                this.Write(" in ")
+                this.WriteExpression(node.second, true)
+                this.Write(")")
+                this.WriteLimit(node.third)
+                this.EndLine()
+                this.WriteIndentedBlock(node.fourth)
+            }
+            While =>
+            {
+                this.Write("while (")
+                this.WriteExpression(node.first, true)
+                this.Write(")")
+                this.WriteLimit(node.second)
+                this.EndLine()
+                this.WriteIndentedBlock(node.third)
+            }
+            Loop =>
+            {
+                this.Write("loop")
+                this.EndLine()
+                this.WriteIndentedBlock(node.first)
+            }
+            Hardware =>
+            {
+                this.Write("hardware")
+                this.EndLine()
+                this.WriteIndentedBlock(node.first)
+            }
+            Parallel =>
+            {
+                this.Write("parallel")
+                this.EndLine()
+                this.WriteIndentedBlock(node.first)
+            }
+            Return =>
+            {
+                if (node.first == NoNode)
+                {
+                    this.Write("return")
+                    this.EndLine()
+                }
+                else
+                {
+                    this.Write("return ")
+                    this.WriteExpressionLines(node.first)
+                }
+            }
+            Break =>
+            {
+                this.Write("break")
+                this.EndLine()
+            }
+            Continue =>
+            {
+                this.Write("continue")
+                this.EndLine()
+            }
+            Assembly =>
+            {
+                this.Write("assembly (")
+                mutable index operand = node.list
+                while (operand != NoNode)
+                {
+                    if (operand != node.list)
+                    {
+                        this.Write(", ")
+                    }
+                    let operandNode = this.At(operand)
+                    match (operandNode.kind)
+                    {
+                        AssemblyOperand(kind) => this.Write(AssemblyOperandWord(kind))
+                        _ => {}
+                    }
+                    this.Write(" ")
+                    this.WriteNodeText(operandNode.first)
+                    if (operandNode.second != NoNode)
+                    {
+                        this.Write(" = ")
+                        this.WriteExpression(operandNode.second, true)
+                    }
+                    operand = operandNode.next
+                }
+                this.Write(")")
+                this.EndLine()
+                this.depth = this.depth + 1
+                mutable index instruction = node.second
+                while (instruction != NoNode)
+                {
+                    this.StartLine()
+                    AppendQuoted(this.output, this.TextOf(instruction))
+                    this.EndLine()
+                    instruction = this.At(instruction).next
+                }
+                this.depth = this.depth - 1
+            }
+            Region =>
+            {
+                this.Write("region ")
+                this.WriteNodeText(node.first)
+                this.Write(" capacity ")
+                this.WriteExpression(node.second, true)
+                if (node.third != NoNode)
+                {
+                    this.Write(" in ")
+                    this.WriteExpression(node.third, true)
+                }
+                this.EndLine()
+                this.WriteIndentedBlock(node.fourth)
+            }
+            _ => this.EndLine()
+        }
+    }
+
+    /// `if (…)` (или `else if (…)`, `keyword`) с блоком и веткой `else`.
+    function void WriteIf(exclusive this, index statement, Text keyword)
+    {
+        let node = this.At(statement)
+        this.StartLine()
+        this.Write(keyword)
+        this.Write(" (")
+        this.WriteExpression(node.first, true)
+        this.Write(")")
+        this.EndLine()
+        this.WriteIndentedBlock(node.second)
+        if (node.third == NoNode)
+        {
+            return
+        }
+        match (this.At(node.third).kind)
+        {
+            If => this.WriteIf(node.third, "else if")
+            _ =>
+            {
+                this.StartLine()
+                this.Write("else")
+                this.EndLine()
+                this.WriteIndentedBlock(node.third)
+            }
+        }
+    }
+
+    /// Выражение после уже начатой строки. Только `match` занимает несколько строк.
+    function void WriteExpressionLines(exclusive this, index expression)
+    {
+        let node = this.At(expression)
+        match (node.kind)
+        {
+            Match => {}
+            _ =>
+            {
+                this.WriteExpression(expression, true)
+                this.EndLine()
+                return
+            }
+        }
+        this.Write("match (")
+        this.WriteExpressionList(node.second)
+        this.Write(")")
+        this.EndLine()
+        this.depth = this.depth + 1
+        mutable index arm = node.list
+        while (arm != NoNode)
+        {
+            let body = this.At(arm).third
+            this.StartLine()
+            this.WriteArmPattern(arm)
+            match (this.At(body).kind)
+            {
+                Block =>
+                {
+                    this.Write(" =>")
+                    this.EndLine()
+                    this.WriteIndentedBlock(body)
+                }
+                _ =>
+                {
+                    this.Write(" => ")
+                    this.WriteExpressionLines(body)
+                }
+            }
+            arm = this.At(arm).next
+        }
+        this.depth = this.depth - 1
+    }
+}

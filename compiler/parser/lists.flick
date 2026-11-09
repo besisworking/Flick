@@ -1,0 +1,251 @@
+module compiler.parser
+
+import compiler.lexer.TokenKind
+import compiler.syntax.Blank
+import compiler.syntax.EffectKind
+import compiler.syntax.NodeKind
+import compiler.syntax.NoNode
+import compiler.syntax.Passing
+
+// Списки: элементы через запятую в скобках и элементы по одному на строку в `{ }`.
+// Какой элемент читать, говорит `ListElement` или `LineElement` (функций-значений,
+// которые меняют парсер, во Flick нет, поэтому выбор — перечислением).
+
+/// Элемент списка через запятую.
+enum ListElement
+{
+    Argument
+    Expression
+    Pattern
+    TypeParameter
+    Parameter
+    VariantField
+    FunctionTypeParameter
+    /// `blend: alpha` у шейдера — узел `Argument`: имя и значение (оба — `Name`).
+    ShaderSetting
+    /// Число потоков `kernel(64)` — узел `NumberLiteral`.
+    KernelSize
+    AssemblyOperand
+}
+
+/// Элемент списка по одному на строку.
+enum LineElement
+{
+    Field
+    Variant
+    Register
+    BitField
+    Permission
+    AssemblyInstruction
+    ContractMethod
+}
+
+/// Прочитанный список: первый элемент и место от открывающей скобки до закрывающей.
+struct Bracketed
+{
+    index first
+    index start
+    index end
+}
+
+/// Способ передачи по слову `shared`, `exclusive`, `owned` (иначе — `Default`).
+realtime function Passing PassingOf(TokenKind kind)
+{
+    return match (kind)
+    {
+        Keyword(keyword) => match (keyword)
+        {
+            Shared => Passing.Shared
+            Exclusive => Passing.Exclusive
+            Owned => Passing.Owned
+            _ => Passing.Default
+        }
+        _ => Passing.Default
+    }
+}
+
+/// Эффект по ключевому слову.
+realtime function Option<EffectKind> EffectOf(TokenKind kind)
+{
+    return match (kind)
+    {
+        Keyword(keyword) => match (keyword)
+        {
+            Realtime => Option.Some(EffectKind.Realtime)
+            MayBlock => Option.Some(EffectKind.MayBlock)
+            TouchesHardware => Option.Some(EffectKind.TouchesHardware)
+            CompileTime => Option.Some(EffectKind.CompileTime)
+            InterruptHandler => Option.Some(EffectKind.InterruptHandler)
+            _ => Option.None
+        }
+        _ => Option.None
+    }
+}
+
+realtime function boolean IsEffect(TokenKind kind)
+{
+    return match (EffectOf(kind))
+    {
+        Some(_) => true
+        None => false
+    }
+}
+
+extend Parser
+{
+    function Result<index, ParseAbort> ParseListElement(exclusive this, ListElement element)
+    {
+        return match (element)
+        {
+            Argument => this.ParseArgument()
+            Expression => this.ParseExpression()
+            Pattern => this.ParsePattern()
+            TypeParameter => this.ParseTypeParameter()
+            Parameter => this.ParseParameter()
+            VariantField => this.ParseVariantField()
+            FunctionTypeParameter => this.ParseFunctionTypeParameter()
+            ShaderSetting => this.ParseShaderSetting()
+            KernelSize => this.ParseKernelSize()
+            AssemblyOperand => this.ParseAssemblyOperand()
+        }
+    }
+
+    function Result<index, ParseAbort> ParseLineElement(exclusive this, LineElement element)
+    {
+        return match (element)
+        {
+            Field => this.ParseField()
+            Variant => this.ParseEnumVariant()
+            Register => this.ParseRegister()
+            BitField => this.ParseBitField()
+            Permission => this.ExpectIdentifier()
+            AssemblyInstruction => this.ParseAssemblyInstruction()
+            ContractMethod => this.ParseFunctionSignature()
+        }
+    }
+
+    /// Элементы через запятую до `closing` (он тоже читается). Открывающая скобка
+    /// прочитана, переводы строк уже не значат ничего. Ответ — первый элемент и конец `closing`.
+    function Result<Bracketed, ParseAbort> ParseCommaSeparated(
+        exclusive this,
+        TokenKind closing,
+        Text closingDescription,
+        ListElement element
+    )
+    {
+        var elements = NodeList{first: NoNode, last: NoNode}
+        let early = this.Current()
+        if (this.Eat(closing))
+        {
+            return ok(Bracketed{first: NoNode, start: early.start, end: early.end})
+        }
+        loop
+        {
+            let parsed = try this.ParseListElement(element)
+            this.Append(elements, parsed)
+            let comma = this.Current()
+            if (!this.Eat(TokenKind.Comma))
+            {
+                break
+            }
+            if (this.At(closing))
+            {
+                this.Report(
+                    comma.start,
+                    comma.end,
+                    "trailing commas are not allowed",
+                    "remove the comma after the last element"
+                )
+                break
+            }
+        }
+        let close = try this.Expect(closing, closingDescription)
+        return ok(Bracketed{first: elements.first, start: close.start, end: close.end})
+    }
+
+    /// Список в скобках: `( a, b )`, `[ a ]`, `<T>` или `{ a, b }` у значения.
+    function Result<Bracketed, ParseAbort> ParseBracketed(
+        exclusive this,
+        TokenKind opening,
+        Text openingDescription,
+        TokenKind closing,
+        Text closingDescription,
+        ListElement element
+    )
+    {
+        let open = try this.Expect(opening, openingDescription)
+        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth + 1
+        let result = this.ParseCommaSeparated(closing, closingDescription, element)
+        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth - 1
+        let list = try result
+        return ok(Bracketed{first: list.first, start: open.start, end: list.end})
+    }
+
+    /// `(` ... `)` с элементами через запятую.
+    function Result<Bracketed, ParseAbort> ParseParenthesized(
+        exclusive this,
+        ListElement element
+    )
+    {
+        return this.ParseBracketed(
+            TokenKind.LeftParenthesis,
+            "`(`",
+            TokenKind.RightParenthesis,
+            "`)`",
+            element
+        )
+    }
+
+    /// `{`, затем по элементу на строку до `}`: поля структуры, варианты, регистры,
+    /// разрешения, команды `assembly`, методы контракта.
+    function Result<Bracketed, ParseAbort> ParseBracedLines(exclusive this, LineElement element)
+    {
+        this.SkipLineBreaks()
+        let open = try this.Expect(TokenKind.LeftBrace, "`{`")
+        var elements = NodeList{first: NoNode, last: NoNode}
+        loop
+        {
+            this.SkipLineBreaks()
+            let token = this.Current()
+            if (token.kind == TokenKind.RightBrace)
+            {
+                let close = this.Advance()
+                return ok(Bracketed{first: elements.first, start: open.start, end: close.end})
+            }
+            if (token.kind == TokenKind.EndOfFile)
+            {
+                this.ReportExpected("`}` to close the block")
+                return ok(Bracketed{first: elements.first, start: open.start, end: token.end})
+            }
+            let checkpoint = this.TakeCheckpoint()
+            match (this.ParseLineElement(element))
+            {
+                Ok(parsed) =>
+                {
+                    match (this.ExpectEndOfLine())
+                    {
+                        Ok(_) => this.Append(elements, parsed)
+                        Error(_) => this.RecoverFromStatementError(checkpoint)
+                    }
+                }
+                Error(_) => this.RecoverFromStatementError(checkpoint)
+            }
+        }
+    }
+
+    /// Имя через точки: `engine.collections.Array`.
+    function Result<index, ParseAbort> ParsePath(exclusive this)
+    {
+        let first = try this.ExpectIdentifier()
+        var segments = NodeList{first: NoNode, last: NoNode}
+        this.Append(segments, first)
+        while (this.Eat(TokenKind.Dot))
+        {
+            let segment = try this.ExpectIdentifier()
+            this.Append(segments, segment)
+        }
+        var path = Blank(NodeKind.Path, this.nodes[first].start, this.nodes[segments.last].end)
+        path.list = segments.first
+        return ok(this.Push(path))
+    }
+}

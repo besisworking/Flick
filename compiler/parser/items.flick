@@ -1,0 +1,949 @@
+module compiler.parser
+
+import compiler.lexer.Keyword
+import compiler.lexer.Token
+import compiler.lexer.TokenKind
+import compiler.syntax.Blank
+import compiler.syntax.Blending
+import compiler.syntax.EffectKind
+import compiler.syntax.EffectWord
+import compiler.syntax.Faces
+import compiler.syntax.FunctionKind
+import compiler.syntax.NodeKind
+import compiler.syntax.NoNode
+import compiler.syntax.OverloadedOperator
+import compiler.syntax.Passing
+import compiler.syntax.RegisterAccess
+import compiler.syntax.ShaderStage
+
+// Объявления верхнего уровня: функции, структуры, перечисления, регистры, `extend`,
+// контракты — так же, как `crates/parser/src/items.rs`.
+
+/// Бит эффекта в наборе уже встреченных.
+realtime function uint32 EffectBit(EffectKind effect)
+{
+    return match (effect)
+    {
+        Realtime => 1
+        MayBlock => 2
+        TouchesHardware => 4
+        CompileTime => 8
+        InterruptHandler => 16
+    }
+}
+
+/// Число `kernel(64)` без `_`, если это десятичное число от 1 до 2³² − 1.
+realtime function Option<uint32> GroupSizeOf(Text written)
+{
+    mutable uint64 value = 0
+    mutable boolean hasDigit = false
+    for (let byte in written.Bytes())
+    {
+        if (byte == 0x5F)
+        {
+            continue
+        }
+        if (byte < 0x30 || byte > 0x39)
+        {
+            return Option.None
+        }
+        value = value * 10 + uint64.From(byte - 0x30)
+        if (value > 0xFFFFFFFF)
+        {
+            return Option.None
+        }
+        hasDigit = true
+    }
+    if (!hasDigit || value == 0)
+    {
+        return Option.None
+    }
+    return Option.Some(uint32.FromWrapping(value))
+}
+
+extend Parser
+{
+    function Result<index, ParseAbort> ParseItem(exclusive this)
+    {
+        let documentation = this.DocumentationBefore(this.CurrentIndex())
+        let start = this.Current().start
+        let publicToken = this.Current()
+        let isPublic = this.EatKeyword(Keyword.Public)
+        let token = this.Current()
+        let declaration = try this.ParseDeclaration(token)
+        if (isPublic)
+        {
+            match (this.nodes[declaration].kind)
+            {
+                Import => this.ReportPublicNotAllowed(publicToken.start, publicToken.end, "")
+                HardwarePermissions =>
+                {
+                    this.ReportPublicNotAllowed(publicToken.start, publicToken.end, "")
+                }
+                Extend =>
+                {
+                    this.ReportPublicNotAllowed(
+                        publicToken.start,
+                        publicToken.end,
+                        "mark each method inside `extend` as `public` instead"
+                    )
+                }
+                _ => {}
+            }
+        }
+        let end = this.PreviousEnd()
+        try this.ExpectEndOfLine()
+        var item = Blank(NodeKind.Item(isPublic), start, end)
+        item.first = declaration
+        item.second = documentation
+        return ok(this.Push(item))
+    }
+
+    function void ReportPublicNotAllowed(exclusive this, index start, index end, Text help)
+    {
+        this.Report(start, end, "`public` cannot be applied to this declaration", help)
+    }
+
+    /// Объявление, которое начинается с `token` (`public` уже прочитано).
+    function Result<index, ParseAbort> ParseDeclaration(exclusive this, Token token)
+    {
+        match (token.kind)
+        {
+            Keyword(keyword) =>
+            {
+                match (keyword)
+                {
+                    Import =>
+                    {
+                        this.Skip()
+                        let path = try this.ParsePath()
+                        var importNode = Blank(NodeKind.Import, token.start, this.PreviousEnd())
+                        importNode.first = path
+                        return ok(this.Push(importNode))
+                    }
+                    Struct => return this.ParseStruct(false)
+                    Enum => return this.ParseEnum(false)
+                    Type => return this.ParseTypeAlias()
+                    Distinct => return this.ParseTypeAlias()
+                    Constant => return this.ParseConstant()
+                    Registers => return this.ParseRegisters()
+                    HardwarePermissions => return this.ParseHardwarePermissions()
+                    Module =>
+                    {
+                        this.Report(
+                            token.start,
+                            token.end,
+                            "a file can only have one `module` declaration",
+                            "the `module` declaration must be the first line of the file"
+                        )
+                        return error(ParseAbort.Abort)
+                    }
+                    Function => return this.ParseFunction()
+                    Task => return this.ParseFunction()
+                    Extend => return this.ParseExtend()
+                    Contract => return this.ParseContract(false)
+                    _ =>
+                    {
+                        if (IsEffect(token.kind))
+                        {
+                            return this.ParseFunction()
+                        }
+                        return error(this.ErrorExpected("a declaration"))
+                    }
+                }
+            }
+            Identifier =>
+            {
+                let word = this.TextOf(token)
+                // `resource` — слово только перед `struct`, `enum` и `contract`.
+                let next = this.Nth(1).kind
+                if (word == "resource")
+                {
+                    if (IsKeyword(next, Keyword.Struct))
+                    {
+                        this.Skip()
+                        return this.ParseStruct(true)
+                    }
+                    if (IsKeyword(next, Keyword.Contract))
+                    {
+                        this.Skip()
+                        return this.ParseContract(true)
+                    }
+                    if (IsKeyword(next, Keyword.Enum))
+                    {
+                        this.Skip()
+                        return this.ParseEnum(true)
+                    }
+                }
+                if (this.IsCleanupWord() || this.IsKernelWord() || this.IsOperatorWord() ||
+                    this.IsShaderWord())
+                {
+                    return this.ParseFunction()
+                }
+                // `test` и `benchmark` — слова только перед именем: `test Name` и блок.
+                if (word == "test" && next == TokenKind.Identifier)
+                {
+                    return this.ParseTest(FunctionKind.Test)
+                }
+                if (word == "benchmark" && next == TokenKind.Identifier)
+                {
+                    return this.ParseTest(FunctionKind.Benchmark)
+                }
+                return error(this.ErrorExpected("a declaration"))
+            }
+            _ => return error(this.ErrorExpected("a declaration"))
+        }
+    }
+
+    // ----- Структуры и перечисления -----
+
+    function Result<index, ParseAbort> ParseStruct(exclusive this, boolean isResource)
+    {
+        let start = this.Advance().start
+        let name = try this.ExpectIdentifier()
+        let typeParameters = try this.ParseTypeParameters()
+        let fields = try this.ParseBracedLines(LineElement.Field)
+        var declaration = Blank(NodeKind.Struct(isResource), start, this.PreviousEnd())
+        declaration.first = name
+        declaration.second = typeParameters
+        declaration.list = fields.first
+        return ok(this.Push(declaration))
+    }
+
+    function Result<index, ParseAbort> ParseField(exclusive this)
+    {
+        let start = this.Current().start
+        let isPublic = this.EatKeyword(Keyword.Public)
+        let fieldType = try this.ParseType()
+        let name = try this.ExpectIdentifier()
+        var field = Blank(NodeKind.Field(isPublic), start, this.PreviousEnd())
+        field.first = fieldType
+        field.second = name
+        return ok(this.Push(field))
+    }
+
+    function Result<index, ParseAbort> ParseEnum(exclusive this, boolean isResource)
+    {
+        let start = this.Advance().start
+        let name = try this.ExpectIdentifier()
+        let typeParameters = try this.ParseTypeParameters()
+        let variants = try this.ParseBracedLines(LineElement.Variant)
+        var declaration = Blank(NodeKind.Enum(isResource), start, this.PreviousEnd())
+        declaration.first = name
+        declaration.second = typeParameters
+        declaration.list = variants.first
+        return ok(this.Push(declaration))
+    }
+
+    function Result<index, ParseAbort> ParseEnumVariant(exclusive this)
+    {
+        let name = try this.ExpectIdentifier()
+        mutable index payload = NoNode
+        if (this.At(TokenKind.LeftParenthesis))
+        {
+            payload = (try this.ParseParenthesized(ListElement.VariantField)).first
+        }
+        var variant = Blank(NodeKind.Variant, this.nodes[name].start, this.PreviousEnd())
+        variant.first = name
+        variant.list = payload
+        return ok(this.Push(variant))
+    }
+
+    /// Данные варианта: тип с именем (`int32 deltaX`) или только тип (`KeyCode`).
+    function Result<index, ParseAbort> ParseVariantField(exclusive this)
+    {
+        let start = this.Current().start
+        let fieldType = try this.ParseType()
+        mutable index name = NoNode
+        if (this.At(TokenKind.Identifier))
+        {
+            name = try this.ExpectIdentifier()
+        }
+        var field = Blank(NodeKind.VariantField, start, this.PreviousEnd())
+        field.first = fieldType
+        field.second = name
+        return ok(this.Push(field))
+    }
+
+    // ----- Типы и константы -----
+
+    function Result<index, ParseAbort> ParseTypeAlias(exclusive this)
+    {
+        let start = this.Current().start
+        let isDistinct = this.EatKeyword(Keyword.Distinct)
+        let _ = try this.ExpectKeyword(Keyword.Type, "`type`")
+        let name = try this.ExpectIdentifier()
+        let typeParameters = try this.ParseTypeParameters()
+        let _ = try this.Expect(TokenKind.Assign, "`=`")
+        this.SkipLineBreaks()
+        let aliased = try this.ParseType()
+        var declaration = Blank(NodeKind.TypeAlias(isDistinct), start, this.PreviousEnd())
+        declaration.first = name
+        declaration.second = typeParameters
+        declaration.third = aliased
+        return ok(this.Push(declaration))
+    }
+
+    function Result<index, ParseAbort> ParseConstant(exclusive this)
+    {
+        let start = this.Advance().start
+        let constantType = try this.ParseType()
+        let name = try this.ExpectIdentifier()
+        let _ = try this.Expect(TokenKind.Assign, "`=`")
+        this.SkipLineBreaks()
+        let value = try this.ParseExpression()
+        var declaration = Blank(NodeKind.Constant, start, this.PreviousEnd())
+        declaration.first = constantType
+        declaration.second = name
+        declaration.third = value
+        return ok(this.Push(declaration))
+    }
+
+    // ----- Функции -----
+
+    function Result<index, ParseAbort> ParseFunction(exclusive this)
+    {
+        let declaration = try this.ParseFunctionSignature()
+        let body = try this.ParseBlock()
+        this.nodes[declaration].third = body
+        this.nodes[declaration].end = this.PreviousEnd()
+        return ok(declaration)
+    }
+
+    /// Всё, кроме тела: особые слова, эффекты, `function`/`task`, тип результата, имя,
+    /// параметры. Тела нет — его читает `ParseFunction` (у методов контракта его нет).
+    function Result<index, ParseAbort> ParseFunctionSignature(exclusive this)
+    {
+        let start = this.Current().start
+        var modifiers = NodeList{first: NoNode, last: NoNode}
+        // `kernel(64)` — слово только здесь: ядро видеокарты и размер группы.
+        if (this.IsKernelWord())
+        {
+            let kernel = try this.ParseKernelDeclaration()
+            this.Append(modifiers, kernel)
+        }
+        // `vertex` / `fragment` — слова только перед `function`.
+        match (this.ShaderWord())
+        {
+            Some(stage) =>
+            {
+                let shader = try this.ParseShaderDeclaration(stage)
+                this.Append(modifiers, shader)
+            }
+            None => {}
+        }
+        // `operator(*)` — слово только перед методом математического типа.
+        if (this.IsOperatorWord())
+        {
+            let operator = try this.ParseOperatorDeclaration()
+            this.Append(modifiers, operator)
+        }
+        // `cleanup` — слово только перед `function` (или эффектами) метода.
+        mutable boolean isCleanup = this.IsCleanupWord()
+        if (isCleanup)
+        {
+            this.Skip()
+        }
+        mutable uint32 seenEffects = 0
+        loop
+        {
+            match (EffectOf(this.Current().kind))
+            {
+                Some(effect) =>
+                {
+                    let token = this.Advance()
+                    if ((seenEffects & EffectBit(effect)) != 0)
+                    {
+                        this.ReportQuoted(
+                            token.start,
+                            token.end,
+                            "duplicate `",
+                            EffectWord(effect),
+                            "`",
+                            ""
+                        )
+                    }
+                    else
+                    {
+                        seenEffects = seenEffects | EffectBit(effect)
+                        let node = Blank(NodeKind.Effect(effect), token.start, token.end)
+                        this.Append(modifiers, this.Push(node))
+                    }
+                }
+                None => break
+            }
+        }
+        // `may_block cleanup function ...` — слово можно писать и после эффектов.
+        if (!isCleanup && this.IsCleanupWord())
+        {
+            isCleanup = true
+            this.Skip()
+        }
+        mutable FunctionKind kind = FunctionKind.Function
+        if (this.EatKeyword(Keyword.Function))
+        {
+            kind = FunctionKind.Function
+        }
+        else if (this.EatKeyword(Keyword.Task))
+        {
+            kind = FunctionKind.Task
+        }
+        else
+        {
+            return error(this.ErrorExpected("`function` or `task`"))
+        }
+        let returnType = try this.ParseType()
+        let name = try this.ExpectIdentifier()
+        let typeParameters = try this.ParseTypeParameters()
+        let elements = try this.ParseParenthesized(ListElement.Parameter)
+
+        // `this` — только первым и только у метода в `extend`; иначе — ошибка, и его нет.
+        var parameters = NodeList{first: NoNode, last: NoNode}
+        mutable index element = elements.first
+        mutable index position = 0
+        while (element != NoNode)
+        {
+            let following = this.nodes[element].next
+            match (this.nodes[element].kind)
+            {
+                Receiver(_) =>
+                {
+                    let receiver = this.nodes[element]
+                    if (!this.isInsideExtend)
+                    {
+                        this.Report(
+                            receiver.start,
+                            receiver.end,
+                            "`this` can only be a parameter of a method inside `extend`",
+                            "declare methods in a block `extend TypeName { ... }`"
+                        )
+                    }
+                    else if (position != 0)
+                    {
+                        this.Report(
+                            receiver.start,
+                            receiver.end,
+                            "`this` must be the first parameter",
+                            ""
+                        )
+                    }
+                    else
+                    {
+                        this.Append(parameters, element)
+                    }
+                }
+                _ => this.Append(parameters, element)
+            }
+            element = following
+            position = position + 1
+        }
+        var declaration = Blank(
+            NodeKind.Function(kind, false, isCleanup),
+            start,
+            this.PreviousEnd()
+        )
+        declaration.first = returnType
+        declaration.second = name
+        declaration.fourth = typeParameters
+        declaration.list = parameters.first
+        declaration.modifiers = modifiers.first
+        return ok(this.Push(declaration))
+    }
+
+    function boolean IsOperatorWord(this)
+    {
+        return this.AtWord("operator") && this.Nth(1).kind == TokenKind.LeftParenthesis
+    }
+
+    /// `operator(+)`, `operator(-)`, `operator(*)`, `operator(/)`.
+    function Result<index, ParseAbort> ParseOperatorDeclaration(exclusive this)
+    {
+        let start = this.Advance().start
+        let _ = try this.Expect(TokenKind.LeftParenthesis, "`(`")
+        mutable OverloadedOperator operator = OverloadedOperator.Add
+        match (this.Current().kind)
+        {
+            Plus => operator = OverloadedOperator.Add
+            Minus => operator = OverloadedOperator.Subtract
+            Asterisk => operator = OverloadedOperator.Multiply
+            Slash => operator = OverloadedOperator.Divide
+            _ => return error(this.ErrorExpected("`+`, `-`, `*` or `/`"))
+        }
+        this.Skip()
+        let _ = try this.Expect(TokenKind.RightParenthesis, "`)`")
+        return ok(this.Push(Blank(NodeKind.Operator(operator), start, this.PreviousEnd())))
+    }
+
+    /// `vertex function`, `fragment function` или `fragment(...) function`.
+    function Option<ShaderStage> ShaderWord(this)
+    {
+        let token = this.Current()
+        let next = this.Nth(1).kind
+        if (token.kind != TokenKind.Identifier ||
+            (!IsKeyword(next, Keyword.Function) && next != TokenKind.LeftParenthesis))
+        {
+            return Option.None
+        }
+        let word = this.TextOf(token)
+        if (word == "vertex")
+        {
+            return Option.Some(ShaderStage.Vertex)
+        }
+        if (word == "fragment")
+        {
+            return Option.Some(ShaderStage.Fragment)
+        }
+        return Option.None
+    }
+
+    function boolean IsShaderWord(this)
+    {
+        return match (this.ShaderWord())
+        {
+            Some(_) => true
+            None => false
+        }
+    }
+
+    /// Настройка шейдера `blend: alpha`: узел `Argument` с именем и значением.
+    function Result<index, ParseAbort> ParseShaderSetting(exclusive this)
+    {
+        let name = try this.Expect(
+            TokenKind.Identifier,
+            "a drawing setting (`blend`, `faces`, `instance`)"
+        )
+        let _ = try this.Expect(TokenKind.Colon, "`:`")
+        let value = try this.Expect(TokenKind.Identifier, "the value of the setting")
+        var setting = Blank(NodeKind.Argument(false), name.start, value.end)
+        setting.first = this.NameNode(name)
+        setting.second = this.NameNode(value)
+        return ok(this.Push(setting))
+    }
+
+    /// `fragment(blend: alpha, faces: front)`: настройки рисования — слово и значение.
+    function Result<index, ParseAbort> ParseShaderDeclaration(exclusive this, ShaderStage stage)
+    {
+        let word = this.Advance()
+        mutable Blending blending = Blending.Replace
+        mutable Faces faces = Faces.Both
+        mutable index instance = NoNode
+        if (this.Current().kind != TokenKind.LeftParenthesis)
+        {
+            let shader = Blank(NodeKind.Shader(stage, blending, faces), word.start, word.end)
+            return ok(this.Push(shader))
+        }
+        let settings = try this.ParseParenthesized(ListElement.ShaderSetting)
+        mutable index setting = settings.first
+        while (setting != NoNode)
+        {
+            let node = this.nodes[setting]
+            let name = this.NodeText(node.first)
+            let value = this.NodeText(node.second)
+            if (this.IsSettingBefore(settings.first, setting, name))
+            {
+                this.ReportQuoted(node.start, node.end, "`", name, "` is set twice", "")
+            }
+            else if (stage == ShaderStage.Vertex)
+            {
+                if (name == "instance")
+                {
+                    let valueNode = this.nodes[node.second]
+                    instance = this.Push(Blank(NodeKind.Name, valueNode.start, valueNode.end))
+                }
+                else
+                {
+                    this.ReportQuoted(
+                        node.start,
+                        node.end,
+                        "a vertex shader has no setting `",
+                        name,
+                        "`",
+                        "a vertex shader has only `instance: parameter` (drawing with copies); blending and faces are settings of the fragment shader"
+                    )
+                }
+            }
+            else if (name == "blend")
+            {
+                if (value == "replace")
+                {
+                    blending = Blending.Replace
+                }
+                else if (value == "alpha")
+                {
+                    blending = Blending.Alpha
+                }
+                else if (value == "add")
+                {
+                    blending = Blending.Add
+                }
+                else
+                {
+                    this.ReportQuoted(
+                        node.start,
+                        node.end,
+                        "unknown blending `",
+                        value,
+                        "`",
+                        "`blend: replace`, `blend: alpha` or `blend: add`"
+                    )
+                }
+            }
+            else if (name == "faces")
+            {
+                if (value == "both")
+                {
+                    faces = Faces.Both
+                }
+                else if (value == "front")
+                {
+                    faces = Faces.Front
+                }
+                else
+                {
+                    this.ReportQuoted(
+                        node.start,
+                        node.end,
+                        "unknown faces `",
+                        value,
+                        "`",
+                        "`faces: both` or `faces: front`"
+                    )
+                }
+            }
+            else
+            {
+                this.ReportQuoted(
+                    node.start,
+                    node.end,
+                    "unknown drawing setting `",
+                    name,
+                    "`",
+                    "a fragment shader has `blend` and `faces`"
+                )
+            }
+            setting = node.next
+        }
+        var shader = Blank(NodeKind.Shader(stage, blending, faces), word.start, settings.end)
+        shader.first = instance
+        return ok(this.Push(shader))
+    }
+
+    /// Текст узла (имени) из исходника.
+    function Text NodeText(this, index node)
+    {
+        return this.source.Part(this.nodes[node].start, this.nodes[node].end)
+    }
+
+    /// Есть ли до настройки `setting` списка `first` настройка с именем `name`.
+    function boolean IsSettingBefore(this, index first, index setting, Text name)
+    {
+        mutable index current = first
+        while (current != setting)
+        {
+            if (this.NodeText(this.nodes[current].first) == name)
+            {
+                return true
+            }
+            current = this.nodes[current].next
+        }
+        return false
+    }
+
+    function boolean IsKernelWord(this)
+    {
+        return this.AtWord("kernel") && this.Nth(1).kind == TokenKind.LeftParenthesis
+    }
+
+    function Result<index, ParseAbort> ParseKernelSize(exclusive this)
+    {
+        let token = this.Current()
+        if (token.kind != TokenKind.IntegerLiteral)
+        {
+            return error(this.ErrorExpected("the number of threads in a group"))
+        }
+        this.Skip()
+        return ok(this.Push(Blank(NodeKind.NumberLiteral, token.start, token.end)))
+    }
+
+    /// `kernel(64)`, `kernel(8, 8)`, `kernel(4, 4, 4)`.
+    function Result<index, ParseAbort> ParseKernelDeclaration(exclusive this)
+    {
+        let start = this.Advance().start
+        let sizes = try this.ParseParenthesized(ListElement.KernelSize)
+        let end = this.PreviousEnd()
+        var groupSize = NodeList{first: NoNode, last: NoNode}
+        mutable index dimensionCount = 0
+        mutable index size = sizes.first
+        while (size != NoNode)
+        {
+            let node = this.nodes[size]
+            match (GroupSizeOf(this.source.Part(node.start, node.end)))
+            {
+                Some(value) =>
+                {
+                    let sizeNode = Blank(NodeKind.KernelSize(value), node.start, node.end)
+                    this.Append(groupSize, this.Push(sizeNode))
+                    dimensionCount = dimensionCount + 1
+                }
+                None =>
+                {
+                    this.Report(
+                        node.start,
+                        node.end,
+                        "a group size is a positive decimal number",
+                        ""
+                    )
+                }
+            }
+            size = node.next
+        }
+        if (dimensionCount < 1 || dimensionCount > 3)
+        {
+            this.Report(
+                start,
+                end,
+                "a kernel group has 1, 2 or 3 dimensions: `kernel(64)`, `kernel(8, 8)`",
+                ""
+            )
+        }
+        var kernel = Blank(NodeKind.Kernel, start, end)
+        kernel.list = groupSize.first
+        return ok(this.Push(kernel))
+    }
+
+    function boolean IsCleanupWord(this)
+    {
+        let next = this.Nth(1).kind
+        return this.AtWord("cleanup") && (IsKeyword(next, Keyword.Function) || IsEffect(next))
+    }
+
+    /// `test SumOfSquaresIsCorrect { ... }` или `benchmark SortingTenThousand { ... }`:
+    /// функция без параметров и без результата (типа результата у узла нет — это `void`).
+    function Result<index, ParseAbort> ParseTest(exclusive this, FunctionKind kind)
+    {
+        let start = this.Advance().start
+        let name = try this.ExpectIdentifier()
+        // `test Name stops`: слово только здесь.
+        let expectsStop = kind == FunctionKind.Test && this.AtWord("stops")
+        if (expectsStop)
+        {
+            this.Skip()
+        }
+        let body = try this.ParseBlock()
+        var declaration = Blank(
+            NodeKind.Function(kind, expectsStop, false),
+            start,
+            this.PreviousEnd()
+        )
+        declaration.second = name
+        declaration.third = body
+        return ok(this.Push(declaration))
+    }
+
+    /// `extend Vector3 { ... }` или `extend Box<T> fulfills Shape { ... }`.
+    function Result<index, ParseAbort> ParseExtend(exclusive this)
+    {
+        let extendToken = this.Advance()
+        if (this.isInsideExtend)
+        {
+            this.Report(extendToken.start, extendToken.end, "`extend` cannot be nested", "")
+        }
+        let typeName = try this.ExpectIdentifier()
+        let typeParameters = try this.ParseTypeParameters()
+        var contracts = NodeList{first: NoNode, last: NoNode}
+        if (this.EatKeyword(Keyword.Fulfills))
+        {
+            loop
+            {
+                let contractName = try this.ExpectIdentifier()
+                this.Append(contracts, contractName)
+                if (!this.Eat(TokenKind.Comma))
+                {
+                    break
+                }
+            }
+        }
+        this.SkipLineBreaks()
+        let _ = try this.Expect(TokenKind.LeftBrace, "`{`")
+        let members = this.ParseExtendMembers()
+        var methods = NodeList{first: NoNode, last: NoNode}
+        mutable index member = members
+        while (member != NoNode)
+        {
+            let node = this.nodes[member]
+            match (this.nodes[node.first].kind)
+            {
+                Function(_, _, _) => this.Append(methods, member)
+                _ =>
+                {
+                    this.Report(
+                        node.start,
+                        node.end,
+                        "only functions can be declared inside `extend`",
+                        ""
+                    )
+                }
+            }
+            member = node.next
+        }
+        var declaration = Blank(NodeKind.Extend, extendToken.start, this.PreviousEnd())
+        declaration.first = typeName
+        declaration.second = typeParameters
+        declaration.third = contracts.first
+        declaration.list = methods.first
+        return ok(this.Push(declaration))
+    }
+
+    /// `contract Shape { function float32 Area(this) }`: по подписи метода на строку.
+    function Result<index, ParseAbort> ParseContract(exclusive this, boolean isResource)
+    {
+        let start = this.Advance().start
+        let name = try this.ExpectIdentifier()
+        let wasInsideExtend = this.isInsideExtend
+        this.isInsideExtend = true
+        let methods = this.ParseBracedLines(LineElement.ContractMethod)
+        this.isInsideExtend = wasInsideExtend
+        let list = try methods
+        var declaration = Blank(NodeKind.Contract(isResource), start, this.PreviousEnd())
+        declaration.first = name
+        declaration.list = list.first
+        return ok(this.Push(declaration))
+    }
+
+    /// Параметр (`exclusive Projectile projectile`) или `this` метода (`exclusive this`).
+    function Result<index, ParseAbort> ParseParameter(exclusive this)
+    {
+        let start = this.Current().start
+        let passing = PassingOf(this.Current().kind)
+        if (passing != Passing.Default)
+        {
+            this.Skip()
+        }
+        let receiver = this.Current()
+        if (this.EatKeyword(Keyword.This))
+        {
+            return ok(this.Push(Blank(NodeKind.Receiver(passing), start, receiver.end)))
+        }
+        let parameterType = try this.ParseType()
+        let name = try this.ExpectIdentifier()
+        var parameter = Blank(NodeKind.Parameter(passing), start, this.PreviousEnd())
+        parameter.first = parameterType
+        parameter.second = name
+        return ok(this.Push(parameter))
+    }
+
+    // ----- Железо -----
+
+    function Result<index, ParseAbort> ParseHardwarePermissions(exclusive this)
+    {
+        let start = this.Advance().start
+        let permissions = try this.ParseBracedLines(LineElement.Permission)
+        var declaration = Blank(NodeKind.HardwarePermissions, start, this.PreviousEnd())
+        declaration.list = permissions.first
+        return ok(this.Push(declaration))
+    }
+
+    function Result<index, ParseAbort> ParseRegisters(exclusive this)
+    {
+        let start = this.Advance().start
+        let name = try this.ExpectIdentifier()
+        let registerLines = try this.ParseBracedLines(LineElement.Register)
+        var declaration = Blank(NodeKind.Registers, start, this.PreviousEnd())
+        declaration.first = name
+        declaration.list = registerLines.first
+        return ok(this.Push(declaration))
+    }
+
+    function Result<index, ParseAbort> ParseRegister(exclusive this)
+    {
+        let start = this.Current().start
+        mutable RegisterAccess access = RegisterAccess.ReadWrite
+        if (this.AtKeyword(Keyword.ReadOnly))
+        {
+            access = RegisterAccess.ReadOnly
+        }
+        else if (this.AtKeyword(Keyword.WriteOnly))
+        {
+            access = RegisterAccess.WriteOnly
+        }
+        else if (this.AtKeyword(Keyword.WriteOneToClear))
+        {
+            access = RegisterAccess.WriteOneToClear
+        }
+        if (access != RegisterAccess.ReadWrite)
+        {
+            this.Skip()
+        }
+        let registerType = try this.ParseType()
+        let name = try this.ExpectIdentifier()
+        let _ = try this.ExpectWord("at", "`at` and the register offset")
+        let offset = try this.ParseNumberLiteral()
+        mutable index end = this.PreviousEnd()
+        // Поля необязательны: без `{` на следующей строке перевод строки остаётся концом
+        // объявления.
+        let checkpoint = this.TakeCheckpoint()
+        this.SkipLineBreaks()
+        mutable index fields = NoNode
+        if (this.At(TokenKind.LeftBrace))
+        {
+            let braced = try this.ParseBracedLines(LineElement.BitField)
+            fields = braced.first
+            end = braced.end
+        }
+        else
+        {
+            this.Restore(checkpoint)
+        }
+        var register = Blank(NodeKind.Register(access), start, end)
+        register.first = registerType
+        register.second = name
+        register.third = offset
+        register.list = fields
+        return ok(this.Push(register))
+    }
+
+    function Result<index, ParseAbort> ParseBitField(exclusive this)
+    {
+        // `bit`, `bits` и `at` — слова только здесь: в остальном коде это обычные имена.
+        let keyword = this.Current()
+        mutable boolean isRange = false
+        if (this.AtWord("bit"))
+        {
+            isRange = false
+        }
+        else if (this.AtWord("bits"))
+        {
+            isRange = true
+        }
+        else
+        {
+            return error(this.ErrorExpected("`bit` or `bits`"))
+        }
+        this.Skip()
+        let name = try this.ExpectIdentifier()
+        let _ = try this.ExpectWord("at", "`at` and the bit position")
+        let first = try this.ParseNumberLiteral()
+        mutable index last = NoNode
+        if (isRange)
+        {
+            let _ = try this.Expect(TokenKind.DotDot, "`..` between the first and the last bit")
+            last = try this.ParseNumberLiteral()
+        }
+        var field = Blank(NodeKind.BitField(isRange), keyword.start, this.PreviousEnd())
+        field.first = name
+        field.second = first
+        field.third = last
+        return ok(this.Push(field))
+    }
+
+    function Result<index, ParseAbort> ParseNumberLiteral(exclusive this)
+    {
+        let token = this.Current()
+        if (token.kind == TokenKind.IntegerLiteral)
+        {
+            this.Skip()
+            return ok(this.Push(Blank(NodeKind.NumberLiteral, token.start, token.end)))
+        }
+        return error(this.ErrorExpected("an integer"))
+    }
+}

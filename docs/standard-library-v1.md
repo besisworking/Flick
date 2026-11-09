@@ -652,6 +652,7 @@ function Result<PlayerState, ByteReadError> ReadPlayer(exclusive ByteReader pack
 | `AppendFloat64(value)`, `AppendFloat32(value)` | дробное кратчайшими цифрами, которые читаются обратно в то же число до бита (`0.1`, а не `0.1000000000000000055…`; у `float32` — по его точности), в записи JavaScript и JSON: `100`, `1.5e-7`, `1e+21`, `-0`. Цифры ищутся точно (большие целые, алгоритм Бёргера — Дибвига), ровно посередине — чётная. Сверено с Python и numpy на 1254 числах |
 | `ByteCount()`, `ByteCapacity()`, `Clear()` | сколько собрано, сколько помещается, начать заново |
 | `RemoveLastCharacter()` | убирает последний символ (все его байты UTF-8) — Backspace в поле ввода; `false` — пусто |
+| `Truncate(byteCount)` | оставляет первые `byteCount` байтов (граница символа, например прежний `ByteCount()`) — отмена добавленного после |
 | `ToText(frame)` | `Result<Text, TextError>`: копия собранного в регионе |
 
 ```flick

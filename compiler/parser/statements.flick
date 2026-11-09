@@ -1,0 +1,514 @@
+module compiler.parser
+
+import compiler.lexer.Keyword
+import compiler.lexer.Token
+import compiler.lexer.TokenKind
+import compiler.syntax.AssemblyOperandKind
+import compiler.syntax.Blank
+import compiler.syntax.NodeKind
+import compiler.syntax.NoNode
+import compiler.syntax.Passing
+
+// Блоки и команды — так же, как `crates/parser/src/statements.rs`.
+
+extend Parser
+{
+    /// Блок в фигурных скобках. Открывающая скобка может стоять на следующей строке.
+    function Result<index, ParseAbort> ParseBlock(exclusive this)
+    {
+        this.SkipLineBreaks()
+        let open = try this.Expect(TokenKind.LeftBrace, "`{`")
+        var statements = NodeList{first: NoNode, last: NoNode}
+        mutable index end = 0
+        loop
+        {
+            this.SkipLineBreaks()
+            let token = this.Current()
+            if (token.kind == TokenKind.RightBrace)
+            {
+                end = this.Advance().end
+                break
+            }
+            if (token.kind == TokenKind.EndOfFile)
+            {
+                this.ReportExpected("`}` to close the block")
+                end = token.end
+                break
+            }
+            let checkpoint = this.TakeCheckpoint()
+            match (this.ParseStatement())
+            {
+                Ok(statement) => this.Append(statements, statement)
+                Error(_) => this.RecoverFromStatementError(checkpoint)
+            }
+        }
+        var block = Blank(NodeKind.Block, open.start, end)
+        block.list = statements.first
+        return ok(this.Push(block))
+    }
+
+    /// `return [значение]`, `break`, `continue` — без конца строки (так их пишут и веткой
+    /// `match`: `Error(_) => return 0`).
+    function Result<index, ParseAbort> ParseExit(exclusive this)
+    {
+        let token = this.Advance()
+        if (IsKeyword(token.kind, Keyword.Break))
+        {
+            return ok(this.Push(Blank(NodeKind.Break, token.start, token.end)))
+        }
+        if (IsKeyword(token.kind, Keyword.Continue))
+        {
+            return ok(this.Push(Blank(NodeKind.Continue, token.start, token.end)))
+        }
+        let next = this.Current().kind
+        mutable index value = NoNode
+        if (next != TokenKind.Newline &&
+            next != TokenKind.RightBrace &&
+            next != TokenKind.EndOfFile)
+        {
+            value = try this.ParseExpression()
+        }
+        var exit = Blank(NodeKind.Return, token.start, this.PreviousEnd())
+        exit.first = value
+        return ok(this.Push(exit))
+    }
+
+    /// Одна команда вместе с концом строки.
+    function Result<index, ParseAbort> ParseStatement(exclusive this)
+    {
+        let token = this.Current()
+        let statement = try this.ParseStatementKind(token)
+        let end = this.PreviousEnd()
+        try this.ExpectEndOfLine()
+        this.nodes[statement].start = token.start
+        this.nodes[statement].end = end
+        return ok(statement)
+    }
+
+    function Result<index, ParseAbort> ParseStatementKind(
+        exclusive this,
+        Token token
+    )
+    {
+        match (token.kind)
+        {
+            Keyword(keyword) =>
+            {
+                match (keyword)
+                {
+                    Let =>
+                    {
+                        this.Skip()
+                        return this.ParseVariableDeclaration(false, NoNode)
+                    }
+                    Var =>
+                    {
+                        this.Skip()
+                        return this.ParseVariableDeclaration(true, NoNode)
+                    }
+                    Mutable =>
+                    {
+                        this.Skip()
+                        let declaredType = try this.ParseType()
+                        return this.ParseVariableDeclaration(true, declaredType)
+                    }
+                    If => return this.ParseIfStatement()
+                    For => return this.ParseForStatement()
+                    While => return this.ParseWhileStatement()
+                    Loop => return this.ParseBlockStatement(NodeKind.Loop)
+                    Hardware => return this.ParseBlockStatement(NodeKind.Hardware)
+                    Parallel => return this.ParseBlockStatement(NodeKind.Parallel)
+                    Region => return this.ParseRegionStatement()
+                    Return => return this.ParseExit()
+                    Break => return this.ParseExit()
+                    Continue => return this.ParseExit()
+                    // `function boolean(int32, int32) less = IsLess`: переменная типа функции.
+                    Function => return this.ParseTypedDeclaration()
+                    Realtime => return this.ParseTypedDeclaration()
+                    MayBlock => return this.ParseTypedDeclaration()
+                    TouchesHardware => return this.ParseTypedDeclaration()
+                    Dynamic => return this.ParseTypedDeclaration()
+                    _ => return this.ParseExpressionOrAssignment()
+                }
+            }
+            Identifier =>
+            {
+                if (this.IsAssemblyStart())
+                {
+                    return this.ParseAssembly()
+                }
+                return this.ParseDeclarationOrExpressionStatement()
+            }
+            _ => return this.ParseExpressionOrAssignment()
+        }
+    }
+
+    /// `loop`, `hardware`, `parallel` и блок.
+    function Result<index, ParseAbort> ParseBlockStatement(exclusive this, NodeKind kind)
+    {
+        let start = this.Advance().start
+        let body = try this.ParseBlock()
+        var statement = Blank(kind, start, this.PreviousEnd())
+        statement.first = body
+        return ok(this.Push(statement))
+    }
+
+    function Result<index, ParseAbort> ParseTypedDeclaration(exclusive this)
+    {
+        let declaredType = try this.ParseType()
+        return this.ParseVariableDeclaration(false, declaredType)
+    }
+
+    // ----- Переменные -----
+
+    /// Продолжение объявления после `let`, `var` или типа: имя, `=` и значение (без
+    /// начального значения переменных нет).
+    function Result<index, ParseAbort> ParseVariableDeclaration(
+        exclusive this,
+        boolean isMutable,
+        index declaredType
+    )
+    {
+        let start = this.Current().start
+        let name = try this.ExpectIdentifier()
+        let _ = try this.Expect(TokenKind.Assign, "`=` (a variable must have an initial value)")
+        this.SkipLineBreaks()
+        let initializer = try this.ParseExpression()
+        var declaration = Blank(NodeKind.VariableDeclaration(isMutable), start, this.PreviousEnd())
+        declaration.first = declaredType
+        declaration.second = name
+        declaration.third = initializer
+        return ok(this.Push(declaration))
+    }
+
+    /// Команда с имени — это `Type name = ...` или выражение. Два имени подряд
+    /// (`float32 distance`) в выражении невозможны: если после типа идёт имя — объявление,
+    /// иначе пробный разбор откатывается.
+    function Result<index, ParseAbort> ParseDeclarationOrExpressionStatement(exclusive this)
+    {
+        let checkpoint = this.TakeCheckpoint()
+        match (this.ParseType())
+        {
+            Ok(declaredType) =>
+            {
+                if (this.At(TokenKind.Identifier))
+                {
+                    return this.ParseVariableDeclaration(false, declaredType)
+                }
+            }
+            Error(_) => {}
+        }
+        this.Restore(checkpoint)
+        return this.ParseExpressionOrAssignment()
+    }
+
+    function Result<index, ParseAbort> ParseExpressionOrAssignment(exclusive this)
+    {
+        let expression = try this.ParseExpression()
+        let target = this.nodes[expression]
+        if (!this.At(TokenKind.Assign))
+        {
+            var statement = Blank(NodeKind.ExpressionStatement, target.start, target.end)
+            statement.first = expression
+            return ok(this.Push(statement))
+        }
+        match (target.kind)
+        {
+            Name => {}
+            Member => {}
+            Index => {}
+            _ =>
+            {
+                this.Report(
+                    target.start,
+                    target.end,
+                    "cannot assign to this expression",
+                    "only a variable, a field or an element can be assigned to"
+                )
+            }
+        }
+        this.Skip()
+        this.SkipLineBreaks()
+        let value = try this.ParseExpression()
+        var assignment = Blank(NodeKind.Assignment, target.start, this.PreviousEnd())
+        assignment.first = expression
+        assignment.second = value
+        return ok(this.Push(assignment))
+    }
+
+    // ----- Условия и циклы -----
+
+    /// Условие в круглых скобках после ключевого слова: `if (...)`, `while (...)`.
+    /// `description` — что ожидалось (`` `(` after `if` ``).
+    function Result<index, ParseAbort> ParseParenthesizedCondition(
+        exclusive this,
+        Text description
+    )
+    {
+        if (!this.At(TokenKind.LeftParenthesis))
+        {
+            return error(this.ErrorExpected(description))
+        }
+        this.Skip()
+        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth + 1
+        let condition = this.ParseExpressionBeforeClose(TokenKind.RightParenthesis, "`)`")
+        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth - 1
+        return condition
+    }
+
+    /// Выражение и закрывающий знак `closing` после него.
+    function Result<index, ParseAbort> ParseExpressionBeforeClose(
+        exclusive this,
+        TokenKind closing,
+        Text description
+    )
+    {
+        let expression = try this.ParseExpression()
+        let _ = try this.Expect(closing, description)
+        return ok(expression)
+    }
+
+    function Result<index, ParseAbort> ParseIfStatement(exclusive this)
+    {
+        let start = this.Advance().start
+        let condition = try this.ParseParenthesizedCondition("`(` after `if`")
+        let thenBlock = try this.ParseBlock()
+        // `else` может стоять на следующей строке после `}`. Если его нет, чтение
+        // возвращается назад, чтобы перевод строки завершил команду.
+        let checkpoint = this.TakeCheckpoint()
+        this.SkipLineBreaks()
+        mutable index elseBranch = NoNode
+        if (this.EatKeyword(Keyword.Else))
+        {
+            if (this.AtKeyword(Keyword.If))
+            {
+                elseBranch = try this.ParseIfStatement()
+            }
+            else
+            {
+                elseBranch = try this.ParseBlock()
+            }
+        }
+        else
+        {
+            this.Restore(checkpoint)
+        }
+        var statement = Blank(NodeKind.If, start, this.PreviousEnd())
+        statement.first = condition
+        statement.second = thenBlock
+        statement.third = elseBranch
+        return ok(this.Push(statement))
+    }
+
+    function Result<index, ParseAbort> ParseForStatement(exclusive this)
+    {
+        let start = this.Advance().start
+        if (!this.At(TokenKind.LeftParenthesis))
+        {
+            return error(this.ErrorExpected("`(` after `for`"))
+        }
+        this.Skip()
+        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth + 1
+        let header = this.ParseForHeader(start)
+        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth - 1
+        let statement = try header
+        mutable index limit = NoNode
+        if (this.EatKeyword(Keyword.MaximumIterations))
+        {
+            limit = try this.ParseExpression()
+        }
+        let body = try this.ParseBlock()
+        this.nodes[statement].third = limit
+        this.nodes[statement].fourth = body
+        return ok(statement)
+    }
+
+    /// `(` прочитана: переменная, `in`, по чему и `)`. Ответ — узел `For` без тела.
+    function Result<index, ParseAbort> ParseForHeader(exclusive this, index start)
+    {
+        let variableStart = this.Current().start
+        let passing = PassingOf(this.Current().kind)
+        if (passing != Passing.Default)
+        {
+            this.Skip()
+        }
+        mutable boolean isMutable = false
+        mutable index declaredType = NoNode
+        if (this.EatKeyword(Keyword.Let))
+        {
+            isMutable = false
+        }
+        else if (this.EatKeyword(Keyword.Var))
+        {
+            isMutable = true
+        }
+        else
+        {
+            declaredType = try this.ParseType()
+        }
+        let name = try this.ExpectIdentifier()
+        var variable = Blank(
+            NodeKind.LoopVariable(passing, isMutable),
+            variableStart,
+            this.PreviousEnd()
+        )
+        variable.first = declaredType
+        variable.second = name
+        let variableNode = this.Push(variable)
+        let _ = try this.ExpectKeyword(Keyword.In, "`in`")
+        let iterable = try this.ParseExpression()
+        let _ = try this.Expect(TokenKind.RightParenthesis, "`)`")
+        var statement = Blank(NodeKind.For, start, this.PreviousEnd())
+        statement.first = variableNode
+        statement.second = iterable
+        return ok(this.Push(statement))
+    }
+
+    function Result<index, ParseAbort> ParseWhileStatement(exclusive this)
+    {
+        let start = this.Advance().start
+        let condition = try this.ParseParenthesizedCondition("`(` after `while`")
+        mutable index limit = NoNode
+        if (this.EatKeyword(Keyword.MaximumIterations))
+        {
+            limit = try this.ParseExpression()
+        }
+        let body = try this.ParseBlock()
+        var statement = Blank(NodeKind.While, start, this.PreviousEnd())
+        statement.first = condition
+        statement.second = limit
+        statement.third = body
+        return ok(this.Push(statement))
+    }
+
+    /// `region frame capacity 16 * Megabyte [in parent]` и блок. Слово `capacity` — не
+    /// ключевое: особое только здесь.
+    function Result<index, ParseAbort> ParseRegionStatement(exclusive this)
+    {
+        let start = this.Advance().start
+        let name = try this.ExpectIdentifier()
+        if (!this.AtWord("capacity"))
+        {
+            return error(this.ErrorExpected("`capacity` and the size of the region in bytes"))
+        }
+        this.Skip()
+        let capacity = try this.ParseExpression()
+        // `in frame`: кусок другого региона.
+        mutable index parent = NoNode
+        if (this.EatKeyword(Keyword.In))
+        {
+            parent = try this.ExpectIdentifier()
+        }
+        let body = try this.ParseBlock()
+        var statement = Blank(NodeKind.Region, start, this.PreviousEnd())
+        statement.first = name
+        statement.second = capacity
+        statement.third = parent
+        statement.fourth = body
+        return ok(this.Push(statement))
+    }
+
+    // ----- assembly -----
+
+    /// `assembly {` или `assembly (in ...`/`(out ...`/`(clobber ...`: слово `assembly` —
+    /// только здесь, иначе это обычное имя (например, вызов `assembly(x)`).
+    function boolean IsAssemblyStart(this)
+    {
+        if (this.TextOf(this.Current()) != "assembly")
+        {
+            return false
+        }
+        let next = this.Nth(1).kind
+        if (next == TokenKind.LeftBrace)
+        {
+            return true
+        }
+        // Скобка блока может стоять на следующей строке.
+        if (next == TokenKind.Newline)
+        {
+            return this.Nth(2).kind == TokenKind.LeftBrace
+        }
+        if (next != TokenKind.LeftParenthesis)
+        {
+            return false
+        }
+        let operand = this.Nth(2)
+        if (IsKeyword(operand.kind, Keyword.In) || operand.kind == TokenKind.RightParenthesis)
+        {
+            return true
+        }
+        if (operand.kind != TokenKind.Identifier)
+        {
+            return false
+        }
+        let word = this.TextOf(operand)
+        return (word == "out" || word == "inout" || word == "clobber") &&
+            this.Nth(3).kind == TokenKind.Identifier
+    }
+
+    /// `assembly (in rcx = index, out rax = low, out rdx = high) { "rdmsr" }`.
+    function Result<index, ParseAbort> ParseAssembly(exclusive this)
+    {
+        let start = this.Advance().start
+        mutable index operands = NoNode
+        if (this.At(TokenKind.LeftParenthesis))
+        {
+            operands = (try this.ParseParenthesized(ListElement.AssemblyOperand)).first
+        }
+        let instructions = try this.ParseBracedLines(LineElement.AssemblyInstruction)
+        var statement = Blank(NodeKind.Assembly, start, this.PreviousEnd())
+        statement.list = operands
+        statement.second = instructions.first
+        return ok(this.Push(statement))
+    }
+
+    function Result<index, ParseAbort> ParseAssemblyOperand(exclusive this)
+    {
+        let token = this.Current()
+        mutable AssemblyOperandKind kind = AssemblyOperandKind.In
+        if (IsKeyword(token.kind, Keyword.In))
+        {
+            kind = AssemblyOperandKind.In
+        }
+        else if (this.AtWord("out"))
+        {
+            kind = AssemblyOperandKind.Out
+        }
+        else if (this.AtWord("inout"))
+        {
+            kind = AssemblyOperandKind.InOut
+        }
+        else if (this.AtWord("clobber"))
+        {
+            kind = AssemblyOperandKind.Clobber
+        }
+        else
+        {
+            return error(this.ErrorExpected("`in`, `out`, `inout` or `clobber` and a register"))
+        }
+        this.Skip()
+        let register = try this.ExpectIdentifier()
+        mutable index value = NoNode
+        if (kind != AssemblyOperandKind.Clobber)
+        {
+            let _ = try this.Expect(TokenKind.Assign, "`=`")
+            value = try this.ParseExpression()
+        }
+        var operand = Blank(NodeKind.AssemblyOperand(kind), token.start, this.PreviousEnd())
+        operand.first = register
+        operand.second = value
+        return ok(this.Push(operand))
+    }
+
+    /// Команда процессора в кавычках: узел — текст между кавычками.
+    function Result<index, ParseAbort> ParseAssemblyInstruction(exclusive this)
+    {
+        let token = this.Current()
+        if (token.kind != TokenKind.StringLiteral)
+        {
+            return error(this.ErrorExpected("a command of the processor in quotes"))
+        }
+        this.Skip()
+        return ok(this.Push(Blank(NodeKind.AssemblyInstruction, token.start + 1, token.end - 1)))
+    }
+}

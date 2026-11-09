@@ -1,0 +1,207 @@
+module compiler.parser
+
+import compiler.lexer.Keyword
+import compiler.lexer.TokenKind
+import compiler.syntax.Blank
+import compiler.syntax.NodeKind
+import compiler.syntax.NoNode
+import compiler.syntax.Passing
+
+// Ссылки на типы (`int32`, `Array<Projectile>`, `engine.math.Vector3`, `dynamic Shape`,
+// `realtime function boolean(int32, int32)`) и параметры типа (`struct Box<T>`).
+
+extend Parser
+{
+    function Result<index, ParseAbort> ParseType(exclusive this)
+    {
+        let token = this.Current()
+        if (IsKeyword(token.kind, Keyword.Function) || IsEffect(token.kind))
+        {
+            return this.ParseFunctionType()
+        }
+        // `dynamic Shape`: значение любого типа, который выполняет контракт.
+        if (IsKeyword(token.kind, Keyword.Dynamic))
+        {
+            this.Skip()
+            let contractType = try this.ParseType()
+            match (this.nodes[contractType].kind)
+            {
+                TypeReference(_) => this.nodes[contractType].kind = NodeKind.TypeReference(true)
+                _ => {}
+            }
+            this.nodes[contractType].start = token.start
+            return ok(contractType)
+        }
+        if (IsKeyword(token.kind, Keyword.Void))
+        {
+            this.Skip()
+            let name = this.NameNode(token)
+            var path = Blank(NodeKind.Path, token.start, token.end)
+            path.list = name
+            var reference = Blank(NodeKind.TypeReference(false), token.start, token.end)
+            reference.first = this.Push(path)
+            return ok(this.Push(reference))
+        }
+        if (token.kind != TokenKind.Identifier)
+        {
+            return error(this.ErrorExpected("a type"))
+        }
+        this.Skip()
+        var segments = NodeList{first: NoNode, last: NoNode}
+        this.Append(segments, this.NameNode(token))
+        // Путь к типу из другого модуля: `engine.math.Vector3`.
+        while (this.At(TokenKind.Dot) && this.Nth(1).kind == TokenKind.Identifier)
+        {
+            this.Skip()
+            let segment = try this.ExpectIdentifier()
+            this.Append(segments, segment)
+        }
+        var path = Blank(NodeKind.Path, token.start, this.PreviousEnd())
+        path.list = segments.first
+        let pathNode = this.Push(path)
+        mutable index arguments = NoNode
+        if (this.At(TokenKind.LessThan))
+        {
+            arguments = try this.ParseTypeArgumentList()
+        }
+        var reference = Blank(NodeKind.TypeReference(false), token.start, this.PreviousEnd())
+        reference.first = pathNode
+        reference.list = arguments
+        return ok(this.Push(reference))
+    }
+
+    /// `realtime function boolean(int32, int32)`: эффекты — те же слова, что у объявлений;
+    /// параметры — типы со способом передачи, без имён.
+    function Result<index, ParseAbort> ParseFunctionType(exclusive this)
+    {
+        let start = this.Current().start
+        var effects = NodeList{first: NoNode, last: NoNode}
+        loop
+        {
+            match (EffectOf(this.Current().kind))
+            {
+                Some(effect) =>
+                {
+                    let token = this.Advance()
+                    this.Append(
+                        effects,
+                        this.Push(Blank(NodeKind.Effect(effect), token.start, token.end))
+                    )
+                }
+                None => break
+            }
+        }
+        let _ = try this.ExpectKeyword(Keyword.Function, "`function`")
+        let returnType = try this.ParseType()
+        let parameters = try this.ParseParenthesized(ListElement.FunctionTypeParameter)
+        var reference = Blank(NodeKind.FunctionType, start, this.PreviousEnd())
+        reference.first = returnType
+        reference.list = parameters.first
+        reference.modifiers = effects.first
+        return ok(this.Push(reference))
+    }
+
+    function Result<index, ParseAbort> ParseFunctionTypeParameter(exclusive this)
+    {
+        let start = this.Current().start
+        let passing = PassingOf(this.Current().kind)
+        if (passing != Passing.Default)
+        {
+            this.Skip()
+        }
+        let parameterType = try this.ParseType()
+        var parameter = Blank(NodeKind.FunctionTypeParameter(passing), start, this.PreviousEnd())
+        parameter.first = parameterType
+        return ok(this.Push(parameter))
+    }
+
+    /// Параметры типа после имени объявления: `<T>`, `<Key, Value>`, `<Comparable T>`.
+    /// Без `<` объявление не обобщённое — нет узла.
+    function Result<index, ParseAbort> ParseTypeParameters(exclusive this)
+    {
+        if (!this.At(TokenKind.LessThan))
+        {
+            return ok(NoNode)
+        }
+        let parameters = try this.ParseBracketed(
+            TokenKind.LessThan,
+            "`<`",
+            TokenKind.GreaterThan,
+            "`>`",
+            ListElement.TypeParameter
+        )
+        if (parameters.first == NoNode)
+        {
+            this.Report(
+                parameters.start,
+                parameters.end,
+                "a list of type parameters cannot be empty",
+                "remove `<>` if the declaration is not generic"
+            )
+        }
+        return ok(parameters.first)
+    }
+
+    /// `T`, `Comparable T` или `Comparable + Hashable T`: контракты пишутся перед именем.
+    function Result<index, ParseAbort> ParseTypeParameter(exclusive this)
+    {
+        let first = try this.ExpectIdentifier()
+        var contracts = NodeList{first: NoNode, last: NoNode}
+        this.Append(contracts, first)
+        mutable index beforeLast = NoNode
+        mutable index contractCount = 1
+        while (this.At(TokenKind.Plus))
+        {
+            this.Skip()
+            let contractName = try this.ExpectIdentifier()
+            beforeLast = contracts.last
+            this.Append(contracts, contractName)
+            contractCount = contractCount + 1
+        }
+        let start = this.nodes[first].start
+        if (this.At(TokenKind.Identifier))
+        {
+            let name = try this.ExpectIdentifier()
+            var parameter = Blank(NodeKind.TypeParameter, start, this.PreviousEnd())
+            parameter.first = name
+            parameter.list = contracts.first
+            return ok(this.Push(parameter))
+        }
+        let last = contracts.last
+        if (contractCount > 1)
+        {
+            this.Report(
+                this.nodes[last].start,
+                this.nodes[last].end,
+                "contracts must be followed by the name of the type parameter",
+                "`<Comparable + Hashable T>`"
+            )
+        }
+        // Последнее слово — имя параметра, остальные — контракты.
+        var parameter = Blank(NodeKind.TypeParameter, start, this.PreviousEnd())
+        parameter.first = last
+        if (contractCount > 1)
+        {
+            this.nodes[beforeLast].next = NoNode
+            parameter.list = contracts.first
+        }
+        return ok(this.Push(parameter))
+    }
+
+    /// `<int32, Array<float32>>`: закрывающие `>` лексер выдаёт по одному, поэтому
+    /// вложенные списки разбираются без особых случаев. Ответ — первый тип.
+    function Result<index, ParseAbort> ParseTypeArgumentList(exclusive this)
+    {
+        let _ = try this.Expect(TokenKind.LessThan, "`<`")
+        var arguments = NodeList{first: NoNode, last: NoNode}
+        let first = try this.ParseType()
+        this.Append(arguments, first)
+        while (this.Eat(TokenKind.Comma))
+        {
+            let argument = try this.ParseType()
+            this.Append(arguments, argument)
+        }
+        let _ = try this.Expect(TokenKind.GreaterThan, "`>`")
+        return ok(arguments.first)
+    }
+}

@@ -1,0 +1,954 @@
+module compiler.parser
+
+import compiler.lexer.Keyword
+import compiler.lexer.LexedFile
+import compiler.lexer.LexerMessage
+import compiler.lexer.Severity
+import compiler.lexer.Token
+import compiler.lexer.TokenKind
+import compiler.syntax.Blank
+import compiler.syntax.Node
+import compiler.syntax.NodeKind
+import compiler.syntax.NoNode
+import compiler.syntax.SyntaxTree
+import standard.text.TextBuilder
+
+// Ядро парсера — так же, как `crates/parser/src/parser.rs`: чтение токенов, сообщения об
+// ошибках и восстановление после них. Парсер — рекурсивный спуск: функция на конструкцию.
+// На ошибке он не останавливается: пишет сообщение, пропускает испорченную команду или
+// объявление и идёт дальше.
+
+/// Разбор конструкции не удался; сообщение к этому времени уже записано.
+public enum ParseAbort
+{
+    Abort
+}
+
+/// Дерево файла и сообщения лексера и парсера по порядку места в тексте (первые
+/// `messageCount`).
+public struct ParsedFile
+{
+    public SyntaxTree tree
+    public Array<LexerMessage> messages
+    public index messageCount
+}
+
+/// Документирующие комментарии перед токеном номер `tokenNumber` (среди токенов парсера).
+struct DocumentationComment
+{
+    index tokenNumber
+    index start
+    index end
+}
+
+/// Сообщение парсера: текст — байты `textStart..textEnd` сборщика `messageText`.
+struct ParserMessage
+{
+    index start
+    index end
+    index textStart
+    index textEnd
+    Text help
+}
+
+/// Состояние для пробного разбора с откатом.
+struct Checkpoint
+{
+    index position
+    index newlineInsensitiveDepth
+    index messageCount
+    index messageTextCount
+    index nodeCount
+}
+
+/// Список узлов, который собирается по одному: первый и последний.
+struct NodeList
+{
+    index first
+    index last
+}
+
+struct Parser
+{
+    Text source
+    /// Токены без комментариев; подряд идущие переводы строк слиты в один.
+    Array<Token> tokens
+    Array<DocumentationComment> documentation
+    index documentationCount
+    /// Номер следующего непрочитанного токена.
+    index position
+    /// Больше нуля внутри скобок `( )`, `[ ]` и литерала `Type{ }`: там переводы строк
+    /// ничего не значат.
+    index newlineInsensitiveDepth
+    /// Разбираются ли методы внутри `extend`: только там разрешён параметр `this`.
+    boolean isInsideExtend
+    Array<ParserMessage> messages
+    index messageCount
+    TextBuilder messageText
+    Array<Node> nodes
+    index nodeCount
+    /// Узлы не поместились в массив (тогда дерево неполное).
+    boolean isOutOfNodes
+}
+
+/// Разбирает токены файла `source`. Память — в регионе `frame`.
+public may_block function Result<ParsedFile, MemoryError> Parse(
+    shared Region frame,
+    Text source,
+    LexedFile lexed
+)
+{
+    let noToken = Token{kind: TokenKind.EndOfFile, start: 0, end: 0}
+    var tokens = try frame.NewArray(lexed.tokenCount, noToken)
+    let noComment = DocumentationComment{tokenNumber: 0, start: 0, end: 0}
+    var documentation = try frame.NewArray(lexed.tokenCount, noComment)
+    // Токены без комментариев, переводы строк подряд — один.
+    mutable index tokenCount = 0
+    mutable index documentationCount = 0
+    for (let number in 0..lexed.tokenCount)
+    {
+        let token = lexed.tokens[number]
+        match (token.kind)
+        {
+            Comment => {}
+            DocumentationComment =>
+            {
+                documentation[documentationCount] = DocumentationComment{
+                    tokenNumber: tokenCount,
+                    start: token.start,
+                    end: token.end
+                }
+                documentationCount = documentationCount + 1
+            }
+            Newline =>
+            {
+                if (tokenCount > 0 && tokens[tokenCount - 1].kind != TokenKind.Newline)
+                {
+                    tokens[tokenCount] = token
+                    tokenCount = tokenCount + 1
+                }
+            }
+            _ =>
+            {
+                tokens[tokenCount] = token
+                tokenCount = tokenCount + 1
+            }
+        }
+    }
+    let noMessage = ParserMessage{start: 0, end: 0, textStart: 0, textEnd: 0, help: ""}
+    let messages = try frame.NewArray(tokenCount + 16, noMessage)
+    let messageText = try TextBuilder.Create(frame, 256 * tokenCount + source.byteCount + 4096)
+    let nodes = try frame.NewArray(4 * tokenCount + 64, Blank(NodeKind.Nothing, 0, 0))
+    var parser = Parser{
+        source: source,
+        tokens: tokens,
+        documentation: documentation,
+        documentationCount: documentationCount,
+        position: 0,
+        newlineInsensitiveDepth: 0,
+        isInsideExtend: false,
+        messages: messages,
+        messageCount: 0,
+        messageText: messageText,
+        nodes: nodes,
+        nodeCount: 1,
+        isOutOfNodes: false
+    }
+    let root = parser.ParseFile()
+    if (parser.isOutOfNodes)
+    {
+        return error(MemoryError.RegionFull)
+    }
+    let tree = SyntaxTree{nodes: parser.nodes, nodeCount: parser.nodeCount, root: root}
+    return parser.Finish(frame, tree, lexed)
+}
+
+/// Может ли токен вида `kind` начинать объявление верхнего уровня.
+realtime function boolean IsItemStart(TokenKind kind)
+{
+    return match (kind)
+    {
+        Keyword(keyword) => match (keyword)
+        {
+            Module => true
+            Import => true
+            Struct => true
+            Enum => true
+            Type => true
+            Distinct => true
+            Constant => true
+            Function => true
+            Task => true
+            Registers => true
+            HardwarePermissions => true
+            Extend => true
+            Contract => true
+            Public => true
+            Realtime => true
+            MayBlock => true
+            TouchesHardware => true
+            CompileTime => true
+            InterruptHandler => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Ключевое ли слово `keyword` у токена вида `kind`.
+realtime function boolean IsKeyword(TokenKind kind, Keyword keyword)
+{
+    return match (kind)
+    {
+        Keyword(found) => found == keyword
+        _ => false
+    }
+}
+
+extend Parser
+{
+    // ----- Файл целиком -----
+
+    function index ParseFile(exclusive this)
+    {
+        this.SkipLineBreaks()
+        let modulePath = this.ParseModuleDeclaration()
+        var items = NodeList{first: NoNode, last: NoNode}
+        loop
+        {
+            this.SkipLineBreaks()
+            if (this.At(TokenKind.EndOfFile))
+            {
+                break
+            }
+            let startPosition = this.position
+            let savedDepth = this.newlineInsensitiveDepth
+            match (this.ParseItem())
+            {
+                Ok(item) => this.Append(items, item)
+                Error(_) =>
+                {
+                    this.newlineInsensitiveDepth = savedDepth
+                    this.RecoverToNextItem()
+                    if (this.position == startPosition)
+                    {
+                        this.position = this.position + 1
+                    }
+                }
+            }
+        }
+        var file = Blank(NodeKind.File, 0, this.source.byteCount)
+        file.first = modulePath
+        file.list = items.first
+        return this.Push(file)
+    }
+
+    /// Объявления внутри `{ ... }` блока `extend` до закрывающей скобки (сама `{` прочитана).
+    function index ParseExtendMembers(exclusive this)
+    {
+        var members = NodeList{first: NoNode, last: NoNode}
+        loop
+        {
+            this.SkipLineBreaks()
+            let kind = this.Current().kind
+            if (kind == TokenKind.RightBrace)
+            {
+                this.Skip()
+                break
+            }
+            if (kind == TokenKind.EndOfFile)
+            {
+                this.ReportExpected("`}` to close `extend`")
+                break
+            }
+            let startPosition = this.position
+            let savedDepth = this.newlineInsensitiveDepth
+            let wasInsideExtend = this.isInsideExtend
+            this.isInsideExtend = true
+            let result = this.ParseItem()
+            this.isInsideExtend = wasInsideExtend
+            match (result)
+            {
+                Ok(item) => this.Append(members, item)
+                Error(_) =>
+                {
+                    this.newlineInsensitiveDepth = savedDepth
+                    this.RecoverToNextMethod()
+                    if (this.position == startPosition)
+                    {
+                        this.position = this.position + 1
+                    }
+                }
+            }
+        }
+        return members.first
+    }
+
+    /// `module game.simulation` — путь или нет.
+    function index ParseModuleDeclaration(exclusive this)
+    {
+        let token = this.Current()
+        if (!IsKeyword(token.kind, Keyword.Module))
+        {
+            this.Report(
+                token.start,
+                token.end,
+                "a Flick file must begin with a `module` declaration",
+                "add a first line such as `module game.simulation`"
+            )
+            return NoNode
+        }
+        this.Skip()
+        match (this.ParseModulePath())
+        {
+            Ok(path) => return path
+            Error(_) =>
+            {
+                this.SkipToEndOfStatement()
+                return NoNode
+            }
+        }
+    }
+
+    function Result<index, ParseAbort> ParseModulePath(exclusive this)
+    {
+        let path = try this.ParsePath()
+        try this.ExpectEndOfLine()
+        return ok(path)
+    }
+
+    // ----- Чтение токенов -----
+
+    /// Номер токена через `skip` значимых от текущего. Внутри скобок переводы строк
+    /// пропускаются.
+    function index SignificantIndex(this, index skip)
+    {
+        mutable index number = this.position
+        mutable index remaining = skip
+        loop
+        {
+            if (this.newlineInsensitiveDepth > 0)
+            {
+                while (this.tokens[number].kind == TokenKind.Newline)
+                {
+                    number = number + 1
+                }
+            }
+            if (remaining == 0 || this.tokens[number].kind == TokenKind.EndOfFile)
+            {
+                return number
+            }
+            number = number + 1
+            remaining = remaining - 1
+        }
+    }
+
+    function index CurrentIndex(this)
+    {
+        return this.SignificantIndex(0)
+    }
+
+    function Token Current(this)
+    {
+        return this.tokens[this.SignificantIndex(0)]
+    }
+
+    /// Токен через `distance` значимых токенов от текущего.
+    function Token Nth(this, index distance)
+    {
+        return this.tokens[this.SignificantIndex(distance)]
+    }
+
+    /// Переходит к следующему токену (конец файла не проходится).
+    function void Skip(exclusive this)
+    {
+        let _ = this.Advance()
+    }
+
+    /// Текущий токен; чтение переходит к следующему. Конец файла не проходится никогда.
+    function Token Advance(exclusive this)
+    {
+        let number = this.SignificantIndex(0)
+        let token = this.tokens[number]
+        if (token.kind != TokenKind.EndOfFile)
+        {
+            this.position = number + 1
+        }
+        return token
+    }
+
+    function boolean At(this, TokenKind kind)
+    {
+        return this.Current().kind == kind
+    }
+
+    function boolean AtKeyword(this, Keyword keyword)
+    {
+        return IsKeyword(this.Current().kind, keyword)
+    }
+
+    /// Читает токен вида `kind`, если он стоит на месте чтения.
+    function boolean Eat(exclusive this, TokenKind kind)
+    {
+        if (this.At(kind))
+        {
+            this.Skip()
+            return true
+        }
+        return false
+    }
+
+    function boolean EatKeyword(exclusive this, Keyword keyword)
+    {
+        if (this.AtKeyword(keyword))
+        {
+            this.Skip()
+            return true
+        }
+        return false
+    }
+
+    /// Конец последнего прочитанного токена (для диапазонов узлов).
+    function index PreviousEnd(this)
+    {
+        if (this.position == 0)
+        {
+            return 0
+        }
+        return this.tokens[this.position - 1].end
+    }
+
+    /// Стоит ли токен вплотную к предыдущему: так `Type{...}` отличается от блока.
+    function boolean IsAttachedToPrevious(this, Token token)
+    {
+        return this.position > 0 && this.tokens[this.position - 1].end == token.start
+    }
+
+    /// Пропускает переводы строк там, где строка по правилам продолжается.
+    function void SkipLineBreaks(exclusive this)
+    {
+        while (this.tokens[this.position].kind == TokenKind.Newline)
+        {
+            this.position = this.position + 1
+        }
+    }
+
+    function Text TextOf(this, Token token)
+    {
+        return this.source.Part(token.start, token.end)
+    }
+
+    /// Слово ли `word` у текущего токена-имени.
+    function boolean AtWord(this, Text word)
+    {
+        let token = this.Current()
+        return token.kind == TokenKind.Identifier && this.TextOf(token) == word
+    }
+
+    /// Узел `Documentation` комментариев `///` перед токеном номер `tokenNumber` или нет.
+    function index DocumentationBefore(exclusive this, index tokenNumber)
+    {
+        mutable boolean isFound = false
+        mutable index start = 0
+        mutable index end = 0
+        for (let number in 0..this.documentationCount)
+        {
+            let comment = this.documentation[number]
+            if (comment.tokenNumber == tokenNumber)
+            {
+                if (!isFound)
+                {
+                    start = comment.start
+                    isFound = true
+                }
+                end = comment.end
+            }
+        }
+        if (!isFound)
+        {
+            return NoNode
+        }
+        return this.Push(Blank(NodeKind.Documentation, start, end))
+    }
+
+    // ----- Узлы -----
+
+    /// Кладёт узел в массив; ответ — его номер.
+    function index Push(exclusive this, Node node)
+    {
+        if (this.nodeCount >= this.nodes.count)
+        {
+            this.isOutOfNodes = true
+            return NoNode
+        }
+        this.nodes[this.nodeCount] = node
+        this.nodeCount = this.nodeCount + 1
+        return this.nodeCount - 1
+    }
+
+    /// Добавляет узел `element` в конец списка.
+    function void Append(exclusive this, exclusive NodeList list, index element)
+    {
+        if (element == NoNode)
+        {
+            return
+        }
+        this.nodes[element].next = NoNode
+        if (list.first == NoNode)
+        {
+            list.first = element
+        }
+        else
+        {
+            this.nodes[list.last].next = element
+        }
+        list.last = element
+    }
+
+    /// Узел имени по токену.
+    function index NameNode(exclusive this, Token token)
+    {
+        return this.Push(Blank(NodeKind.Name, token.start, token.end))
+    }
+
+    // ----- Ожидание токенов -----
+
+    function Result<Token, ParseAbort> Expect(exclusive this, TokenKind kind, Text description)
+    {
+        if (this.At(kind))
+        {
+            return ok(this.Advance())
+        }
+        return error(this.ErrorExpected(description))
+    }
+
+    function Result<Token, ParseAbort> ExpectKeyword(
+        exclusive this,
+        Keyword keyword,
+        Text description
+    )
+    {
+        if (this.AtKeyword(keyword))
+        {
+            return ok(this.Advance())
+        }
+        return error(this.ErrorExpected(description))
+    }
+
+    /// Слово на своём месте (`at` в регистрах): не ключевое, в другом месте это имя.
+    function Result<Token, ParseAbort> ExpectWord(exclusive this, Text word, Text description)
+    {
+        if (this.AtWord(word))
+        {
+            return ok(this.Advance())
+        }
+        return error(this.ErrorExpected(description))
+    }
+
+    /// Имя: узел `Name`.
+    function Result<index, ParseAbort> ExpectIdentifier(exclusive this)
+    {
+        let token = this.Current()
+        if (token.kind == TokenKind.Identifier)
+        {
+            this.Skip()
+            return ok(this.NameNode(token))
+        }
+        return error(this.ErrorExpected("a name"))
+    }
+
+    /// Команда или объявление кончаются концом строки; `}` и конец файла тоже подходят и
+    /// не читаются.
+    function Result<void, ParseAbort> ExpectEndOfLine(exclusive this)
+    {
+        // Недопустимый текст (например, `;`) лексер уже объяснил.
+        while (this.At(TokenKind.Invalid))
+        {
+            this.Skip()
+        }
+        let token = this.Current()
+        match (token.kind)
+        {
+            Newline =>
+            {
+                this.Skip()
+                return ok()
+            }
+            RightBrace => return ok()
+            EndOfFile => return ok()
+            Invalid => return error(ParseAbort.Abort)
+            _ =>
+            {
+                let start = this.messageText.ByteCount()
+                let _ = this.messageText.Append("expected end of line, found ")
+                this.AppendTokenDescription(token)
+                this.AddMessage(
+                    token.start,
+                    token.end,
+                    start,
+                    "every statement goes on its own line (Flick has no semicolons)"
+                )
+                return error(ParseAbort.Abort)
+            }
+        }
+    }
+
+    // ----- Пробный разбор -----
+
+    function Checkpoint TakeCheckpoint(this)
+    {
+        return Checkpoint{
+            position: this.position,
+            newlineInsensitiveDepth: this.newlineInsensitiveDepth,
+            messageCount: this.messageCount,
+            messageTextCount: this.messageText.ByteCount(),
+            nodeCount: this.nodeCount
+        }
+    }
+
+    /// Возвращает разбор к `checkpoint`: сообщения и узлы, появившиеся после него,
+    /// забываются.
+    function void Restore(exclusive this, Checkpoint checkpoint)
+    {
+        this.position = checkpoint.position
+        this.newlineInsensitiveDepth = checkpoint.newlineInsensitiveDepth
+        this.messageCount = checkpoint.messageCount
+        this.messageText.Truncate(checkpoint.messageTextCount)
+        this.nodeCount = checkpoint.nodeCount
+    }
+
+    // ----- Сообщения -----
+
+    /// Записывает ошибку с текстом `message` и подсказкой `help` (пустой — без неё).
+    function void Report(exclusive this, index start, index end, Text message, Text help)
+    {
+        let textStart = this.messageText.ByteCount()
+        let _ = this.messageText.Append(message)
+        this.AddMessage(start, end, textStart, help)
+    }
+
+    /// Ошибка с текстом `before`, текстом исходника `start..end` и `after`.
+    function void ReportQuoted(
+        exclusive this,
+        index start,
+        index end,
+        Text before,
+        Text quoted,
+        Text after,
+        Text help
+    )
+    {
+        let textStart = this.messageText.ByteCount()
+        let _ = this.messageText.Append(before)
+        let _ = this.messageText.Append(quoted)
+        let _ = this.messageText.Append(after)
+        this.AddMessage(start, end, textStart, help)
+    }
+
+    /// Сообщение, текст которого — байты сборщика от `textStart` до конца.
+    function void AddMessage(exclusive this, index start, index end, index textStart, Text help)
+    {
+        if (this.messageCount < this.messages.count)
+        {
+            this.messages[this.messageCount] = ParserMessage{
+                start: start,
+                end: end,
+                textStart: textStart,
+                textEnd: this.messageText.ByteCount(),
+                help: help
+            }
+            this.messageCount = this.messageCount + 1
+        }
+    }
+
+    /// Ошибка «expected X, found Y». На токене `Invalid` лексер уже объяснил ошибку, и она
+    /// не повторяется.
+    function ParseAbort ErrorExpected(exclusive this, Text expected)
+    {
+        this.ReportExpected(expected)
+        return ParseAbort.Abort
+    }
+
+    function void ReportExpected(exclusive this, Text expected)
+    {
+        let token = this.Current()
+        if (token.kind == TokenKind.Invalid)
+        {
+            return
+        }
+        let start = this.messageText.ByteCount()
+        let _ = this.messageText.Append("expected ")
+        let _ = this.messageText.Append(expected)
+        let _ = this.messageText.Append(", found ")
+        this.AppendTokenDescription(token)
+        this.AddMessage(token.start, token.end, start, "")
+    }
+
+    /// Как токен называется в сообщении: `identifier `name``, `end of line`, ...
+    function void AppendTokenDescription(exclusive this, Token token)
+    {
+        let text = this.TextOf(token)
+        match (token.kind)
+        {
+            Identifier => this.AppendQuotedPart("identifier `", text)
+            Keyword(_) => this.AppendQuotedPart("keyword `", text)
+            IntegerLiteral => this.AppendQuotedPart("number `", text)
+            FloatLiteral => this.AppendQuotedPart("number `", text)
+            StringLiteral =>
+            {
+                let _ = this.messageText.Append("string literal")
+            }
+            Newline =>
+            {
+                let _ = this.messageText.Append("end of line")
+            }
+            EndOfFile =>
+            {
+                let _ = this.messageText.Append("end of file")
+            }
+            Invalid =>
+            {
+                let _ = this.messageText.Append("invalid text")
+            }
+            Comment =>
+            {
+                let _ = this.messageText.Append("a comment")
+            }
+            DocumentationComment =>
+            {
+                let _ = this.messageText.Append("a comment")
+            }
+            _ => this.AppendQuotedPart("`", text)
+        }
+    }
+
+    function void AppendQuotedPart(exclusive this, Text before, Text text)
+    {
+        let _ = this.messageText.Append(before)
+        let _ = this.messageText.Append(text)
+        let _ = this.messageText.Append("`")
+    }
+
+    // ----- Восстановление после ошибок -----
+
+    /// Пропускает остаток испорченной команды: до конца строки с учётом скобок. Если за
+    /// строкой идёт блок (заголовок `if`, `for`), пропускает и его. Закрывающую `}`
+    /// внешнего блока не трогает.
+    function void SkipToEndOfStatement(exclusive this)
+    {
+        mutable index nesting = 0
+        loop
+        {
+            let kind = this.tokens[this.position].kind
+            match (kind)
+            {
+                EndOfFile => return
+                Newline =>
+                {
+                    this.position = this.position + 1
+                    if (nesting == 0)
+                    {
+                        let next = this.tokens[this.position].kind
+                        if (next != TokenKind.LeftBrace && !IsKeyword(next, Keyword.Else))
+                        {
+                            return
+                        }
+                    }
+                }
+                LeftBrace =>
+                {
+                    nesting = nesting + 1
+                    this.position = this.position + 1
+                }
+                LeftParenthesis =>
+                {
+                    nesting = nesting + 1
+                    this.position = this.position + 1
+                }
+                LeftBracket =>
+                {
+                    nesting = nesting + 1
+                    this.position = this.position + 1
+                }
+                RightBrace =>
+                {
+                    if (nesting == 0)
+                    {
+                        return
+                    }
+                    nesting = nesting - 1
+                    this.position = this.position + 1
+                }
+                RightParenthesis =>
+                {
+                    if (nesting > 0)
+                    {
+                        nesting = nesting - 1
+                    }
+                    this.position = this.position + 1
+                }
+                RightBracket =>
+                {
+                    if (nesting > 0)
+                    {
+                        nesting = nesting - 1
+                    }
+                    this.position = this.position + 1
+                }
+                _ => this.position = this.position + 1
+            }
+        }
+    }
+
+    /// Восстановление внутри блока: пропускает испорченную команду; разбор обязательно
+    /// сдвигается вперёд. `checkpoint` снят перед командой.
+    function void RecoverFromStatementError(exclusive this, Checkpoint checkpoint)
+    {
+        this.newlineInsensitiveDepth = checkpoint.newlineInsensitiveDepth
+        this.SkipToEndOfStatement()
+        let isStuck = this.position == checkpoint.position
+        let kind = this.tokens[this.position].kind
+        let isAtBlockEnd = kind == TokenKind.RightBrace || kind == TokenKind.EndOfFile
+        if (isStuck && !isAtBlockEnd)
+        {
+            this.position = this.position + 1
+        }
+    }
+
+    /// Восстановление внутри `extend`: до следующего объявления или `}` блока.
+    function void RecoverToNextMethod(exclusive this)
+    {
+        mutable index nesting = 0
+        loop
+        {
+            let kind = this.tokens[this.position].kind
+            match (kind)
+            {
+                EndOfFile => return
+                Newline =>
+                {
+                    this.position = this.position + 1
+                    let next = this.tokens[this.position].kind
+                    if (nesting == 0 && (IsItemStart(next) || next == TokenKind.RightBrace))
+                    {
+                        return
+                    }
+                }
+                LeftBrace =>
+                {
+                    nesting = nesting + 1
+                    this.position = this.position + 1
+                }
+                RightBrace =>
+                {
+                    if (nesting == 0)
+                    {
+                        return
+                    }
+                    nesting = nesting - 1
+                    this.position = this.position + 1
+                }
+                _ => this.position = this.position + 1
+            }
+        }
+    }
+
+    /// Восстановление на верхнем уровне: до начала следующего объявления — слова
+    /// объявления в начале строки в первом столбце или вне фигурных скобок.
+    function void RecoverToNextItem(exclusive this)
+    {
+        mutable index nesting = 0
+        loop
+        {
+            let kind = this.tokens[this.position].kind
+            match (kind)
+            {
+                EndOfFile => return
+                Newline =>
+                {
+                    this.position = this.position + 1
+                    let next = this.tokens[this.position]
+                    if (IsItemStart(next.kind) && (nesting == 0 || this.IsAtLineStart(next.start)))
+                    {
+                        return
+                    }
+                }
+                LeftBrace =>
+                {
+                    nesting = nesting + 1
+                    this.position = this.position + 1
+                }
+                RightBrace =>
+                {
+                    if (nesting > 0)
+                    {
+                        nesting = nesting - 1
+                    }
+                    this.position = this.position + 1
+                }
+                _ => this.position = this.position + 1
+            }
+        }
+    }
+
+    /// Первый ли столбец строки у байта `offset`.
+    function boolean IsAtLineStart(this, index offset)
+    {
+        return offset == 0 || this.source.Bytes()[offset - 1] == 0x0A
+    }
+
+    // ----- Итог -----
+
+    /// Сообщения лексера и парсера по порядку места (устойчиво: с одним местом — в
+    /// порядке появления, лексер первым).
+    function Result<ParsedFile, MemoryError> Finish(
+        this,
+        shared Region frame,
+        SyntaxTree tree,
+        LexedFile lexed
+    )
+    {
+        let all = match (this.messageText.ToText(frame))
+        {
+            Ok(text) => text
+            Error(_) => ""
+        }
+        let total = lexed.messageCount + this.messageCount
+        let noMessage = LexerMessage{
+            severity: Severity.Error,
+            message: "",
+            help: "",
+            start: 0,
+            end: 0
+        }
+        var messages = try frame.NewArray(total + 1, noMessage)
+        for (let number in 0..lexed.messageCount)
+        {
+            messages[number] = lexed.messages[number]
+        }
+        for (let number in 0..this.messageCount)
+        {
+            let message = this.messages[number]
+            messages[lexed.messageCount + number] = LexerMessage{
+                severity: Severity.Error,
+                message: all.Part(message.textStart, message.textEnd),
+                help: message.help,
+                start: message.start,
+                end: message.end
+            }
+        }
+        // Вставками: сообщений мало, порядок равных сохраняется.
+        for (let number in 1..total)
+        {
+            let moved = messages[number]
+            mutable index place = number
+            while (place > 0 && messages[place - 1].start > moved.start)
+            {
+                messages[place] = messages[place - 1]
+                place = place - 1
+            }
+            messages[place] = moved
+        }
+        return ok(ParsedFile{tree: tree, messages: messages, messageCount: total})
+    }
+}

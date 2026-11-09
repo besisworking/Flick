@@ -390,6 +390,12 @@ impl<'a> FunctionChecker<'a> {
         }
     }
 
+    /// Встроенный `Text`.
+    fn is_text(&self, value_type: &Type) -> bool {
+        matches!(value_type, Type::Named { symbol, .. }
+            if self.program.symbol(*symbol).location.is_none() && self.name_of(*symbol) == "Text")
+    }
+
     fn is_region_type(&self, value_type: Option<&Type>) -> bool {
         let region = self
             .program
@@ -1355,11 +1361,16 @@ impl<'a> FunctionChecker<'a> {
                     })
                 })
             };
+            let is_unchanging_text = passing.is_none()
+                && self
+                    .expression_type(value)
+                    .is_some_and(|value_type| self.is_text(value_type));
             checked.push(PassedArgument {
                 place,
                 origins,
                 passing,
                 is_region,
+                is_unchanging_text,
                 span: value.span,
             });
         }
@@ -1559,7 +1570,7 @@ impl<'a> FunctionChecker<'a> {
                 continue;
             }
             for (other_index, other) in arguments.iter().enumerate() {
-                if other_index == index || other.is_region {
+                if other_index == index || other.is_region || other.is_unchanging_text {
                     continue;
                 }
                 if same_data(argument, other) {
@@ -1613,6 +1624,9 @@ struct PassedArgument {
     passing: Option<PassingMode>,
     /// Регион как аргумент: в нём только выделяют, правило C его не касается.
     is_region: bool,
+    /// `Text`, переданный без слова: его байты не меняются никогда, поэтому через
+    /// `exclusive`-аргумент их не изменить, и правило C его не касается.
+    is_unchanging_text: bool,
     span: Span,
 }
 

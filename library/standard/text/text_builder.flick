@@ -44,6 +44,16 @@ extend TextBuilder
         this.count = 0
     }
 
+    /// Оставляет первые `byteCount` байтов (больше собранного — ничего не меняется). Число —
+    /// граница символа, например прежний `ByteCount()`: так отменяется добавленное после.
+    public realtime function void Truncate(exclusive this, index byteCount)
+    {
+        if (byteCount < this.count)
+        {
+            this.count = byteCount
+        }
+    }
+
     /// Убирает последний символ (все его байты UTF-8) — так работает Backspace в поле ввода.
     /// `false` — убирать нечего.
     public realtime function boolean RemoveLastCharacter(exclusive this)

@@ -158,6 +158,49 @@ fn numbers_passed_as_copies_are_not_second_names() {
 }
 
 #[test]
+fn texts_passed_as_copies_are_not_second_names() {
+    // Байты текста не меняются никогда: текст из `this` рядом с `exclusive this` — не
+    // второе имя изменяемых данных. Массив из `this` — по-прежнему второе.
+    assert_eq!(
+        messages(&[
+            "struct Writer",
+            "{",
+            "    Text source",
+            "    Array<uint8> output",
+            "    index count",
+            "}",
+            "",
+            "extend Writer",
+            "{",
+            "    function Text Name(this)",
+            "    {",
+            "        return this.source.Part(0, 1)",
+            "    }",
+            "",
+            "    function void Write(exclusive this, Text part)",
+            "    {",
+            "        this.count = this.count + part.byteCount",
+            "    }",
+            "",
+            "    function void Copy(exclusive this, shared Array<uint8> bytes)",
+            "    {",
+            "        this.output[0] = bytes[0]",
+            "    }",
+            "",
+            "    function void WriteName(exclusive this)",
+            "    {",
+            "        this.Write(this.Name())",
+            "        let source = this.source",
+            "        this.Write(source)",
+            "        this.Copy(this.output)",
+            "    }",
+            "}",
+        ]),
+        vec!["32: `this` is passed as `exclusive` and also as another argument of the same call"]
+    );
+}
+
+#[test]
 fn one_changing_name_at_a_time() {
     assert_eq!(
         messages(&[

@@ -64,8 +64,9 @@ docs/             утверждённые проектные документы
 examples/         примеры кода на Flick из документов (проверяются тестами лексера и парсера)
 examples/program/ программа из нескольких модулей, полностью проходящая `flick check`
 examples/gpu/     текстуры видеокарты: два ядра и пиксельный шейдер, проверка `flick test`
-compiler/         компилятор Flick на самом Flick; пока лексер:
-                  `flick run compiler -- tokens <файл>...` (то же, что `flick tokens`)
+compiler/         компилятор Flick на самом Flick; пока лексер и парсер:
+                  `flick run compiler -- tokens <файл>...` (то же, что `flick tokens`),
+                  `flick run compiler -- parse <файл>...` (то же, что `flick parse`)
 ```
 
 ## Требования

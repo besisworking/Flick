@@ -1,0 +1,459 @@
+module compiler.syntax
+
+/// Дерево синтаксиса — узлы одного вида (`Node`) в одном массиве, ссылки между ними —
+/// номера узлов. Узел 0 — «нет узла»: так записываются необязательные части. Что значит
+/// каждая ссылка (`first`, `second`, `third`, `fourth`, `list`, `modifiers`), сказано у
+/// вида узла в `NodeKind`. `list` — первый элемент списка, следующие — по `next`.
+///
+/// Тексты имён и литералов не копируются: у узла есть байты `start..end` исходного текста.
+/// Дерево то же, что строит парсер на Rust (`crates/syntax_tree`), только записано плоско.
+public struct SyntaxTree
+{
+    public Array<Node> nodes
+    public index nodeCount
+    /// Узел `File`.
+    public index root
+}
+
+public struct Node
+{
+    public NodeKind kind
+    public index start
+    public index end
+    public index first
+    public index second
+    public index third
+    public index fourth
+    public index list
+    /// Эффекты и особые слова функции (`realtime`, `kernel(64)`, `vertex`, `operator(*)`).
+    public index modifiers
+    public index next
+}
+
+/// Номер «нет узла».
+public constant index NoNode = 0
+
+/// Как значение передаётся в параметр или цикл (правило C модели памяти).
+public enum Passing
+{
+    /// Без слова: копия числа или доступ на чтение.
+    Default
+    Shared
+    Exclusive
+    Owned
+}
+
+public enum EffectKind
+{
+    Realtime
+    MayBlock
+    TouchesHardware
+    CompileTime
+    InterruptHandler
+}
+
+public enum FunctionKind
+{
+    Function
+    Task
+    Test
+    Benchmark
+}
+
+public enum OverloadedOperator
+{
+    Add
+    Subtract
+    Multiply
+    Divide
+}
+
+public enum ShaderStage
+{
+    Vertex
+    Fragment
+}
+
+public enum Blending
+{
+    Replace
+    Alpha
+    Add
+}
+
+public enum Faces
+{
+    Both
+    Front
+}
+
+public enum RegisterAccess
+{
+    /// Без слова: чтение и запись.
+    ReadWrite
+    ReadOnly
+    WriteOnly
+    WriteOneToClear
+}
+
+public enum AssemblyOperandKind
+{
+    In
+    Out
+    InOut
+    Clobber
+}
+
+public enum UnaryOperator
+{
+    Negate
+    LogicalNot
+    BitwiseNot
+}
+
+public enum BinaryOperator
+{
+    Multiply
+    Divide
+    Remainder
+    Add
+    Subtract
+    ShiftLeft
+    ShiftRight
+    BitwiseAnd
+    BitwiseXor
+    BitwiseOr
+    Equal
+    NotEqual
+    Less
+    LessOrEqual
+    Greater
+    GreaterOrEqual
+    LogicalAnd
+    LogicalOr
+    Range
+}
+
+/// Вид узла и что значат его ссылки.
+public enum NodeKind
+{
+    /// Пустой узел 0.
+    Nothing
+    /// Файл: `first` — путь `module` (или нет), `list` — объявления `Item`.
+    File
+    /// Имя (`start..end` — его текст).
+    Name
+    /// `game.simulation`: `list` — имена `Name`.
+    Path
+    /// Число как написано (смещение регистра, номер бита, цифры `{time:2}`).
+    NumberLiteral
+    /// `Array<int32>` или `dynamic Shape`: `first` — путь, `list` — аргументы-типы.
+    TypeReference(boolean isDynamic)
+    /// `realtime function boolean(int32, int32)`: `first` — тип результата, `list` —
+    /// `FunctionTypeParameter`, `modifiers` — `Effect`.
+    FunctionType
+    /// Параметр типа функции: `first` — тип.
+    FunctionTypeParameter(Passing passing)
+    /// `Comparable + Hashable T`: `first` — имя, `list` — контракты `Name`.
+    TypeParameter
+    /// Объявление верхнего уровня: `first` — само объявление; `second` — `Documentation`
+    /// (диапазон комментариев `///`) или нет.
+    Item(boolean isPublic)
+    Documentation
+    /// `import game.math`: `first` — путь.
+    Import
+    /// `first` — имя, `second` — параметры типа, `list` — поля `Field`.
+    Struct(boolean isResource)
+    /// `first` — тип, `second` — имя.
+    Field(boolean isPublic)
+    /// `first` — имя, `second` — параметры типа, `list` — варианты `Variant`.
+    Enum(boolean isResource)
+    /// `first` — имя, `list` — данные `VariantField`.
+    Variant
+    /// `first` — тип, `second` — имя или нет.
+    VariantField
+    /// `first` — имя, `second` — параметры типа, `third` — тип.
+    TypeAlias(boolean isDistinct)
+    /// `first` — тип, `second` — имя, `third` — значение.
+    Constant
+    /// `first` — тип результата, `second` — имя, `third` — тело `Block` (у метода
+    /// контракта — нет), `fourth` — параметры типа, `list` — `Receiver` и `Parameter`,
+    /// `modifiers` — `Kernel`, `Shader`, `Operator` и `Effect` в порядке записи.
+    Function(FunctionKind functionKind, boolean expectsStop, boolean isCleanup)
+    Effect(EffectKind effect)
+    /// `kernel(8, 8)`: `list` — `KernelSize`.
+    Kernel
+    KernelSize(uint32 size)
+    /// `fragment(blend: alpha)`: `first` — имя параметра `instance` или нет.
+    Shader(ShaderStage stage, Blending blending, Faces faces)
+    Operator(OverloadedOperator operator)
+    /// `exclusive this`.
+    Receiver(Passing passing)
+    /// `first` — тип, `second` — имя.
+    Parameter(Passing passing)
+    /// `first` — имя, `list` — регистры `Register`.
+    Registers
+    /// `first` — тип, `second` — имя, `third` — смещение `NumberLiteral`, `list` — `BitField`.
+    Register(RegisterAccess access)
+    /// `first` — имя, `second` — первый бит, `third` — последний (у `bits`) или нет.
+    BitField(boolean isRange)
+    /// `list` — имена разрешений.
+    HardwarePermissions
+    /// `first` — имя типа, `second` — параметры типа, `third` — контракты `Name`, `list` —
+    /// методы `Item`.
+    Extend
+    /// `first` — имя, `list` — подписи методов `Function`.
+    Contract(boolean isResource)
+
+    // ----- Команды -----
+
+    /// `list` — команды.
+    Block
+    /// `first` — тип или нет, `second` — имя, `third` — значение.
+    VariableDeclaration(boolean isMutable)
+    /// `first` — куда, `second` — что.
+    Assignment
+    /// `first` — выражение.
+    ExpressionStatement
+    /// `first` — условие, `second` — блок, `third` — `else`: `If` или `Block`, или нет.
+    If
+    /// `first` — `LoopVariable`, `second` — по чему, `third` — `maximum_iterations` или нет,
+    /// `fourth` — тело.
+    For
+    /// `first` — тип или нет, `second` — имя.
+    LoopVariable(Passing passing, boolean isMutable)
+    /// `first` — условие, `second` — `maximum_iterations` или нет, `third` — тело.
+    While
+    /// `first` — тело (так же у `Hardware` и `Parallel`).
+    Loop
+    Hardware
+    Parallel
+    /// `first` — значение или нет.
+    Return
+    Break
+    Continue
+    /// `first` — имя, `second` — ёмкость, `third` — родитель (`Name`) или нет, `fourth` — тело.
+    Region
+    /// `list` — `AssemblyOperand`, `second` — `AssemblyInstruction` (диапазон — текст в кавычках).
+    Assembly
+    /// `first` — регистр, `second` — значение или нет.
+    AssemblyOperand(AssemblyOperandKind operandKind)
+    AssemblyInstruction
+
+    // ----- Выражения -----
+
+    IntegerLiteral
+    FloatLiteral
+    /// Диапазон — как написано, с кавычками (и `$` у текста без значений).
+    StringLiteral
+    BooleanLiteral(boolean value)
+    This
+    /// `first` — объект, `second` — имя поля.
+    Member
+    /// `first` — что вызывается, `second` — аргументы-типы `TypeReference`, `list` — `Argument`.
+    Call
+    /// `first` — объект, `second` — номер.
+    Index
+    /// `first` — операнд.
+    Unary(UnaryOperator operator)
+    /// `first` — левый, `second` — правый.
+    Binary(BinaryOperator operator)
+    /// `first` — выражение.
+    Try
+    /// `first` — выражение в скобках.
+    Parenthesized
+    /// `Vector3{1.0, 2.0, 3.0}`: `first` — тип, `list` — поля `Argument`.
+    ValueLiteral
+    /// `ok(значение)`: `first` — значение или нет.
+    Success
+    /// `error(значение)`: `first` — значение.
+    Failure
+    /// `second` — разбираемые значения, `list` — ветки `MatchArm`.
+    Match
+    /// `first` — шаблон, `second` — условие `if` или нет, `third` — выражение или `Block`.
+    MatchArm
+    /// `list` — элементы.
+    ArrayLiteral
+    /// `$"Счёт: {score}"`: `list` — `TemplateText` и `TemplateValue`.
+    TextTemplate
+    /// Кусок текста как написан (`{{` и `}}` — ещё двойные).
+    TemplateText
+    /// `first` — значение, `second` — цифры после точки `NumberLiteral` или нет.
+    TemplateValue
+    /// `first` — имя или нет, `second` — значение.
+    Argument(boolean isSplit)
+
+    // ----- Шаблоны match -----
+
+    Wildcard
+    /// `first` — выражение-литерал.
+    LiteralPattern
+    /// `first` — путь.
+    NamePattern
+    /// `first` — путь, `list` — шаблоны.
+    ConstructorPattern
+    /// `list` — шаблоны.
+    TuplePattern
+    /// `list` — шаблоны.
+    AlternativesPattern
+}
+
+/// Узел без ссылок.
+public function Node Blank(NodeKind kind, index start, index end)
+{
+    return Node{
+        kind: kind,
+        start: start,
+        end: end,
+        first: NoNode,
+        second: NoNode,
+        third: NoNode,
+        fourth: NoNode,
+        list: NoNode,
+        modifiers: NoNode,
+        next: NoNode
+    }
+}
+
+extend SyntaxTree
+{
+    /// Узел номер `number`.
+    public function Node At(this, index number)
+    {
+        return this.nodes[number]
+    }
+
+    /// Сколько элементов в списке, который начинается с `first`.
+    public function index CountOf(this, index first)
+    {
+        mutable index count = 0
+        mutable index current = first
+        while (current != NoNode)
+        {
+            count = count + 1
+            current = this.nodes[current].next
+        }
+        return count
+    }
+}
+
+/// Слово способа передачи (`shared`); пустой текст у `Default`.
+public realtime function Text PassingWord(Passing passing)
+{
+    return match (passing)
+    {
+        Default => ""
+        Shared => "shared"
+        Exclusive => "exclusive"
+        Owned => "owned"
+    }
+}
+
+public realtime function Text EffectWord(EffectKind effect)
+{
+    return match (effect)
+    {
+        Realtime => "realtime"
+        MayBlock => "may_block"
+        TouchesHardware => "touches_hardware"
+        CompileTime => "compile_time"
+        InterruptHandler => "interrupt_handler"
+    }
+}
+
+public realtime function Text OverloadedOperatorSymbol(OverloadedOperator operator)
+{
+    return match (operator)
+    {
+        Add => "+"
+        Subtract => "-"
+        Multiply => "*"
+        Divide => "/"
+    }
+}
+
+public realtime function Text ShaderStageWord(ShaderStage stage)
+{
+    return match (stage)
+    {
+        Vertex => "vertex"
+        Fragment => "fragment"
+    }
+}
+
+public realtime function Text BlendingWord(Blending blending)
+{
+    return match (blending)
+    {
+        Replace => "replace"
+        Alpha => "alpha"
+        Add => "add"
+    }
+}
+
+public realtime function Text FacesWord(Faces faces)
+{
+    return match (faces)
+    {
+        Both => "both"
+        Front => "front"
+    }
+}
+
+public realtime function Text RegisterAccessWord(RegisterAccess access)
+{
+    return match (access)
+    {
+        ReadWrite => ""
+        ReadOnly => "read_only"
+        WriteOnly => "write_only"
+        WriteOneToClear => "write_one_to_clear"
+    }
+}
+
+public realtime function Text AssemblyOperandWord(AssemblyOperandKind operandKind)
+{
+    return match (operandKind)
+    {
+        In => "in"
+        Out => "out"
+        InOut => "inout"
+        Clobber => "clobber"
+    }
+}
+
+public realtime function Text UnaryOperatorSymbol(UnaryOperator operator)
+{
+    return match (operator)
+    {
+        Negate => "-"
+        LogicalNot => "!"
+        BitwiseNot => "~"
+    }
+}
+
+public realtime function Text BinaryOperatorSymbol(BinaryOperator operator)
+{
+    return match (operator)
+    {
+        Multiply => "*"
+        Divide => "/"
+        Remainder => "%"
+        Add => "+"
+        Subtract => "-"
+        ShiftLeft => "<<"
+        ShiftRight => ">>"
+        BitwiseAnd => "&"
+        BitwiseXor => "^"
+        BitwiseOr => "|"
+        Equal => "=="
+        NotEqual => "!="
+        Less => "<"
+        LessOrEqual => "<="
+        Greater => ">"
+        GreaterOrEqual => ">="
+        LogicalAnd => "&&"
+        LogicalOr => "||"
+        Range => ".."
+    }
+}
