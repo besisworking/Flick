@@ -536,6 +536,83 @@ fn resources_are_released_when_their_owner_ends() {
 }
 
 #[test]
+fn dynamic_values_of_resource_contracts_release_what_they_hold() {
+    let program = [
+        "resource contract Device",
+        "{",
+        "    function int32 Number(this)",
+        "}",
+        "",
+        "resource struct Lamp",
+        "{",
+        "    int32 id",
+        "}",
+        "",
+        "extend Lamp fulfills Device",
+        "{",
+        "    function int32 Number(this) { return this.id }",
+        "",
+        "    may_block cleanup function void Off(owned this)",
+        "    {",
+        "        Console.Print(this.id)",
+        "        Console.Print(\" \")",
+        "    }",
+        "}",
+        "",
+        "struct Plain",
+        "{",
+        "    int32 id",
+        "}",
+        "",
+        "extend Plain fulfills Device",
+        "{",
+        "    function int32 Number(this) { return this.id }",
+        "}",
+        "",
+        "may_block function void Keep(owned dynamic Device device)",
+        "{",
+        "    Console.Print(device.Number() * 10)",
+        "    Console.Print(\" \")",
+        "}",
+        "",
+        "may_block function int32 Main()",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        match (frame.NewDynamic<dynamic Device>(Lamp{id: 1}))",
+        "        {",
+        "            Ok(device) =>",
+        "            {",
+        "                let moved = device",
+        "                Console.Print(moved.Number() * 100)",
+        "                Console.Print(\" \")",
+        "            }",
+        "            Error(_) => return 1",
+        "        }",
+        "        match (frame.NewDynamic<dynamic Device>(Lamp{id: 2}))",
+        "        {",
+        "            Ok(device) => Keep(device)",
+        "            Error(_) => return 2",
+        "        }",
+        "        match (frame.NewDynamic<dynamic Device>(Plain{id: 3}))",
+        "        {",
+        "            Ok(device) => Keep(device)",
+        "            Error(_) => return 3",
+        "        }",
+        "    }",
+        "    return 0",
+        "}",
+    ];
+    for options in [&[][..], &["--interpreter"][..], &["--cranelift"][..]] {
+        let output = run("dynamic_resources", &program, options, "--", &[]);
+        assert_eq!(output.status.code(), Some(0), "{}", standard_error(&output));
+        // Лампа 1 гаснет в конце ветки (у нового владельца), лампа 2 — в конце `Keep`, у
+        // простого значения освобождать нечего.
+        assert_eq!(standard_output(&output), "100 1 20 2 30");
+    }
+}
+
+#[test]
 fn arrays_of_resources_release_what_they_hold() {
     let program = [
         "resource struct Handle",

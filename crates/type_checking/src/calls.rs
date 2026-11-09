@@ -337,11 +337,18 @@ impl Checker<'_> {
             );
             return Type::Error;
         }
-        if self.is_resource(&value_type) {
+        // Ресурс может лежать только в `dynamic` ресурсного контракта: у такой ручки один
+        // владелец, и в конце она освобождает то, что держит.
+        if self.is_resource(&value_type) && !self.resource_contracts.contains(&contract) {
             self.error(
                 argument.value.span,
-                "a resource cannot be a `dynamic` value yet".to_string(),
-                None,
+                format!(
+                    "`{}` is a resource, but `{contract_name}` is not a `resource contract`",
+                    self.describe(&value_type)
+                ),
+                Some(format!(
+                    "declare `resource contract {contract_name}`: its `dynamic` values have one owner and release what they hold"
+                )),
             );
         }
         match (self.library.result, self.library.memory_error) {

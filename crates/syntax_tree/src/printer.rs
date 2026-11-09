@@ -416,7 +416,12 @@ impl Printer {
             }
             ItemKind::Contract(declaration) => {
                 self.line(&format!(
-                    "{public}contract {}{documented}",
+                    "{public}{}contract {}{documented}",
+                    if declaration.is_resource {
+                        "resource "
+                    } else {
+                        ""
+                    },
                     declaration.name.text
                 ));
                 self.indented(|printer| {

@@ -25,7 +25,7 @@ mod statements;
 mod tests;
 mod types;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use diagnostics::Diagnostic;
 use name_resolution::{Location, ProgramFile, ResolvedProgram, SymbolId};
@@ -43,6 +43,8 @@ pub use calls::{DrawKind, byte_method};
 pub struct TypedProgram {
     /// Встроенный `Array`: массив ресурсов освобождает свои элементы.
     pub array_symbol: Option<SymbolId>,
+    /// `resource contract`: их значения `dynamic` — ресурсы, освобождение — через ручку.
+    pub resource_contracts: HashSet<SymbolId>,
     /// Тип каждого выражения программы.
     pub expression_types: BTreeMap<Location, Type>,
     /// Какую функцию или метод вызывает каждый вызов (место — всё выражение вызова).
@@ -137,6 +139,7 @@ impl TypedProgram {
                 struct_fields: &self.struct_fields,
                 enum_variants: &self.enum_variants,
                 array_symbol: self.array_symbol,
+                resource_contracts: &self.resource_contracts,
             },
             value_type,
             0,
@@ -151,12 +154,18 @@ pub(crate) struct TypeTables<'a> {
     pub(crate) struct_fields: &'a HashMap<SymbolId, Vec<FieldInfo>>,
     pub(crate) enum_variants: &'a HashMap<SymbolId, Vec<VariantInfo>>,
     pub(crate) array_symbol: Option<SymbolId>,
+    pub(crate) resource_contracts: &'a HashSet<SymbolId>,
 }
 
 pub(crate) fn cleanup_needed(tables: &TypeTables, value_type: &Type, depth: usize) -> bool {
     // Бесконечных типов нет (это проверено), глубина — только страховка.
     if depth > 64 {
         return false;
+    }
+    // `dynamic` ресурсного контракта освобождается через свою ручку (метод `cleanup`
+    // настоящего типа, если он есть).
+    if let Type::Dynamic(contract) = value_type {
+        return tables.resource_contracts.contains(contract);
     }
     let Type::Named { symbol, arguments } = value_type else {
         return false;

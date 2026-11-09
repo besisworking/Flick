@@ -133,6 +133,9 @@ impl Lowerer<'_> {
             return Ok(());
         }
         let value_type = self.without_distinct(value_type);
+        if let Type::Dynamic(contract) = &value_type {
+            return self.clean_dynamic(state, value, *contract, span);
+        }
         // Массив ресурсов: каждый элемент по порядку.
         if let Type::Named { symbol, arguments } = &value_type
             && Some(*symbol) == self.typed.array_symbol

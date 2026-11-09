@@ -5,6 +5,10 @@
 //! знает настоящий тип: он возвращает адресу тип и вызывает метод этого типа. Таблицы
 //! методов в данных программы нет: адреса лежат прямо в значении (у контракта обычно
 //! мало методов), поэтому вызов — одно чтение поля и косвенный вызов.
+//!
+//! У `resource contract` за методами — ещё поле `cleanup`: переходник, который освобождает
+//! значение своего типа (его метод `cleanup` или части). Ручка — ресурс: когда кончается
+//! её владелец, компилятор вызывает этот переходник.
 
 use intermediate_representation::{
     Constant, EnumId, FunctionBuilder, FunctionId, FunctionPointerType, IntegerType, IrType,
@@ -20,6 +24,14 @@ use crate::lowerer::{FunctionState, Lowerer, LoweringResult, Substitution, unsup
 /// Адрес без типа: так `dynamic` хранит адрес копии значения.
 fn untyped_pointer() -> IrType {
     IrType::pointer_to(IrType::Unit)
+}
+
+/// Подпись переходника освобождения: адрес значения, без результата.
+fn cleanup_thunk_type() -> FunctionPointerType {
+    FunctionPointerType {
+        parameters: vec![untyped_pointer()],
+        return_type: IrType::Unit,
+    }
 }
 
 impl Lowerer<'_> {
@@ -77,8 +89,95 @@ impl Lowerer<'_> {
             let thunk = self.thunk_type(method, span)?;
             fields.push((name, IrType::Function(Box::new(thunk))));
         }
+        if self.typed.resource_contracts.contains(&contract) {
+            fields.push((
+                "cleanup".to_string(),
+                IrType::Function(Box::new(cleanup_thunk_type())),
+            ));
+        }
         self.module.structs[id.0].fields = fields;
         Ok(id)
+    }
+
+    /// Переходник освобождения: адрес без типа → значение `concrete` → его освобождение
+    /// (как в конце владельца). Тип без ресурсов внутри — пустой переходник.
+    fn cleanup_thunk(
+        &mut self,
+        state: &FunctionState,
+        concrete: &Type,
+        span: Span,
+    ) -> LoweringResult<FunctionId> {
+        let key = format!("{concrete:?}");
+        if let Some(&thunk) = self.dynamic_cleanups.get(&key) {
+            return Ok(thunk);
+        }
+        let value_type = self.lower_type(concrete, span)?;
+        let name = format!("{}.dynamic_cleanup", self.typed_name(concrete));
+        let builder = FunctionBuilder::new(name, vec![untyped_pointer()], IrType::Unit);
+        let mut thunk_state = FunctionState::new(
+            builder,
+            state.file,
+            Type::Primitive(type_checking::Primitive::Void),
+        );
+        let pointer = thunk_state.builder.parameters()[0];
+        let typed = thunk_state.builder.append(
+            Operation::PointerCast { pointer },
+            IrType::pointer_to(value_type.clone()),
+        );
+        let value = thunk_state
+            .builder
+            .append(Operation::Load { pointer: typed }, value_type);
+        self.clean_value(&mut thunk_state, value, concrete, span)?;
+        thunk_state.builder.terminate(Terminator::Return(None));
+        let thunk = FunctionId(self.module.functions.len());
+        self.module.functions.push(thunk_state.builder.finish());
+        self.dynamic_cleanups.insert(key, thunk);
+        Ok(thunk)
+    }
+
+    /// Имя типа для имени переходника.
+    fn typed_name(&self, concrete: &Type) -> String {
+        match concrete {
+            Type::Named { symbol, .. } => self.program.symbol(*symbol).name.clone(),
+            _ => "value".to_string(),
+        }
+    }
+
+    /// `dynamic` ресурсного контракта в конце владельца: переходник `cleanup` из ручки.
+    pub(crate) fn clean_dynamic(
+        &mut self,
+        state: &mut FunctionState,
+        dynamic: ValueId,
+        contract: SymbolId,
+        span: Span,
+    ) -> LoweringResult<()> {
+        let layout = self.dynamic_layout(contract, span)?;
+        let cleanup_field = self.module.structs[layout.0].fields.len() - 1;
+        let data = self.append(
+            state,
+            Operation::ExtractField {
+                value: dynamic,
+                field: 0,
+            },
+            untyped_pointer(),
+        );
+        let thunk = self.append(
+            state,
+            Operation::ExtractField {
+                value: dynamic,
+                field: cleanup_field,
+            },
+            IrType::Function(Box::new(cleanup_thunk_type())),
+        );
+        self.append(
+            state,
+            Operation::CallIndirect {
+                callee: thunk,
+                arguments: vec![data],
+            },
+            IrType::Unit,
+        );
+        Ok(())
     }
 
     /// Метод типа `concrete`, который выполняет метод контракта, — для его типов.
@@ -204,6 +303,9 @@ impl Lowerer<'_> {
         let mut thunks = Vec::new();
         for (name, method) in self.contract_methods(contract) {
             thunks.push(self.thunk(&concrete, method, &name, expression.span)?);
+        }
+        if self.typed.resource_contracts.contains(&contract) {
+            thunks.push(self.cleanup_thunk(state, &concrete, expression.span)?);
         }
         let initial = self.lower_expression(state, &value.value)?;
         self.allocate_cell(

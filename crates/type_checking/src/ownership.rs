@@ -280,6 +280,19 @@ impl Checker<'_> {
             methods.push(method);
             return;
         }
+        // `dynamic` ресурсного контракта: освобождение любого типа, который его выполняет.
+        if let Type::Dynamic(contract) = &value_type {
+            let mut implementations: Vec<SymbolId> = self
+                .fulfillments
+                .iter()
+                .filter(|(_, fulfilled)| fulfilled == contract)
+                .filter_map(|(owner, _)| self.cleanups.methods.get(owner).copied())
+                .collect();
+            implementations.sort();
+            implementations.dedup();
+            methods.extend(implementations);
+            return;
+        }
         self.collect_part_cleanup_methods(&value_type, methods, depth);
     }
 

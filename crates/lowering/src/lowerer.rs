@@ -167,6 +167,8 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) dynamic_layouts: HashMap<SymbolId, intermediate_representation::StructId>,
     /// Переходник `dynamic` для каждого метода-реализации.
     pub(crate) dynamic_thunks: HashMap<FunctionId, FunctionId>,
+    /// Переходники освобождения `dynamic` ресурсного контракта: по типу значения.
+    pub(crate) dynamic_cleanups: HashMap<String, FunctionId>,
     /// Функция IR для каждой константы: её значение считает компилятор (`constants.rs`).
     constant_functions: HashMap<SymbolId, FunctionId>,
     pending_constants: Vec<(SymbolId, FunctionId)>,
@@ -240,6 +242,7 @@ impl<'a> Lowerer<'a> {
             fragment_settings: Vec::new(),
             dynamic_layouts: HashMap::new(),
             dynamic_thunks: HashMap::new(),
+            dynamic_cleanups: HashMap::new(),
             constant_functions: HashMap::new(),
             pending_constants: Vec::new(),
             constants_to_evaluate: Vec::new(),

@@ -39,6 +39,10 @@ impl<'a> Checker<'a> {
                 {
                     self.resource_types.insert(symbol);
                 }
+                if matches!(&item.kind, ItemKind::Contract(declaration) if declaration.is_resource)
+                {
+                    self.resource_contracts.insert(symbol);
+                }
                 self.type_parameter_counts
                     .insert(symbol, type_parameters.len());
                 self.register_type_parameters(symbol, type_parameters, false);

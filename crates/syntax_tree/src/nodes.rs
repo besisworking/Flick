@@ -129,6 +129,9 @@ pub enum ItemKind {
 pub struct ContractDeclaration {
     pub name: Name,
     pub methods: Vec<FunctionDeclaration>,
+    /// `resource contract`: значение `dynamic` этого контракта — ресурс (у него один
+    /// владелец), и в нём может лежать ресурс.
+    pub is_resource: bool,
 }
 
 /// `extend Vector3 { ... }`: методы типа. Каждый метод — объявление-функция (`ItemKind::Function`)

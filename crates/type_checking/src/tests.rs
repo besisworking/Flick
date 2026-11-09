@@ -2910,6 +2910,63 @@ fn interrupt_entry_addresses_take_handlers() {
 }
 
 #[test]
+fn dynamic_resources_need_a_resource_contract_and_have_one_owner() {
+    assert_eq!(
+        analyze_one(&[
+            "resource contract Device",
+            "{",
+            "    function int32 Number(this)",
+            "}",
+            "",
+            "contract Shape",
+            "{",
+            "    function int32 Number(this)",
+            "}",
+            "",
+            "resource struct Lamp",
+            "{",
+            "    int32 id",
+            "}",
+            "",
+            "extend Lamp fulfills Device, Shape",
+            "{",
+            "    function int32 Number(this)",
+            "    {",
+            "        return this.id",
+            "    }",
+            "}",
+            "",
+            "function int32 Twice(shared Region frame)",
+            "{",
+            "    match (frame.NewDynamic<dynamic Device>(Lamp{id: 1}))",
+            "    {",
+            "        Ok(device) =>",
+            "        {",
+            "            let moved = device",
+            "            return device.Number() + moved.Number()",
+            "        }",
+            "        Error(_) => return 0",
+            "    }",
+            "}",
+            "",
+            "function int32 Wrong(shared Region frame)",
+            "{",
+            "    match (frame.NewDynamic<dynamic Shape>(Lamp{id: 1}))",
+            "    {",
+            "        Ok(shape) => return shape.Number()",
+            "        Error(_) => return 0",
+            "    }",
+            "}",
+        ])
+        .messages(),
+        vec![
+            "error: `device` was given away, so it is empty here",
+            "error: `Lamp` is a resource, but `Shape` is not a `resource contract`",
+        ]
+    );
+}
+
+#[test]
 fn cleanup_methods_and_release_rules() {
     assert_eq!(
         analyze_one(&[

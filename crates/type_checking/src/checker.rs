@@ -168,6 +168,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) function_effects: HashMap<SymbolId, crate::types::FunctionEffects>,
     /// Типы-ресурсы (`resource struct`, `resource enum`): у значения один владелец.
     pub(crate) resource_types: HashSet<SymbolId>,
+    /// `resource contract`: `dynamic` такого контракта — ресурс.
+    pub(crate) resource_contracts: HashSet<SymbolId>,
     /// Проверяется выражение константы: его считает компилятор, поэтому в таблицах `[...]`
     /// можно вызывать функции (`compile_time` — это проверяют эффекты).
     pub(crate) is_in_constant: bool,
@@ -249,6 +251,7 @@ impl<'a> Checker<'a> {
             struct_fields: HashMap::new(),
             private_fields: HashSet::new(),
             resource_types: HashSet::new(),
+            resource_contracts: HashSet::new(),
             function_effects: HashMap::new(),
             cursor_methods: BTreeMap::new(),
             is_in_constant: false,
@@ -701,6 +704,7 @@ impl<'a> Checker<'a> {
             cursor_methods: self.cursor_methods,
             cleanups: self.cleanups,
             array_symbol: self.library.array,
+            resource_contracts: self.resource_contracts,
             kernels: self.kernels,
             group_plans: self.group_plans,
             gpu_runs: self.gpu_runs,
@@ -1039,6 +1043,7 @@ impl<'a> Checker<'a> {
                         || Some(symbol) == self.library.array)
                         && arguments.iter().any(|argument| self.is_resource(argument)))
             }
+            Type::Dynamic(contract) => self.resource_contracts.contains(&contract),
             _ => false,
         }
     }
@@ -1089,6 +1094,7 @@ impl<'a> Checker<'a> {
                 struct_fields: &self.struct_fields,
                 enum_variants: &self.enum_variants,
                 array_symbol: self.library.array,
+                resource_contracts: &self.resource_contracts,
             },
             &self.underlying(value_type),
             0,

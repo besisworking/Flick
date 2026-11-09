@@ -28,19 +28,23 @@ impl Parser<'_> {
             }
             TokenKind::Keyword(Keyword::Struct) => ItemKind::Struct(self.parse_struct(false)?),
             TokenKind::Keyword(Keyword::Enum) => ItemKind::Enum(self.parse_enum(false)?),
-            // `resource` — слово только перед `struct` и `enum`.
+            // `resource` — слово только перед `struct`, `enum` и `contract`.
             TokenKind::Identifier
                 if self.text_of(token) == "resource"
                     && matches!(
                         self.nth(1).kind,
-                        TokenKind::Keyword(Keyword::Struct | Keyword::Enum)
+                        TokenKind::Keyword(Keyword::Struct | Keyword::Enum | Keyword::Contract)
                     ) =>
             {
                 self.advance(); // `resource`
-                if self.current().kind == TokenKind::Keyword(Keyword::Struct) {
-                    ItemKind::Struct(self.parse_struct(true)?)
-                } else {
-                    ItemKind::Enum(self.parse_enum(true)?)
+                match self.current().kind {
+                    TokenKind::Keyword(Keyword::Struct) => {
+                        ItemKind::Struct(self.parse_struct(true)?)
+                    }
+                    TokenKind::Keyword(Keyword::Contract) => {
+                        ItemKind::Contract(self.parse_contract(true)?)
+                    }
+                    _ => ItemKind::Enum(self.parse_enum(true)?),
                 }
             }
             TokenKind::Keyword(Keyword::Type | Keyword::Distinct) => {
@@ -63,7 +67,9 @@ impl Parser<'_> {
                 ItemKind::Function(self.parse_function()?)
             }
             TokenKind::Keyword(Keyword::Extend) => ItemKind::Extend(self.parse_extend()?),
-            TokenKind::Keyword(Keyword::Contract) => ItemKind::Contract(self.parse_contract()?),
+            TokenKind::Keyword(Keyword::Contract) => {
+                ItemKind::Contract(self.parse_contract(false)?)
+            }
             kind if effect_kind(kind).is_some() => ItemKind::Function(self.parse_function()?),
             TokenKind::Identifier
                 if self.is_cleanup_word()
@@ -602,14 +608,19 @@ impl Parser<'_> {
     }
 
     /// `contract Shape { function float32 Area(this) }`: по одной подписи метода на строку.
-    fn parse_contract(&mut self) -> ParseResult<ContractDeclaration> {
+    /// `resource contract` — `dynamic` такого контракта может держать ресурс.
+    fn parse_contract(&mut self, is_resource: bool) -> ParseResult<ContractDeclaration> {
         self.advance(); // `contract`
         let name = self.expect_identifier()?;
         let was_inside_extend = std::mem::replace(&mut self.is_inside_extend, true);
         let methods = self.parse_braced_lines(Self::parse_function_signature);
         self.is_inside_extend = was_inside_extend;
         let (methods, _) = methods?;
-        Ok(ContractDeclaration { name, methods })
+        Ok(ContractDeclaration {
+            name,
+            methods,
+            is_resource,
+        })
     }
 
     /// Параметр (`exclusive Projectile projectile`) или `this` метода (`exclusive this`).
