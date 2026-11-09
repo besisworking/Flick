@@ -3583,7 +3583,8 @@ fn files_and_clock_are_system_services() {
     let directory = std::env::temp_dir().join(format!("flick-files-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("note.txt");
-    let path = path.to_str().unwrap();
+    // В тексте Flick `\` — начало особого знака; Windows понимает и `/`.
+    let path = path.to_str().unwrap().replace('\\', "/");
     let source = format!(
         "module game\n\n\
 may_block function index Exercise(index mode)\n\
@@ -5081,7 +5082,8 @@ fn a_match_inside_a_statement_match_needs_no_value() {
 fn folders_are_listed_created_renamed_and_deleted() {
     let directory = std::env::temp_dir().join(format!("flick-folders-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
-    let base = directory.to_str().unwrap();
+    // В тексте Flick `\` — начало особого знака; Windows понимает и `/`.
+    let base = directory.to_str().unwrap().replace('\\', "/");
     let source = format!(
         "module game\n\n\
 may_block function index Exercise(index mode)\n\

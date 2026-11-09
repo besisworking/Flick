@@ -366,7 +366,10 @@ impl Server {
     /// создаётся при первом обращении. `None` — это не файл библиотеки.
     fn library_path(&self, name: &str) -> Option<PathBuf> {
         let relative = name.strip_prefix("<standard>/")?;
-        let path = self.library_folder.join(relative);
+        // По частям: в Windows путь получает свои `\` (с ним сверяются пути от редактора).
+        let path = relative
+            .split('/')
+            .fold(self.library_folder.clone(), |path, part| path.join(part));
         if !path.exists() {
             let text = standard_library::FILES
                 .iter()
