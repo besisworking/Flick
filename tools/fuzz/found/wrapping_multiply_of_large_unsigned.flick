@@ -1,0 +1,18 @@
+module fuzz
+
+// Интерпретатор и свёртка констант: произведение двух больших `uint64` не помещается в
+// 128 бит со знаком — заворачивание давало 2⁶⁴ − 1 вместо младших битов.
+
+function uint64 Square(uint64 value)
+{
+    return value.MultiplyWrapping(value)
+}
+
+public may_block function int32 Main()
+{
+    Console.PrintLine(Square(14344985064368695554))
+    Console.PrintLine(Square(18446744073709551615))
+    uint64 large = 14344985064368695554
+    Console.PrintLine(large.MultiplyWrapping(large))
+    return 0
+}

@@ -72,9 +72,13 @@ pub fn integer_binary(
             })
         }
     }
-    // Числа до 64 бит не переполняют i128 ни при одной операции, кроме умножения 64-битных;
-    // такой результат всё равно вне любого типа.
+    // Числа до 64 бит не переполняют i128 ни при одной операции, кроме умножения 64-битных
+    // без знака; такой результат вне любого типа (и положителен).
     .unwrap_or(i128::MAX);
+    // Заворачивание такого произведения: младшие биты у умножения по модулю 2¹²⁸ те же.
+    if mode == ArithmeticMode::Wrapping && operator == BinaryOperator::Multiply {
+        return Ok(Some(integer.wrap(left.wrapping_mul(right))));
+    }
 
     if integer.contains(exact) {
         return Ok(Some(exact));

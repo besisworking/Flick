@@ -1,0 +1,51 @@
+module fuzz
+
+// Свой генератор: у `select` с постоянным условием условие грузилось в `rax` поверх
+// значения ветки «иначе» (ответ был 0 вместо битов числа).
+
+enum Shape
+{
+    Dot
+    Blob(float32)
+}
+
+function uint64 Mix(uint64 seed, uint64 value)
+{
+    return (seed ^ value).MultiplyWrapping(0x100000001B3).AddWrapping(seed >> 29)
+}
+
+function uint32 Bits32(float32 value)
+{
+    if (value != value)
+    {
+        return 0x7FC00000
+    }
+    return value.Bits()
+}
+
+function uint64 KeyShape(Shape shape)
+{
+    return match (shape)
+    {
+        Dot => 11
+        Blob(size) => Mix(14, uint64.From(Bits32(size)))
+    }
+}
+
+function uint16 Sum()
+{
+    var acc = uint64.From(0)
+    float32 size = 882.5563
+    for (index step in 0..2)
+    {
+        mutable Shape shape = Shape.Blob(size)
+        acc = Mix(acc, KeyShape(shape))
+    }
+    return uint16.FromWrapping(acc)
+}
+
+public may_block function int32 Main()
+{
+    Console.PrintLine(Sum())
+    return 0
+}

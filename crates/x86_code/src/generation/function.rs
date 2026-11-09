@@ -564,9 +564,20 @@ impl<'a> FunctionGenerator<'a> {
     /// Флаги по `boolean`: «не равно» — истина.
     pub(super) fn test_boolean(&mut self, value: ValueId) -> GenerationResult<()> {
         if let Some(bits) = self.constants[value.0] {
-            self.assembler.move_immediate(Register::Rax, bits);
-            self.assembler
-                .test(Width::Quad, Register::Rax, Register::Rax);
+            // Без рабочего регистра: вызывающий уже держит в `rax` и `rcx` свои значения
+            // (выбор `select`). `rsp` не ноль: `test` даёт «не равно», `cmp` с собой —
+            // «равно».
+            if bits != 0 {
+                self.assembler
+                    .test(Width::Quad, Register::Rsp, Register::Rsp);
+            } else {
+                self.assembler.arithmetic(
+                    ArithmeticOperation::Compare,
+                    Width::Quad,
+                    Register::Rsp,
+                    Register::Rsp,
+                );
+            }
             return Ok(());
         }
         match self.register_of(value) {
