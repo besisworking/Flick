@@ -206,6 +206,33 @@ function uint64 KeyVector4(vector4_float32 value)
     )
 }
 
+task void Bump(exclusive Array<int32> values, int32 by)
+{
+    for (index place in 0..values.count)
+    {
+        values[place] = values[place].AddWrapping(by).MultiplyWrapping(3)
+    }
+}
+
+function Option<Pair> Maybe(int32 value, float32 size)
+{
+    if (value % 3 == 0)
+    {
+        return Option.None
+    }
+    return Option.Some(Pair{first: value, second: uint8.FromWrapping(value), third: size, fourth: int64.From(value) << 20})
+}
+
+function uint64 KeyText(Text text)
+{
+    mutable uint64 key = uint64.From(text.byteCount)
+    for (let byte in text.Bytes())
+    {
+        key = key.MultiplyWrapping(31).AddWrapping(uint64.From(byte))
+    }
+    return key
+}
+
 function Option<uint16> Find(uint16 value)
 {
     if (value % 3 == 0)
@@ -227,6 +254,8 @@ class Generator:
         self.functions = []  # (name, [parameter types], return type)
         self.loop_depth = 0
         self.statement_budget = 0
+        # Половина программ — с упором на тексты, срезы, столбцы, `parallel`, `dynamic`.
+        self.focus = self.random.choice([0.0, 0.3])
 
     # ----- Основа -----
 
@@ -350,6 +379,11 @@ class Generator:
             return self.integer_expression(kind, depth - 1)
 
         if choice < 0.10:
+            # Проверяемые действия: чаще над малыми числами, иначе почти каждая программа
+            # останавливалась бы по переполнению в самом начале.
+            if self.chance(0.9):
+                mask = 7 if bits == 8 else 63
+                return f"(({left} & {mask}) {self.pick(['+', '-', '*']) if signed else self.pick(['+', '*'])} ({self.integer_expression(kind, depth - 1)} & {mask if bits > 8 else 7}))"
             return f"({left} {self.pick(['+', '-', '*'])} {right()})"
         if choice < 0.32:
             method = self.pick(["AddWrapping", "SubtractWrapping", "MultiplyWrapping"])
@@ -475,6 +509,8 @@ class Generator:
             return f"uint64.From(Bits32({name}))"
         if kind == "float64":
             return f"Bits64({name})"
+        if kind == "Text":
+            return f"KeyText({name})"
         return f"KeyBoolean({name})"
 
     def open_scope(self):
@@ -483,7 +519,7 @@ class Generator:
     def close_scope(self):
         """Все переменные блока попадают в сумму: ни одно вычисление не пропадает."""
         for name, kind, _ in self.scopes[-1]:
-            if kind in ALL_TYPES:
+            if kind in ALL_TYPES or kind == "Text":
                 self.emit(f"acc = Mix(acc, {self.key(name, kind)})")
         self.scopes.pop()
 
@@ -500,6 +536,9 @@ class Generator:
     def statement(self):
         self.statement_budget -= 1
         nested_allowed = self.depth < 5 and self.statement_budget > 0
+        if nested_allowed and self.chance(self.focus):
+            self.feature_statement()
+            return
         choice = self.random.random()
         if choice < 0.40 or not nested_allowed:
             if choice < 0.28:
@@ -524,12 +563,14 @@ class Generator:
             self.vector_statement()
         elif choice < 0.86:
             self.array_statement()
-        elif choice < 0.92:
+        elif choice < 0.90:
             self.call_statement()
-        elif choice < 0.94:
+        elif choice < 0.915:
             self.result_statement()
-        elif choice < 0.97:
+        elif choice < 0.93:
             self.helper_statement()
+        elif choice < 0.985:
+            self.feature_statement()
         else:
             self.loop_exit()
 
@@ -727,6 +768,8 @@ class Generator:
             element = self.pick(ALL_TYPES + ["Pair"])
             name = self.fresh("a")
             count = self.random.randint(1, 9)
+            if element in ("int32", "uint8") and self.chance(0.08):
+                count = self.random.randint(2048, 5000)
             initial = self.pair_value() if element == "Pair" else self.expression(element, 2)
             first = self.fresh()
             self.emit(f"{element} {first} = {initial}")
@@ -760,7 +803,7 @@ class Generator:
         else:
             position = f"{self.random.randint(0, 12)} % {name}.count"
         choice = self.random.random()
-        if choice < 0.08:
+        if choice < 0.015:
             # Номер без остатка: может выйти за границы — остановка у всех трёх.
             position = str(self.random.randint(0, 10))
         if element == "Pair":
@@ -851,6 +894,220 @@ class Generator:
             self.emit(f"int64 {target} = ScoreWith({scaler}, {self.expression('int64', 2)})")
             self.declare(target, "int64", False)
 
+    TEXTS = ["", "a", "hello world", "Flick 2026", "0123456789abcdef", "line one / line two", "x=1;y=22;z=333"]
+
+    def template(self):
+        parts = []
+        for _ in range(self.random.randint(1, 4)):
+            kind = self.pick(ALL_TYPES + ["Text"])
+            if kind == "Text":
+                texts = self.variables("Text")
+                if not texts:
+                    continue
+                parts.append("{" + self.pick(texts) + "}")
+            elif kind in FLOATS and self.chance(0.6):
+                parts.append("{" + self.expression(kind, 1) + f":{self.random.randint(0, 8)}" + "}")
+            else:
+                parts.append("{" + self.expression(kind, 1) + "}")
+            parts.append(self.pick([" ", ", ", "", " = ", "{{}}"]))
+        return '$"' + "".join(parts) + '"'
+
+    def feature_statement(self):
+        choice = self.random.random()
+        if choice < 0.30:
+            self.text_statement()
+        elif choice < 0.45:
+            self.slice_statement()
+        elif choice < 0.55:
+            self.parallel_statement()
+        elif choice < 0.67:
+            target = self.fresh()
+            scorer = self.pick([
+                f"Adder{{amount: {self.expression('int64', 1)}}}",
+                f"Scaler{{factor: {self.expression('int32', 1)}, offset: {self.expression('int32', 1)}}}",
+            ])
+            self.emit(f"mutable int64 {target} = {self.expression('int64', 1)}")
+            self.declare(target, "int64", True)
+            self.emit(f"match (work.NewDynamic<dynamic Scorer>({scorer}))")
+            self.emit("{")
+            self.emit(f"    Ok(scorer) => {target} = scorer.Score({target}) ^ scorer.Score({self.expression('int64', 1)})")
+            self.emit("    Error(_) => {}")
+            self.emit("}")
+        elif choice < 0.80:
+            pair = self.fresh("o")
+            self.emit(f"match (Maybe({self.expression('int32', 2)}, {self.expression('float32', 1)}))")
+            self.emit("{")
+            guard = f" if {pair}.first > {self.random.randint(-5, 5)}" if self.chance(0.3) else ""
+            self.emit(f"    Some({pair}){guard} =>")
+            self.emit("    {")
+            self.depth += 2
+            self.open_scope()
+            self.declare(pair, "Pair", False)
+            self.emit(f"acc = Mix(acc, KeyPair({pair}))")
+            self.statement()
+            self.close_scope()
+            self.depth -= 2
+            self.emit("    }")
+            self.emit("    _ => acc = acc + 3" if guard else "    None => acc = acc + 3")
+            self.emit("}")
+        elif choice < 0.90:
+            self.columns_statement()
+        else:
+            self.bytes_statement()
+
+    def text_statement(self):
+        texts = self.variables("Text")
+        choice = self.random.random()
+        target = self.fresh("t")
+        if not texts or choice < 0.25:
+            is_mutable = self.chance(0.5)
+            literal = self.pick(self.TEXTS)
+            self.emit(f'{"mutable " if is_mutable else ""}Text {target} = "{literal}"')
+            self.declare(target, "Text", is_mutable)
+        elif choice < 0.5:
+            source = self.pick(texts)
+            start = self.fresh()
+            end = self.fresh()
+            self.emit(f"index {start} = {self.expression('index', 1)} % ({source}.byteCount + 1)")
+            self.emit(f"index {end} = {start} + {self.expression('index', 1)} % ({source}.byteCount - {start} + 1)")
+            self.declare(start, "index", False)
+            self.declare(end, "index", False)
+            self.emit(f"Text {target} = {source}.Part({start}, {end})")
+            self.declare(target, "Text", False)
+        elif choice < 0.7:
+            other = self.pick(texts) if self.chance(0.5) else '"' + self.pick(self.TEXTS) + '"'
+            self.emit(f"boolean {target} = {self.pick(texts)} {self.pick(['==', '!='])} {other}")
+            self.declare(target, "boolean", False)
+        elif choice < 0.8:
+            self.emit(f"index {target} = {self.pick(texts)}.byteCount")
+            self.declare(target, "index", False)
+        else:
+            self.emit(f'mutable Text {target} = "none"')
+            self.declare(target, "Text", True)
+            self.emit(f"match (work.TextOf({self.template()}))")
+            self.emit("{")
+            self.emit(f"    Ok(made) => {target} = made")
+            self.emit("    Error(_) => {}")
+            self.emit("}")
+
+    def arrays(self):
+        return [
+            (name, kind)
+            for scope in self.scopes
+            for name, kind, _ in scope
+            if kind.startswith("Array<")
+        ]
+
+    def slice_statement(self):
+        arrays = self.arrays()
+        if not arrays:
+            self.declaration()
+            return
+        source, kind = self.pick(arrays)
+        start = self.fresh()
+        end = self.fresh()
+        part = self.fresh("a")
+        self.emit(f"index {start} = {self.expression('index', 1)} % ({source}.count + 1)")
+        self.emit(f"index {end} = {start} + {self.expression('index', 1)} % ({source}.count - {start} + 1)")
+        self.declare(start, "index", False)
+        self.declare(end, "index", False)
+        self.emit(f"var {part} = {source}[{start}..{end}]")
+        self.emit(f"if ({part}.count > 0)")
+        self.emit("{")
+        self.depth += 1
+        self.open_scope()
+        self.declare(part, kind, True)
+        for _ in range(self.random.randint(1, 3)):
+            self.array_statement()
+        self.close_scope()
+        self.depth -= 1
+        self.emit("}")
+
+    def parallel_statement(self):
+        arrays = [name for name, kind in self.arrays() if kind == "Array<int32>"]
+        if not arrays:
+            self.declaration()
+            return
+        self.emit("parallel")
+        self.emit("{")
+        self.emit(f"    Bump(split {self.pick(arrays)}, {self.expression('int32', 1)})")
+        self.emit("}")
+
+    def columns_statement(self):
+        columns = self.variables("Columns")
+        fields = [("first", "int32"), ("second", "uint8"), ("third", "float32"), ("fourth", "int64")]
+        if not columns:
+            if self.depth >= 4:
+                self.assignment()
+                return
+            name = self.fresh("k")
+            first = self.fresh("p")
+            self.emit(f"Pair {first} = {self.pair_value()}")
+            self.emit(f"match (work.NewColumns({self.random.randint(1, 9)}, {first}))")
+            self.emit("{")
+            self.emit(f"    Ok({name}Found) =>")
+            self.emit("    {")
+            self.depth += 2
+            self.open_scope()
+            self.emit(f"var {name} = {name}Found")
+            self.declare(name, "Columns", True)
+            for _ in range(self.random.randint(2, 5)):
+                self.statement() if self.chance(0.5) else self.columns_statement()
+            row = self.fresh("i")
+            self.emit(f"for (index {row} in 0..{name}.count)")
+            self.emit("{")
+            self.emit(f"    acc = Mix(acc, KeyPair({name}[{row}]))")
+            self.emit("}")
+            self.close_scope()
+            self.depth -= 2
+            self.emit("    }")
+            self.emit("    Error(_) => {}")
+            self.emit("}")
+            return
+        name = self.pick(columns)
+        place = f"{self.expression('index', 1)} % {name}.count"
+        field, kind = self.pick(fields)
+        choice = self.random.random()
+        if choice < 0.3:
+            self.emit(f"{name}[{place}].{field} = {self.expression(kind, 2)}")
+        elif choice < 0.45:
+            self.emit(f"{name}.{field}[{place}] = {self.expression(kind, 2)}")
+        elif choice < 0.6:
+            self.emit(f"{name}[{place}] = {self.pair_value()}")
+        elif choice < 0.8:
+            target = self.fresh()
+            read = self.pick([f"{name}[{place}].{field}", f"{name}.{field}[{place}]"])
+            self.emit(f"{kind} {target} = {read}")
+            self.declare(target, kind, False)
+        else:
+            target = self.fresh("p")
+            self.emit(f"Pair {target} = {name}[{place}]")
+            self.declare(target, "Pair", False)
+            self.emit(f"acc = Mix(acc, KeyPair({target}))")
+
+    def bytes_statement(self):
+        arrays = [name for name, kind in self.arrays() if kind == "Array<uint8>"]
+        if not arrays:
+            self.declaration()
+            return
+        name = self.pick(arrays)
+        bits = self.pick([16, 32, 64])
+        order = self.pick(["Little", "Big"])
+        self.emit(f"if ({name}.count >= 8)")
+        self.emit("{")
+        self.depth += 1
+        self.open_scope()
+        place = f"{self.expression('index', 1)} % ({name}.count - 7)"
+        if self.chance(0.5):
+            self.emit(f"{name}.Write{order}Endian{bits}({place}, {self.expression(f'uint{bits}', 2)})")
+        else:
+            target = self.fresh()
+            self.emit(f"uint{bits} {target} = {name}.Read{order}Endian{bits}({place})")
+            self.declare(target, f"uint{bits}", False)
+        self.close_scope()
+        self.depth -= 1
+        self.emit("}")
+
     def call_statement(self):
         if not self.functions:
             self.declaration()
@@ -897,7 +1154,7 @@ class Generator:
             constant = self.fresh("c")
             self.emit(f"{'mutable ' if self.chance(0.4) else ''}{kind} {constant} = {self.typed_literal(kind)}")
             self.scopes[0].append((constant, kind, self.lines[-1].lstrip().startswith("mutable")))
-        self.emit("region work capacity 65536")
+        self.emit("region work capacity 1048576")
         self.emit("{")
         self.depth += 1
         self.open_scope()

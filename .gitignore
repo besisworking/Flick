@@ -1,3 +1,4 @@
 /target
 /check-gpu.bat
 /gpu-report.txt
+__pycache__/
