@@ -798,6 +798,7 @@ class Generator:
             return
         name, kind = self.pick(arrays)
         element = kind[6:-1]
+        is_writable = name in self.variables(kind, mutable_only=True)
         if self.has_any("index") and self.chance(0.7):
             position = f"{self.expression('index', 2)} % {name}.count"
         else:
@@ -807,14 +808,16 @@ class Generator:
             # Номер без остатка: может выйти за границы — остановка у всех трёх.
             position = str(self.random.randint(0, 10))
         if element == "Pair":
-            if self.chance(0.5):
+            if not is_writable:
+                self.emit(f"acc = Mix(acc, KeyPair({name}[{position}]))")
+            elif self.chance(0.5):
                 self.emit(f"{name}[{position}] = {self.pair_value()}")
             elif self.chance(0.5):
                 self.emit(f"{name}[{position}].first = {self.expression('int32', 2)}")
             else:
                 self.emit(f"acc = Mix(acc, KeyPair({name}[{position}]))")
             return
-        if choice < 0.55:
+        if choice < 0.55 and is_writable:
             self.emit(f"{name}[{position}] = {self.expression(element, 2)}")
         else:
             target = self.fresh()
@@ -999,7 +1002,7 @@ class Generator:
         ]
 
     def slice_statement(self):
-        arrays = self.arrays()
+        arrays = [(name, kind) for name, kind in self.arrays() if name in self.variables(kind, mutable_only=True)]
         if not arrays:
             self.declaration()
             return
@@ -1024,7 +1027,7 @@ class Generator:
         self.emit("}")
 
     def parallel_statement(self):
-        arrays = [name for name, kind in self.arrays() if kind == "Array<int32>"]
+        arrays = self.variables("Array<int32>", mutable_only=True)
         if not arrays:
             self.declaration()
             return
@@ -1086,7 +1089,7 @@ class Generator:
             self.emit(f"acc = Mix(acc, KeyPair({target}))")
 
     def bytes_statement(self):
-        arrays = [name for name, kind in self.arrays() if kind == "Array<uint8>"]
+        arrays = self.variables("Array<uint8>", mutable_only=True)
         if not arrays:
             self.declaration()
             return
@@ -1113,7 +1116,20 @@ class Generator:
             self.declaration()
             return
         name, parameters, result = self.pick(self.functions)
-        arguments = ", ".join(self.expression(kind, 2) for kind in parameters)
+        passed = []
+        for kind in parameters:
+            if kind in ALL_TYPES:
+                passed.append(self.expression(kind, 2))
+                continue
+            # Составной параметр: значение того же вида из видимых (массив для
+            # `exclusive` — изменяемый).
+            plain = kind.replace("exclusive ", "")
+            names = self.variables(plain, mutable_only=kind.startswith("exclusive "))
+            if not names:
+                self.declaration()
+                return
+            passed.append(self.pick(names))
+        arguments = ", ".join(passed)
         target = self.fresh()
         self.emit(f"{result} {target} = {name}({arguments})")
         self.declare(target, result, False)
@@ -1138,6 +1154,13 @@ class Generator:
     def function(self, number):
         name = f"F{number}"
         parameters = [self.pick(ALL_TYPES) for _ in range(self.random.randint(1, 5))]
+        # Иногда — массив, структура, перечисление или текст: такие функции не
+        # встраиваются целиком, и значение приходит снаружи.
+        if self.chance(0.6):
+            parameters.insert(
+                self.random.randint(0, len(parameters)),
+                self.pick(self.AGGREGATES),
+            )
         result = self.pick(ALL_TYPES)
         names = [f"p{position}" for position in range(len(parameters))]
         signature = ", ".join(f"{kind} {parameter}" for kind, parameter in zip(parameters, names))
@@ -1147,7 +1170,7 @@ class Generator:
         self.depth = 1
         self.scopes = [[]]
         for kind, parameter in zip(parameters, names):
-            self.declare(parameter, kind, False)
+            self.declare(parameter, kind.replace("exclusive ", ""), kind.startswith("exclusive "))
         self.emit("var acc = uint64.From(0)")
         # По значению каждого типа, чтобы выражению всегда было из чего расти.
         for kind in ALL_TYPES:
@@ -1166,7 +1189,10 @@ class Generator:
         self.emit("}")
         self.scopes[0] = [entry for entry in self.scopes[0]]
         for parameter_name, kind, _ in self.scopes[0]:
-            self.emit(f"acc = Mix(acc, {self.key(parameter_name, kind)})")
+            if kind in ALL_TYPES or kind == "Text":
+                self.emit(f"acc = Mix(acc, {self.key(parameter_name, kind)})")
+            elif kind in ("Pair", "Shape"):
+                self.emit(f"acc = Mix(acc, Key{kind}({parameter_name}))")
         # Ответ функции зависит от всей суммы.
         if result in INTS:
             self.emit(f"return {result}.FromWrapping(acc)")
@@ -1177,6 +1203,34 @@ class Generator:
         self.lines.append("}")
         self.functions.append((name, parameters, result))
 
+    AGGREGATES = [
+        "Array<int32>",
+        "exclusive Array<int32>",
+        "Array<float32>",
+        "exclusive Array<float32>",
+        "Array<uint8>",
+        "exclusive Array<uint8>",
+        "Pair",
+        "Shape",
+        "Text",
+    ]
+
+    def main_argument(self, kind):
+        if kind in ALL_TYPES:
+            return self.typed_literal(kind)
+        plain = kind.replace("exclusive ", "")
+        if plain == "Array<int32>":
+            return "ints"
+        if plain == "Array<float32>":
+            return "floats"
+        if plain == "Array<uint8>":
+            return "bytes"
+        if plain == "Pair":
+            return f"Pair{{first: {self.integer_literal('int32')}, second: {self.integer_literal('uint8')}, third: {self.float_literal()}, fourth: {self.integer_literal('int64')}}}"
+        if plain == "Shape":
+            return self.pick(["Shape.Dot", f"Shape.Line({self.integer_literal('int16')})", f"Shape.Box({self.integer_literal('uint32')}, {self.integer_literal('int64')})", f"Shape.Blob({self.float_literal()})"])
+        return '"' + self.pick(self.TEXTS) + '"'
+
     def program(self):
         self.lines = [PRELUDE]
         function_count = self.random.randint(2, 6)
@@ -1185,13 +1239,26 @@ class Generator:
         self.lines.append("")
         self.lines.append("public may_block function int32 Main()")
         self.lines.append("{")
-        self.depth = 1
         self.scopes = [[]]
+        self.lines.append("    region work capacity 1048576")
+        self.lines.append("    {")
+        counts = [self.random.randint(1, 12), self.random.randint(1, 12), self.random.randint(8, 24)]
+        self.lines.append(
+            f"        match (work.NewArray({counts[0]}, int32.From(3)), "
+            f"work.NewArray({counts[1]}, float32.From(1.5)), work.NewArray({counts[2]}, uint8.From(9)))"
+        )
+        self.lines.append("        {")
+        self.lines.append("            (Ok(foundInts), Ok(foundFloats), Ok(foundBytes)) =>")
+        self.lines.append("            {")
+        self.depth = 4
+        self.emit("var ints = foundInts")
+        self.emit("var floats = foundFloats")
+        self.emit("var bytes = foundBytes")
         for name, parameters, result in self.functions:
             for _ in range(self.random.randint(1, 4)):
                 arguments = []
                 for kind in parameters:
-                    literal = self.typed_literal(kind)
+                    literal = self.main_argument(kind)
                     arguments.append(literal)
                 call = f"{name}({', '.join(arguments)})"
                 shown = self.random.random()
@@ -1203,6 +1270,26 @@ class Generator:
                     self.emit(f'Console.PrintLine($"{{{call}:{self.random.randint(0, 9)}}} and {{{call}}}")')
                 else:
                     self.emit(f'Console.PrintLine($"value {{{call}}}!")')
+        # Массивы после всех вызовов: что в них записали функции.
+        self.emit("var acc = uint64.From(0)")
+        self.emit("for (let item in ints)")
+        self.emit("{")
+        self.emit("    acc = Mix(acc, uint64.FromWrapping(item))")
+        self.emit("}")
+        self.emit("for (let item in floats)")
+        self.emit("{")
+        self.emit("    acc = Mix(acc, uint64.From(Bits32(item)))")
+        self.emit("}")
+        self.emit("for (let item in bytes)")
+        self.emit("{")
+        self.emit("    acc = Mix(acc, uint64.From(item))")
+        self.emit("}")
+        self.emit("Console.PrintLine(acc)")
+        self.lines.append("            }")
+        self.lines.append("            _ => {}")
+        self.lines.append("        }")
+        self.lines.append("    }")
+        self.depth = 1
         self.emit("return 0")
         self.lines.append("}")
         return "\n".join(self.lines) + "\n"

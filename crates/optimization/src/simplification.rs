@@ -447,3 +447,73 @@ pub fn thread_jumps(function: &mut Function) -> bool {
     }
     is_changed
 }
+
+// ----- 4. Условие перехода — рядом с переходом -----
+
+/// Последний шаг перед генератором кода: `branch (not x), A, B` становится
+/// `branch x, B, A`, а сравнение, которое нужно только переходу своего блока, встаёт
+/// последней командой блока — генератор сливает такую пару в `cmp` и условный переход,
+/// без сборки `boolean`. Возвращает `true`, если что-то изменилось.
+pub fn place_branch_conditions(function: &mut Function) -> bool {
+    let mut uses: HashMap<ValueId, usize> = HashMap::new();
+    let mut negations: HashMap<ValueId, ValueId> = HashMap::new();
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            for operand in instruction.operation.operands() {
+                *uses.entry(operand).or_default() += 1;
+            }
+            if let Operation::Unary {
+                operator: UnaryOperator::LogicalNot,
+                operand,
+            } = instruction.operation
+            {
+                negations.insert(instruction.result, operand);
+            }
+        }
+        for operand in block.terminator.operands() {
+            *uses.entry(operand).or_default() += 1;
+        }
+    }
+    let mut is_changed = false;
+    for block in &mut function.blocks {
+        let Terminator::Branch {
+            condition,
+            if_true,
+            if_false,
+        } = &mut block.terminator
+        else {
+            continue;
+        };
+        if let Some(inner) = negations.get(condition) {
+            // Отрицание останется без читателей, если переход был единственным.
+            *uses.entry(*condition).or_default() -= 1;
+            *uses.entry(*inner).or_default() += 1;
+            *condition = *inner;
+            std::mem::swap(if_true, if_false);
+            is_changed = true;
+        }
+        let condition = *condition;
+        if uses.get(&condition).copied() != Some(1) {
+            continue;
+        }
+        let Some(place) = block
+            .instructions
+            .iter()
+            .position(|instruction| instruction.result == condition)
+        else {
+            continue;
+        };
+        if place + 1 == block.instructions.len()
+            || !matches!(
+                block.instructions[place].operation,
+                Operation::Compare { .. }
+            )
+        {
+            continue;
+        }
+        let compare = block.instructions.remove(place);
+        block.instructions.push(compare);
+        is_changed = true;
+    }
+    is_changed
+}

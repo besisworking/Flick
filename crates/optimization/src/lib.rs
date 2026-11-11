@@ -213,6 +213,9 @@ pub fn optimize_function_with_types(function: &mut Function, types: TypeTable) {
         remove_repeated_computations(function);
         remove_dead_code(function);
     }
+    if simplification::place_branch_conditions(function) {
+        remove_dead_code(function);
+    }
     function.renumber_values();
 }
 
