@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use intermediate_representation::{Function, ValueId};
+use intermediate_representation::{Function, Operation, ValueId};
 
 use super::ValueClass;
 use super::allocation::{ALLOCATABLE, CALL_CLOBBERED, VECTOR_ALLOCATABLE};
@@ -24,6 +24,9 @@ use crate::encoding::{Register, VectorRegister};
 pub(super) enum LoopPlace {
     General(Register),
     Vector(VectorRegister),
+    /// Не само значение, а адрес данных массива-значения (первое слово его ручки): в
+    /// цикле элемент — `[данные + номер × размер]` без чтения ручки на каждом обращении.
+    ArrayData(Register),
 }
 
 /// Значение из памяти с регистром на время цикла.
@@ -258,7 +261,7 @@ pub(super) fn assign_loop_registers(inputs: &Inputs) -> Vec<LoopRegister> {
         };
         let Some(place) = place else { continue };
         match place {
-            LoopPlace::General(register) => {
+            LoopPlace::General(register) | LoopPlace::ArrayData(register) => {
                 general_busy.entry(register).or_default().push((start, end));
             }
             LoopPlace::Vector(register) => {
@@ -267,7 +270,9 @@ pub(super) fn assign_loop_registers(inputs: &Inputs) -> Vec<LoopRegister> {
         }
         taken_values[value] = true;
         let needs_reload = match place {
-            LoopPlace::General(register) => CALL_CLOBBERED.contains(&register),
+            LoopPlace::General(register) | LoopPlace::ArrayData(register) => {
+                CALL_CLOBBERED.contains(&register)
+            }
             LoopPlace::Vector(_) => true,
         };
         let reloads = if needs_reload {
@@ -281,6 +286,111 @@ pub(super) fn assign_loop_registers(inputs: &Inputs) -> Vec<LoopRegister> {
         assigned.push(LoopRegister {
             value: ValueId(value),
             place,
+            first_block: first,
+            last_block: last,
+            entries,
+            reloads,
+        });
+    }
+    // Адреса данных массивов — тем регистрам, что остались. Массив определён до цикла, а
+    // его ручка не меняется никогда, поэтому адрес данных в цикле постоянен.
+    let mut array_candidates = Vec::new();
+    for region in &regions {
+        let start = region
+            .entries
+            .iter()
+            .map(|entry| ends[*entry])
+            .min()
+            .unwrap_or(starts[region.first]);
+        let end = ends[region.last];
+        let mut weights: HashMap<usize, u64> = HashMap::new();
+        let blocks = function.blocks[region.first..=region.last].iter();
+        for (block, block_depth) in blocks.zip(&depth[region.first..=region.last]) {
+            let weight = 8u64.saturating_pow((*block_depth).min(6));
+            for instruction in &block.instructions {
+                if let Operation::ArrayElementAddress { array, .. }
+                | Operation::ArrayElementAddressInside { array, .. } = instruction.operation
+                {
+                    *weights.entry(array.0).or_default() += weight;
+                }
+            }
+        }
+        let calls_inside: Vec<usize> = inputs
+            .calls
+            .iter()
+            .copied()
+            .filter(|call| *call > start && *call <= end)
+            .collect();
+        let call_cost: u64 = calls_inside
+            .iter()
+            .filter_map(|call| places.get(call))
+            .map(|(block, _)| 8u64.saturating_pow(depth[*block].min(6)))
+            .fold(0, u64::saturating_add);
+        let entry_weight = 8u64.saturating_pow(region.depth.saturating_sub(1).min(6));
+        for (array, weight) in weights {
+            let Some((defined, _)) = inputs.intervals[array] else {
+                continue;
+            };
+            let is_defined_before = defined < starts[region.first] && defined <= start;
+            if !is_defined_before || weight <= entry_weight.saturating_mul(2) {
+                continue;
+            }
+            array_candidates.push((
+                weight,
+                array,
+                region.first,
+                region.last,
+                start,
+                end,
+                region.entries.clone(),
+                calls_inside.clone(),
+                call_cost,
+            ));
+        }
+    }
+    array_candidates.sort_by(|first, second| {
+        second
+            .0
+            .cmp(&first.0)
+            .then(first.1.cmp(&second.1))
+            .then(first.2.cmp(&second.2))
+    });
+    // Массив с регистром во внешнем цикле уже покрыт во внутренних.
+    let mut covered: Vec<(usize, usize, usize)> = Vec::new();
+    for (weight, array, first, last, start, end, entries, calls_inside, call_cost) in
+        array_candidates
+    {
+        if covered.iter().any(|(known, outer_first, outer_last)| {
+            *known == array && *outer_first <= first && last <= *outer_last
+        }) {
+            continue;
+        }
+        let mut order: Vec<Register> = ALLOCATABLE.to_vec();
+        if calls_inside.is_empty() || weight > call_cost.saturating_mul(2) {
+            order.extend(CALL_CLOBBERED);
+        }
+        let Some(register) = order.into_iter().find(|register| {
+            !overlaps(
+                general_busy.get(register).map_or(&[][..], Vec::as_slice),
+                start,
+                end,
+            )
+        }) else {
+            continue;
+        };
+        general_busy.entry(register).or_default().push((start, end));
+        covered.push((array, first, last));
+        let reloads = if CALL_CLOBBERED.contains(&register) {
+            calls_inside
+                .iter()
+                .filter_map(|call| places.get(call).copied())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        assigned.push(LoopRegister {
+            value: ValueId(array),
+            place: LoopPlace::ArrayData(register),
             first_block: first,
             last_block: last,
             entries,

@@ -1,0 +1,46 @@
+module fuzz
+
+// Свой генератор: пустой блок входа в цикл пропускался вместе с чтением значений в
+// регистры цикла (адрес данных массива оставался непрочитанным).
+
+struct Table
+{
+    index a
+    index b
+    index c
+    Array<boolean> rowIsLine
+    index rowCount
+}
+
+public function index NextDataRow(Table table, index from)
+{
+    for (let row in from..table.rowCount)
+    {
+        if (!table.rowIsLine[row])
+        {
+            return row
+        }
+    }
+    return 99
+}
+
+public may_block function int32 Main()
+{
+    region work capacity 65536
+    {
+        match (work.NewArray(40, true))
+        {
+            Ok(found) =>
+            {
+                var lines = found
+                lines[30] = false
+                let table = Table{a: 1, b: 2, c: 3, rowIsLine: lines, rowCount: 40}
+                function index(Table, index) next = NextDataRow
+                Console.PrintLine(next(table, 2))
+                Console.PrintLine(next(table, 31))
+            }
+            Error(_) => {}
+        }
+    }
+    return 0
+}

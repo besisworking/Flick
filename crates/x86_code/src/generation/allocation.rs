@@ -441,6 +441,20 @@ fn sharable_operands(function: &Function, classes: &[ValueClass]) -> Vec<Vec<usi
                     vec![left.0]
                 }
             }
+            // Дробное действие — одна команда AVX с тремя операндами: оба читаются до
+            // записи результата. Так сумма цикла остаётся в регистре своего параметра.
+            Operation::Binary {
+                operator:
+                    BinaryOperator::Add
+                    | BinaryOperator::Subtract
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::Divide,
+                left,
+                right,
+                ..
+            } if matches!(classes[left.0], ValueClass::Float32 | ValueClass::Float64) => {
+                vec![left.0, right.0]
+            }
             _ => Vec::new(),
         };
         sharable[instruction.result.0] = operands;

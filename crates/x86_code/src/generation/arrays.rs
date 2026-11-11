@@ -337,6 +337,11 @@ impl FunctionGenerator<'_> {
                 self.trap_if(Condition::AboveOrEqual, RuntimeTrap::IndexOutOfBounds);
             }
             let target = self.register_of(result).unwrap_or(Register::Rax);
+            if let Some(data) = self.array_data_register(array) {
+                self.assembler
+                    .load_address(target, Memory::indexed(data, index_register, scale, 0));
+                return self.store(result, target);
+            }
             self.assembler
                 .load(Width::Quad, target, Memory::at(handle, 0));
             self.assembler
@@ -406,7 +411,6 @@ impl FunctionGenerator<'_> {
         };
         let size = self.element_size(array)?;
         let scale = Scale::of_size(size).ok_or("a folded element of an odd size")?;
-        let handle = self.address_register(array, scratch)?;
         let index_register = match self.register_of(index) {
             Some(register) => register,
             None => {
@@ -414,6 +418,21 @@ impl FunctionGenerator<'_> {
                 Register::R11
             }
         };
+        // Адрес данных уже в регистре на время цикла: ручка нужна только проверке.
+        if let Some(data) = self.array_data_register(array) {
+            if checked {
+                let handle = self.address_register(array, scratch)?;
+                self.assembler.arithmetic_from(
+                    ArithmeticOperation::Compare,
+                    Width::Quad,
+                    index_register,
+                    Memory::at(handle, 8),
+                );
+                self.trap_if(Condition::AboveOrEqual, RuntimeTrap::IndexOutOfBounds);
+            }
+            return Ok(Memory::indexed(data, index_register, scale, 0));
+        }
+        let handle = self.address_register(array, scratch)?;
         if checked {
             self.assembler.arithmetic_from(
                 ArithmeticOperation::Compare,

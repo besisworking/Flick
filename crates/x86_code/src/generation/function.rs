@@ -421,11 +421,10 @@ impl<'a> FunctionGenerator<'a> {
             .copied()
             .filter(|register| {
                 self.frame.registers.contains(&Some(*register))
-                    || self
-                        .loop_places
-                        .iter()
-                        .flatten()
-                        .any(|(_, place)| *place == LoopPlace::General(*register))
+                    || self.loop_places.iter().flatten().any(|(_, place)| {
+                        *place == LoopPlace::General(*register)
+                            || *place == LoopPlace::ArrayData(*register)
+                    })
             })
             .collect()
     }
@@ -433,6 +432,13 @@ impl<'a> FunctionGenerator<'a> {
     /// Значения с регистром на время цикла — из ячеек в регистры.
     fn load_loop_places(&mut self, places: &[(ValueId, LoopPlace)]) -> GenerationResult<()> {
         for (value, place) in places {
+            if let LoopPlace::ArrayData(register) = place {
+                // Адрес данных — первое слово ручки массива.
+                let handle = self.address_register(*value, *register)?;
+                self.assembler
+                    .load(Width::Quad, *register, Memory::at(handle, 0));
+                continue;
+            }
             let home = Memory::at(
                 Register::Rbp,
                 self.frame.homes[value.0]
@@ -442,6 +448,7 @@ impl<'a> FunctionGenerator<'a> {
                 LoopPlace::General(register) => {
                     self.assembler.load(Width::Quad, *register, home);
                 }
+                LoopPlace::ArrayData(_) => {}
                 LoopPlace::Vector(register) => {
                     if matches!(self.classes[value.0], ValueClass::Vector(_)) {
                         self.assembler.load_vector(*register, home);
@@ -502,6 +509,16 @@ impl<'a> FunctionGenerator<'a> {
                     _ => None,
                 })
         })
+    }
+
+    /// Регистр с адресом данных массива, если он есть у массива в этом цикле.
+    pub(super) fn array_data_register(&self, array: ValueId) -> Option<Register> {
+        self.current_loop_places
+            .iter()
+            .find_map(|(known, place)| match place {
+                LoopPlace::ArrayData(register) if *known == array => Some(*register),
+                _ => None,
+            })
     }
 
     /// Регистр с адресом-значением: его собственный или `scratch` (туда адрес загружается).
@@ -1191,6 +1208,8 @@ impl<'a> FunctionGenerator<'a> {
                     && target.0 != index
                     && block.parameters.is_empty()
                     && block.instructions.is_empty()
+                    // Вход в цикл читает значения в регистры цикла — блок не пустой.
+                    && self.entry_loads[index].is_empty()
                     && arguments.iter().zip(&blocks[target.0].parameters).all(
                         |(argument, parameter)| !self.argument_needs_move(*argument, *parameter),
                     );
