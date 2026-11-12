@@ -481,7 +481,14 @@ impl<'module> Machine<'module> {
                 if instruction.position.is_some() {
                     self.position = instruction.position;
                 }
-                if let Some(profile) = &mut self.profile {
+                // Константы и постоянные таблицы в машинном коде ничего не стоят: профиль
+                // считает только команды, у которых есть работа.
+                if let Some(profile) = &mut self.profile
+                    && !matches!(
+                        instruction.operation,
+                        Operation::Constant(_) | Operation::ConstantArray { .. }
+                    )
+                {
                     *profile.entry(function.name.as_str()).or_default() += 1;
                 }
                 if self.steps > STEP_LIMIT {
