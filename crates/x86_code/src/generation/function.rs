@@ -143,6 +143,10 @@ pub(super) struct FunctionGenerator<'a> {
     /// Куда на деле ведёт переход в каждый блок: пустой блок без параметров, чей переход
     /// ничего не пересылает, не выводится — переходы в него идут сразу дальше.
     forwarded: Vec<usize>,
+    /// Живые на входе каждого блока (биты по номерам значений).
+    live_in: Vec<Vec<u64>>,
+    /// Сколько переходов ведёт в каждый блок.
+    predecessor_counts: Vec<usize>,
 }
 
 impl<'a> FunctionGenerator<'a> {
@@ -178,6 +182,13 @@ impl<'a> FunctionGenerator<'a> {
         frame.registers = allocation.registers;
         frame.vector_registers = allocation.vector_registers;
         let preserved = allocation.preserved;
+        let live_in = allocation.live_in;
+        let mut predecessor_counts = vec![0usize; function.blocks.len()];
+        for block in &function.blocks {
+            for target in block.terminator.targets() {
+                predecessor_counts[target.0] += 1;
+            }
+        }
         // Регистры на время циклов: по блокам — какие значения где, где читать при входе и
         // после вызовов.
         let mut loop_places = vec![Vec::new(); function.blocks.len()];
@@ -259,6 +270,8 @@ impl<'a> FunctionGenerator<'a> {
             current_loop_places: Vec::new(),
             float_flags: None,
             forwarded: Vec::new(),
+            live_in,
+            predecessor_counts,
         })
     }
 
@@ -481,11 +494,15 @@ impl<'a> FunctionGenerator<'a> {
                     .load(Width::Quad, *register, Memory::at(handle, 0));
                 continue;
             }
-            let home = Memory::at(
-                Register::Rbp,
-                self.frame.homes[value.0]
-                    .ok_or_else(|| format!("v{} has no cell to read in a loop", value.0))?,
-            );
+            // Дробная константа — из таблицы констант, остальное — из своей ячейки.
+            let home = match self.float_constants.get(value) {
+                Some(label) => Memory::label(*label),
+                None => Memory::at(
+                    Register::Rbp,
+                    self.frame.homes[value.0]
+                        .ok_or_else(|| format!("v{} has no cell to read in a loop", value.0))?,
+                ),
+            };
             match place {
                 LoopPlace::General(register) => {
                     self.assembler.load(Width::Quad, *register, home);
@@ -1275,6 +1292,107 @@ impl<'a> FunctionGenerator<'a> {
 
     /// Нужна ли пересылка аргумента перехода в параметр: не нужна, если это одно значение,
     /// значение без данных или простое значение уже в регистре параметра.
+    /// Ветвление, одна ветвь которого — блок только с пересылками и переходом (обычно
+    /// обратный переход цикла): пересылки можно сделать до сравнения, если они не пишут
+    /// туда, где лежит что-то нужное другой ветви или самому сравнению. Ответ — ведёт ли
+    /// туда «да», куда переход и что пересылается.
+    fn hoistable_edge(
+        &self,
+        index: usize,
+        condition: ValueId,
+        if_true: BlockId,
+        if_false: BlockId,
+    ) -> Option<(bool, BlockId, Vec<ValueId>)> {
+        let blocks = &self.function.blocks;
+        for (edge, other, stays_when_true) in
+            [(if_true, if_false, true), (if_false, if_true, false)]
+        {
+            let block = &blocks[edge.0];
+            let Terminator::Jump { target, arguments } = &block.terminator else {
+                continue;
+            };
+            let target_parameters = &blocks[target.0].parameters;
+            // Только обратный переход (в начало цикла выше): пересылки выхода из цикла
+            // внутрь цикла не переносятся — там их регистры могут держать значения цикла.
+            let is_edge = edge != other
+                && edge.0 != index
+                && target.0 <= index
+                && self.forwarded[edge.0] == edge.0
+                && self.predecessor_counts[edge.0] == 1
+                && block.parameters.is_empty()
+                && block.instructions.is_empty()
+                && self.entry_loads[edge.0].is_empty()
+                && arguments.len() == target_parameters.len();
+            if !is_edge {
+                continue;
+            }
+            // Что пишут пересылки (только простые значения в регистрах или ячейках).
+            let mut written = Vec::new();
+            for (argument, parameter) in arguments.iter().zip(target_parameters) {
+                if !self.argument_needs_move(*argument, *parameter) {
+                    continue;
+                }
+                if matches!(
+                    self.classes[parameter.0],
+                    ValueClass::Composite | ValueClass::Unit
+                ) {
+                    return None;
+                }
+                written.push(self.location_key(*parameter)?);
+            }
+            if written.is_empty() {
+                continue;
+            }
+            // Сравнение читает свои значения после пересылок.
+            let mut read = vec![condition];
+            if self.fused[condition.0]
+                && let Some(instruction) = blocks[index]
+                    .instructions
+                    .iter()
+                    .find(|instruction| instruction.result == condition)
+            {
+                read.extend(instruction.operation.operands());
+            }
+            let clobbers = |value: ValueId| {
+                self.location_key(value)
+                    .is_some_and(|location| written.contains(&location))
+            };
+            if read.iter().any(|value| clobbers(*value)) {
+                return None;
+            }
+            // Регистры цикла (значения и адреса данных массивов на время цикла) — живые.
+            let is_clobbering_loop = self.current_loop_places.iter().any(|(_, place)| {
+                let location = match place {
+                    LoopPlace::General(register) | LoopPlace::ArrayData(register) => {
+                        (0, i32::from(register.number()))
+                    }
+                    LoopPlace::Vector(register) => (1, i32::from(register.0)),
+                };
+                written.contains(&location)
+            });
+            if is_clobbering_loop {
+                return None;
+            }
+            // Другая ветвь (и всё после неё) не видит того, что перезаписано. Если она —
+            // пустые блоки без пересылок, её аргументы уже лежат на местах параметров
+            // блока, куда она ведёт: и они не должны перезаписываться.
+            let other = self.forwarded[other.0];
+            let live = &self.live_in[other];
+            let is_clobbering_other = (0..self.classes.len())
+                .filter(|value| live[value / 64] & (1 << (value % 64)) != 0)
+                .any(|value| clobbers(ValueId(value)))
+                || blocks[other]
+                    .parameters
+                    .iter()
+                    .any(|parameter| clobbers(*parameter));
+            if is_clobbering_other || !self.entry_loads[other].is_empty() {
+                return None;
+            }
+            return Some((stays_when_true, *target, arguments.clone()));
+        }
+        None
+    }
+
     fn argument_needs_move(&self, argument: ValueId, parameter: ValueId) -> bool {
         if argument == parameter || self.classes[parameter.0] == ValueClass::Unit {
             return false;
@@ -1309,6 +1427,30 @@ impl<'a> FunctionGenerator<'a> {
                 if_true,
                 if_false,
             } => {
+                // Пересылки обратного перехода цикла — до сравнения: один условный переход
+                // назад вместо «выход, иначе пересылки и переход назад».
+                if let Some((stays_when_true, header, arguments)) =
+                    self.hoistable_edge(index, *condition, *if_true, *if_false)
+                {
+                    self.copy_block_arguments(header, &arguments)?;
+                    let when_true = if self.fused[condition.0] {
+                        self.fused_compare(index)?
+                    } else {
+                        self.test_boolean(*condition)?;
+                        Condition::NotEqual
+                    };
+                    let (stay, other) = if stays_when_true {
+                        (when_true, *if_false)
+                    } else {
+                        (when_true.opposite(), *if_true)
+                    };
+                    self.assembler.jump_if(stay, self.block_label(header));
+                    let other = self.block_label(other);
+                    if next != Some(other) {
+                        self.assembler.jump(other);
+                    }
+                    return Ok(());
+                }
                 // Слитое сравнение — флаги прямо здесь; иначе — проверка `boolean`.
                 let when_true = if self.fused[condition.0] {
                     self.fused_compare(index)?

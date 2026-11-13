@@ -68,6 +68,8 @@ pub(super) struct Allocation {
     pub(super) preserved: std::collections::HashMap<(usize, usize), Vec<ValueId>>,
     /// Значения из памяти с регистром на время цикла (`loop_registers`).
     pub(super) loop_registers: Vec<super::loop_registers::LoopRegister>,
+    /// Живые на входе каждого блока (биты по номерам значений).
+    pub(super) live_in: Vec<Vec<u64>>,
 }
 
 /// Раскладывает значения по регистрам. Значения из `excluded` (константы, слитые
@@ -79,7 +81,7 @@ pub(super) fn allocate_registers(
     excluded: &[bool],
 ) -> Allocation {
     let value_count = classes.len();
-    let (intervals, ranges, calls) = live_intervals(function, classes, value_count);
+    let (intervals, ranges, calls, live_in) = live_intervals(function, classes, value_count);
     let preservable = preservable_values(function, classes, &ranges, &calls);
     // Вызовы, которые читают все свои аргументы до перехода и без раскладки по регистрам
     // среды: свои функции (аргументы — в стек) и `keep`.
@@ -159,6 +161,15 @@ pub(super) fn allocate_registers(
         }
     }
     let mut unsuitable = excluded.to_vec();
+    // Дробная константа может жить в регистре на время цикла: иначе её первое место в
+    // сравнении (`vucomiss` берёт его из регистра) читается из таблицы на каждом шаге.
+    for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        if let Operation::Constant(intermediate_representation::Constant::Float(_)) =
+            instruction.operation
+        {
+            unsuitable[instruction.result.0] = false;
+        }
+    }
     for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
         if let Operation::GpuRun { arguments, .. } | Operation::GpuDraw { arguments, .. } =
             &instruction.operation
@@ -183,6 +194,7 @@ pub(super) fn allocate_registers(
         vector_registers,
         preserved,
         loop_registers,
+        live_in,
     }
 }
 
@@ -576,6 +588,7 @@ fn live_intervals(
     Vec<Option<(usize, usize)>>,
     Vec<Vec<(usize, usize)>>,
     Vec<usize>,
+    Vec<Vec<u64>>,
 ) {
     let mut calls = Vec::new();
     let block_count = function.blocks.len();
@@ -732,7 +745,7 @@ fn live_intervals(
             }
         }
     }
-    (intervals, ranges, calls)
+    (intervals, ranges, calls, live_in)
 }
 
 /// Вызывает ли команда функцию (свою или среды выполнения). Без вызова — только команды,

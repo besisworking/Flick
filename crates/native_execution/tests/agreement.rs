@@ -6551,3 +6551,61 @@ fn srgb_textures_write_and_read_like_the_reference() {
         evenly.len()
     );
 }
+
+/// Пересылки обратного перехода цикла делаются до сравнения (один условный переход назад),
+/// только если не портят того, что нужно выходу: значения по кругу (`a, b, c = b, c, a + b`),
+/// дробные константы в регистрах на время цикла и счётчики, нужные после цикла.
+#[test]
+fn loop_back_edges_keep_exit_values() {
+    let lines = [
+        "function uint64 Rotating(uint64 count)",
+        "{",
+        "    mutable uint64 a = 1",
+        "    mutable uint64 b = 2",
+        "    mutable uint64 c = 3",
+        "    mutable uint64 i = 0",
+        "    while (i < count.Minimum(60)) maximum_iterations 60",
+        "    {",
+        "        let next = a.AddWrapping(b)",
+        "        a = b",
+        "        b = c",
+        "        c = next",
+        "        i = i + 1",
+        "    }",
+        "    return a.MultiplyWrapping(1000003) ^ b.MultiplyWrapping(1009) ^ c ^ i",
+        "}",
+        "",
+        "function float32 Orbit(float32 real, uint32 limit)",
+        "{",
+        "    var x = 0.0",
+        "    var y = 0.0",
+        "    mutable uint32 count = 0",
+        "    while (count < limit.Minimum(100) && x * x + y * y <= 4.0) maximum_iterations 100",
+        "    {",
+        "        let next = x * x - y * y + real",
+        "        y = 2.0 * x * y + 0.25",
+        "        x = next",
+        "        count = count + 1",
+        "    }",
+        "    return x * 3.0 + y + float32.FromNearest(count) * 100.0",
+        "}",
+    ];
+    let module = compile_one(&lines);
+    let counts = integers(&[0, 1, 2, 3, 59, 60, 61, 1000]);
+    assert_optimization_keeps_answers(&lines, "game.Rotating", &counts);
+    assert_eq!(
+        assert_agreement(&module, "game.Rotating", &counts),
+        counts.len()
+    );
+    let mut orbits = Vec::new();
+    for real in [-2.5f64, -1.0, -0.75, 0.0, 0.25, 0.3, 1.0] {
+        for limit in [0i128, 1, 5, 100, 1000] {
+            orbits.push(vec![Value::Float(real), Value::Integer(limit)]);
+        }
+    }
+    assert_optimization_keeps_answers(&lines, "game.Orbit", &orbits);
+    assert_eq!(
+        assert_agreement(&module, "game.Orbit", &orbits),
+        orbits.len()
+    );
+}

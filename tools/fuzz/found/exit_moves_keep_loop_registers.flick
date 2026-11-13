@@ -1,0 +1,73 @@
+module fuzz
+
+// Пересылка выхода из цикла (в регистр, который в цикле — адрес данных массива) не
+// переносится внутрь цикла перед сравнением: однажды так переносилась и портила адрес.
+enum Shape
+{
+    Box(uint32, int64 depth)
+    Blob(float32)
+}
+function uint64 Mix(uint64 seed, uint64 value)
+{
+    return (seed ^ value).MultiplyWrapping(0x100000001B3).AddWrapping(seed >> 29)
+}
+function uint32 Bits32(float32 value)
+{
+    return value.Bits()
+}
+function uint64 Bits64(float64 value)
+{
+    return value.Bits()
+}
+function uint32 F0(
+    float32 p0,
+    float64 p1,
+    exclusive Array<uint8> p2,
+    float64 p3,
+    float64 p4,
+    index p5
+)
+{
+    var acc = uint64.From(0)
+    mutable uint8 c5 = 2
+    p2[11 % p2.count] = c5
+    return uint32.FromWrapping(acc)
+}
+function uint8 F1(index p0, Shape p1)
+{
+    var acc = uint64.From(0)
+    float32 c34 = 4.25
+    mutable float64 c35 = 1.0e10
+    acc = Mix(acc, uint64.FromWrapping(p0))
+    acc = Mix(acc, uint64.From(Bits32(c34)))
+    acc = Mix(acc, Bits64(c35))
+    return uint8.FromWrapping(acc)
+}
+public may_block function int32 Main()
+{
+    region work capacity 1048576
+    {
+        match (
+            work.NewArray(1, int32.From(3)),
+            work.NewArray(10, float32.From(1.5)),
+            work.NewArray(13, uint8.From(9))
+        )
+        {
+            (Ok(foundInts), Ok(foundFloats), Ok(foundBytes)) =>
+            {
+                var bytes = foundBytes
+                Console.PrintLine(F0(17.125, -2.0, bytes, -11.0, 820.2181, 8))
+                Console.PrintLine(F1(18446744073709551615, Shape.Blob(16777216.0)))
+                Console.PrintLine(F1(262145, Shape.Box(658616862, 9223372036854775806)))
+                var acc = uint64.From(0)
+                for (let item in bytes)
+                {
+                    acc = Mix(acc, uint64.From(item))
+                }
+                Console.PrintLine(acc)
+            }
+            _ => {}
+        }
+    }
+    return 0
+}

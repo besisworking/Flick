@@ -70,10 +70,25 @@ pub fn use_value_ranges(function: &mut Function) -> bool {
     }
     let mut ranges = parameters;
     let mut is_changed = false;
+    // Перевод `uint64` → дробное, где число меньше 2⁶³: через `int64` (одна команда
+    // вместо проверки старшего бита и двух путей). (блок, место, значение)
+    let mut signed_conversions: Vec<(usize, usize, ValueId)> = Vec::new();
     for block in order {
         for index in 0..function.blocks[block.0].instructions.len() {
             let instruction = &function.blocks[block.0].instructions[index];
             let result = instruction.result;
+            if let Operation::Convert {
+                value,
+                mode: ConversionMode::Nearest,
+            } = instruction.operation
+                && let IrType::Integer(source) = function.value_types[value.0]
+                && !source.is_signed
+                && source.bits == 64
+                && range_of(function, &ranges, value).is_some_and(|range| range.high < 1i128 << 63)
+            {
+                signed_conversions.push((block.0, index, value));
+                continue;
+            }
             match &instruction.operation {
                 Operation::Compare {
                     comparison,
@@ -113,6 +128,34 @@ pub fn use_value_ranges(function: &mut Function) -> bool {
                 }
             }
         }
+    }
+    // С конца: места команд в блоке не сдвигаются.
+    signed_conversions.sort_unstable();
+    for (block, index, value) in signed_conversions.into_iter().rev() {
+        let signed = IrType::Integer(IntegerType {
+            bits: 64,
+            is_signed: true,
+        });
+        function.value_types.push(signed);
+        let widened = ValueId(function.value_types.len() - 1);
+        let position = function.blocks[block].instructions[index].position;
+        function.blocks[block].instructions.insert(
+            index,
+            intermediate_representation::Instruction {
+                result: widened,
+                operation: Operation::Convert {
+                    value,
+                    mode: ConversionMode::Wrapping,
+                },
+                position,
+            },
+        );
+        if let Operation::Convert { value: source, .. } =
+            &mut function.blocks[block].instructions[index + 1].operation
+        {
+            *source = widened;
+        }
+        is_changed = true;
     }
     is_changed
 }
