@@ -1505,7 +1505,7 @@ impl Lowerer<'_> {
         self.append(state, checked(operator, left, right), value_type)
     }
 
-    fn compare(
+    pub(crate) fn compare(
         &mut self,
         state: &mut FunctionState,
         comparison: Comparison,

@@ -175,70 +175,71 @@ impl Lowerer<'_> {
         } else {
             counts.to_vec()
         };
-        self.index_loop(state, first, last, &mut |lowerer, state, number| {
-            // Номер → (x, y, z) по осям.
-            let width = lowerer.widen(state, axes[0]);
-            let height = lowerer.widen(state, axes[1]);
-            let x = lowerer.index_binary(state, BinaryOperator::Remainder, number, width);
-            let rest = lowerer.index_binary(state, BinaryOperator::Divide, number, width);
-            let y = lowerer.index_binary(state, BinaryOperator::Remainder, rest, height);
-            let z = lowerer.index_binary(state, BinaryOperator::Divide, rest, height);
-            let position: Vec<ValueId> = [x, y, z]
-                .into_iter()
-                .map(|value| lowerer.narrow(state, value))
-                .collect();
-            let mut call_arguments = Vec::new();
-            if grouped {
-                call_arguments.extend_from_slice(&position);
-                call_arguments.extend_from_slice(&counts);
-            } else {
-                let index = lowerer.narrow(state, number);
-                let mut group = Vec::new();
-                let mut local = Vec::new();
-                for axis in 0..3 {
-                    group.push(lowerer.u32_binary(
+        let width = self.widen(state, axes[0]);
+        let height = self.widen(state, axes[1]);
+        self.position_loop(
+            state,
+            first,
+            last,
+            [width, height],
+            |lowerer, state, number, place| {
+                let position: Vec<ValueId> = place
+                    .into_iter()
+                    .map(|value| lowerer.narrow(state, value))
+                    .collect();
+                let mut call_arguments = Vec::new();
+                if grouped {
+                    call_arguments.extend_from_slice(&position);
+                    call_arguments.extend_from_slice(&counts);
+                } else {
+                    let index = lowerer.narrow(state, number);
+                    let mut group = Vec::new();
+                    let mut local = Vec::new();
+                    for axis in 0..3 {
+                        group.push(lowerer.u32_binary(
+                            state,
+                            BinaryOperator::Divide,
+                            position[axis],
+                            size_values[axis],
+                        ));
+                        local.push(lowerer.u32_binary(
+                            state,
+                            BinaryOperator::Remainder,
+                            position[axis],
+                            size_values[axis],
+                        ));
+                    }
+                    let local_index = lowerer.linear_u32(state, &local, &size_values);
+                    let group_index = lowerer.linear_u32(state, &group, &group_counts);
+                    let thread = lowerer.append(
                         state,
-                        BinaryOperator::Divide,
-                        position[axis],
-                        size_values[axis],
-                    ));
-                    local.push(lowerer.u32_binary(
-                        state,
-                        BinaryOperator::Remainder,
-                        position[axis],
-                        size_values[axis],
-                    ));
+                        Operation::MakeStruct {
+                            layout: thread_layout,
+                            fields: vec![
+                                index,
+                                position[0],
+                                position[1],
+                                position[2],
+                                local_index,
+                                group_index,
+                            ],
+                        },
+                        IrType::Struct(thread_layout),
+                    );
+                    call_arguments.push(thread);
                 }
-                let local_index = lowerer.linear_u32(state, &local, &size_values);
-                let group_index = lowerer.linear_u32(state, &group, &group_counts);
-                let thread = lowerer.append(
+                call_arguments.extend_from_slice(&kernel_arguments);
+                lowerer.append(
                     state,
-                    Operation::MakeStruct {
-                        layout: thread_layout,
-                        fields: vec![
-                            index,
-                            position[0],
-                            position[1],
-                            position[2],
-                            local_index,
-                            group_index,
-                        ],
+                    Operation::Call {
+                        function: callee,
+                        arguments: call_arguments,
                     },
-                    IrType::Struct(thread_layout),
+                    IrType::Unit,
                 );
-                call_arguments.push(thread);
-            }
-            call_arguments.extend_from_slice(&kernel_arguments);
-            lowerer.append(
-                state,
-                Operation::Call {
-                    function: callee,
-                    arguments: call_arguments,
-                },
-                IrType::Unit,
-            );
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         state.builder.terminate(Terminator::Return(None));
         let builder = std::mem::replace(
             &mut state.builder,
@@ -320,43 +321,94 @@ impl Lowerer<'_> {
         )
     }
 
-    /// Цикл `for (number in first..last)` по `index`.
-    fn index_loop(
+    /// Цикл по номерам `first..last` сетки шириной `sizes[0]` и высотой `sizes[1]`: тело
+    /// получает номер и место (x, y, z). Место считается делением один раз, до цикла, а
+    /// дальше идёт как счётчик с переносом: `x + 1`, на конце строки — 0 и `y + 1`, на
+    /// конце слоя — 0 и `z + 1`. Без двух делений на каждый поток (деление 64-битных —
+    /// десятки тактов).
+    fn position_loop<Body>(
         &mut self,
         state: &mut FunctionState,
         first: ValueId,
         last: ValueId,
-        body: &mut dyn FnMut(&mut Self, &mut FunctionState, ValueId) -> LoweringResult<()>,
-    ) -> LoweringResult<()> {
+        sizes: [ValueId; 2],
+        mut body: Body,
+    ) -> LoweringResult<()>
+    where
+        Body: FnMut(&mut Self, &mut FunctionState, ValueId, [ValueId; 3]) -> LoweringResult<()>,
+    {
+        let [width, height] = sizes;
         let header = state.builder.create_block();
         let counter = state.builder.add_block_parameter(header, INDEX);
+        let place: [ValueId; 3] =
+            std::array::from_fn(|_| state.builder.add_block_parameter(header, INDEX));
         let check = state.builder.create_block();
         let inside = state.builder.create_block();
         let step = state.builder.create_block();
         let next = state.builder.add_block_parameter(step, INDEX);
+        let next_place: [ValueId; 3] =
+            std::array::from_fn(|_| state.builder.add_block_parameter(step, INDEX));
         let exit = state.builder.create_block();
-        state.builder.jump(header, vec![first]);
+        // Первое место. Если потоков нет, цикла нет и делить на ноль не придётся.
+        let start = state.builder.create_block();
+        let after = state.builder.create_block();
+        let more = self.compare(state, Comparison::Less, first, last);
+        state.builder.branch(more, start, after, after);
+        state.builder.switch_to(start);
+        let x = self.index_binary(state, BinaryOperator::Remainder, first, width);
+        let rest = self.index_binary(state, BinaryOperator::Divide, first, width);
+        let y = self.index_binary(state, BinaryOperator::Remainder, rest, height);
+        let z = self.index_binary(state, BinaryOperator::Divide, rest, height);
+        state.builder.jump(header, vec![first, x, y, z]);
         state.builder.switch_to(header);
         state.builder.enter_loop(check, exit, step);
         state.builder.switch_to(check);
-        let more = self.append(
-            state,
-            Operation::Compare {
-                comparison: Comparison::Less,
-                left: counter,
-                right: last,
-            },
-            IrType::Boolean,
-        );
+        let more = self.compare(state, Comparison::Less, counter, last);
         state.builder.branch(more, inside, exit, inside);
         state.builder.switch_to(inside);
-        body(self, state, counter)?;
+        body(self, state, counter, place)?;
         let one = self.constant(state, Constant::Integer(1), INDEX);
+        let zero = self.constant(state, Constant::Integer(0), INDEX);
         let following = self.index_binary(state, BinaryOperator::Add, counter, one);
-        state.builder.jump(step, vec![following]);
+        // Перенос без ветвлений: выбором.
+        let x_next = self.index_binary(state, BinaryOperator::Add, place[0], one);
+        let row_ends = self.compare(state, Comparison::Equal, x_next, width);
+        let x_next = self.select_index(state, row_ends, zero, x_next);
+        let y_step = self.select_index(state, row_ends, one, zero);
+        let y_next = self.index_binary(state, BinaryOperator::Add, place[1], y_step);
+        let layer_ends = self.compare(state, Comparison::Equal, y_next, height);
+        let y_next = self.select_index(state, layer_ends, zero, y_next);
+        let z_step = self.select_index(state, layer_ends, one, zero);
+        let z_next = self.index_binary(state, BinaryOperator::Add, place[2], z_step);
+        state
+            .builder
+            .jump(step, vec![following, x_next, y_next, z_next]);
         state.builder.switch_to(step);
-        state.builder.jump(header, vec![next]);
+        state.builder.jump(
+            header,
+            vec![next, next_place[0], next_place[1], next_place[2]],
+        );
         state.builder.switch_to(exit);
+        state.builder.jump(after, Vec::new());
+        state.builder.switch_to(after);
         Ok(())
+    }
+
+    fn select_index(
+        &mut self,
+        state: &mut FunctionState,
+        condition: ValueId,
+        if_true: ValueId,
+        if_false: ValueId,
+    ) -> ValueId {
+        self.append(
+            state,
+            Operation::Select {
+                condition,
+                if_true,
+                if_false,
+            },
+            INDEX,
+        )
     }
 }

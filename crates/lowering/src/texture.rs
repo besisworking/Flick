@@ -1304,6 +1304,11 @@ fn build_read(texture_type: IrType, decode: FunctionId) -> intermediate_represen
 
 /// `GpuSrgb.Decode(цвет) → цвет` и `GpuSrgb.Encode` — по шагам `srgb::decode` и
 /// `srgb::encode` для красного, зелёного и синего; прозрачность — как есть.
+///
+/// Три цвета считаются одной цепочкой действий над вектором: каждое действие вектора —
+/// то же действие IEEE 754 над каждым числом, поэтому ответ тот же до бита, что у
+/// `srgb::decode`/`encode` по отдельности, а делений и корней втрое меньше. Четвёртое
+/// число вектора на время счёта — 1 (ни деления на ноль, ни NaN), в ответе — прозрачность.
 fn build_srgb(decode: bool) -> intermediate_representation::Function {
     let name = if decode {
         texture_functions::SRGB_DECODE
@@ -1312,85 +1317,130 @@ fn build_srgb(decode: bool) -> intermediate_representation::Function {
     };
     let mut emit = Emit::new(name, vec![COLOR], COLOR);
     let color = emit.parameter(0);
-    let mut lanes = Vec::new();
-    for lane in 0..4 {
-        let value = emit.op(
-            Operation::VectorLane {
-                vector: color,
-                lane,
-            },
-            IrType::Float32,
-        );
-        lanes.push(match (lane, decode) {
-            (3, _) => value,
-            (_, true) => srgb_decode(&mut emit, value),
-            (_, false) => srgb_encode(&mut emit, value),
+    let mut inputs = Vec::new();
+    for lane in 0..3 {
+        let value = vector_lane(&mut emit, color, lane);
+        // Кодирование сначала ограничивает яркость 0…1 (NaN — 0).
+        inputs.push(if decode {
+            value
+        } else {
+            srgb_clamp(&mut emit, value)
         });
     }
+    let one = emit.float(1.0);
+    let values = emit.op(
+        Operation::MakeVector {
+            lanes: vec![inputs[0], inputs[1], inputs[2], one],
+        },
+        COLOR,
+    );
+    let (curve, linear) = if decode {
+        srgb_decode(&mut emit, values)
+    } else {
+        srgb_encode(&mut emit, values)
+    };
+    let edge = emit.float(if decode {
+        srgb::DECODE_EDGE
+    } else {
+        srgb::ENCODE_EDGE
+    });
+    let mut lanes = Vec::new();
+    for (lane, input) in inputs.into_iter().enumerate() {
+        let curve_lane = vector_lane(&mut emit, curve, lane);
+        let linear_lane = vector_lane(&mut emit, linear, lane);
+        let dark = emit.compare(Comparison::LessOrEqual, input, edge);
+        lanes.push(emit.select(dark, linear_lane, curve_lane, IrType::Float32));
+    }
+    lanes.push(vector_lane(&mut emit, color, 3));
     let result = emit.op(Operation::MakeVector { lanes }, COLOR);
     emit.builder.terminate(Terminator::Return(Some(result)));
     emit.finish()
 }
 
-/// Шаги `srgb::decode`.
-fn srgb_decode(emit: &mut Emit, c: ValueId) -> ValueId {
-    let float = IrType::Float32;
-    let offset = emit.float(srgb::OFFSET);
-    let scale = emit.float(srgb::SCALE);
-    let shifted = emit.binary(BinaryOperator::Add, c, offset, float.clone());
-    let a = emit.binary(BinaryOperator::Divide, shifted, scale, float.clone());
-    let s = emit.binary(BinaryOperator::Multiply, a, a, float.clone());
-    let mut y = emit.float(1.0);
-    let four = emit.float(4.0);
-    let five = emit.float(5.0);
-    for _ in 0..srgb::ROOT_STEPS {
-        let square = emit.binary(BinaryOperator::Multiply, y, y, float.clone());
-        let fourth = emit.binary(BinaryOperator::Multiply, square, square, float.clone());
-        let scaled = emit.binary(BinaryOperator::Multiply, four, y, float.clone());
-        let ratio = emit.binary(BinaryOperator::Divide, s, fourth, float.clone());
-        let sum = emit.binary(BinaryOperator::Add, scaled, ratio, float.clone());
-        y = emit.binary(BinaryOperator::Divide, sum, five, float.clone());
-    }
-    let curve = emit.binary(BinaryOperator::Multiply, s, y, float.clone());
-    let slope = emit.float(srgb::LINEAR_SLOPE);
-    let linear = emit.binary(BinaryOperator::Divide, c, slope, float.clone());
-    let edge = emit.float(srgb::DECODE_EDGE);
-    let dark = emit.compare(Comparison::LessOrEqual, c, edge);
-    emit.select(dark, linear, curve, float)
+fn vector_lane(emit: &mut Emit, vector: ValueId, lane: usize) -> ValueId {
+    emit.op(Operation::VectorLane { vector, lane }, IrType::Float32)
 }
 
-/// Шаги `srgb::encode`.
-fn srgb_encode(emit: &mut Emit, x: ValueId) -> ValueId {
+/// Вектор из четырёх одинаковых чисел.
+fn filled(emit: &mut Emit, value: f32) -> ValueId {
+    let lane = emit.float(value);
+    emit.op(
+        Operation::MakeVector {
+            lanes: vec![lane; 4],
+        },
+        COLOR,
+    )
+}
+
+/// Яркость, ограниченная 0…1 (NaN — 0), как в начале `srgb::encode`.
+fn srgb_clamp(emit: &mut Emit, x: ValueId) -> ValueId {
     let float = IrType::Float32;
     let one = emit.float(1.0);
     let zero = emit.float(0.0);
     let below = emit.compare(Comparison::Less, x, one);
     let below_one = emit.select(below, x, one, float.clone());
     let positive = emit.compare(Comparison::Greater, x, zero);
-    let v = emit.select(positive, below_one, zero, float.clone());
-    let mut y = emit.float(1.0);
-    let two = emit.float(2.0);
-    let three = emit.float(3.0);
+    emit.select(positive, below_one, zero, float)
+}
+
+/// Корень из каждого числа вектора.
+fn vector_square_root(emit: &mut Emit, value: ValueId) -> ValueId {
+    emit.op(
+        Operation::Math {
+            function: MathFunction::SquareRoot,
+            arguments: vec![value],
+        },
+        COLOR,
+    )
+}
+
+/// Шаги `srgb::decode` над вектором ступеней: кривая и прямой участок.
+fn srgb_decode(emit: &mut Emit, c: ValueId) -> (ValueId, ValueId) {
+    let offset = filled(emit, srgb::OFFSET);
+    let scale = filled(emit, srgb::SCALE);
+    let shifted = emit.binary(BinaryOperator::Add, c, offset, COLOR);
+    let a = emit.binary(BinaryOperator::Divide, shifted, scale, COLOR);
+    let s = emit.binary(BinaryOperator::Multiply, a, a, COLOR);
+    let mut y = filled(emit, 1.0);
+    let four = filled(emit, 4.0);
+    let five = filled(emit, 5.0);
     for _ in 0..srgb::ROOT_STEPS {
-        let square = emit.binary(BinaryOperator::Multiply, y, y, float.clone());
-        let scaled = emit.binary(BinaryOperator::Multiply, two, y, float.clone());
-        let ratio = emit.binary(BinaryOperator::Divide, v, square, float.clone());
-        let sum = emit.binary(BinaryOperator::Add, scaled, ratio, float.clone());
-        y = emit.binary(BinaryOperator::Divide, sum, three, float.clone());
+        let square = emit.binary(BinaryOperator::Multiply, y, y, COLOR);
+        let fourth = emit.binary(BinaryOperator::Multiply, square, square, COLOR);
+        let scaled = emit.binary(BinaryOperator::Multiply, four, y, COLOR);
+        let ratio = emit.binary(BinaryOperator::Divide, s, fourth, COLOR);
+        let sum = emit.binary(BinaryOperator::Add, scaled, ratio, COLOR);
+        y = emit.binary(BinaryOperator::Divide, sum, five, COLOR);
     }
-    let square = emit.binary(BinaryOperator::Multiply, y, y, float.clone());
-    let product = emit.binary(BinaryOperator::Multiply, v, square, float.clone());
-    let root = emit.math(MathFunction::SquareRoot, vec![product]);
-    let root = emit.math(MathFunction::SquareRoot, vec![root]);
-    let scale = emit.float(srgb::SCALE);
-    let scaled = emit.binary(BinaryOperator::Multiply, scale, root, float.clone());
-    let offset = emit.float(srgb::OFFSET);
-    let curve = emit.binary(BinaryOperator::Subtract, scaled, offset, float.clone());
-    let slope = emit.float(srgb::LINEAR_SLOPE);
-    let linear = emit.binary(BinaryOperator::Multiply, slope, v, float.clone());
-    let edge = emit.float(srgb::ENCODE_EDGE);
-    let dark = emit.compare(Comparison::LessOrEqual, v, edge);
-    emit.select(dark, linear, curve, float)
+    let curve = emit.binary(BinaryOperator::Multiply, s, y, COLOR);
+    let slope = filled(emit, srgb::LINEAR_SLOPE);
+    let linear = emit.binary(BinaryOperator::Divide, c, slope, COLOR);
+    (curve, linear)
+}
+
+/// Шаги `srgb::encode` над вектором ограниченных яркостей: кривая и прямой участок.
+fn srgb_encode(emit: &mut Emit, v: ValueId) -> (ValueId, ValueId) {
+    let mut y = filled(emit, 1.0);
+    let two = filled(emit, 2.0);
+    let three = filled(emit, 3.0);
+    for _ in 0..srgb::ROOT_STEPS {
+        let square = emit.binary(BinaryOperator::Multiply, y, y, COLOR);
+        let scaled = emit.binary(BinaryOperator::Multiply, two, y, COLOR);
+        let ratio = emit.binary(BinaryOperator::Divide, v, square, COLOR);
+        let sum = emit.binary(BinaryOperator::Add, scaled, ratio, COLOR);
+        y = emit.binary(BinaryOperator::Divide, sum, three, COLOR);
+    }
+    let square = emit.binary(BinaryOperator::Multiply, y, y, COLOR);
+    let product = emit.binary(BinaryOperator::Multiply, v, square, COLOR);
+    let root = vector_square_root(emit, product);
+    let root = vector_square_root(emit, root);
+    let scale = filled(emit, srgb::SCALE);
+    let scaled = emit.binary(BinaryOperator::Multiply, scale, root, COLOR);
+    let offset = filled(emit, srgb::OFFSET);
+    let curve = emit.binary(BinaryOperator::Subtract, scaled, offset, COLOR);
+    let slope = filled(emit, srgb::LINEAR_SLOPE);
+    let linear = emit.binary(BinaryOperator::Multiply, slope, v, COLOR);
+    (curve, linear)
 }
 
 /// `GpuTexture.WritePixels(texture, pixels) → boolean`: байтов ровно `4 × точек` — каждые
