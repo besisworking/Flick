@@ -553,8 +553,10 @@ class Generator:
                 self.block(self.random.randint(1, 3))
         elif choice < 0.60:
             self.for_range()
-        elif choice < 0.66:
+        elif choice < 0.64:
             self.while_loop()
+        elif choice < 0.66:
+            self.shape_loop()
         elif choice < 0.72:
             self.shape_match()
         elif choice < 0.76:
@@ -623,17 +625,48 @@ class Generator:
         name = self.fresh("n")
         kind = self.pick(["uint8", "int32", "uint32", "int64", "index"])
         limit = self.random.randint(1, 6)
-        self.emit(f"mutable {kind} {name} = 0")
+        start = self.pick(["0", "0", "1", "2"])
+        self.emit(f"mutable {kind} {name} = {start}")
         self.declare(name, kind, False)
-        self.emit(f"while ({name} < {limit})")
+        # Обещание числа шагов: иногда верное, иногда меньше нужного (остановка).
+        step = self.pick(["1", "1", "2", "3"])
+        promise = ""
+        if self.chance(0.5):
+            promise = f" maximum_iterations {self.random.randint(1, 8)}"
+        test = self.pick([f"{name} < {limit}", f"{name} <= {limit}", f"{limit} > {name}", f"{name} + {step} <= {limit}"])
+        self.emit(f"while ({test}){promise}")
         self.emit("{")
         self.depth += 1
         self.open_scope()
-        self.emit(f"{name} = {name} + 1")
+        self.emit(f"{name} = {name} + {step}")
         self.loop_depth += 1
         for _ in range(self.random.randint(1, 3)):
             self.statement()
         self.loop_depth -= 1
+        self.close_scope()
+        self.depth -= 1
+        self.emit("}")
+
+    def shape_loop(self):
+        """Цикл удвоения или деления пополам с обещанием числа шагов."""
+        name = self.fresh("h")
+        kind = self.pick(["uint8", "uint16", "uint32", "index"])
+        bits = INTS[kind][1]
+        promise = self.random.randint(bits - 2, bits + 2)
+        if self.chance(0.5):
+            self.emit(f"mutable {kind} {name} = {self.random.randint(0, 3)}")
+            self.emit(f"while ({name} < {self.random.randint(1, (1 << bits) - 1)}) maximum_iterations {promise}")
+            update = f"{name} * 2 + {self.random.randint(1, 2)}"
+        else:
+            self.emit(f"mutable {kind} {name} = {self.random.randint(1, (1 << bits) - 1)}")
+            self.emit(f"while ({name} > {self.random.randint(0, 3)}) maximum_iterations {promise}")
+            update = self.pick([f"({name} - 1) / 2", f"{name} / 2", f"{name} >> 1", f"{name} / 3"])
+        self.declare(name, kind, False)
+        self.emit("{")
+        self.depth += 1
+        self.open_scope()
+        self.emit(f"acc = Mix(acc, {self.key(name, kind)})")
+        self.emit(f"{name} = {update}")
         self.close_scope()
         self.depth -= 1
         self.emit("}")

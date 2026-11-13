@@ -5805,3 +5805,107 @@ fn known_conditions_remove_checks_only_where_proven() {
     assert!(assert_agreement(&module, "game.Last", &integer_pairs(&edges)) > 0);
     assert!(assert_agreement(&module, "game.Known", &integers(&edges)) > 0);
 }
+
+/// Сколько остановок `maximum_iterations` осталось в функции после оптимизации.
+fn iteration_limit_traps(module: &Module, name: &str) -> usize {
+    let text = intermediate_representation::render_module(module);
+    text.split(&format!("function {name}("))
+        .nth(1)
+        .and_then(|rest| rest.split("\nfunction ").next())
+        .expect("функция напечатана")
+        .matches("trap IterationLimitExceeded")
+        .count()
+}
+
+/// Доказанное обещание `maximum_iterations` (прибавление, удвоение, деление пополам) не
+/// проверяется; обещание на шаг меньше доказанного проверяется по-прежнему.
+#[test]
+fn iteration_limits_are_removed_only_where_proven() {
+    let module = compile_one(&[
+        "function uint32 Additive(uint32 limit)",
+        "{",
+        "    mutable uint32 count = 0",
+        "    mutable uint32 total = 0",
+        "    while (count < limit.Minimum(100)) maximum_iterations 100",
+        "    {",
+        "        total = total.AddWrapping(count)",
+        "        count = count + 1",
+        "    }",
+        "    return total",
+        "}",
+        "",
+        "function uint32 AdditiveShort(uint32 limit)",
+        "{",
+        "    mutable uint32 count = 0",
+        "    while (count < limit.Minimum(100)) maximum_iterations 99",
+        "    {",
+        "        count = count + 1",
+        "    }",
+        "    return count",
+        "}",
+        "",
+        "function uint8 Doubling(uint8 limit)",
+        "{",
+        "    mutable uint8 value = 0",
+        "    mutable uint8 steps = 0",
+        "    while (value < limit) maximum_iterations 8",
+        "    {",
+        "        value = value * 2 + 1",
+        "        steps = steps + 1",
+        "    }",
+        "    return steps",
+        "}",
+        "",
+        "function uint16 Halving(uint16 start)",
+        "{",
+        "    mutable uint16 value = start",
+        "    mutable uint16 steps = 0",
+        "    while (value > 0) maximum_iterations 16",
+        "    {",
+        "        value = value >> 1",
+        "        steps = steps + 1",
+        "    }",
+        "    return steps",
+        "}",
+        "",
+        "function uint16 HalvingShort(uint16 start)",
+        "{",
+        "    mutable uint16 value = start",
+        "    while (value > 0) maximum_iterations 15",
+        "    {",
+        "        value = value / 2",
+        "    }",
+        "    return value",
+        "}",
+    ]);
+    assert_eq!(iteration_limit_traps(&module, "game.Additive"), 0);
+    assert_eq!(iteration_limit_traps(&module, "game.AdditiveShort"), 1);
+    assert_eq!(iteration_limit_traps(&module, "game.Doubling"), 0);
+    assert_eq!(iteration_limit_traps(&module, "game.Halving"), 0);
+    assert_eq!(iteration_limit_traps(&module, "game.HalvingShort"), 1);
+
+    let unsigned: Vec<i128> = vec![0, 1, 2, 7, 98, 99, 100, 101, 254, 255];
+    assert_eq!(
+        assert_agreement(&module, "game.Additive", &integers(&unsigned)),
+        10
+    );
+    // 100 и больше — сотый шаг сверх обещания 99: остановка у всех.
+    assert_eq!(
+        assert_agreement(&module, "game.AdditiveShort", &integers(&unsigned)),
+        6
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.Doubling", &integers(&unsigned)),
+        10
+    );
+    let wide: Vec<i128> = vec![0, 1, 2, 3, 255, 32767, 32768, 65534, 65535];
+    assert_eq!(
+        assert_agreement(&module, "game.Halving", &integers(&wide)),
+        9
+    );
+    // 32768 и больше делятся 16 раз.
+    assert_eq!(
+        assert_agreement(&module, "game.HalvingShort", &integers(&wide)),
+        6
+    );
+}

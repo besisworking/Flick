@@ -35,6 +35,7 @@ mod constant_folding;
 mod dead_code;
 mod field_accesses;
 mod inlining;
+mod iteration_limits;
 mod loop_invariants;
 mod loop_rotation;
 mod memory_to_registers;
@@ -205,6 +206,12 @@ pub fn optimize_function_with_types(function: &mut Function, types: TypeTable) {
     simplify_repeatedly(function, types);
     // Поворот циклов — после остальных оптимизаций: так начала циклов уже короткие.
     if rotate_loops(function) {
+        simplify_control_flow(function);
+        simplify_repeatedly(function, types);
+    }
+    // Лишние проверки `maximum_iterations`: сравнение становится `false`, остальное
+    // (счётчик, остановку) убирают обычные шаги.
+    if iteration_limits::remove_proven_iteration_limits(function) {
         simplify_control_flow(function);
         simplify_repeatedly(function, types);
     }
