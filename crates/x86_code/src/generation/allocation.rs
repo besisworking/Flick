@@ -8,9 +8,12 @@
 //! в регистре переживает любой вызов. Остальные регистры — рабочие у команд (`rax`, `rcx`,
 //! `rdx`, `rsi`, `rdi`, `r8`–`r11`) и никогда не держат значения между командами.
 //!
-//! Время жизни значения — один отрезок номеров команд (от определения до последнего
-//! использования, а внутри цикла — до конца цикла): просто и надёжно. Если регистров не
-//! хватает, в памяти остаётся значение с самой редкой работой на длину жизни. Результат
+//! Время жизни значения — отрезки номеров команд по блокам, где оно живо (от входа в блок
+//! или определения до выхода или последнего чтения), с «дырами» между ними. Два значения
+//! делят регистр, если их отрезки не пересекаются: ни одно не живо там, где пишется
+//! другое. Так счётчик цикла `count + 1` занимает регистр `count`, хотя `count` ещё нужен
+//! на выходе из цикла по другой ветви (`add rbx, 1` вместо трёх пересылок). Если регистров
+//! не хватает, в памяти остаётся значение с самой редкой работой на длину жизни. Результат
 //! берёт, если можно, регистр операнда, который на нём кончается (`add r, x` без `mov`), или
 //! регистр, где его ждёт параметр блока (переход тогда ничего не пересылает).
 //!
@@ -76,8 +79,8 @@ pub(super) fn allocate_registers(
     excluded: &[bool],
 ) -> Allocation {
     let value_count = classes.len();
-    let (intervals, calls) = live_intervals(function, classes, value_count);
-    let preservable = preservable_values(function, classes, &intervals, &calls);
+    let (intervals, ranges, calls) = live_intervals(function, classes, value_count);
+    let preservable = preservable_values(function, classes, &ranges, &calls);
     // Вызовы, которые читают все свои аргументы до перехода и без раскладки по регистрам
     // среды: свои функции (аргументы — в стек) и `keep`.
     let places = instruction_places(function);
@@ -97,6 +100,7 @@ pub(super) fn allocate_registers(
         .collect();
     let registers = allocate_class(
         &intervals,
+        &ranges,
         classes,
         excluded,
         function,
@@ -117,6 +121,7 @@ pub(super) fn allocate_registers(
     );
     let vector_registers = allocate_class(
         &intervals,
+        &ranges,
         classes,
         excluded,
         function,
@@ -135,17 +140,19 @@ pub(super) fn allocate_registers(
     // Где что сохранять: по командам с вызовом внутри отрезка значения.
     let mut preserved: std::collections::HashMap<(usize, usize), Vec<ValueId>> =
         std::collections::HashMap::new();
-    for (value, interval) in intervals.iter().enumerate() {
-        let Some((start, end)) = *interval else {
-            continue;
-        };
+    for (value, value_ranges) in ranges.iter().enumerate() {
         let in_clobbered = registers[value]
             .is_some_and(|register| CALL_CLOBBERED.contains(&register))
             || vector_registers[value].is_some();
         if !in_clobbered {
             continue;
         }
-        for call in calls.iter().filter(|call| start < **call && **call < end) {
+        // Только вызовы, через которые значение живо (не те, что в его «дырах»: там регистр
+        // может держать другое значение).
+        for call in calls
+            .iter()
+            .filter(|call| lives_across(value_ranges, **call))
+        {
             if let Some(place) = places.get(call) {
                 preserved.entry(*place).or_default().push(ValueId(value));
             }
@@ -198,7 +205,7 @@ fn instruction_places(function: &Function) -> std::collections::HashMap<usize, (
 fn preservable_values(
     function: &Function,
     classes: &[ValueClass],
-    intervals: &[Option<(usize, usize)>],
+    ranges: &[Vec<(usize, usize)>],
     calls: &[usize],
 ) -> Vec<bool> {
     let value_count = classes.len();
@@ -222,13 +229,14 @@ fn preservable_values(
     }
     (0..value_count)
         .map(|value| {
-            let Some((start, end)) = intervals[value] else {
-                return false;
-            };
             let crossed: Vec<usize> = calls
                 .iter()
                 .copied()
-                .filter(|call| start < *call && *call <= end)
+                .filter(|call| {
+                    ranges[value]
+                        .iter()
+                        .any(|(start, end)| start < call && call <= end)
+                })
                 .collect();
             if crossed.is_empty() {
                 return false;
@@ -265,6 +273,7 @@ fn preservable_values(
 #[allow(clippy::too_many_arguments)]
 fn allocate_class<R: Copy + PartialEq>(
     intervals: &[Option<(usize, usize)>],
+    ranges: &[Vec<(usize, usize)>],
     classes: &[ValueClass],
     excluded: &[bool],
     function: &Function,
@@ -302,8 +311,11 @@ fn allocate_class<R: Copy + PartialEq>(
             // аргументы до самого вызова и не раскладывает их по регистрам по очереди
             // (свои функции и `keep`).
             let crosses_call = calls.iter().any(|call| {
-                start < *call
-                    && (*call < end || (*call == end && !reads_before_call.contains(call)))
+                ranges[value].iter().any(|(range_start, range_end)| {
+                    range_start < call
+                        && (call < range_end
+                            || (call == range_end && !reads_before_call.contains(call)))
+                })
             });
             let suitable = suits(classes[value]) && !needs_memory[value] && !excluded[value];
             let possible = !crosses_call || !safe.is_empty() || preservable[value];
@@ -311,47 +323,42 @@ fn allocate_class<R: Copy + PartialEq>(
         })
         .collect();
     candidates.sort_unstable_by_key(|(start, end, value, _)| (*start, *end, *value));
-    // Занятые сейчас: (конец, значение, регистр).
+    // Занятые сейчас: (конец, значение, регистр). Регистр могут держать несколько значений,
+    // если их отрезки не пересекаются.
     let mut active: Vec<(usize, usize, R)> = Vec::new();
-    let mut free: Vec<R> = clobbered.iter().chain(safe).copied().collect();
     for (start, end, value, crosses_call) in candidates {
-        // Освободить регистры значений, которые кончились раньше начала этого. Операнд,
-        // который кончается на этой команде и который команда читает до записи результата,
-        // тоже отдаёт свой регистр: результат может его занять.
+        // Кончившиеся раньше начала этого ни с чем больше не пересекутся.
+        active.retain(|(active_end, _, _)| *active_end >= start);
         let dying = &sharable[value];
-        active.retain(|(active_end, active_value, register)| {
-            let is_dying_source =
-                dying.contains(active_value) && *active_end == start && !crosses_call;
-            if *active_end < start || is_dying_source {
-                free.push(*register);
-                false
-            } else {
-                true
-            }
-        });
+        // Мешает ли занявший регистр: их отрезки пересекаются. Операнд, который кончается
+        // на этой команде и который команда читает до записи результата, не мешает:
+        // результат может занять его регистр.
+        let interferes = |other: usize| {
+            let shared = (dying.contains(&other) && !crosses_call).then_some(start);
+            overlaps(&ranges[other], &ranges[value], shared)
+        };
+        let available = |register: &R| {
+            active
+                .iter()
+                .all(|(_, other, held)| held != register || !interferes(*other))
+        };
+        let allowed = |register: &R| {
+            !crosses_call
+                || safe.contains(register)
+                || (preservable[value] && clobbered.contains(register))
+        };
         // Сначала — регистр, где значение ждёт (или откуда приходит) параметр перехода,
         // потом — регистр кончившегося операнда.
         let preferred = partners[value]
             .iter()
             .chain(dying)
             .filter_map(|other| registers[*other])
-            .find(|register| {
-                free.contains(register)
-                    && (!crosses_call
-                        || safe.contains(register)
-                        || (preservable[value] && clobbered.contains(register)))
-            });
+            .find(|register| available(register) && allowed(register));
         if let Some(register) = preferred {
-            free.retain(|known| *known != register);
             registers[value] = Some(register);
             active.push((end, value, register));
             continue;
         }
-        let allowed = |register: &R| {
-            !crosses_call
-                || safe.contains(register)
-                || (preservable[value] && clobbered.contains(register))
-        };
         // Свободный разрешённый: живущему через вызов — сначала сохраняемые всеми (их
         // не нужно сохранять у вызовов), иначе — сначала меняемые вызовом.
         let order: Vec<R> = if crosses_call {
@@ -361,9 +368,8 @@ fn allocate_class<R: Copy + PartialEq>(
         };
         let choice = order
             .into_iter()
-            .find(|register| allowed(register) && free.contains(register));
+            .find(|register| allowed(register) && available(register));
         if let Some(register) = choice {
-            free.retain(|known| *known != register);
             registers[value] = Some(register);
             active.push((end, value, register));
             continue;
@@ -372,26 +378,29 @@ fn allocate_class<R: Copy + PartialEq>(
         // плотностью использований (вес использований на длину жизни; в цикле
         // использование весит больше): долгоживущее значение с редкими использованиями
         // дешевле держать в памяти, чем короткое промежуточное. Выбор — из занимающих
-        // разрешённый регистр.
+        // разрешённый регистр, где мешает только оно одно.
         let density = |value: usize, interval_start: usize, interval_end: usize| {
             let length = (interval_end - interval_start + 1) as u128;
             u128::from(weights[value]) * 1024 / length
         };
+        let density_of = |other: usize| {
+            let (other_start, other_end) = intervals[other].unwrap_or((0, 0));
+            density(other, other_start, other_end)
+        };
         let lightest = active
             .iter()
             .enumerate()
-            .filter(|(_, (_, _, register))| allowed(register))
-            .min_by_key(|(_, (active_end, active_value, _))| {
-                let active_start = intervals[*active_value].map_or(0, |(start, _)| start);
-                density(*active_value, active_start, *active_end)
+            .filter(|(_, (_, other, register))| {
+                allowed(register)
+                    && interferes(*other)
+                    && active.iter().all(|(_, another, held)| {
+                        held != register || another == other || !interferes(*another)
+                    })
             })
+            .min_by_key(|(_, (_, other, _))| density_of(*other))
             .map(|(position, _)| position);
         if let Some(lightest) = lightest
-            && {
-                let (active_end, active_value, _) = active[lightest];
-                let active_start = intervals[active_value].map_or(0, |(start, _)| start);
-                density(active_value, active_start, active_end) < density(value, start, end)
-            }
+            && density_of(active[lightest].1) < density(value, start, end)
         {
             let (_, spilled, register) = active.swap_remove(lightest);
             registers[spilled] = None;
@@ -400,6 +409,34 @@ fn allocate_class<R: Copy + PartialEq>(
         }
     }
     registers
+}
+
+/// Пересекаются ли отрезки двух значений (отсортированные, без общих точек внутри
+/// списка). Точка `shared`, где отрезок первого кончается, а второго начинается (операнд,
+/// который здесь последний раз читается, и результат той же команды), — не пересечение.
+fn overlaps(first: &[(usize, usize)], second: &[(usize, usize)], shared: Option<usize>) -> bool {
+    let (mut left, mut right) = (0, 0);
+    while left < first.len() && right < second.len() {
+        let (first_start, first_end) = first[left];
+        let (second_start, second_end) = second[right];
+        let low = first_start.max(second_start);
+        let high = first_end.min(second_end);
+        let is_handover = Some(low) == shared && first_end == low && second_start == low;
+        if low <= high && !is_handover {
+            return true;
+        }
+        if first_end < second_end {
+            left += 1;
+        } else {
+            right += 1;
+        }
+    }
+    false
+}
+
+/// Живо ли значение через команду `at` (до неё и после неё).
+fn lives_across(ranges: &[(usize, usize)], at: usize) -> bool {
+    ranges.iter().any(|(start, end)| *start < at && at < *end)
 }
 
 /// Операнды, чей регистр может занять результат, если операнд на этой команде кончается:
@@ -528,13 +565,18 @@ fn use_weights(function: &Function, value_count: usize) -> Vec<u64> {
 }
 
 /// Отрезок жизни каждого значения в номерах команд по порядку блоков (`None` — значения
-/// нет в коде) и номера команд, которые вызывают функции.
+/// нет в коде; от первого до последнего места, где оно живо), те же места по блокам — с
+/// «дырами» (отсортированные отрезки), и номера команд, которые вызывают функции.
 #[allow(clippy::type_complexity)]
 fn live_intervals(
     function: &Function,
     classes: &[ValueClass],
     value_count: usize,
-) -> (Vec<Option<(usize, usize)>>, Vec<usize>) {
+) -> (
+    Vec<Option<(usize, usize)>>,
+    Vec<Vec<(usize, usize)>>,
+    Vec<usize>,
+) {
     let mut calls = Vec::new();
     let block_count = function.blocks.len();
     // Номера: начало блока (параметры), команды, переход в конце.
@@ -634,7 +676,63 @@ fn live_intervals(
             }
         }
     }
-    (intervals, calls)
+    // Отрезки по блокам: от входа (живо на входе) или первого места в блоке (определение)
+    // до выхода (живо на выходе) или последнего места (последнее чтение).
+    let mut ranges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); value_count];
+    for (index, block) in function.blocks.iter().enumerate() {
+        let mut seen: std::collections::HashMap<usize, (usize, usize)> =
+            std::collections::HashMap::new();
+        let mut note = |value: usize, at: usize| {
+            seen.entry(value)
+                .and_modify(|(_, last)| *last = at)
+                .or_insert((at, at));
+        };
+        for parameter in &block.parameters {
+            note(parameter.0, starts[index]);
+        }
+        for (number, instruction) in block.instructions.iter().enumerate() {
+            let at = starts[index] + 1 + number;
+            for operand in instruction.operation.operands() {
+                note(operand.0, at);
+            }
+            note(instruction.result.0, at);
+        }
+        for operand in terminator_operands(&block.terminator) {
+            note(operand.0, ends[index]);
+        }
+        let mut present: Vec<usize> = seen.keys().copied().collect();
+        for word in 0..words {
+            let mut bits = live_in[index][word] | live_out[index][word];
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let value = word * 64 + bit;
+                if !seen.contains_key(&value) {
+                    present.push(value);
+                }
+            }
+        }
+        for value in present {
+            let local = seen.get(&value);
+            let begin = if has(&live_in[index], value) {
+                starts[index]
+            } else {
+                local.map_or(starts[index], |(first, _)| *first)
+            };
+            let finish = if has(&live_out[index], value) {
+                ends[index]
+            } else {
+                local.map_or(ends[index], |(_, last)| *last)
+            };
+            let list = &mut ranges[value];
+            // Соседние блоки подряд — один отрезок.
+            match list.last_mut() {
+                Some((_, last_end)) if *last_end + 1 >= begin => *last_end = finish.max(*last_end),
+                _ => list.push((begin, finish)),
+            }
+        }
+    }
+    (intervals, ranges, calls)
 }
 
 /// Вызывает ли команда функцию (свою или среды выполнения). Без вызова — только команды,

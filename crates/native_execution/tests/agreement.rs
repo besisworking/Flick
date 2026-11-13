@@ -6236,3 +6236,45 @@ fn vector3_fields_share_their_tail_with_the_next_field() {
         5
     );
 }
+
+/// Ненужный ответ проверяемого действия (оно остаётся ради остановки при переполнении)
+/// живёт одну команду: его регистр не может быть регистром операнда, который нужен
+/// дальше (раскладка по отрезкам жизни с «дырами» однажды так ошиблась).
+#[test]
+fn unused_checked_results_keep_their_operands() {
+    let module = compile_one(&[
+        "function uint32 Later(uint32 value, uint32 other)",
+        "{",
+        "    let unused = value + 5",
+        "    let also = value * other",
+        "    let third = other / value.Maximum(1)",
+        "    return value * 3 + other",
+        "}",
+        "",
+        "function uint64 InLoop(uint64 count)",
+        "{",
+        "    mutable uint64 total = 0",
+        "    for (let i in 0..count.Minimum(100))",
+        "    {",
+        "        let unused = i + 1000",
+        "        let quotient = total / (i + 1)",
+        "        total = total + i * 2",
+        "    }",
+        "    return total",
+        "}",
+    ]);
+    let pairs: Vec<Vec<Value>> = [0i128, 1, 7, 1000, i128::from(u32::MAX)]
+        .iter()
+        .flat_map(|value| {
+            [0i128, 3, 65536]
+                .iter()
+                .map(move |other| vec![Value::Integer(*value), Value::Integer(*other)])
+        })
+        .collect();
+    // `u32::MAX + 5` переполняется: эти три входа останавливаются у всех.
+    assert_eq!(assert_agreement(&module, "game.Later", &pairs), 12);
+    assert_eq!(
+        assert_agreement(&module, "game.InLoop", &integers(&[0, 1, 2, 50, 100, 200])),
+        6
+    );
+}

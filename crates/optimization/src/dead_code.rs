@@ -3,6 +3,8 @@
 //! Команда удаляется, если её результат никто не читает и она ничего не делает кроме
 //! вычисления: не пишет в память, не вызывает функцию и не может остановить программу.
 //! `a / b` с неиспользуемым ответом остаётся: при `b == 0` программа обязана остановиться.
+//! Деление на константу, которая не ноль (и не `-1` у чисел со знаком: `MIN / -1`
+//! переполняется), и сдвиг на константу меньше ширины остановиться не могут — удаляются.
 //!
 //! Параметр блока удаляется, если он нужен только самому себе: счётчик цикла
 //! `i = i.AddWrapping(1)`, который никто не читает, передаётся по кругу и «используется»
@@ -12,7 +14,8 @@
 use std::collections::{HashMap, HashSet};
 
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, Function, IrType, Operation, Terminator, UnaryOperator, ValueId,
+    ArithmeticMode, BinaryOperator, Constant, Function, IrType, Operation, Terminator,
+    UnaryOperator, ValueId,
 };
 
 /// Возвращает `true`, если что-то изменилось.
@@ -27,12 +30,24 @@ pub fn remove_dead_code(function: &mut Function) -> bool {
             used.extend(block.terminator.operands());
         }
         let value_types = function.value_types.clone();
+        let constants: HashMap<ValueId, i128> = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter_map(|instruction| match instruction.operation {
+                Operation::Constant(Constant::Integer(number)) => {
+                    Some((instruction.result, number))
+                }
+                _ => None,
+            })
+            .collect();
         let mut removed_any = false;
         for block in &mut function.blocks {
             let before = block.instructions.len();
             block.instructions.retain(|instruction| {
                 used.contains(&instruction.result)
-                    || !is_removable(&instruction.operation, &value_types)
+                    || !(is_removable(&instruction.operation, &value_types)
+                        || cannot_stop(&instruction.operation, &value_types, &constants))
             });
             removed_any |= block.instructions.len() != before;
         }
@@ -40,6 +55,37 @@ pub fn remove_dead_code(function: &mut Function) -> bool {
             return is_changed;
         }
         is_changed = true;
+    }
+}
+
+/// Деление и сдвиг на константу, при которой остановки не бывает: делитель не ноль (у
+/// чисел со знаком — и не `-1`), сдвиг меньше ширины.
+fn cannot_stop(
+    operation: &Operation,
+    value_types: &[IrType],
+    constants: &HashMap<ValueId, i128>,
+) -> bool {
+    let Operation::Binary {
+        operator,
+        left,
+        right,
+        ..
+    } = operation
+    else {
+        return false;
+    };
+    let (IrType::Integer(integer), Some(constant)) = (&value_types[left.0], constants.get(right))
+    else {
+        return false;
+    };
+    match operator {
+        BinaryOperator::Divide | BinaryOperator::Remainder => {
+            *constant != 0 && !(integer.is_signed && *constant == -1)
+        }
+        BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => {
+            (0..i128::from(integer.bits)).contains(constant)
+        }
+        _ => false,
     }
 }
 
