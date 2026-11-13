@@ -71,10 +71,19 @@ impl Facts {
     fn of(function: &Function) -> Self {
         let mut definitions = HashMap::new();
         let mut operations = HashMap::new();
+        // Заворачивающие действия, которые по диапазонам не заворачиваются (их такими
+        // сделал `value_ranges`), для доказательств — как проверяемые.
+        let without_wrapping = crate::value_ranges::values_without_wrapping(function);
         for (block_index, block) in function.blocks.iter().enumerate() {
             for (position, instruction) in block.instructions.iter().enumerate() {
                 definitions.insert(instruction.result, (block_index, position));
-                operations.insert(instruction.result, instruction.operation.clone());
+                let mut operation = instruction.operation.clone();
+                if without_wrapping.contains(&instruction.result)
+                    && let Operation::Binary { mode, .. } = &mut operation
+                {
+                    *mode = ArithmeticMode::Checked;
+                }
+                operations.insert(instruction.result, operation);
             }
         }
         let predecessors = function

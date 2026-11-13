@@ -62,6 +62,53 @@ fn compile(files: &[(&str, &str)]) -> Module {
     module
 }
 
+/// Модуль до оптимизаций (для сравнения ответов оптимизированного с исходным).
+fn compile_unoptimized(lines: &[&str]) -> Module {
+    let text = format!("module game\n\n{}\n", lines.join("\n"));
+    let source_file = SourceFile::new("main.flick", text.as_str());
+    let parsed = parser::parse(&source_file);
+    let program_files = [ProgramFile {
+        source_file: &source_file,
+        tree: &parsed.tree,
+    }];
+    let program = resolve_names(&program_files);
+    let typed = check_types(&program_files, &program);
+    lowering::lower_program(&program_files, &program, &typed).module
+}
+
+/// Оптимизации не меняют ответов: интерпретатор на исходном и на оптимизированном модуле
+/// даёт одно и то же (и остановки — те же). Возвращает число сравнений.
+fn assert_optimization_keeps_answers(
+    lines: &[&str],
+    function: &str,
+    inputs: &[Vec<Value>],
+) -> usize {
+    let original = compile_unoptimized(lines);
+    let optimized = compile_one(lines);
+    let original_id = original.function_by_name(function).expect("function");
+    let optimized_id = optimized.function_by_name(function).expect("function");
+    for arguments in inputs {
+        let before = Machine::new(&original).call(original_id, arguments.clone());
+        let after = Machine::new(&optimized).call(optimized_id, arguments.clone());
+        let same = match (&before, &after) {
+            (Ok(Value::Float(first)), Ok(Value::Float(second))) => {
+                first.to_bits() == second.to_bits() || (first.is_nan() && second.is_nan())
+            }
+            (Ok(first), Ok(second)) => first == second,
+            // Та же остановка (подробности сообщения у оптимизированного могут быть другими).
+            (Err(first), Err(second)) => {
+                std::mem::discriminant(first) == std::mem::discriminant(second)
+            }
+            _ => false,
+        };
+        assert!(
+            same,
+            "`{function}` with {arguments:?}: {before:?} before optimization, {after:?} after"
+        );
+    }
+    inputs.len()
+}
+
 /// Один файл модуля `game`. Для краткости тестов строка `подпись { return выражение }`
 /// разворачивается в обычную запись с фигурными скобками на отдельных строках.
 fn compile_one(lines: &[&str]) -> Module {
@@ -6277,4 +6324,118 @@ fn unused_checked_results_keep_their_operands() {
         assert_agreement(&module, "game.InLoop", &integers(&[0, 1, 2, 50, 100, 200])),
         6
     );
+}
+
+/// Диапазоны счётчиков циклов (условие цикла над переходом): там, где переполнения быть
+/// не может, проверка снимается; где может — остаётся и останавливает программу так же,
+/// как без оптимизаций.
+#[test]
+fn ranges_of_loop_counters_keep_answers() {
+    let lines = [
+        "function uint64 Unbounded(uint64 count)",
+        "{",
+        "    mutable uint64 total = 0",
+        "    mutable uint64 i = 0",
+        "    while (i < count) maximum_iterations 100",
+        "    {",
+        "        total = total.AddWrapping(i * 2 + 1)",
+        "        i = i + 1",
+        "    }",
+        "    return total",
+        "}",
+        "",
+        "function uint32 Squares(uint32 limit)",
+        "{",
+        "    mutable uint32 total = 0",
+        "    mutable uint32 i = 0",
+        "    while (i < limit.Minimum(1000)) maximum_iterations 1000",
+        "    {",
+        "        total = total.AddWrapping(i * i)",
+        "        i = i + 1",
+        "    }",
+        "    return total",
+        "}",
+        "",
+        "function int64 Downward(int32 start)",
+        "{",
+        "    mutable int64 total = 0",
+        "    mutable int32 k = start",
+        "    while (k > -5) maximum_iterations 400",
+        "    {",
+        "        total = total + int64.From(k * 1000)",
+        "        k = k - 3",
+        "    }",
+        "    return total",
+        "}",
+        "",
+        "function uint8 OtherCounter(uint8 start)",
+        "{",
+        "    mutable uint8 i = start",
+        "    mutable uint8 j = 0",
+        "    while (j < 10) maximum_iterations 10",
+        "    {",
+        "        i = i + 25",
+        "        j = j + 1",
+        "    }",
+        "    return i",
+        "}",
+        "",
+        "function uint16 Nested(uint16 rows, uint16 columns)",
+        "{",
+        "    mutable uint16 total = 0",
+        "    for (let row in 0..rows.Minimum(40))",
+        "    {",
+        "        for (let column in 0..columns.Minimum(row + 1))",
+        "        {",
+        "            total = total.AddWrapping(row * 40 + column)",
+        "        }",
+        "    }",
+        "    return total",
+        "}",
+        "",
+        "function uint32 NotTen(uint32 start)",
+        "{",
+        "    mutable uint32 i = start",
+        "    mutable uint32 steps = 0",
+        "    while (i != 10) maximum_iterations 20",
+        "    {",
+        "        i = i + 1",
+        "        steps = steps + 1",
+        "    }",
+        "    return steps * 100 + i",
+        "}",
+    ];
+    let module = compile_one(&lines);
+    // `i < 1000`: `i·i` и `i + 1` без проверок.
+    let squares = function_text(&module, "game.Squares");
+    assert!(
+        squares.contains("multiply.wrapping") && !squares.contains("= multiply v"),
+        "{squares}"
+    );
+    assert!(!squares.contains("IterationLimitExceeded"), "{squares}");
+    let wide: Vec<i128> = vec![0, 1, 2, 50, 99, 100, 101, i128::from(u64::MAX)];
+    let narrow: Vec<i128> = vec![0, 1, 7, 999, 1000, 1001, i128::from(u32::MAX)];
+    let signed: Vec<i128> = vec![-10, -5, -4, 0, 1, 2, 100, 700, 1200, i128::from(i32::MAX)];
+    let bytes: Vec<i128> = vec![0, 1, 5, 6, 10, 255];
+    let starts: Vec<i128> = vec![0, 5, 9, 10, 11, i128::from(u32::MAX)];
+    let mut grid = Vec::new();
+    for rows in [0, 1, 3, 40, 100] {
+        for columns in [0, 1, 5, 41, 65535] {
+            grid.push(vec![Value::Integer(rows), Value::Integer(columns)]);
+        }
+    }
+    for (function, inputs) in [
+        ("game.Unbounded", integers(&wide)),
+        ("game.Squares", integers(&narrow)),
+        ("game.Downward", integers(&signed)),
+        ("game.OtherCounter", integers(&bytes)),
+        ("game.Nested", grid.clone()),
+        ("game.NotTen", integers(&starts)),
+    ] {
+        assert_eq!(
+            assert_optimization_keeps_answers(&lines, function, &inputs),
+            inputs.len()
+        );
+        assert_agreement(&module, function, &inputs);
+    }
 }
