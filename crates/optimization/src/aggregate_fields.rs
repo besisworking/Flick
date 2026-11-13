@@ -13,8 +13,10 @@
 //! в `position.Add(velocity.Scaled(step))`: остаются только действия с числами.
 //! Ставшие ненужными `make` и `load` убирает удаление неиспользуемых значений.
 //!
-//! Места в памяти функции (`stack_slot`) не трогаются: целые чтения и записи переменной
-//! нужны переносу переменных из памяти в значения (mem2reg), который делает лучше.
+//! Места в памяти функции (`stack_slot`) не трогаются, пока их можно перенести в значения:
+//! целые чтения и записи переменной нужны переносу (mem2reg), который делает лучше. Место,
+//! адрес которого уходит в вызов или в другие адреса, остаётся в памяти — его целые чтения
+//! разбираются (записи — нет: после встраивания вызова место может стать переводимым).
 
 use std::collections::HashMap;
 
@@ -22,15 +24,48 @@ use std::collections::HashSet;
 
 use intermediate_representation::{Function, Instruction, IrType, Operation, ValueId};
 
-/// Места в памяти функции: их не разбираем (см. описание модуля).
+/// Места в памяти функции, которые ещё может перевести в значения mem2reg (сразу или после
+/// замены полей целыми чтениями и записями, `field_accesses`): их не разбираем (см.
+/// описание модуля). Место, адрес которого (или адрес его поля) уходит куда-то ещё — в
+/// вызов, в запись как значение, в адрес элемента, — пока остаётся в памяти: его целые
+/// чтения разбираются, как любые другие (если после встраивания вызова место станет
+/// переводимым, `field_accesses` снова сделает чтения полей целыми).
 fn stack_slots(function: &Function) -> HashSet<ValueId> {
-    function
-        .blocks
-        .iter()
-        .flat_map(|block| block.instructions.iter())
-        .filter(|instruction| matches!(instruction.operation, Operation::StackSlot { .. }))
-        .map(|instruction| instruction.result)
-        .collect()
+    let mut slots: HashSet<ValueId> = HashSet::new();
+    let mut field_addresses: HashMap<ValueId, ValueId> = HashMap::new();
+    for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        match &instruction.operation {
+            Operation::StackSlot { .. } => {
+                slots.insert(instruction.result);
+            }
+            Operation::FieldAddress { pointer, .. } => {
+                field_addresses.insert(instruction.result, *pointer);
+            }
+            _ => {}
+        }
+    }
+    field_addresses.retain(|_, pointer| slots.contains(pointer));
+    let slot_of = |value: &ValueId| -> Option<ValueId> {
+        if slots.contains(value) {
+            Some(*value)
+        } else {
+            field_addresses.get(value).copied()
+        }
+    };
+    let mut pinned: HashSet<ValueId> = HashSet::new();
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            match &instruction.operation {
+                Operation::Load { .. } | Operation::StackSlot { .. } => {}
+                Operation::Store { value, .. } => pinned.extend(slot_of(value)),
+                Operation::FieldAddress { pointer, .. } if slots.contains(pointer) => {}
+                operation => pinned.extend(operation.operands().iter().filter_map(slot_of)),
+            }
+        }
+        pinned.extend(block.terminator.operands().iter().filter_map(slot_of));
+    }
+    slots.retain(|slot| !pinned.contains(slot));
+    slots
 }
 
 /// Возвращает `true`, если что-то изменилось.
@@ -124,14 +159,23 @@ fn may_write_memory(operation: &Operation) -> bool {
     )
 }
 
-/// `field (load p).N` в том же блоке, без записей в память между ними →
-/// `load (field_address p.N)`.
+/// `field (load p).N` без записей в память между ними → `load (field_address p.N)`.
+/// Загрузка может быть и в блоке выше по цепочке единственных входов: туда, кроме как
+/// через неё, не попасть, и память по дороге не меняется.
 fn read_fields_directly(function: &mut Function) -> bool {
     let slots = stack_slots(function);
+    let predecessors = function.predecessors();
+    // Свежие загрузки в конце каждого уже пройденного блока.
+    let mut exits: Vec<Option<HashMap<ValueId, ValueId>>> = vec![None; function.blocks.len()];
     let mut is_changed = false;
-    for block_index in 0..function.blocks.len() {
-        // Загрузки целых структур этого блока, ещё не «испорченные» записью: значение → адрес.
-        let mut fresh_loads: HashMap<ValueId, ValueId> = HashMap::new();
+    for block in function.reverse_postorder() {
+        let block_index = block.0;
+        // Загрузки целых структур, ещё не «испорченные» записью: значение → адрес.
+        let mut fresh_loads: HashMap<ValueId, ValueId> = match predecessors[block_index].as_slice()
+        {
+            [single] if single.0 != block_index => exits[single.0].clone().unwrap_or_default(),
+            _ => HashMap::new(),
+        };
         let instructions = std::mem::take(&mut function.blocks[block_index].instructions);
         let mut rewritten: Vec<Instruction> = Vec::with_capacity(instructions.len());
         for instruction in instructions {
@@ -172,6 +216,7 @@ fn read_fields_directly(function: &mut Function) -> bool {
             }
         }
         function.blocks[block_index].instructions = rewritten;
+        exits[block_index] = Some(fresh_loads);
     }
     is_changed
 }
@@ -190,7 +235,16 @@ fn store_fields_separately(function: &mut Function) -> bool {
     if made.is_empty() {
         return false;
     }
-    let slots = stack_slots(function);
+    // Здесь — все места функции, и те, адрес которых уходит в вызов: после встраивания
+    // вызова место может стать переводимым, а запись по полям в ещё не записанное место
+    // (её `field_accesses` делает чтением целого) перевод бы сорвала.
+    let slots: HashSet<ValueId> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| matches!(instruction.operation, Operation::StackSlot { .. }))
+        .map(|instruction| instruction.result)
+        .collect();
     let mut is_changed = false;
     for block_index in 0..function.blocks.len() {
         let instructions = std::mem::take(&mut function.blocks[block_index].instructions);

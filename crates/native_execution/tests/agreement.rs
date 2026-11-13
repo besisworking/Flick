@@ -5738,6 +5738,90 @@ fn structure_variables_in_loops_agree() {
     assert_eq!(assert_agreement(&module, "game.Escapes", &seeds), 5);
 }
 
+/// Структура-переменная, адрес которой уходит в вызов, остаётся в памяти. Её копия для
+/// функции «по значению» не собирается целиком: поля читаются прямо из памяти, и в других
+/// блоках тоже; сама переменная пишется по полям (интерпретатор пишет поле ещё не
+/// записанной структуры). Ответы прежние.
+#[test]
+fn structures_left_in_memory_are_read_by_fields() {
+    let module = compile_one(&[
+        "struct Tables",
+        "{",
+        "    Array<uint32> head",
+        "    Array<uint32> previous",
+        "    index steps",
+        "}",
+        "function void Bump(exclusive Tables tables, index depth)",
+        "{",
+        "    tables.steps = tables.steps + 1",
+        "    if (depth > 0)",
+        "    {",
+        "        Bump(tables, depth - 1)",
+        "    }",
+        "}",
+        "function uint32 Follow(Tables tables, index start)",
+        "{",
+        "    mutable index at = start",
+        "    mutable uint32 total = 0",
+        "    while (at < tables.head.count)",
+        "    {",
+        "        total = total.AddWrapping(tables.head[at] ^ tables.previous[at % tables.previous.count])",
+        "        at = at + 3",
+        "    }",
+        "    return total",
+        "}",
+        "function uint32 Walk(uint32 seed, index rounds)",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        let head = match (frame.NewArray(17, seed))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return 0",
+        "        }",
+        "        let previous = match (frame.NewArray(5, seed.AddWrapping(1)))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return 0",
+        "        }",
+        "        var tables = Tables{head: head, previous: previous, steps: 0}",
+        "        mutable uint32 result = 0",
+        "        for (let round in 0..rounds)",
+        "        {",
+        "            Bump(tables, 2)",
+        "            if (round % 2 == 0)",
+        "            {",
+        "                result = result ^ Follow(tables, round)",
+        "            }",
+        "        }",
+        "        return result ^ uint32.FromWrapping(tables.steps)",
+        "    }",
+        "}",
+    ]);
+    let id = module.function_by_name("game.Walk").expect("Walk");
+    let function = &module.functions[id.0];
+    let whole_loads = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| {
+            matches!(
+                instruction.operation,
+                intermediate_representation::Operation::Load { .. }
+            ) && matches!(
+                function.value_types[instruction.result.0],
+                intermediate_representation::IrType::Struct(_)
+            )
+        })
+        .count();
+    assert_eq!(whole_loads, 0);
+    let inputs: Vec<Vec<Value>> = [(7, 9), (0, 0), (i128::from(u32::MAX), 4), (12345, 30)]
+        .iter()
+        .map(|(seed, rounds)| vec![Value::Integer(*seed), Value::Integer(*rounds)])
+        .collect();
+    assert_eq!(assert_agreement(&module, "game.Walk", &inputs), 4);
+}
+
 /// Сколько проверяемых сложений и вычитаний целых осталось в функции и сколько блоков
 /// получают `boolean` параметром.
 fn checked_and_boolean_parameters(module: &Module, name: &str) -> (usize, usize) {

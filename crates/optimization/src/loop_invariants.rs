@@ -145,6 +145,12 @@ pub(crate) fn find_loops(function: &Function) -> Vec<(usize, HashSet<usize>)> {
                 .or_insert_with(|| HashSet::from([header]));
             let mut pending = vec![latch];
             while let Some(current) = pending.pop() {
+                // Недостижимый вход (код после `break`, который ещё не убран) — не часть
+                // цикла: его команды могут читать значения откуда угодно, и вынос такой
+                // команды в начало поставил бы чтение раньше определения.
+                if current != 0 && dominators[current].is_none() {
+                    continue;
+                }
                 if body.insert(current) {
                     pending.extend(predecessors[current].iter().map(|block| block.0));
                 }

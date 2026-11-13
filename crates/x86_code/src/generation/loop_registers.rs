@@ -412,8 +412,12 @@ fn find_regions(function: &Function, predecessors: &[Vec<usize>], depth: &[u32])
             }
         }
     }
+    // По порядку блоков: от порядка обхода таблицы не должно зависеть, какой цикл первым
+    // получит регистр (иначе код менялся бы от запуска к запуску).
+    let mut loops: Vec<(usize, usize)> = last_of.into_iter().collect();
+    loops.sort_unstable();
     let mut regions = Vec::new();
-    for (first, last) in last_of {
+    for (first, last) in loops {
         if first == 0 {
             continue;
         }

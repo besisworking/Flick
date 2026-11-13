@@ -193,14 +193,22 @@ function Result<Deflater, MemoryError> NewDeflater(
 }
 
 /// Весь вход: повторы с «ленивым» выбором (если со следующего байта повтор длиннее,
-/// текущий байт идёт как есть), блоки по `BlockTokens` символов.
+/// текущий байт идёт как есть), блоки по `BlockTokens` символов. Повтор со следующего
+/// байта, найденный при выборе, на следующем шаге не ищется заново (как у zlib).
 function void CompressAll(exclusive Deflater deflater)
 {
     let count = deflater.input.count
     mutable index position = 0
+    var ahead = Match{length: 0, distance: 0}
+    mutable boolean isAheadFound = false
     while (position < count)
     {
-        let found = FindMatch(deflater, position, ChainLimit)
+        var found = ahead
+        if (!isAheadFound)
+        {
+            found = FindMatch(deflater, position, ChainLimit)
+        }
+        isAheadFound = false
         InsertPosition(deflater, position)
         if (found.length >= ShortestMatch && found.length < GoodEnoughMatch &&
             position + 1 < count)
@@ -216,6 +224,8 @@ function void CompressAll(exclusive Deflater deflater)
                 let byte = deflater.input[position]
                 AddLiteral(deflater, byte)
                 position = position + 1
+                ahead = later
+                isAheadFound = true
                 if (deflater.tokenCount == BlockTokens)
                 {
                     FlushBlock(deflater, position, false)

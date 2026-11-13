@@ -343,6 +343,25 @@ impl<'module> Machine<'module> {
         })
     }
 
+    /// Ещё не записанное значение типа: у структуры — её поля (тоже не записанные), чтобы
+    /// поле можно было записать до записи всей структуры (запись по полям, `store` в
+    /// `field_address`).
+    fn unwritten(&self, value_type: &IrType, depth: usize) -> Value {
+        match value_type {
+            IrType::Struct(id) if depth < 64 => match self.module.structs.get(id.0) {
+                Some(layout) => Value::Struct(
+                    layout
+                        .fields
+                        .iter()
+                        .map(|(_, field_type)| self.unwritten(field_type, depth + 1))
+                        .collect(),
+                ),
+                None => Value::Uninitialized,
+            },
+            _ => Value::Uninitialized,
+        }
+    }
+
     /// Создаёт массив в памяти и возвращает его ручку.
     pub fn allocate_array(&mut self, elements: Vec<Value>) -> Value {
         let count = elements.len();
@@ -822,7 +841,10 @@ impl<'module> Machine<'module> {
                     "{other} is not variant {variant} with field {field}"
                 ))),
             },
-            Operation::StackSlot { .. } => Ok(self.allocate(Value::Uninitialized)),
+            Operation::StackSlot { slot_type } => {
+                let shaped = self.unwritten(slot_type, 0);
+                Ok(self.allocate(shaped))
+            }
             Operation::Load { pointer } => match get(values, *pointer)? {
                 Value::Pointer(address) => {
                     let value = self.at(&address)?.clone();

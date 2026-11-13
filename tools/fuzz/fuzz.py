@@ -594,10 +594,45 @@ class Generator:
             self.result_statement()
         elif choice < 0.93:
             self.helper_statement()
+        elif choice < 0.95:
+            self.difference_statement()
         elif choice < 0.985:
             self.feature_statement()
         else:
             self.loop_exit()
+
+    def difference_statement(self):
+        """Вычитание под условием, из которого оно не переполняется (`a - b` под `b < a`,
+        `(a - b).Minimum(200) - k` под `b + k <= a`, `a - 1` под `a != 0`), — и изредка под
+        условием, из которого это не следует (проверка должна остаться)."""
+        kind = self.pick(["uint8", "uint16", "uint32", "uint64", "index"])
+        left = self.fresh()
+        right = self.fresh()
+        self.emit(f"let {left} = {self.expression(kind, 2)}")
+        self.declare(left, kind, False)
+        self.emit(f"let {right} = {self.expression(kind, 2)}")
+        self.declare(right, kind, False)
+        offset = self.random.randint(0, 4)
+        shape = self.random.random()
+        if shape < 0.25:
+            condition, value = f"{right} < {left}", f"{left} - {right}"
+        elif shape < 0.45:
+            condition, value = f"{left} >= {right}", f"{left} - {right}"
+        elif shape < 0.65:
+            condition = f"{right} + {offset} <= {left}"
+            value = f"({left} - {right}).Minimum(200) - {offset}"
+        elif shape < 0.8:
+            condition, value = f"{left} != 0", f"{left} - 1"
+        elif shape < 0.9:
+            condition, value = f"{left} > {right}", f"{left} - {right} - 1"
+        else:
+            condition, value = f"{left} != {right}", f"{left} - {right}"
+        result = self.fresh()
+        self.emit(f"if ({condition})")
+        self.emit("{")
+        self.emit(f"    let {result} = {value}")
+        self.emit(f"    acc = Mix(acc, {self.key(result, kind)})")
+        self.emit("}")
 
     def declaration(self):
         kind = self.pick(ALL_TYPES)

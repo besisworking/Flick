@@ -2,3 +2,6 @@
 /check-gpu.bat
 /gpu-report.txt
 __pycache__/
+.claude/settings.local.json
+benchmarks/csharp/bin/
+benchmarks/csharp/obj/

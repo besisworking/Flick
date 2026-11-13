@@ -1,0 +1,44 @@
+module fuzz
+
+// Условие перед `break` всегда верно, и код после него недостижим, пока его не убрали.
+// Вынос неизменных команд из внешнего цикла считал этот код частью цикла и переносил
+// `uint64.From(h50)` оттуда в начало функции — раньше, чем `h50` определено (ошибка
+// компилятора при встраивании). Недостижимые блоки в цикл не входят.
+function uint64 Mix(uint64 seed, uint64 value)
+{
+    return (seed ^ value).MultiplyWrapping(0x100000001B3).AddWrapping(seed >> 29)
+}
+function float32 Walk()
+{
+    var acc = uint64.From(0)
+    mutable int32 c35 = 4
+    int64 c36 = 28959293600705811
+    mutable uint32 c39 = 6
+    float64 c43 = -9.125
+    for (index i46 in 0..4)
+    {
+        if (((float64.FromNearest(c36) - c43) < c43))
+        {
+        }
+        else
+        {
+            mutable uint8 h50 = 81
+            while (h50 > 2) maximum_iterations 6
+            {
+                acc = Mix(acc, uint64.From(h50))
+                h50 = (h50 - 1) / 2
+            }
+            if (((c35 < c35) != (c39 != 1)))
+            {
+                break
+            }
+            acc = Mix(acc, uint64.From(h50))
+        }
+    }
+    return float32.FromNearest(acc & 0xFFFFFF) / 7.0
+}
+public may_block function int32 Main()
+{
+    Console.PrintLine(uint64.From(Walk().Bits()))
+    return 0
+}
