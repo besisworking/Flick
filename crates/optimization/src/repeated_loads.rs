@@ -139,12 +139,17 @@ pub(crate) fn may_overlap(types: TypeTable, first: &Place, second: &Place) -> bo
 pub(crate) enum Write {
     Nothing,
     To(ValueId),
+    /// Элементы массива-значения (их может переписать чтение точек с видеокарты), и
+    /// ничего больше.
+    Elements(ValueId),
     Anything,
 }
 
 pub(crate) fn write_of(operation: &Operation) -> Write {
     match operation {
         Operation::Store { pointer, .. } => Write::To(*pointer),
+        // Доступ процессора к точкам: среда может вернуть их в память массива.
+        Operation::GpuHostAccess { texels, .. } => Write::Elements(*texels),
         Operation::Constant(_)
         | Operation::Select { .. }
         | Operation::ReadBytes { .. }
@@ -360,7 +365,7 @@ fn step(
     }
     match write_of(&instruction.operation) {
         Write::Nothing => {}
-        Write::Anything => known.clear(),
+        Write::Anything | Write::Elements(_) => known.clear(),
         Write::To(target) => {
             let target_place = places.get(&target);
             known.retain(|pointer, _| match (places.get(pointer), target_place) {

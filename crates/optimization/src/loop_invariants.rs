@@ -199,6 +199,12 @@ fn hoist_from_loop(
             match write_of(&instruction.operation) {
                 Write::Nothing => {}
                 Write::Anything => writes_anything = true,
+                Write::Elements(array) => match &function.value_types[array.0] {
+                    intermediate_representation::IrType::Array(element) => {
+                        written.push(Place::Element((**element).clone()));
+                    }
+                    _ => writes_anything = true,
+                },
                 Write::To(pointer) => match places.get(&pointer) {
                     Some(place) => written.push(place.clone()),
                     None => writes_anything = true,
