@@ -197,6 +197,9 @@ pub mod texture_functions {
     /// в коде видеокарты и в исполнителе SPIR-V, поэтому они совпадают до бита.
     pub const SRGB_DECODE: &str = "GpuSrgb.Decode";
     pub const SRGB_ENCODE: &str = "GpuSrgb.Encode";
+    /// Цвет → четыре байта текстуры sRGB (только на процессоре, из `Write`): тот же байт,
+    /// что `Pack(Encode(цвет))`, по порогам `srgb::encode_thresholds`.
+    pub const SRGB_PACK: &str = "GpuSrgb.Pack";
 
     /// Операция служебной функции текстуры любого вида (`Read`, `Write`, `Sample`, `Width`,
     /// `Height`, `Pack`) и дробная ли текстура; `None` — это не функция текстуры.
@@ -270,6 +273,101 @@ pub mod srgb {
         let curve = SCALE * (v * square).sqrt().sqrt() - OFFSET;
         let linear = LINEAR_SLOPE * v;
         if v <= ENCODE_EDGE { linear } else { curve }
+    }
+
+    /// Байт записи в текстуру sRGB: `encode`, затем как `GpuTexture.Pack` — умножить на
+    /// 255, ограничить 0…255 и округлить до ближайшего (посередине — к чётному).
+    pub fn encoded_byte(x: f32) -> u32 {
+        let scaled = encode(x) * 255.0;
+        let limited = if scaled < 255.0 { scaled } else { 255.0 };
+        let clamped = if scaled > 0.0 { limited } else { 0.0 };
+        clamped.round_ties_even() as u32
+    }
+
+    /// Пороги записи: `[k]` — наименьшая яркость, у которой `encoded_byte` не меньше `k`
+    /// (`k` от 1 до 255; `[0]` — 0). Байт не убывает с яркостью и не перескакивает ступеней
+    /// (проверено на всех числах `float32` от 0 до 1), поэтому байт — число порогов `[1…255]`,
+    /// не больших яркости, ровно как у `encoded_byte` при любом числе (меньше нуля и NaN — 0,
+    /// больше 1 — 255). Так запись в текстуру sRGB на процессоре — 8 сравнений вместо
+    /// 10 шагов Ньютона с делениями, а ответ тот же до бита.
+    pub fn encode_thresholds() -> &'static [f32; 256] {
+        static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| {
+            let mut table = [0.0f32; 256];
+            let top = 1.0f32.to_bits();
+            for (step, threshold) in table.iter_mut().enumerate().skip(1) {
+                // Порядок битов неотрицательных чисел — порядок чисел.
+                let (mut low, mut high) = (0u32, top);
+                while low < high {
+                    let middle = low + (high - low) / 2;
+                    if encoded_byte(f32::from_bits(middle)) as usize >= step {
+                        high = middle;
+                    } else {
+                        low = middle + 1;
+                    }
+                }
+                *threshold = f32::from_bits(low);
+            }
+            table
+        })
+    }
+
+    /// Яркость ступени `n` (0…255) текстуры sRGB: `decode(n / 255)` — как чтение точки.
+    pub fn decode_table() -> &'static [f32; 256] {
+        static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| {
+            let mut table = [0.0f32; 256];
+            for (step, value) in table.iter_mut().enumerate() {
+                *value = decode(step as f32 / 255.0);
+            }
+            table
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Пороги дают байт эталона: у самих порогов, у соседних чисел и у особых чисел.
+        #[test]
+        fn thresholds_give_the_bytes_of_the_reference() {
+            let thresholds = encode_thresholds();
+            let byte_by_thresholds = |x: f32| {
+                thresholds[1..]
+                    .iter()
+                    .filter(|threshold| x >= **threshold)
+                    .count() as u32
+            };
+            let mut checked = vec![
+                0.0,
+                -0.0,
+                -1.0,
+                1.0,
+                2.0,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::MIN_POSITIVE,
+                ENCODE_EDGE,
+            ];
+            for threshold in &thresholds[1..] {
+                let bits = threshold.to_bits();
+                for near in bits.saturating_sub(3)..=bits + 3 {
+                    checked.push(f32::from_bits(near));
+                }
+            }
+            // Равномерно по битам от 0 до 1.
+            let mut bits = 0u32;
+            while bits <= 1.0f32.to_bits() {
+                checked.push(f32::from_bits(bits));
+                bits += 99_991;
+            }
+            for x in checked {
+                assert_eq!(byte_by_thresholds(x), encoded_byte(x), "x = {x:e}");
+            }
+            // Ступени по одной: пороги растут.
+            assert!(thresholds[1..].windows(2).all(|pair| pair[0] < pair[1]));
+        }
     }
 }
 

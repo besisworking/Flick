@@ -511,33 +511,29 @@ impl Lowerer<'_> {
         let texture = IrType::Struct(layout);
         let function = match name {
             texture_functions::PACK => build_pack(),
+            texture_functions::SRGB_PACK => build_srgb_pack(),
             texture_functions::SRGB_DECODE => build_srgb(true),
             texture_functions::SRGB_ENCODE => build_srgb(false),
-            texture_functions::READ => {
-                let decode = self.texture_function(texture_functions::SRGB_DECODE);
-                build_read(texture, decode)
-            }
+            texture_functions::READ => build_read(texture),
             texture_functions::FLOAT_READ => build_float_read(texture),
             texture_functions::WRITE => {
                 let pack = self.texture_function(texture_functions::PACK);
-                let encode = self.texture_function(texture_functions::SRGB_ENCODE);
-                build_write(texture, Some((pack, encode)), name)
+                let srgb_pack = self.texture_function(texture_functions::SRGB_PACK);
+                build_write(texture, Some((pack, srgb_pack)), name)
             }
             texture_functions::FLOAT_WRITE => build_write(texture, None, name),
             texture_functions::MIP_OFFSET => build_mip_offset(),
             texture_functions::MIP_LOD => build_mip_lod(),
             texture_functions::READ_LEVEL | texture_functions::FLOAT_READ_LEVEL => {
                 let offset = self.texture_function(texture_functions::MIP_OFFSET);
-                let decode =
-                    (!float).then(|| self.texture_function(texture_functions::SRGB_DECODE));
-                build_read_level(texture, offset, decode, name)
+                build_read_level(texture, offset, !float, name)
             }
             texture_functions::WRITE_LEVEL | texture_functions::FLOAT_WRITE_LEVEL => {
                 let offset = self.texture_function(texture_functions::MIP_OFFSET);
                 let pack = (!float).then(|| {
                     (
                         self.texture_function(texture_functions::PACK),
-                        self.texture_function(texture_functions::SRGB_ENCODE),
+                        self.texture_function(texture_functions::SRGB_PACK),
                     )
                 });
                 build_write_level(texture, offset, pack, name)
@@ -1132,14 +1128,52 @@ impl Emit {
         self.builder.switch_to(exit);
     }
 
-    /// Цвет через `GpuSrgb.Decode` / `Encode`, если у текстуры (`GpuTexture`) отмечено sRGB;
-    /// иначе — как есть (без лишней работы).
-    fn srgb_if_flagged(
+    /// Четыре байта цвета: у текстуры sRGB — `GpuSrgb.Pack` (пороги), иначе — `Pack`.
+    fn packed_color(
         &mut self,
         texture: ValueId,
         color: ValueId,
-        convert: FunctionId,
+        pack: FunctionId,
+        srgb_pack: FunctionId,
     ) -> ValueId {
+        let flagged = self.op(
+            Operation::ExtractField {
+                value: texture,
+                field: SRGB_FIELD,
+            },
+            IrType::Boolean,
+        );
+        let yes = self.builder.create_block();
+        let no = self.builder.create_block();
+        let merge = self.builder.create_block();
+        let result = self.builder.add_block_parameter(merge, UINT32);
+        self.builder.branch(flagged, yes, no, merge);
+        for (block, function) in [(yes, srgb_pack), (no, pack)] {
+            self.builder.switch_to(block);
+            let packed = self.op(
+                Operation::Call {
+                    function,
+                    arguments: vec![color],
+                },
+                UINT32,
+            );
+            self.builder.jump(merge, vec![packed]);
+        }
+        self.builder.switch_to(merge);
+        result
+    }
+
+    /// Цвет точки из четырёх байтов: ступень `n` — `n / 255`; у текстуры sRGB красный,
+    /// зелёный и синий — из таблицы `srgb::decode_table` (те же числа, что `decode(n / 255)`:
+    /// у ступени всего 256 значений).
+    fn texel_color(&mut self, texture: ValueId, texel: ValueId) -> ValueId {
+        let mut bytes = Vec::new();
+        for lane in 0..4u32 {
+            let shift = self.integer(8 * lane);
+            let shifted = self.binary(BinaryOperator::ShiftRight, texel, shift, UINT32);
+            let mask = self.integer(255);
+            bytes.push(self.binary(BinaryOperator::BitwiseAnd, shifted, mask, UINT32));
+        }
         let flagged = self.op(
             Operation::ExtractField {
                 value: texture,
@@ -1153,18 +1187,44 @@ impl Emit {
         let result = self.builder.add_block_parameter(merge, COLOR);
         self.builder.branch(flagged, yes, no, merge);
         self.builder.switch_to(yes);
-        let converted = self.op(
-            Operation::Call {
-                function: convert,
-                arguments: vec![color],
-            },
-            COLOR,
-        );
-        self.builder.jump(merge, vec![converted]);
+        let table = self.float_table(srgb::decode_table());
+        let mut lanes = Vec::new();
+        for byte in &bytes[..3] {
+            let index = self.convert(*byte, ConversionMode::Exact, INDEX);
+            let address = self.op(
+                Operation::ArrayElementAddressInside {
+                    array: table,
+                    index,
+                },
+                IrType::pointer_to(IrType::Float32),
+            );
+            lanes.push(self.op(Operation::Load { pointer: address }, IrType::Float32));
+        }
+        lanes.push(self.byte_fraction(bytes[3]));
+        let decoded = self.op(Operation::MakeVector { lanes }, COLOR);
+        self.builder.jump(merge, vec![decoded]);
         self.builder.switch_to(no);
-        self.builder.jump(merge, vec![color]);
+        let lanes = bytes.iter().map(|byte| self.byte_fraction(*byte)).collect();
+        let plain = self.op(Operation::MakeVector { lanes }, COLOR);
+        self.builder.jump(merge, vec![plain]);
         self.builder.switch_to(merge);
         result
+    }
+
+    /// Ступень `n` → `n / 255`.
+    fn byte_fraction(&mut self, byte: ValueId) -> ValueId {
+        let value = self.convert(byte, ConversionMode::Nearest, IrType::Float32);
+        let scale = self.float(255.0);
+        self.binary(BinaryOperator::Divide, value, scale, IrType::Float32)
+    }
+
+    /// Постоянная таблица чисел `float32`.
+    fn float_table(&mut self, numbers: &[f32]) -> ValueId {
+        let elements = numbers.iter().map(|number| self.float(*number)).collect();
+        self.op(
+            Operation::ConstantArray { elements },
+            IrType::Array(Box::new(IrType::Float32)),
+        )
     }
 
     /// Остановка программы, если `condition` ложно.
@@ -1257,15 +1317,7 @@ fn build_pack() -> intermediate_representation::Function {
             },
             IrType::Float32,
         );
-        let scale = emit.float(255.0);
-        let scaled = emit.binary(BinaryOperator::Multiply, value, scale, IrType::Float32);
-        let zero = emit.float(0.0);
-        // Сравнение с NaN ложно: NaN и отрицательные — 0.
-        let positive = emit.compare(Comparison::Greater, scaled, zero);
-        let limited = emit.math(MathFunction::Minimum, vec![scaled, scale]);
-        let clamped = emit.select(positive, limited, zero, IrType::Float32);
-        let rounded = emit.math(MathFunction::Round, vec![clamped]);
-        let byte = emit.convert(rounded, ConversionMode::Exact, UINT32);
+        let byte = pack_lane(&mut emit, value);
         let shift = emit.integer(8 * lane);
         let shifted = emit.binary(BinaryOperator::ShiftLeft, byte, shift, UINT32);
         packed = emit.binary(BinaryOperator::BitwiseOr, packed, shifted, UINT32);
@@ -1274,9 +1326,22 @@ fn build_pack() -> intermediate_representation::Function {
     emit.finish()
 }
 
+/// Канал → байт: 0…1 (NaN — 0) × 255, к ближайшему (посередине — к чётному).
+fn pack_lane(emit: &mut Emit, value: ValueId) -> ValueId {
+    let scale = emit.float(255.0);
+    let scaled = emit.binary(BinaryOperator::Multiply, value, scale, IrType::Float32);
+    let zero = emit.float(0.0);
+    // Сравнение с NaN ложно: NaN и отрицательные — 0.
+    let positive = emit.compare(Comparison::Greater, scaled, zero);
+    let limited = emit.math(MathFunction::Minimum, vec![scaled, scale]);
+    let clamped = emit.select(positive, limited, zero, IrType::Float32);
+    let rounded = emit.math(MathFunction::Round, vec![clamped]);
+    emit.convert(rounded, ConversionMode::Exact, UINT32)
+}
+
 /// `GpuTexture.Read(texture, x, y) → цвет`: ступень `n` канала — `n / 255`; у текстуры
 /// sRGB красный, зелёный и синий затем раскодируются в линейную яркость.
-fn build_read(texture_type: IrType, decode: FunctionId) -> intermediate_representation::Function {
+fn build_read(texture_type: IrType) -> intermediate_representation::Function {
     let mut emit = Emit::new(
         texture_functions::READ,
         vec![texture_type, UINT32, UINT32],
@@ -1286,19 +1351,49 @@ fn build_read(texture_type: IrType, decode: FunctionId) -> intermediate_represen
     emit.host_access(texture, UINT32, HostAccess::Read);
     let address = emit.texel_address(texture, x, y, UINT32);
     let texel = emit.op(Operation::Load { pointer: address }, UINT32);
-    let mut lanes = Vec::new();
-    for lane in 0..4u32 {
-        let shift = emit.integer(8 * lane);
-        let shifted = emit.binary(BinaryOperator::ShiftRight, texel, shift, UINT32);
-        let mask = emit.integer(255);
-        let byte = emit.binary(BinaryOperator::BitwiseAnd, shifted, mask, UINT32);
-        let value = emit.convert(byte, ConversionMode::Nearest, IrType::Float32);
-        let scale = emit.float(255.0);
-        lanes.push(emit.binary(BinaryOperator::Divide, value, scale, IrType::Float32));
-    }
-    let color = emit.op(Operation::MakeVector { lanes }, COLOR);
-    let color = emit.srgb_if_flagged(texture, color, decode);
+    let color = emit.texel_color(texture, texel);
     emit.builder.terminate(Terminator::Return(Some(color)));
+    emit.finish()
+}
+
+/// `GpuSrgb.Pack(цвет) → uint32`: байт красного, зелёного и синего — число порогов
+/// `srgb::encode_thresholds`, не больших яркости (поиск делением пополам: 8 сравнений без
+/// переходов), прозрачность — как у `Pack`. Ответ — тот же, что `Pack(Encode(цвет))`, до
+/// бита (`srgb::encode_thresholds`), а работы — в десятки раз меньше.
+fn build_srgb_pack() -> intermediate_representation::Function {
+    let mut emit = Emit::new(texture_functions::SRGB_PACK, vec![COLOR], UINT32);
+    let color = emit.parameter(0);
+    let table = emit.float_table(srgb::encode_thresholds());
+    let mut packed = emit.integer(0);
+    for lane in 0..4u32 {
+        let value = vector_lane(&mut emit, color, lane as usize);
+        let byte = if lane < 3 {
+            let mut place = emit.integer(0);
+            for step in [128u32, 64, 32, 16, 8, 4, 2, 1] {
+                let step = emit.integer(step);
+                let candidate = emit.binary(BinaryOperator::Add, place, step, UINT32);
+                let index = emit.convert(candidate, ConversionMode::Exact, INDEX);
+                let address = emit.op(
+                    Operation::ArrayElementAddressInside {
+                        array: table,
+                        index,
+                    },
+                    IrType::pointer_to(IrType::Float32),
+                );
+                let threshold = emit.op(Operation::Load { pointer: address }, IrType::Float32);
+                // NaN ни с чем не сравнивается: ступень 0, как у эталона.
+                let reached = emit.compare(Comparison::GreaterOrEqual, value, threshold);
+                place = emit.select(reached, candidate, place, UINT32);
+            }
+            place
+        } else {
+            pack_lane(&mut emit, value)
+        };
+        let shift = emit.integer(8 * lane);
+        let shifted = emit.binary(BinaryOperator::ShiftLeft, byte, shift, UINT32);
+        packed = emit.binary(BinaryOperator::BitwiseOr, packed, shifted, UINT32);
+    }
+    emit.builder.terminate(Terminator::Return(Some(packed)));
     emit.finish()
 }
 
@@ -1586,16 +1681,7 @@ fn build_write(
     emit.host_access(texture, element.clone(), HostAccess::Write);
     let address = emit.texel_address(texture, x, y, element.clone());
     let packed = match pack {
-        Some((pack, encode)) => {
-            let color = emit.srgb_if_flagged(texture, color, encode);
-            emit.op(
-                Operation::Call {
-                    function: pack,
-                    arguments: vec![color],
-                },
-                UINT32,
-            )
-        }
+        Some((pack, srgb_pack)) => emit.packed_color(texture, color, pack, srgb_pack),
         None => color,
     };
     emit.op(
@@ -1888,7 +1974,7 @@ fn level_texel_address(
 fn build_read_level(
     texture_type: IrType,
     offset: FunctionId,
-    decode: Option<FunctionId>,
+    is_bytes: bool,
     name: &str,
 ) -> intermediate_representation::Function {
     let mut emit = Emit::new(name, vec![texture_type, UINT32, UINT32, UINT32], COLOR);
@@ -1898,26 +1984,14 @@ fn build_read_level(
         emit.parameter(2),
         emit.parameter(3),
     );
-    let element = if decode.is_some() { UINT32 } else { COLOR };
+    let element = if is_bytes { UINT32 } else { COLOR };
     emit.host_access(texture, element.clone(), HostAccess::Read);
     let address = level_texel_address(&mut emit, texture, offset, level, (x, y), element.clone());
     let texel = emit.op(Operation::Load { pointer: address }, element);
-    let color = match decode {
-        Some(decode) => {
-            let mut lanes = Vec::new();
-            for lane in 0..4u32 {
-                let shift = emit.integer(8 * lane);
-                let shifted = emit.binary(BinaryOperator::ShiftRight, texel, shift, UINT32);
-                let mask = emit.integer(255);
-                let byte = emit.binary(BinaryOperator::BitwiseAnd, shifted, mask, UINT32);
-                let value = emit.convert(byte, ConversionMode::Nearest, IrType::Float32);
-                let scale = emit.float(255.0);
-                lanes.push(emit.binary(BinaryOperator::Divide, value, scale, IrType::Float32));
-            }
-            let color = emit.op(Operation::MakeVector { lanes }, COLOR);
-            emit.srgb_if_flagged(texture, color, decode)
-        }
-        None => texel,
+    let color = if is_bytes {
+        emit.texel_color(texture, texel)
+    } else {
+        texel
     };
     emit.builder.terminate(Terminator::Return(Some(color)));
     emit.finish()
@@ -1947,16 +2021,7 @@ fn build_write_level(
     emit.host_access(texture, element.clone(), HostAccess::Write);
     let address = level_texel_address(&mut emit, texture, offset, level, (x, y), element);
     let value = match pack {
-        Some((pack, encode)) => {
-            let color = emit.srgb_if_flagged(texture, color, encode);
-            emit.op(
-                Operation::Call {
-                    function: pack,
-                    arguments: vec![color],
-                },
-                UINT32,
-            )
-        }
+        Some((pack, srgb_pack)) => emit.packed_color(texture, color, pack, srgb_pack),
         None => color,
     };
     emit.op(

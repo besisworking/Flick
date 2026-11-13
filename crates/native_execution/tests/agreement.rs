@@ -6439,3 +6439,115 @@ fn ranges_of_loop_counters_keep_answers() {
         assert_agreement(&module, function, &inputs);
     }
 }
+
+/// Запись в текстуру sRGB — по порогам, чтение — по таблице ступеней: байт и цвет те же,
+/// что у эталона `srgb::encoded_byte` и `srgb::decode` (у порогов, у соседних чисел и у
+/// особых чисел), и у генераторов тот же ответ.
+#[test]
+fn srgb_textures_write_and_read_like_the_reference() {
+    let module = compile_one(&[
+        "may_block function Result<float32, GpuError> Run(float32 value)",
+        "{",
+        "    var picture = try Gpu.NewTextureSrgb(2, 1, vector4_float32.Filled(0.0))",
+        "    picture.Write(1, 0, vector4_float32{x: value, y: 0.5, z: value * 0.5, w: value})",
+        "    let color = picture.Read(1, 0)",
+        "    return ok(color.x * 1000000.0 + color.y + color.z * 1000.0 + color.w * 0.001)",
+        "}",
+        "",
+        "may_block function float32 Go(float32 value)",
+        "{",
+        "    return match (Run(value))",
+        "    {",
+        "        Ok(total) => total",
+        "        Error(_) => -1.0",
+        "    }",
+        "}",
+        "",
+        "// Заливка при создании — `Pack(Encode(цвет))` (шаги Ньютона), запись — пороги.",
+        "may_block function Result<boolean, GpuError> Compare(float32 value)",
+        "{",
+        "    let color = vector4_float32{x: value, y: value * 0.25, z: 1.0 - value, w: 0.5}",
+        "    var picture = try Gpu.NewTextureSrgb(2, 1, color)",
+        "    picture.Write(1, 0, color)",
+        "    let filled = picture.Read(0, 0)",
+        "    let written = picture.Read(1, 0)",
+        "    return ok(filled.x == written.x && filled.y == written.y && filled.z == written.z)",
+        "}",
+        "",
+        "may_block function boolean Same(float32 value)",
+        "{",
+        "    return match (Compare(value))",
+        "    {",
+        "        Ok(same) => same",
+        "        Error(_) => false",
+        "    }",
+        "}",
+    ]);
+    let srgb = |x: f32| {
+        intermediate_representation::srgb::decode_table()
+            [intermediate_representation::srgb::encoded_byte(x) as usize]
+    };
+    let alpha = |x: f32| {
+        let scaled = x * 255.0;
+        let limited = if scaled < 255.0 { scaled } else { 255.0 };
+        let clamped = if scaled > 0.0 { limited } else { 0.0 };
+        clamped.round_ties_even() / 255.0
+    };
+    let mut inputs: Vec<f32> = vec![
+        0.0,
+        -0.0,
+        -1.0,
+        1.0,
+        2.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.003_130_8,
+        0.5,
+    ];
+    for threshold in &intermediate_representation::srgb::encode_thresholds()[1..] {
+        let bits = threshold.to_bits();
+        inputs.push(f32::from_bits(bits - 1));
+        inputs.push(*threshold);
+    }
+    for value in &inputs {
+        let Value::Float(actual) = Machine::new(&module)
+            .call_by_name("game.Go", vec![Value::Float(f64::from(*value))])
+            .unwrap_or_else(|trap| panic!("{trap:?}"))
+        else {
+            panic!("not a float");
+        };
+        let expected = srgb(*value) * 1_000_000.0
+            + srgb(0.5)
+            + srgb(*value * 0.5) * 1000.0
+            + alpha(*value) * 0.001;
+        assert_eq!(
+            (actual as f32).to_bits(),
+            expected.to_bits(),
+            "value {value:e}"
+        );
+    }
+    let cases: Vec<Vec<Value>> = inputs
+        .iter()
+        .map(|value| vec![Value::Float(f64::from(*value))])
+        .collect();
+    assert_eq!(assert_agreement(&module, "game.Go", &cases), cases.len());
+    // Равномерно по битам 0…1 и у порогов: запись по порогам — тот же байт, что заливка.
+    let mut evenly: Vec<Vec<Value>> = cases.clone();
+    let mut bits = 0u32;
+    while bits <= 1.0f32.to_bits() {
+        evenly.push(vec![Value::Float(f64::from(f32::from_bits(bits)))]);
+        bits += 1_048_573;
+    }
+    for case in &evenly {
+        assert_eq!(
+            Machine::new(&module).call_by_name("game.Same", case.clone()),
+            Ok(Value::Boolean(true)),
+            "{case:?}"
+        );
+    }
+    assert_eq!(
+        assert_agreement(&module, "game.Same", &evenly),
+        evenly.len()
+    );
+}
