@@ -47,6 +47,15 @@ struct Nested
     float64 weight
 }
 
+// `vector3` — 12 байт, следующее поле — в его хвосте (как std430).
+struct Body
+{
+    vector3_float32 place
+    uint32 count
+    vector3_float32 speed
+    uint8 tag
+}
+
 enum Shape
 {
     Dot
@@ -196,6 +205,14 @@ function uint64 KeyVector2(vector2_float32 value)
 function uint64 KeyVector3(vector3_float32 value)
 {
     return Mix(Mix(uint64.From(Bits32(value.x)), uint64.From(Bits32(value.y))), uint64.From(Bits32(value.z)))
+}
+
+function uint64 KeyBody(Body body)
+{
+    return Mix(
+        Mix(KeyVector3(body.place), uint64.From(body.count)),
+        Mix(KeyVector3(body.speed), uint64.From(body.tag))
+    )
 }
 
 function uint64 KeyVector4(vector4_float32 value)
@@ -565,8 +582,10 @@ class Generator:
             self.shape_match()
         elif choice < 0.76:
             self.pair_statement()
-        elif choice < 0.80:
+        elif choice < 0.78:
             self.vector_statement()
+        elif choice < 0.80:
+            self.body_statement()
         elif choice < 0.86:
             self.array_statement()
         elif choice < 0.90:
@@ -793,6 +812,56 @@ class Generator:
             name = self.fresh()
             self.emit(f"{kind} {name} = {self.pick(pairs)}.{field}")
             self.declare(name, kind, False)
+
+    def body_value(self):
+        return (
+            f"Body{{place: {self.vector_expression('vector3_float32', 1)}, count: {self.expression('uint32', 2)}, "
+            f"speed: {self.vector_expression('vector3_float32', 1)}, tag: {self.expression('uint8', 2)}}}"
+        )
+
+    def body_statement(self):
+        """Массив структур с `vector3` и полями в его хвосте: записи полей в любом порядке."""
+        if self.depth >= 4:
+            self.assignment()
+            return
+        name = self.fresh("b")
+        first = self.fresh()
+        self.emit(f"Body {first} = {self.body_value()}")
+        self.emit(f"match (work.NewArray({self.random.randint(1, 5)}, {first}))")
+        self.emit("{")
+        self.emit(f"    Ok({name}Found) =>")
+        self.emit("    {")
+        self.depth += 2
+        self.open_scope()
+        self.emit(f"var {name} = {name}Found")
+        place = self.fresh("i")
+        self.emit(f"for (index {place} in 0..{name}.count)")
+        self.emit("{")
+        for _ in range(self.random.randint(1, 5)):
+            choice = self.random.random()
+            if choice < 0.25:
+                self.emit(f"    {name}[{place}].place = {name}[{place}].place + {self.vector_expression('vector3_float32', 1)}")
+            elif choice < 0.45:
+                self.emit(f"    {name}[{place}].count = {name}[{place}].count.AddWrapping({self.expression('uint32', 1)})")
+            elif choice < 0.6:
+                self.emit(f"    {name}[{place}].speed = {name}[{place}].speed.Scaled({self.expression('float32', 1)})")
+            elif choice < 0.75:
+                self.emit(f"    {name}[{place}].tag = {name}[{place}].tag ^ {self.expression('uint8', 1)}")
+            elif choice < 0.9:
+                self.emit(f"    {name}[{place}] = {self.body_value()}")
+            else:
+                self.emit(f"    acc = Mix(acc, KeyBody({name}[{place}]))")
+        self.emit("}")
+        item = self.fresh("e")
+        self.emit(f"for (let {item} in {name})")
+        self.emit("{")
+        self.emit(f"    acc = Mix(acc, KeyBody({item}))")
+        self.emit("}")
+        self.close_scope()
+        self.depth -= 2
+        self.emit("    }")
+        self.emit("    Error(_) => {}")
+        self.emit("}")
 
     def array_statement(self):
         arrays = [

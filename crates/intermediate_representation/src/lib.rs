@@ -274,7 +274,9 @@ pub mod srgb {
 }
 
 pub use cleanup::{simplify_control_flow, simplify_module};
-pub use layout::{DataLayout, EnumPlacement, POINTER_SIZE, StructPlacement, TypeLayout};
+pub use layout::{
+    DataLayout, EnumPlacement, POINTER_SIZE, StructPlacement, TypeLayout, VECTOR3_BYTES,
+};
 pub use printer::{render_module, render_type};
 pub use structure::{Dominators, check_structure, successors};
 pub use system_clock::ClockReading;

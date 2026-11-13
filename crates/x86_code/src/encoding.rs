@@ -1718,6 +1718,49 @@ impl Assembler {
         );
     }
 
+    /// `vinsertps` с числом из памяти: `destination` — копия `source`, у которой место
+    /// `to` — 4 байта по адресу `source_memory`, а места с битами `zeroed` — нули.
+    pub fn insert_float_lane_from_memory(
+        &mut self,
+        destination: VectorRegister,
+        source: VectorRegister,
+        source_memory: Memory,
+        to: u8,
+        zeroed: u8,
+    ) {
+        self.encode_vex(
+            OpcodeMap::Map0F3A,
+            1,
+            false,
+            false,
+            0x21,
+            destination.0,
+            source.0,
+            VectorOrGeneral::Memory(source_memory),
+            &[(to & 3) << 4 | (zeroed & 15)],
+        );
+    }
+
+    /// `vextractps`: число места `lane` регистра `source` — 4 байта в память.
+    pub fn extract_float_lane_to_memory(
+        &mut self,
+        destination: Memory,
+        source: VectorRegister,
+        lane: u8,
+    ) {
+        self.encode_vex(
+            OpcodeMap::Map0F3A,
+            1,
+            false,
+            false,
+            0x17,
+            source.0,
+            0,
+            VectorOrGeneral::Memory(destination),
+            &[lane & 3],
+        );
+    }
+
     /// `vcmpss`/`vcmpsd`: маска сравнения (все единицы — «истина») в младшее место
     /// `destination`; `predicate` — условие AVX (0 — равно, 1 — меньше, 2 — не больше,
     /// 4 — не равно или «не число»).

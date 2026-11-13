@@ -972,8 +972,9 @@ impl Translator<'_, '_> {
 
     /// Пишет значение типа `value_type` по адресу `address + offset`.
     fn store_value(&mut self, address: Value, offset: u64, value: Value, value_type: &IrType) {
-        if *value_type == IrType::Vector(2) {
+        if matches!(value_type, IrType::Vector(2 | 3)) {
             // `vector2` занимает в памяти 8 байт: пишутся два младших числа регистра.
+            // `vector3` — 12 байт (хвост может быть следующим полем, std430): ещё третье.
             let wide = self
                 .builder
                 .ins()
@@ -982,6 +983,12 @@ impl Translator<'_, '_> {
             self.builder
                 .ins()
                 .store(memory_flags(), low, address, offset as i32);
+            if *value_type == IrType::Vector(3) {
+                let third = self.builder.ins().extractlane(value, 2);
+                self.builder
+                    .ins()
+                    .store(memory_flags(), third, address, offset as i32 + 8);
+            }
             return;
         }
         if is_aggregate(value_type) {
@@ -1004,13 +1011,22 @@ impl Translator<'_, '_> {
         if is_aggregate(value_type) {
             return Ok(self.offset_address(address, offset));
         }
-        if *value_type == IrType::Vector(2) {
+        if matches!(value_type, IrType::Vector(2 | 3)) {
             let low = self
                 .builder
                 .ins()
                 .load(types::I64, memory_flags(), address, offset as i32);
             let wide = self.builder.ins().scalar_to_vector(types::I64X2, low);
-            return Ok(self.builder.ins().bitcast(types::F32X4, lane_order(), wide));
+            let vector = self.builder.ins().bitcast(types::F32X4, lane_order(), wide);
+            if *value_type == IrType::Vector(2) {
+                return Ok(vector);
+            }
+            // `vector3`: третье число — отдельно, четвёртое — ноль (за 12 байтами — чужое).
+            let third =
+                self.builder
+                    .ins()
+                    .load(types::F32, memory_flags(), address, offset as i32 + 8);
+            return Ok(self.builder.ins().insertlane(vector, third, 2));
         }
         let machine = self.machine_type_of(value_type)?;
         Ok(self

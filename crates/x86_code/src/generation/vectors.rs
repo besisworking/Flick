@@ -459,16 +459,24 @@ impl FunctionGenerator<'_> {
                 XMM0
             }
         };
-        if lanes == 2 {
-            self.assembler
-                .store_float(FloatKind::Double, destination, source);
-        } else {
-            self.assembler.store_vector(destination, source);
+        match lanes {
+            2 => self
+                .assembler
+                .store_float(FloatKind::Double, destination, source),
+            // `vector3` — 12 байт: хвост может быть следующим полем структуры (std430).
+            3 => {
+                self.assembler
+                    .store_float(FloatKind::Double, destination, source);
+                self.assembler
+                    .extract_float_lane_to_memory(destination.offset(8), source, 2);
+            }
+            _ => self.assembler.store_vector(destination, source),
         }
         Ok(())
     }
 
-    /// Вектор из памяти (у `vector2` старшие места — нули).
+    /// Вектор из памяти (у `vector2` и `vector3` старшие места — нули: у `vector3` за
+    /// 12 байтами может лежать другое поле).
     pub(super) fn read_vector_from_memory(
         &mut self,
         result: ValueId,
@@ -476,11 +484,22 @@ impl FunctionGenerator<'_> {
         lanes: u8,
     ) -> GenerationResult<()> {
         let destination = self.vector_register_of(result).unwrap_or(XMM0);
-        if lanes == 2 {
-            self.assembler
-                .load_float(FloatKind::Double, destination, source);
-        } else {
-            self.assembler.load_vector(destination, source);
+        match lanes {
+            2 => self
+                .assembler
+                .load_float(FloatKind::Double, destination, source),
+            3 => {
+                self.assembler
+                    .load_float(FloatKind::Double, destination, source);
+                self.assembler.insert_float_lane_from_memory(
+                    destination,
+                    destination,
+                    source.offset(8),
+                    2,
+                    0,
+                );
+            }
+            _ => self.assembler.load_vector(destination, source),
         }
         self.store_vector_value(result, destination)
     }

@@ -440,7 +440,7 @@ fn float_functions_agree_with_the_processor() {
 }
 
 /// Структуры с векторами в общей памяти: раскладка видеокарты — та же, что у процессора
-/// (`vector3` занимает 16 байт).
+/// (`vector3` — 12 байт с выравниванием 16, как в std430: `mass` лежит в хвосте `velocity`).
 #[test]
 fn structs_with_vectors_keep_the_processor_layout() {
     let (_, program, simulator) = compile(&[
@@ -465,24 +465,12 @@ fn structs_with_vectors_keep_the_processor_layout() {
         "}",
     ]);
     let interface = &program.kernels[0];
-    assert_eq!(interface.arrays[0].stride, 48);
+    // position@0, velocity@16, mass@28: 32 байта на частицу.
+    assert_eq!(interface.arrays[0].stride, 32);
     let mut bytes = Vec::new();
     for index in 0..5 {
         let base = index as f32;
-        for value in [
-            base,
-            base + 1.0,
-            base + 2.0,
-            0.0,
-            1.0,
-            -2.0,
-            0.5,
-            0.0,
-            10.0 + base,
-            0.0,
-            0.0,
-            0.0,
-        ] {
+        for value in [base, base + 1.0, base + 2.0, 0.0, 1.0, -2.0, 0.5, 10.0 + base] {
             bytes.extend_from_slice(&f32::to_le_bytes(value));
         }
     }
@@ -505,7 +493,7 @@ fn structs_with_vectors_keep_the_processor_layout() {
         .collect();
     for index in 0..5 {
         let base = index as f32;
-        let particle = &values[index * 12..index * 12 + 12];
+        let particle = &values[index * 8..index * 8 + 8];
         let expected_position = [
             base + 1.0 * seconds,
             (base + 1.0) + -2.0 * seconds,
@@ -513,7 +501,7 @@ fn structs_with_vectors_keep_the_processor_layout() {
         ];
         assert_eq!(&particle[0..3], &expected_position, "particle {index}");
         assert_eq!(&particle[4..7], &[1.0, -2.0, 0.5]);
-        assert_eq!(particle[8], (10.0 + base) * 0.5);
+        assert_eq!(particle[7], (10.0 + base) * 0.5);
     }
 }
 

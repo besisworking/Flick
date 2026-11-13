@@ -6124,3 +6124,115 @@ fn ranges_merged_stores_and_float_identities_agree() {
         );
     }
 }
+
+/// `vector3` в структуре занимает 12 байт, следующее поле — в его хвосте (как std430): запись
+/// вектора не задевает соседа в любом порядке записей; массивы `vector3` — по 16 байт.
+#[test]
+fn vector3_fields_share_their_tail_with_the_next_field() {
+    let module = compile_one(&[
+        "struct Body",
+        "{",
+        "    vector3_float32 place",
+        "    uint32 count",
+        "    vector3_float32 speed",
+        "    float32 mass",
+        "    vector3_float32 tint",
+        "    uint8 tag",
+        "}",
+        "",
+        "function float32 Bodies(index count, float32 step)",
+        "{",
+        "    region frame capacity 65536",
+        "    {",
+        "        let start = Body{",
+        "            place: vector3_float32{x: 1.0, y: 2.0, z: 3.0},",
+        "            count: 7,",
+        "            speed: vector3_float32{x: 0.5, y: -1.0, z: 2.0},",
+        "            mass: 4.0,",
+        "            tint: vector3_float32{x: 0.1, y: 0.2, z: 0.3},",
+        "            tag: 9",
+        "        }",
+        "        var bodies = match (frame.NewArray(count.Minimum(64), start))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1.0",
+        "        }",
+        "        for (let i in 0..bodies.count)",
+        "        {",
+        "            bodies[i].count = bodies[i].count + uint32.FromWrapping(i)",
+        "            bodies[i].place = bodies[i].place + bodies[i].speed.Scaled(step)",
+        "            bodies[i].mass = bodies[i].mass * 0.5",
+        "            bodies[i].speed = bodies[i].speed.Scaled(0.25)",
+        "            bodies[i].tag = bodies[i].tag + 1",
+        "            bodies[i].tint = bodies[i].tint + bodies[i].place",
+        "            if (i % 3 == 1)",
+        "            {",
+        "                let copy = bodies[i]",
+        "                bodies[i] = Body{",
+        "                    place: copy.tint,",
+        "                    count: copy.count * 2,",
+        "                    speed: copy.place,",
+        "                    mass: copy.mass + 1.0,",
+        "                    tint: copy.speed,",
+        "                    tag: copy.tag",
+        "                }",
+        "            }",
+        "        }",
+        "        mutable float32 total = 0.0",
+        "        for (let body in bodies)",
+        "        {",
+        "            total = total + body.place.x + body.place.y * 2.0 + body.place.z * 3.0",
+        "            total = total + float32.FromNearest(body.count) + body.speed.Dot(body.tint)",
+        "            total = total + body.mass + float32.FromNearest(body.tag) + body.tint.z",
+        "        }",
+        "        return total",
+        "    }",
+        "}",
+        "",
+        "function float32 Points(index count)",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        var points = match (frame.NewArray(count.Minimum(32), vector3_float32.Filled(1.5)))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1.0",
+        "        }",
+        "        for (let i in 0..points.count)",
+        "        {",
+        "            let lane = float32.FromNearest(i)",
+        "            points[i] = vector3_float32{x: lane, y: points[i].y + lane, z: -lane}",
+        "        }",
+        "        mutable float32 total = 0.0",
+        "        for (let point in points)",
+        "        {",
+        "            total = total + point.x * 3.0 + point.y + point.z * 5.0 + point.Length()",
+        "        }",
+        "        return total",
+        "    }",
+        "}",
+    ]);
+    let layout = intermediate_representation::DataLayout::new(&module);
+    let body = module
+        .structs
+        .iter()
+        .position(|layout| layout.name == "game.Body")
+        .expect("Body");
+    // place@0, count@12 (в хвосте), speed@16, mass@28, tint@32, tag@44; размер 48.
+    assert_eq!(
+        layout.structs[body].field_offsets,
+        vec![0, 12, 16, 28, 32, 44]
+    );
+    assert_eq!(layout.structs[body].layout.size, 48);
+    let mut cases = Vec::new();
+    for count in [0, 1, 2, 5, 64, 100] {
+        for step in [0.0, 0.5, -3.25] {
+            cases.push(vec![Value::Integer(count), Value::Float(step)]);
+        }
+    }
+    assert_eq!(assert_agreement(&module, "game.Bodies", &cases), 18);
+    assert_eq!(
+        assert_agreement(&module, "game.Points", &integers(&[0, 1, 7, 32, 40])),
+        5
+    );
+}

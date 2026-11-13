@@ -9,6 +9,11 @@
 //! - **Массив** (ручка) — адрес первого элемента и число элементов: 16 байт.
 //!   **Текст** — так же: адрес и длина в байтах.
 //! - Размер любого типа кратен его выравниванию, чтобы элементы массива шли подряд.
+//! - **`vector3_float32`** (решение автора 13.11) — как в видеокарте (std430): выравнивание
+//!   16, а поле структуры или данных варианта занимает 12 байт — следующее поле с
+//!   выравниванием до 4 ложится в хвост (`{vector3 position; uint32 count}` — 16 байт, а не
+//!   32). Сам тип (элемент массива, место в памяти функции) — 16 байт. Чтение и запись
+//!   `vector3` в памяти — 12 байт: хвост может принадлежать соседнему полю.
 
 use crate::{EnumId, IrType, Module, StructId};
 
@@ -49,6 +54,21 @@ pub const POINTER_SIZE: u64 = 8;
 fn align_up(offset: u64, alignment: u64) -> u64 {
     offset.div_ceil(alignment) * alignment
 }
+
+/// Сколько байт поле занимает в структуре: `vector3` — 12 (хвост — следующему полю, как
+/// в std430), остальное — свой размер.
+fn field_layout(value_type: &IrType, layout: TypeLayout) -> TypeLayout {
+    match value_type {
+        IrType::Vector(3) => TypeLayout {
+            size: VECTOR3_BYTES,
+            alignment: layout.alignment,
+        },
+        _ => layout,
+    }
+}
+
+/// Сколько байт в памяти занимают числа `vector3` (без хвоста).
+pub const VECTOR3_BYTES: u64 = 12;
 
 /// Раскладывает поля подряд от `start`; возвращает смещения, конец и наибольшее выравнивание.
 fn place_fields(start: u64, fields: &[TypeLayout]) -> (Vec<u64>, u64, u64) {
@@ -161,7 +181,7 @@ impl Calculator<'_> {
         let fields: Vec<TypeLayout> = module.structs[id.0]
             .fields
             .iter()
-            .map(|(_, field_type)| self.layout_of(field_type))
+            .map(|(_, field_type)| field_layout(field_type, self.layout_of(field_type)))
             .collect();
         let (field_offsets, end, alignment) = place_fields(0, &fields);
         let placement = StructPlacement {
@@ -199,7 +219,7 @@ impl Calculator<'_> {
                 variant
                     .payload
                     .iter()
-                    .map(|field| self.layout_of(field))
+                    .map(|field| field_layout(field, self.layout_of(field)))
                     .collect()
             })
             .collect();
@@ -315,6 +335,54 @@ mod tests {
             TypeLayout {
                 size: 16,
                 alignment: 8
+            }
+        );
+    }
+
+    /// `vector3` в структуре — 12 байт с выравниванием 16, как в std430 у видеокарты.
+    #[test]
+    fn vector3_fields_leave_their_tail_to_the_next_field() {
+        let module = Module {
+            functions: Vec::new(),
+            structs: vec![StructLayout {
+                name: "Projectile".to_string(),
+                fields: vec![
+                    ("position".to_string(), IrType::Vector(3)),
+                    ("velocity".to_string(), IrType::Vector(3)),
+                    ("bounces".to_string(), IrType::integer(32, false)),
+                    ("weight".to_string(), IrType::Float64),
+                    ("tint".to_string(), IrType::Vector(3)),
+                ],
+            }],
+            enums: vec![EnumLayout {
+                name: "Hit".to_string(),
+                variants: vec![VariantLayout {
+                    name: "At".to_string(),
+                    payload: vec![IrType::Vector(3), IrType::integer(8, false)],
+                }],
+            }],
+            source_files: Vec::new(),
+        };
+        let layout = DataLayout::new(&module);
+        // position@0 (12 байт), velocity@16, bounces@28 — в хвосте velocity, weight@32,
+        // tint@48; размер 64 (кратен 16).
+        assert_eq!(layout.structs[0].field_offsets, vec![0, 16, 28, 32, 48]);
+        assert_eq!(
+            layout.structs[0].layout,
+            TypeLayout {
+                size: 64,
+                alignment: 16
+            }
+        );
+        // Номер — байт 0, вектор — с 16, байт варианта — 28; размер 32.
+        assert_eq!(layout.enums[0].variant_field_offsets, vec![vec![16, 28]]);
+        assert_eq!(layout.enums[0].layout.size, 32);
+        // Сам тип (элемент массива) — 16 байт.
+        assert_eq!(
+            layout.layout_of(&IrType::Vector(3)),
+            TypeLayout {
+                size: 16,
+                alignment: 16
             }
         );
     }

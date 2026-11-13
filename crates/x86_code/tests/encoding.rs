@@ -186,6 +186,10 @@ fn floats() {
         "vblendvps xmm9, xmm1, xmm2, xmm0", "c463714aca00", |a| a.blend_floats(FloatKind::Single, x(9), x(1), x(2), x(0));
         "vblendvpd xmm3, xmm14, xmm15, xmm2", "c4c3094bdf20", |a| a.blend_floats(FloatKind::Double, x(3), x(14), x(15), x(2));
         "vinsertps xmm12, xmm9, xmm14, 0x4e", "c4433121e64e", |a| a.insert_float_lane(x(12), x(9), x(14), 1, 0, 14);
+        "vinsertps xmm6, xmm6, dword ptr [rax + 8], 0x20", "c4e34921700820", |a| a.insert_float_lane_from_memory(x(6), x(6), Memory::at(Rax, 8), 2, 0);
+        "vinsertps xmm12, xmm0, dword ptr [r13 + 24], 0x28", "c4437921651828", |a| a.insert_float_lane_from_memory(x(12), x(0), Memory::at(R13, 24), 2, 8);
+        "vextractps dword ptr [rdi + 8], xmm9, 2", "c46379174f0802", |a| a.extract_float_lane_to_memory(Memory::at(Rdi, 8), x(9), 2);
+        "vextractps dword ptr [rsp + 40], xmm3, 2", "c4e379175c242802", |a| a.extract_float_lane_to_memory(Memory::at(Rsp, 40), x(3), 2);
         "vmovq xmm3, r10", "c4c1f96eda", |a| a.move_to_vector(Quad, x(3), R10);
         "vmovd ecx, xmm2", "c5f97ed1", |a| a.move_from_vector(Double, Rcx, x(2));
         "vmovq r8, xmm12", "c441f97ee0", |a| a.move_from_vector(Quad, R8, x(12));
