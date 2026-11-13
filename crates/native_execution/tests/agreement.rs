@@ -5909,3 +5909,218 @@ fn iteration_limits_are_removed_only_where_proven() {
         6
     );
 }
+
+/// Текст одной функции после оптимизаций.
+fn function_text(module: &Module, name: &str) -> String {
+    intermediate_representation::render_module(module)
+        .split(&format!("function {name}("))
+        .nth(1)
+        .and_then(|rest| rest.split("\nfunction ").next())
+        .expect("функция напечатана")
+        .to_string()
+}
+
+/// Диапазоны значений (`x % 16 + 97` без проверки, `x % 16 + 250` — с ней), запись в обеих
+/// ветвях — запись выбранного значения, цикл с двумя выходами, ненужный счётчик цикла,
+/// `2·x` и `x / 2ᵏ`. Ответы — те же у всех генераторов, а дробные — до бита те же, что
+/// посчитанные здесь же без оптимизаций.
+#[test]
+fn ranges_merged_stores_and_float_identities_agree() {
+    let module = compile_one(&[
+        "function uint64 Letters(uint64 seed, index count)",
+        "{",
+        "    region scratch capacity 8192",
+        "    {",
+        "        var data = match (scratch.NewArray(count.Minimum(4096), uint8.From(0)))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return 0",
+        "        }",
+        "        mutable uint64 state = seed | 1",
+        "        for (let i in 0..data.count)",
+        "        {",
+        "            state = state ^ (state << 13)",
+        "            state = state ^ (state >> 7)",
+        "            let word = state % 16",
+        "            if (word < 3)",
+        "            {",
+        "                data[i] = 32",
+        "            }",
+        "            else",
+        "            {",
+        "                data[i] = uint8.FromWrapping(97 + word)",
+        "            }",
+        "        }",
+        "        mutable uint64 total = 0",
+        "        for (let byte in data)",
+        "        {",
+        "            total = total * 31 % 1000000007 + uint64.From(byte)",
+        "        }",
+        "        return total",
+        "    }",
+        "}",
+        "",
+        "function uint8 Fits(uint8 value)",
+        "{",
+        "    return value % 16 + 239",
+        "}",
+        "",
+        "function uint8 Overflows(uint8 value)",
+        "{",
+        "    return value % 16 + 250",
+        "}",
+        "",
+        "function int8 SignedFits(int8 value)",
+        "{",
+        "    return value % 10 + 118",
+        "}",
+        "",
+        "function int8 SignedOverflows(int8 value)",
+        "{",
+        "    return value % 10 + 119",
+        "}",
+        "",
+        "function boolean AlwaysTrue(uint32 value)",
+        "{",
+        "    return value % 16 < 16 && value >= 0 && (value & 0xFF) <= 255",
+        "}",
+        "",
+        "function uint32 EscapeAt(int32 column)",
+        "{",
+        "    let real = float32.FromNearest(column) / 16.0 - 2.0",
+        "    var x = 0.0",
+        "    var y = 0.0",
+        "    mutable uint32 count = 0",
+        "    mutable uint32 unused = 0",
+        "    while (count < 64 && x * x + y * y <= 4.0) maximum_iterations 64",
+        "    {",
+        "        let next = x * x - y * y + real",
+        "        y = 2.0 * x * y + 0.5",
+        "        x = next",
+        "        count = count + 1",
+        "        unused = unused.AddWrapping(77)",
+        "    }",
+        "    return count",
+        "}",
+        "",
+        "function float32 Powers(float32 value)",
+        "{",
+        "    return (2.0 * value) - value * 2.0 + value / 4.0 + value / -0.5 + value / 1024.0",
+        "}",
+        "",
+        "function float64 WidePowers(float64 value)",
+        "{",
+        "    return value * 2.0 + value / 0.125 - value / 2.0",
+        "}",
+    ]);
+    // Запись в обеих ветвях — выбор значения и одна запись.
+    let letters = function_text(&module, "game.Letters");
+    assert!(letters.contains("select"), "{letters}");
+    // `x % 16 + 239` без проверки, `x % 16 + 250` — с ней.
+    assert!(function_text(&module, "game.Fits").contains("add.wrapping"));
+    assert!(!function_text(&module, "game.Overflows").contains("add.wrapping"));
+    assert!(function_text(&module, "game.SignedFits").contains("add.wrapping"));
+    assert!(!function_text(&module, "game.SignedOverflows").contains("add.wrapping"));
+    let always = function_text(&module, "game.AlwaysTrue");
+    assert!(
+        !always.contains("less") && !always.contains("greater"),
+        "{always}"
+    );
+    // Ненужный счётчик пропал, `2·x` — сложение.
+    let escape = function_text(&module, "game.EscapeAt");
+    assert!(!escape.contains("constant 77"), "{escape}");
+    // `x·x`, `y·y`, `(x + x)·y` и `column · 0.0625` (вместо деления на 16).
+    assert_eq!(escape.matches("multiply").count(), 4, "{escape}");
+    assert!(!function_text(&module, "game.Powers").contains("divide"));
+
+    let seeds: Vec<Vec<Value>> = [0, 1, 7, 12345, u64::MAX as i128]
+        .iter()
+        .flat_map(|seed| {
+            [0, 1, 3, 100, 4096, 5000]
+                .iter()
+                .map(move |count| vec![Value::Integer(*seed), Value::Integer(*count)])
+        })
+        .collect();
+    assert_eq!(assert_agreement(&module, "game.Letters", &seeds), 30);
+    let all_uint8: Vec<i128> = (0..=255).collect();
+    let all_int8: Vec<i128> = (-128..=127).collect();
+    assert_eq!(
+        assert_agreement(&module, "game.Fits", &integers(&all_uint8)),
+        256
+    );
+    // `x % 16` от 6 — переполнение: остановка (интерпретатор), остальные сравниваются.
+    assert_eq!(
+        assert_agreement(&module, "game.Overflows", &integers(&all_uint8)),
+        96
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.SignedFits", &integers(&all_int8)),
+        256
+    );
+    // `x % 10 == 9` (9, 19, …, 119) — переполнение.
+    assert_eq!(
+        assert_agreement(&module, "game.SignedOverflows", &integers(&all_int8)),
+        256 - 12
+    );
+    let edges = [0, 1, 15, 16, 255, 256, i128::from(u32::MAX)];
+    assert_eq!(
+        assert_agreement(&module, "game.AlwaysTrue", &integers(&edges)),
+        7
+    );
+    let columns: Vec<i128> = (-8..72).collect();
+    assert_eq!(
+        assert_agreement(&module, "game.EscapeAt", &integers(&columns)),
+        80
+    );
+    let specials = [
+        0.0,
+        -0.0,
+        1.0,
+        -3.5,
+        f64::from(f32::MIN_POSITIVE),
+        f64::from(f32::MIN_POSITIVE) / 8.0,
+        f64::from(f32::MAX),
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        1e-40,
+    ];
+    assert_eq!(
+        assert_agreement(&module, "game.Powers", &floats(&specials)),
+        11
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.WidePowers", &floats(&specials)),
+        11
+    );
+    // До бита то же, что те же действия без замен.
+    let powers = module.function_by_name("game.Powers").expect("Powers");
+    let wide = module
+        .function_by_name("game.WidePowers")
+        .expect("WidePowers");
+    for special in specials {
+        let narrow = special as f32;
+        let expected =
+            (2.0 * narrow) - narrow * 2.0 + narrow / 4.0 + narrow / -0.5 + narrow / 1024.0;
+        let Ok(Value::Float(actual)) =
+            Machine::new(&module).call(powers, vec![Value::Float(f64::from(narrow))])
+        else {
+            panic!("Powers({narrow}) answers");
+        };
+        assert!(
+            (actual as f32).to_bits() == expected.to_bits()
+                || (expected.is_nan() && actual.is_nan()),
+            "Powers({narrow}) = {actual}, expected {expected}"
+        );
+        let expected = special * 2.0 + special / 0.125 - special / 2.0;
+        let Ok(Value::Float(actual)) =
+            Machine::new(&module).call(wide, vec![Value::Float(special)])
+        else {
+            panic!("WidePowers({special}) answers");
+        };
+        assert!(
+            actual.to_bits() == expected.to_bits() || (expected.is_nan() && actual.is_nan()),
+            "WidePowers({special}) = {actual}, expected {expected}"
+        );
+    }
+}

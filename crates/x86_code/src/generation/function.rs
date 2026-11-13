@@ -1399,12 +1399,23 @@ impl<'a> FunctionGenerator<'a> {
         if let Some(register) = self.register_of(destination) {
             return self.load(register, source);
         }
-        if let (Some(target), Some(origin)) = (
-            self.vector_register_of(destination),
-            self.vector_register_of(source),
-        ) {
-            self.assembler.move_vector(target, origin);
-            return Ok(());
+        if let Some(target) = self.vector_register_of(destination) {
+            if let Some(origin) = self.vector_register_of(source) {
+                self.assembler.move_vector(target, origin);
+                return Ok(());
+            }
+            // Дробная константа — прямо из таблицы констант (ноль — `vxorps`): без пересылки
+            // через `rax` и перехода между целыми и дробными регистрами.
+            if self.float_constants.contains_key(&source) {
+                match (self.constants[source.0], self.classes[source.0]) {
+                    (Some(0), _) => self.assembler.zero_vector(target),
+                    (_, ValueClass::Float32) => {
+                        self.load_float(FloatKind::Single, target, source)?;
+                    }
+                    _ => self.load_float(FloatKind::Double, target, source)?,
+                }
+                return Ok(());
+            }
         }
         self.load(Register::Rax, source)?;
         self.store(destination, Register::Rax)

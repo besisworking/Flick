@@ -3,11 +3,16 @@
 //! Команда удаляется, если её результат никто не читает и она ничего не делает кроме
 //! вычисления: не пишет в память, не вызывает функцию и не может остановить программу.
 //! `a / b` с неиспользуемым ответом остаётся: при `b == 0` программа обязана остановиться.
+//!
+//! Параметр блока удаляется, если он нужен только самому себе: счётчик цикла
+//! `i = i.AddWrapping(1)`, который никто не читает, передаётся по кругу и «используется»
+//! своим же следующим значением. Живое отмечается от действий, условий переходов и
+//! ответов; параметр жив, только если жив кто-то, кто его читает.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use intermediate_representation::{
-    ArithmeticMode, BinaryOperator, Function, IrType, Operation, UnaryOperator, ValueId,
+    ArithmeticMode, BinaryOperator, Function, IrType, Operation, Terminator, UnaryOperator, ValueId,
 };
 
 /// Возвращает `true`, если что-то изменилось.
@@ -31,11 +36,101 @@ pub fn remove_dead_code(function: &mut Function) -> bool {
             });
             removed_any |= block.instructions.len() != before;
         }
-        if !removed_any {
+        if !removed_any && !remove_dead_block_parameters(function) {
             return is_changed;
         }
         is_changed = true;
     }
+}
+
+/// Где определено значение: команда (её операнды) или параметр блока (блок, место).
+enum Definition {
+    Instruction(usize, usize),
+    Parameter(usize, usize),
+}
+
+/// Удаляет параметры блоков (и их аргументы в переходах), которые нужны только самим
+/// себе. Возвращает `true`, если что-то удалено.
+fn remove_dead_block_parameters(function: &mut Function) -> bool {
+    let has_parameters = function
+        .blocks
+        .iter()
+        .skip(1)
+        .any(|block| !block.parameters.is_empty());
+    if !has_parameters {
+        return false;
+    }
+    let mut definitions: HashMap<ValueId, Definition> = HashMap::new();
+    // Блок → переходы в него (блоки, которые кончаются `jump` туда).
+    let mut jumps_into: Vec<Vec<usize>> = vec![Vec::new(); function.blocks.len()];
+    let mut work: Vec<ValueId> = Vec::new();
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for (position, parameter) in block.parameters.iter().enumerate() {
+            definitions.insert(*parameter, Definition::Parameter(block_index, position));
+        }
+        for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+            definitions.insert(
+                instruction.result,
+                Definition::Instruction(block_index, instruction_index),
+            );
+            if !is_removable(&instruction.operation, &function.value_types) {
+                work.push(instruction.result);
+            }
+        }
+        match &block.terminator {
+            Terminator::Jump { target, .. } => jumps_into[target.0].push(block_index),
+            terminator => work.extend(terminator.operands()),
+        }
+    }
+    // Параметры входа — параметры функции: живы всегда.
+    work.extend(function.blocks[0].parameters.iter().copied());
+    let mut live: HashSet<ValueId> = HashSet::new();
+    while let Some(value) = work.pop() {
+        if !live.insert(value) {
+            continue;
+        }
+        match definitions.get(&value) {
+            Some(Definition::Instruction(block, instruction)) => work.extend(
+                function.blocks[*block].instructions[*instruction]
+                    .operation
+                    .operands(),
+            ),
+            Some(Definition::Parameter(block, position)) => {
+                for predecessor in &jumps_into[*block] {
+                    if let Terminator::Jump { arguments, .. } =
+                        &function.blocks[*predecessor].terminator
+                        && let Some(argument) = arguments.get(*position)
+                    {
+                        work.push(*argument);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    let mut is_changed = false;
+    for (block_index, jumps) in jumps_into.iter().enumerate().skip(1) {
+        let dead: Vec<usize> = function.blocks[block_index]
+            .parameters
+            .iter()
+            .enumerate()
+            .filter(|(_, parameter)| !live.contains(parameter))
+            .map(|(position, _)| position)
+            .collect();
+        // С конца: номера оставшихся не сдвигаются.
+        for position in dead.into_iter().rev() {
+            function.blocks[block_index].parameters.remove(position);
+            for predecessor in jumps {
+                if let Terminator::Jump { arguments, .. } =
+                    &mut function.blocks[*predecessor].terminator
+                {
+                    arguments.remove(position);
+                }
+            }
+            is_changed = true;
+        }
+    }
+    is_changed
 }
 
 /// Можно ли выбросить команду, если её результат не нужен.

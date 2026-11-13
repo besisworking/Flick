@@ -454,6 +454,10 @@ class Generator:
                 return f"({literal})" if literal.startswith("-") else literal
             return self.float_expression(kind, depth - 1)
 
+        if choice < 0.06:
+            # Степени двойки: `2·x` → `x + x`, `x / 2ᵏ` → `x · 2⁻ᵏ` (до бита то же).
+            power = self.pick(["2.0", "0.5", "4.0", "1024.0", "0.125", "(-8.0)", "(-2.0)"])
+            return self.pick([f"({left} * {power})", f"({power} * {left})", f"({left} / {power})"])
         if choice < 0.5:
             return f"({left} {self.pick(['+', '-', '*', '/'])} {right()})"
         if choice < 0.62:
@@ -634,6 +638,9 @@ class Generator:
         if self.chance(0.5):
             promise = f" maximum_iterations {self.random.randint(1, 8)}"
         test = self.pick([f"{name} < {limit}", f"{name} <= {limit}", f"{limit} > {name}", f"{name} + {step} <= {limit}"])
+        if self.chance(0.3):
+            # Два выхода из цикла в одно место.
+            test = f"{test} && {self.boolean_expression(1)}"
         self.emit(f"while ({test}){promise}")
         self.emit("{")
         self.depth += 1
@@ -850,7 +857,20 @@ class Generator:
             else:
                 self.emit(f"acc = Mix(acc, KeyPair({name}[{position}]))")
             return
-        if choice < 0.55 and is_writable:
+        if choice < 0.12 and is_writable and self.depth < 5:
+            # Одна запись в обеих ветвях: становится записью выбранного значения.
+            place = self.fresh("p")
+            self.emit(f"index {place} = {position}")
+            self.declare(place, "index", False)
+            self.emit(f"if ({self.boolean_expression(2)})")
+            self.emit("{")
+            self.emit(f"    {name}[{place}] = {self.expression(element, 2)}")
+            self.emit("}")
+            self.emit("else")
+            self.emit("{")
+            self.emit(f"    {name}[{place}] = {self.expression(element, 2)}")
+            self.emit("}")
+        elif choice < 0.55 and is_writable:
             self.emit(f"{name}[{position}] = {self.expression(element, 2)}")
         else:
             target = self.fresh()

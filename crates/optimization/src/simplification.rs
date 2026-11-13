@@ -30,10 +30,25 @@ pub fn simplify_instructions(function: &mut Function) -> bool {
     let mut constants: HashMap<ValueId, Constant> = HashMap::new();
     let mut variants: HashMap<ValueId, usize> = HashMap::new();
     let mut negations: HashMap<ValueId, ValueId> = HashMap::new();
+    // Дробные двойки: число `2.0` и вектор из одних `2.0`.
+    let mut twos: HashSet<ValueId> = HashSet::new();
+    // Дробные степени двойки `2ᵏ` (деление на них — умножение на `2⁻ᵏ`).
+    let mut powers_of_two: HashMap<ValueId, f64> = HashMap::new();
     for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
         match &instruction.operation {
             Operation::Constant(constant) => {
+                if *constant == Constant::Float(2.0) {
+                    twos.insert(instruction.result);
+                }
+                if let Constant::Float(number) = constant
+                    && let Some(reciprocal) = exact_reciprocal(*number)
+                {
+                    powers_of_two.insert(instruction.result, reciprocal);
+                }
                 constants.insert(instruction.result, constant.clone());
+            }
+            Operation::MakeVector { lanes } if lanes.iter().all(|lane| twos.contains(lane)) => {
+                twos.insert(instruction.result);
             }
             Operation::MakeVariant { variant, .. } => {
                 variants.insert(instruction.result, *variant);
@@ -51,10 +66,13 @@ pub fn simplify_instructions(function: &mut Function) -> bool {
     enum Simpler {
         Value(ValueId),
         Constant(Constant),
+        Operation(Operation),
     }
 
     let mut replacements: HashMap<ValueId, ValueId> = HashMap::new();
     let mut is_changed = false;
+    // Новые константы: (блок, место команды, значение, число).
+    let mut created_constants: Vec<(usize, usize, ValueId, f64)> = Vec::new();
     for block_index in 0..function.blocks.len() {
         for instruction_index in 0..function.blocks[block_index].instructions.len() {
             let instruction = &function.blocks[block_index].instructions[instruction_index];
@@ -81,6 +99,50 @@ pub fn simplify_instructions(function: &mut Function) -> bool {
                 Operation::VariantTag { value } => variants
                     .get(value)
                     .map(|variant| Simpler::Constant(Constant::Integer(*variant as i128))),
+                // `2·x` → `x + x`: тот же ответ до бита (и у NaN, ±0, бесконечности), а
+                // сложение короче умножения (2 такта против 4 на новых процессорах) —
+                // цепочка `y = 2·x·y + c` в цикле короче на треть.
+                Operation::Binary {
+                    operator: BinaryOperator::Multiply,
+                    mode,
+                    left,
+                    right,
+                } if !matches!(function.value_types[left.0], IrType::Integer(_))
+                    && (twos.contains(left) || twos.contains(right)) =>
+                {
+                    let other = if twos.contains(left) { *right } else { *left };
+                    Some(Simpler::Operation(Operation::Binary {
+                        operator: BinaryOperator::Add,
+                        mode: *mode,
+                        left: other,
+                        right: other,
+                    }))
+                }
+                // `x / 2ᵏ` → `x · 2⁻ᵏ`: множитель точный, поэтому ответ тот же до бита (одно
+                // округление точного `x · 2⁻ᵏ`), а умножение в 3 раза быстрее деления.
+                Operation::Binary {
+                    operator: BinaryOperator::Divide,
+                    mode,
+                    left,
+                    right,
+                } if matches!(
+                    function.value_types[left.0],
+                    IrType::Float32 | IrType::Float64
+                ) && powers_of_two.contains_key(right) =>
+                {
+                    let reciprocal = powers_of_two[right];
+                    function
+                        .value_types
+                        .push(function.value_types[right.0].clone());
+                    let factor = ValueId(function.value_types.len() - 1);
+                    created_constants.push((block_index, instruction_index, factor, reciprocal));
+                    Some(Simpler::Operation(Operation::Binary {
+                        operator: BinaryOperator::Multiply,
+                        mode: *mode,
+                        left: *left,
+                        right: factor,
+                    }))
+                }
                 Operation::Binary {
                     operator,
                     mode,
@@ -152,6 +214,39 @@ pub fn simplify_instructions(function: &mut Function) -> bool {
                         Comparison::Equal | Comparison::LessOrEqual | Comparison::GreaterOrEqual
                     ))))
                 }
+                // Сравнение с краем типа: `x < 0` у числа без знака всегда ложно, `x <= max`
+                // всегда истинно (так `NextBelow(16)` теряет цикл повторов: порог — ноль).
+                Operation::Compare {
+                    comparison,
+                    left,
+                    right,
+                } => {
+                    let IrType::Integer(integer) = function.value_types[left.0] else {
+                        continue;
+                    };
+                    let (minimum, maximum) = (integer.minimum(), integer.maximum());
+                    // Условие как `x ? c` (константа справа).
+                    let (comparison, constant) = match (integer_of(left), integer_of(right)) {
+                        (_, Some(constant)) => (*comparison, constant),
+                        (Some(constant), _) => (mirror_comparison(*comparison), constant),
+                        _ => continue,
+                    };
+                    match comparison {
+                        Comparison::Less if constant == minimum => {
+                            Some(Simpler::Constant(Constant::Boolean(false)))
+                        }
+                        Comparison::GreaterOrEqual if constant == minimum => {
+                            Some(Simpler::Constant(Constant::Boolean(true)))
+                        }
+                        Comparison::Greater if constant == maximum => {
+                            Some(Simpler::Constant(Constant::Boolean(false)))
+                        }
+                        Comparison::LessOrEqual if constant == maximum => {
+                            Some(Simpler::Constant(Constant::Boolean(true)))
+                        }
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
             match simpler {
@@ -164,13 +259,59 @@ pub fn simplify_instructions(function: &mut Function) -> bool {
                         Operation::Constant(constant);
                     is_changed = true;
                 }
+                Some(Simpler::Operation(operation)) => {
+                    function.blocks[block_index].instructions[instruction_index].operation =
+                        operation;
+                    is_changed = true;
+                }
                 None => {}
             }
         }
     }
+    // Множители `2⁻ᵏ` — константами прямо перед своими умножениями (с конца: номера
+    // команд в блоке не сдвигаются).
+    for (block_index, instruction_index, factor, reciprocal) in created_constants.into_iter().rev()
+    {
+        function.blocks[block_index].instructions.insert(
+            instruction_index,
+            Instruction {
+                result: factor,
+                operation: Operation::Constant(Constant::Float(reciprocal)),
+                position: None,
+            },
+        );
+        is_changed = true;
+    }
     is_changed |= !replacements.is_empty();
     function.replace_uses(&replacements);
     is_changed
+}
+
+/// `2⁻ᵏ` для `±2ᵏ`, если оба точны и обычны в `float32` (значит, и в `float64`): тогда
+/// `x / 2ᵏ` и `x · 2⁻ᵏ` — одно и то же число.
+fn exact_reciprocal(number: f64) -> Option<f64> {
+    if !number.is_normal() {
+        return None;
+    }
+    let bits = number.to_bits();
+    let mantissa = bits & ((1u64 << 52) - 1);
+    let exponent = i64::try_from((bits >> 52) & 0x7FF).ok()? - 1023;
+    if mantissa != 0 || !(-126..=126).contains(&exponent) {
+        return None;
+    }
+    Some(1.0 / number)
+}
+
+/// То же условие с переставленными сторонами (`c < x` — это `x > c`).
+fn mirror_comparison(comparison: Comparison) -> Comparison {
+    match comparison {
+        Comparison::Less => Comparison::Greater,
+        Comparison::LessOrEqual => Comparison::GreaterOrEqual,
+        Comparison::Greater => Comparison::Less,
+        Comparison::GreaterOrEqual => Comparison::LessOrEqual,
+        Comparison::Equal => Comparison::Equal,
+        Comparison::NotEqual => Comparison::NotEqual,
+    }
 }
 
 // ----- 2. Известные условия -----

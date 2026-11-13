@@ -142,6 +142,235 @@ pub fn convert_branches_to_selects(function: &mut Function) -> bool {
     is_changed
 }
 
+/// Одна и та же запись в конце обеих ветвей — одна запись после ветвления:
+///
+/// ```text
+/// block7: branch v31, block4, block5          block7: v32 = element_address.inside v7[v21]
+/// block4: v32 = element_address v7[v21]                branch v31, block4, block5
+///         store v32, v13                      block4: jump block6(v13)
+///         jump block6()                  →    block5: v36 = …
+/// block5: v34 = element_address v7[v21]               jump block6(v36)
+///         v36 = …; store v34, v36             block6(v40): store v32, v40
+///         jump block6()
+/// ```
+///
+/// Так `if (c) { a[i] = x } else { a[i] = y }` становится `a[i] = c ? x : y`: ветви только
+/// передают значения, и `convert_branches_to_selects` убирает переход. Запись происходит
+/// там же в порядке действий: сразу после ветви. Одинаковый адрес (одинаковые команды
+/// адреса без проверок от одних и тех же значений) вычисляется один раз до ветвления.
+pub fn merge_stores_of_both_arms(function: &mut Function) -> bool {
+    let mut predecessor_counts = vec![0usize; function.blocks.len()];
+    for block in &function.blocks {
+        for target in block.terminator.targets() {
+            predecessor_counts[target.0] += 1;
+        }
+    }
+    let mut is_changed = false;
+    for block_index in 0..function.blocks.len() {
+        let Terminator::Branch {
+            if_true, if_false, ..
+        } = function.blocks[block_index].terminator
+        else {
+            continue;
+        };
+        let Some(merge) = arms_merge(function, block_index, if_true, if_false) else {
+            continue;
+        };
+        if predecessor_counts[if_true.0] != 1
+            || predecessor_counts[if_false.0] != 1
+            || predecessor_counts[merge.0] != 2
+        {
+            continue;
+        }
+        let (Some(true_store), Some(false_store)) = (
+            last_store(function, if_true.0),
+            last_store(function, if_false.0),
+        ) else {
+            continue;
+        };
+        let store_parts =
+            |arm: BlockId, index: usize| match function.blocks[arm.0].instructions[index].operation
+            {
+                Operation::Store { pointer, value } => (pointer, value),
+                _ => unreachable!("найдено как запись"),
+            };
+        let (true_pointer, true_value) = store_parts(if_true, true_store);
+        let (false_pointer, false_value) = store_parts(if_false, false_store);
+        if function.value_types[true_value.0] != function.value_types[false_value.0] {
+            continue;
+        }
+        let Some(hoisted) = same_address(function, if_true, if_false, true_pointer, false_pointer)
+        else {
+            continue;
+        };
+        // Команды адреса ветви «да» — в блок ветвления; адреса ветви «нет» — те же значения.
+        let mut replacements = HashMap::new();
+        let mut moved = Vec::new();
+        for (true_address, false_address) in &hoisted {
+            replacements.insert(*false_address, *true_address);
+            moved.push(*true_address);
+        }
+        let position = function.blocks[if_true.0].instructions[true_store].position;
+        function.blocks[if_true.0].instructions.remove(true_store);
+        function.blocks[if_false.0].instructions.remove(false_store);
+        let mut hoisted_instructions: Vec<Instruction> = Vec::new();
+        function.blocks[if_true.0]
+            .instructions
+            .retain(|instruction| {
+                if moved.contains(&instruction.result) {
+                    hoisted_instructions.push(instruction.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        function.blocks[if_false.0]
+            .instructions
+            .retain(|instruction| !replacements.contains_key(&instruction.result));
+        function.blocks[block_index]
+            .instructions
+            .extend(hoisted_instructions);
+        // Значение записи — новый параметр блока слияния.
+        function
+            .value_types
+            .push(function.value_types[true_value.0].clone());
+        let parameter = ValueId(function.value_types.len() - 1);
+        function.value_types.push(IrType::Unit);
+        let store_result = ValueId(function.value_types.len() - 1);
+        function.blocks[merge.0].parameters.push(parameter);
+        for (arm, value) in [(if_true, true_value), (if_false, false_value)] {
+            if let Terminator::Jump { arguments, .. } = &mut function.blocks[arm.0].terminator {
+                arguments.push(value);
+            }
+        }
+        let pointer = replacements
+            .get(&true_pointer)
+            .copied()
+            .unwrap_or(true_pointer);
+        function.blocks[merge.0].instructions.insert(
+            0,
+            Instruction {
+                result: store_result,
+                operation: Operation::Store {
+                    pointer,
+                    value: parameter,
+                },
+                position,
+            },
+        );
+        function.replace_uses(&replacements);
+        is_changed = true;
+    }
+    is_changed
+}
+
+/// Блок слияния ромба: обе ветви без параметров кончаются переходом в один блок.
+fn arms_merge(
+    function: &Function,
+    block_index: usize,
+    if_true: BlockId,
+    if_false: BlockId,
+) -> Option<BlockId> {
+    let jump_of = |arm: BlockId| {
+        let block = &function.blocks[arm.0];
+        match &block.terminator {
+            Terminator::Jump { target, .. } if block.parameters.is_empty() => Some(*target),
+            _ => None,
+        }
+    };
+    let (first, second) = (jump_of(if_true)?, jump_of(if_false)?);
+    (if_true != if_false
+        && first == second
+        && first.0 != block_index
+        && first != if_true
+        && first != if_false
+        && if_true.0 != block_index
+        && if_false.0 != block_index)
+        .then_some(first)
+}
+
+/// Последняя запись ветви, после которой только вычисления, не читающие память.
+fn last_store(function: &Function, arm: usize) -> Option<usize> {
+    let instructions = &function.blocks[arm].instructions;
+    let index = instructions
+        .iter()
+        .rposition(|instruction| matches!(instruction.operation, Operation::Store { .. }))?;
+    let is_quiet_after = instructions[index + 1..].iter().all(|instruction| {
+        crate::dead_code::is_removable(&instruction.operation, &function.value_types)
+            && !matches!(instruction.operation, Operation::Load { .. })
+    });
+    is_quiet_after.then_some(index)
+}
+
+/// Одинаковы ли адреса записей ветвей: одно значение или одинаковые цепочки команд адреса
+/// без проверок, построенные в своих ветвях от значений вне ветвей. Возвращает пары
+/// (команда ветви «да», команда ветви «нет») в порядке вычисления — их можно перенести в
+/// блок ветвления.
+fn same_address(
+    function: &Function,
+    if_true: BlockId,
+    if_false: BlockId,
+    first: ValueId,
+    second: ValueId,
+) -> Option<Vec<(ValueId, ValueId)>> {
+    let definition_in = |arm: BlockId, value: ValueId| {
+        function.blocks[arm.0]
+            .instructions
+            .iter()
+            .find(|instruction| instruction.result == value)
+            .map(|instruction| &instruction.operation)
+    };
+    let mut pairs = Vec::new();
+    let mut pending = vec![(first, second)];
+    while let Some((first, second)) = pending.pop() {
+        if first == second {
+            // Значение не из ветвей (ветви его не определяют: у каждого значения одно место).
+            if definition_in(if_true, first).is_some() || definition_in(if_false, first).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let (Some(first_operation), Some(second_operation)) = (
+            definition_in(if_true, first),
+            definition_in(if_false, second),
+        ) else {
+            return None;
+        };
+        match (first_operation, second_operation) {
+            (
+                Operation::ArrayElementAddressInside {
+                    array: first_array,
+                    index: first_index,
+                },
+                Operation::ArrayElementAddressInside {
+                    array: second_array,
+                    index: second_index,
+                },
+            ) => {
+                pending.push((*first_array, *second_array));
+                pending.push((*first_index, *second_index));
+            }
+            (
+                Operation::FieldAddress {
+                    pointer: first_pointer,
+                    field: first_field,
+                },
+                Operation::FieldAddress {
+                    pointer: second_pointer,
+                    field: second_field,
+                },
+            ) if first_field == second_field => {
+                pending.push((*first_pointer, *second_pointer));
+            }
+            _ => return None,
+        }
+        pairs.push((first, second));
+    }
+    // Сначала те, от кого зависят (найдены позже).
+    pairs.reverse();
+    Some(pairs)
+}
+
 /// Что делать с ветвлением, которое можно заменить выбором.
 struct Plan {
     merge: BlockId,

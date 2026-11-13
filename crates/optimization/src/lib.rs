@@ -8,15 +8,21 @@
 //! 1. **Переменные из памяти в значения** (`memory_to_registers`, «mem2reg»).
 //! 2. **Лишние параметры блоков** — те, в которые всегда приходит одно и то же значение.
 //! 3. **Свёртка констант**: `2 + 3` → `5`, `branch true` → `jump`.
+//!    Тождества (`simplification`): `x + 0`, `2·x` → `x + x`, `x / 2ᵏ` → `x · 2⁻ᵏ`.
+//!    Диапазоны целых (`value_ranges`): невозможное переполнение без проверки, известные
+//!    сравнения — константы.
 //! 4. **Повторные вычисления**: второе такое же вычисление берёт ответ первого.
 //!    Повторные чтения памяти (`repeated_loads`) — тоже, если память между ними не могла
 //!    измениться (это решают типы адресов).
 //!    Неизменное в цикле (`loop_invariants`) считается один раз перед циклом.
-//! 5. **Удаление неиспользуемых значений.** Перед ним — поля составных значений без
-//!    лишних копий (`aggregate_fields`): `field (make S {a, b}).1` → `b`.
-//! 6. **Упрощение графа блоков.**
+//! 5. **Удаление неиспользуемых значений** (и параметров блоков, нужных только самим
+//!    себе). Перед ним — поля составных значений без лишних копий (`aggregate_fields`):
+//!    `field (make S {a, b}).1` → `b`.
+//! 6. **Упрощение графа блоков**; одна запись в обеих ветвях — одна запись после них;
+//!    ветвление, которое только выбирает значение, — `select`.
 //! 7. **Поворот циклов**: условие цикла проверяется в конце, а не в начале
 //!    (один переход на шаг цикла вместо двух); затем снова шаги 2–6.
+//!    Доказанные обещания `maximum_iterations` не проверяются (`iteration_limits`).
 //! 8. **Снятие доказанных проверок границ** (`bounds_checks`): `values[place]` под
 //!    условием `place < values.count`.
 //!
@@ -46,6 +52,7 @@ mod simplification;
 mod struct_parameters;
 #[cfg(test)]
 mod tests;
+mod value_ranges;
 
 use intermediate_representation::{Function, FunctionId, Module, simplify_control_flow};
 
@@ -219,6 +226,12 @@ pub fn optimize_function_with_types(function: &mut Function, types: TypeTable) {
     if remove_proven_bounds_checks(function) {
         remove_repeated_computations(function);
         remove_dead_code(function);
+        // Адреса без проверок одинаковы в обеих ветвях: запись — после ветвления.
+        if branch_selects::merge_stores_of_both_arms(function) {
+            convert_branches_to_selects(function);
+            simplify_control_flow(function);
+            remove_dead_code(function);
+        }
     }
     if simplification::place_branch_conditions(function) {
         remove_dead_code(function);
@@ -232,6 +245,7 @@ fn simplify_repeatedly(function: &mut Function, types: TypeTable) {
         let mut is_changed = remove_redundant_block_parameters(function);
         is_changed |= fold_constants(function);
         is_changed |= simplification::simplify_instructions(function);
+        is_changed |= value_ranges::use_value_ranges(function);
         is_changed |= simplification::propagate_branch_conditions(function);
         is_changed |= simplify_aggregate_fields(function);
         is_changed |= struct_parameters::split_struct_parameters(function, types.structs);
@@ -242,6 +256,7 @@ fn simplify_repeatedly(function: &mut Function, types: TypeTable) {
         // Сначала прямые переходы для `a && b`, затем выбор: иначе условие цикла стало бы
         // выбором, и под ним ничего не было бы известно.
         is_changed |= simplification::thread_jumps(function);
+        is_changed |= branch_selects::merge_stores_of_both_arms(function);
         is_changed |= convert_branches_to_selects(function);
         let block_count = function.blocks.len();
         simplify_control_flow(function);

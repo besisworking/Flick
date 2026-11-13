@@ -229,6 +229,11 @@ public function Result<Array<uint8>, InflateError> InflateRaw(
 /// Контрольная сумма Adler-32 (RFC 1950). Остаток от деления берётся не на каждом байте, а
 /// раз в 5552 байта: столько можно сложить, не переполнив 32 бита (как в zlib) — деление
 /// стоит ~25 тактов, сложение — один.
+///
+/// Сложения — заворачивающие, но не заворачиваются: после остатка `low, high ≤ 65520`, и
+/// за n ≤ 5552 байт `high` вырастает самое большее до 255·n(n+1)/2 + (n+1)·65520 =
+/// 4 294 690 200 < 2³² (на 5553 байтах было бы уже больше). Проверка переполнения на
+/// каждом байте не нужна — это доказано выбором 5552.
 public realtime function uint32 Adler32(Array<uint8> bytes)
 {
     mutable uint32 low = 1
@@ -239,8 +244,8 @@ public realtime function uint32 Adler32(Array<uint8> bytes)
         let end = (start + 5552).Minimum(bytes.count)
         for (let byte in bytes[start..end])
         {
-            low = low + uint32.From(byte)
-            high = high + low
+            low = low.AddWrapping(uint32.From(byte))
+            high = high.AddWrapping(low)
         }
         low = low % 65521
         high = high % 65521
