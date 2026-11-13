@@ -24,6 +24,13 @@ impl FunctionGenerator<'_> {
         operation: &Operation,
     ) -> GenerationResult<bool> {
         match operation {
+            Operation::MakeVector { .. } if self.vector_constants.contains_key(&result) => {
+                // Одни константы: одним чтением из таблицы функции.
+                let (label, _) = self.vector_constants[&result];
+                let register = self.vector_register_of(result).unwrap_or(XMM0);
+                self.assembler.load_vector(register, Memory::label(label));
+                self.store_vector_value(result, register)?;
+            }
             Operation::MakeVector { lanes } => {
                 // В регистре (свой или `xmm0`, потом — в ячейку одной записью: чтение 16
                 // байтов после записей по 4 ждало бы их): первое число с нулями в остальных

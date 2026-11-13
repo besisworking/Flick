@@ -125,6 +125,8 @@ pub(super) struct FunctionGenerator<'a> {
     /// Дробные константы: метка их битов в таблице после кода функции (дробные команды
     /// берут число прямо из памяти, регистр константа не занимает).
     float_constants: std::collections::HashMap<ValueId, Label>,
+    /// Векторы из одних дробных констант: метка и биты четырёх чисел в таблице функции.
+    pub(super) vector_constants: std::collections::HashMap<ValueId, (Label, [u32; 4])>,
     /// Значения в меняемых вызовом регистрах, живущие через команду с вызовом (блок,
     /// номер команды): до команды — в свою ячейку, после — обратно.
     preserved: std::collections::HashMap<(usize, usize), Vec<ValueId>>,
@@ -204,6 +206,29 @@ impl<'a> FunctionGenerator<'a> {
             })
             .map(|value| (ValueId(value), assembler.new_label()))
             .collect();
+        let mut vector_constants = std::collections::HashMap::new();
+        for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+            let Operation::MakeVector { lanes } = &instruction.operation else {
+                continue;
+            };
+            // Недостающие места — нули, как у сборки по местам.
+            if lanes.is_empty()
+                || lanes.len() > 4
+                || !matches!(classes[instruction.result.0], ValueClass::Vector(_))
+                || !lanes.iter().all(|lane| {
+                    constants[lane.0].is_some() && classes[lane.0] == ValueClass::Float32
+                })
+            {
+                continue;
+            }
+            let bits: [u32; 4] = std::array::from_fn(|lane| {
+                lanes
+                    .get(lane)
+                    .and_then(|value| constants[value.0])
+                    .unwrap_or(0) as u32
+            });
+            vector_constants.insert(instruction.result, (assembler.new_label(), bits));
+        }
         let blocks = function
             .blocks
             .iter()
@@ -226,6 +251,7 @@ impl<'a> FunctionGenerator<'a> {
             fused,
             folded,
             float_constants,
+            vector_constants,
             preserved,
             loop_places,
             entry_loads,
@@ -327,6 +353,22 @@ impl<'a> FunctionGenerator<'a> {
             self.assembler.bind(label);
             let bits = self.constants[value.0].unwrap_or(0);
             self.assembler.emit_bytes(&bits.to_le_bytes());
+        }
+        // Таблица векторных констант: по 16 байт, выровнено.
+        let mut vector_constants: Vec<(ValueId, Label, [u32; 4])> = self
+            .vector_constants
+            .iter()
+            .map(|(value, (label, bits))| (*value, *label, *bits))
+            .collect();
+        vector_constants.sort_unstable_by_key(|(value, _, _)| value.0);
+        if !vector_constants.is_empty() {
+            self.assembler.align(16, 0xCC);
+        }
+        for (_, label, bits) in vector_constants {
+            self.assembler.bind(label);
+            for lane in bits {
+                self.assembler.emit_bytes(&lane.to_le_bytes());
+            }
         }
         let code = self.assembler.finish()?;
         Ok(Piece {
@@ -1498,8 +1540,33 @@ impl<'a> FunctionGenerator<'a> {
                 composite_registers.push(parameter);
             }
         }
-        // Векторы — на время пересылок в стек (рабочие регистры SIMD нужны пересылкам),
-        // в параметры — после.
+        // Вектор из регистра в регистр — сразу, если регистр назначения не читает ни одна
+        // оставшаяся пересылка (цепочки — с конца, как у простых).
+        loop {
+            let ready = vectors.iter().position(|(argument, parameter)| {
+                let (Some(_), Some(destination)) = (
+                    self.vector_register_of(*argument),
+                    self.vector_register_of(*parameter),
+                ) else {
+                    return false;
+                };
+                let key = Some((1, i32::from(destination.0)));
+                vectors
+                    .iter()
+                    .chain(&simple)
+                    .all(|(other, _)| other == argument || self.location_key(*other) != key)
+            });
+            let Some(index) = ready else { break };
+            let (argument, parameter) = vectors.remove(index);
+            if let (Some(target), Some(origin)) = (
+                self.vector_register_of(parameter),
+                self.vector_register_of(argument),
+            ) {
+                self.assembler.move_vector(target, origin);
+            }
+        }
+        // Остальные векторы — на время пересылок в стек (рабочие регистры SIMD нужны
+        // пересылкам), в параметры — после.
         let vector_area = 16 * vectors.len() as i32;
         if !vectors.is_empty() {
             self.assembler.arithmetic_immediate(
