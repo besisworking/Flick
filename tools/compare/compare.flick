@@ -1,0 +1,173 @@
+module compare
+
+// Те же четыре задачи, что в `tools/compare/compare.{c,rs,go,java,js,py}` (сравнение
+// скорости с другими языками, `tools/compare/run.sh`):
+//   flick run tools/compare        — ответы (у всех языков одинаковые)
+//   flick benchmark tools/compare  — время
+
+import standard.collections.Sort
+import standard.compression.Adler32
+import standard.compression.Crc32
+import standard.random.RandomNumbers
+
+constant index ImageSide = 384
+
+realtime function uint32 Escape(float32 real, float32 imaginary)
+{
+    var x = 0.0
+    var y = 0.0
+    var count = uint32.From(0)
+    while (count < 64 && x * x + y * y <= 4.0) maximum_iterations 64
+    {
+        let next = x * x - y * y + real
+        y = 2.0 * x * y + imaginary
+        x = next
+        count = count + 1
+    }
+    return count
+}
+
+/// Множество Мандельброта 384 × 384, до 64 шагов на точку.
+function uint64 Mandelbrot()
+{
+    var total = uint64.From(0)
+    for (let row in 0..ImageSide)
+    {
+        let imaginary = float32.FromNearest(row) / 192.0 - 1.0
+        for (let column in 0..ImageSide)
+        {
+            let real = float32.FromNearest(column) / 128.0 - 2.0
+            total = total + uint64.From(Escape(real, imaginary))
+        }
+    }
+    return total
+}
+
+struct Projectile
+{
+    vector3_float32 position
+    vector3_float32 velocity
+    uint32 bounces
+}
+
+constant index ProjectileCount = 65536
+
+/// 65 536 снарядов, 32 шага: тяготение, сопротивление воздуха, отскок от земли.
+function float32 Projectiles(shared Region frame)
+{
+    let start = Projectile{
+        position: vector3_float32{x: 0.0, y: 1.0, z: 0.0},
+        velocity: vector3_float32{x: 3.0, y: 9.0, z: 1.5},
+        bounces: 0
+    }
+    var projectiles = match (frame.NewArray(ProjectileCount, start))
+    {
+        Ok(created) => created
+        Error(_) => return 0.0
+    }
+    let gravity = vector3_float32{x: 0.0, y: -9.81, z: 0.0}
+    for (let _ in 0..32)
+    {
+        for (let i in 0..projectiles.count)
+        {
+            var velocity = projectiles[i].velocity + gravity.Scaled(0.016)
+            velocity = velocity.Scaled(0.999)
+            var position = projectiles[i].position + velocity.Scaled(0.016)
+            if (position.y < 0.0)
+            {
+                position.y = 0.0 - position.y
+                velocity.y = 0.0 - velocity.y * 0.8
+                projectiles[i].bounces = projectiles[i].bounces + 1
+            }
+            projectiles[i].position = position
+            projectiles[i].velocity = velocity
+        }
+    }
+    return projectiles[ProjectileCount - 1].position.x
+}
+
+constant index SortCount = 100000
+
+/// 100 000 случайных чисел (xorshift64*) — пирамидальной сортировкой.
+function uint32 Sorting(shared Region frame)
+{
+    var numbers = match (frame.NewArray(SortCount, uint32.From(0)))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    var random = RandomNumbers.Seeded(12345)
+    for (let i in 0..numbers.count)
+    {
+        numbers[i] = random.NextUInt32()
+    }
+    Sort(numbers)
+    return numbers[SortCount / 2]
+}
+
+constant index DataCount = 262144
+
+/// 256 КБ похожих на текст байтов, затем Adler-32 и CRC-32 от них.
+function uint32 Checksums(shared Region frame)
+{
+    var data = match (frame.NewArray(DataCount, uint8.From(0)))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    var random = RandomNumbers.Seeded(7)
+    for (let i in 0..data.count)
+    {
+        let word = random.NextBelow(16)
+        if (word < 3)
+        {
+            data[i] = 32
+        }
+        else
+        {
+            data[i] = uint8.FromWrapping(97 + word)
+        }
+    }
+    return Adler32(data).AddWrapping(Crc32(data))
+}
+
+benchmark MandelbrotSet
+{
+    Benchmark.Keep(Mandelbrot())
+}
+
+benchmark ProjectileSteps
+{
+    region frame capacity 8 * 1024 * 1024
+    {
+        Benchmark.Keep(Projectiles(frame))
+    }
+}
+
+benchmark HeapSorting
+{
+    region frame capacity 1024 * 1024
+    {
+        Benchmark.Keep(Sorting(frame))
+    }
+}
+
+benchmark ByteChecksums
+{
+    region frame capacity 1024 * 1024
+    {
+        Benchmark.Keep(Checksums(frame))
+    }
+}
+
+public may_block function int32 Main()
+{
+    Console.PrintLine(Mandelbrot())
+    region frame capacity 16 * 1024 * 1024
+    {
+        Console.PrintLine(Projectiles(frame).Bits())
+        Console.PrintLine(Sorting(frame))
+        Console.PrintLine(Checksums(frame))
+    }
+    return 0
+}
