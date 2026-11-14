@@ -9,7 +9,7 @@ use runtime_interface::{FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, RuntimeT
 use super::function::FunctionGenerator;
 use super::{GenerationResult, ValueClass};
 use crate::encoding::{
-    ArithmeticOperation, Condition, FloatKind, FloatOperation, Memory, Register, Rounding,
+    ArithmeticOperation, Condition, FloatKind, FloatOperation, Memory, Register, Rounding, Scale,
     ShiftOperation, UnaryOperation, VectorRegister, Width,
 };
 
@@ -188,6 +188,7 @@ impl FunctionGenerator<'_> {
             _ => (left, right),
         };
         if self.generate_constant_shift(result, operator, integer, left, right)?
+            || self.generate_address_arithmetic(result, operator, mode, integer, left, right)?
             || self.generate_direct_binary(result, operator, mode, integer, left, right)?
             || self.generate_division_by_power_of_two(result, operator, integer, left, right)?
         {
@@ -270,6 +271,68 @@ impl FunctionGenerator<'_> {
             }
         }
         self.store(result, target)?;
+        Ok(true)
+    }
+
+    /// 64-битное сложение, вычитание константы и умножение на 2, 3, 5 или 9 без проверки
+    /// переполнения (`wrapping` или доказано, что его не будет) — одной `lea` в регистр
+    /// результата, когда левое значение в другом регистре: `lea r, [a + b]`, `lea r, [a + 5]`,
+    /// `lea r, [a + a×4]` вместо `mov r, a` и действия. Флагов `lea` не меняет.
+    fn generate_address_arithmetic(
+        &mut self,
+        result: ValueId,
+        operator: BinaryOperator,
+        mode: ArithmeticMode,
+        integer: IntegerType,
+        left: ValueId,
+        right: ValueId,
+    ) -> GenerationResult<bool> {
+        if mode != ArithmeticMode::Wrapping || integer.bits != 64 {
+            return Ok(false);
+        }
+        let Some(target) = self.register_of(result) else {
+            return Ok(false);
+        };
+        // Сложение перестановочно: основой берётся то значение, что в регистре.
+        let (left, right) = match (self.register_of(left), self.register_of(right)) {
+            (None, Some(_)) if operator == BinaryOperator::Add => (right, left),
+            _ => (left, right),
+        };
+        let Some(base) = self.register_of(left) else {
+            return Ok(false);
+        };
+        if base == target {
+            // `add r, b` прямо на месте — уже одна команда.
+            return Ok(false);
+        }
+        let offset = |bits: i64| i32::try_from(bits).ok();
+        let address = match (operator, self.constant_of(right), self.register_of(right)) {
+            (BinaryOperator::Add, Some(bits), _) => {
+                offset(bits).map(|displacement| Memory::at(base, displacement))
+            }
+            (BinaryOperator::Add, None, Some(index)) => {
+                Some(Memory::indexed(base, index, Scale::One, 0))
+            }
+            (BinaryOperator::Subtract, Some(bits), _) => bits
+                .checked_neg()
+                .and_then(offset)
+                .map(|displacement| Memory::at(base, displacement)),
+            (BinaryOperator::Multiply, Some(factor), _) => {
+                let scale = match factor {
+                    2 => Some(Scale::One),
+                    3 => Some(Scale::Two),
+                    5 => Some(Scale::Four),
+                    9 => Some(Scale::Eight),
+                    _ => None,
+                };
+                scale.map(|scale| Memory::indexed(base, base, scale, 0))
+            }
+            _ => None,
+        };
+        let Some(address) = address else {
+            return Ok(false);
+        };
+        self.assembler.load_address(target, address);
         Ok(true)
     }
 

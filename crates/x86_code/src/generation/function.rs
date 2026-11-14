@@ -980,10 +980,34 @@ impl<'a> FunctionGenerator<'a> {
                 if self.fused[condition.0] {
                     let when_true = self.flags_of_fused(*condition)?;
                     let target = self.register_of(result).unwrap_or(Register::Rax);
+                    // Значение уже в регистре — `cmov` прямо из него. Если в целевом лежит
+                    // ветвь «да», переносится ветвь «нет» по обратному условию.
+                    if self.register_of(*if_true) == Some(target) {
+                        let source = match self.register_of(*if_false) {
+                            Some(register) => register,
+                            None => {
+                                self.load(Register::Rcx, *if_false)?;
+                                Register::Rcx
+                            }
+                        };
+                        self.assembler.conditional_move(
+                            when_true.opposite(),
+                            Width::Quad,
+                            target,
+                            source,
+                        );
+                        return self.store(result, target);
+                    }
                     self.load(target, *if_false)?;
-                    self.load(Register::Rcx, *if_true)?;
+                    let source = match self.register_of(*if_true) {
+                        Some(register) => register,
+                        None => {
+                            self.load(Register::Rcx, *if_true)?;
+                            Register::Rcx
+                        }
+                    };
                     self.assembler
-                        .conditional_move(when_true, Width::Quad, target, Register::Rcx);
+                        .conditional_move(when_true, Width::Quad, target, source);
                     return self.store(result, target);
                 }
                 // У составных значений выбирается адрес — значения SSA не меняются.
