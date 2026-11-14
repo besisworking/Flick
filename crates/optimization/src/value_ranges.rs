@@ -61,7 +61,7 @@ pub fn use_value_ranges(function: &mut Function) -> bool {
     let facts = BranchFacts::new(function);
     let mut parameters: HashMap<ValueId, Range> = HashMap::new();
     for _ in 0..PARAMETER_ROUNDS {
-        let ranges = instruction_ranges(function, &order, &parameters);
+        let ranges = instruction_ranges(function, &facts, &order, &parameters);
         let next = parameter_ranges(function, &facts, &ranges);
         if next == parameters {
             break;
@@ -95,10 +95,15 @@ pub fn use_value_ranges(function: &mut Function) -> bool {
                     left,
                     right,
                 } => {
-                    let (Some(left), Some(right)) = (
-                        range_of(function, &ranges, *left),
-                        range_of(function, &ranges, *right),
-                    ) else {
+                    let refine = |value: ValueId| {
+                        let range = range_of(function, &ranges, value)?;
+                        Some(
+                            facts
+                                .refine(function, &ranges, block.0, value, range)
+                                .unwrap_or(range),
+                        )
+                    };
+                    let (Some(left), Some(right)) = (refine(*left), refine(*right)) else {
                         continue;
                     };
                     if let Some(answer) = known_comparison(*comparison, left, right) {
@@ -111,9 +116,14 @@ pub fn use_value_ranges(function: &mut Function) -> bool {
                     let IrType::Integer(integer) = function.value_types[result.0] else {
                         continue;
                     };
-                    let Some((range, is_overflow_impossible)) =
-                        range_of_operation(function, &ranges, operation, integer)
-                    else {
+                    let Some((range, is_overflow_impossible)) = instruction_range(
+                        function,
+                        &facts,
+                        &mut ranges,
+                        block.0,
+                        operation,
+                        integer,
+                    ) else {
                         continue;
                     };
                     ranges.insert(result, range);
@@ -168,7 +178,7 @@ pub(crate) fn values_without_wrapping(function: &Function) -> HashSet<ValueId> {
     let facts = BranchFacts::new(function);
     let mut parameters: HashMap<ValueId, Range> = HashMap::new();
     for _ in 0..PARAMETER_ROUNDS {
-        let ranges = instruction_ranges(function, &order, &parameters);
+        let ranges = instruction_ranges(function, &facts, &order, &parameters);
         let next = parameter_ranges(function, &facts, &ranges);
         if next == parameters {
             break;
@@ -218,6 +228,7 @@ pub(crate) fn values_without_wrapping(function: &Function) -> HashSet<ValueId> {
 /// Диапазоны ответов команд при данных диапазонах параметров (без изменений функции).
 fn instruction_ranges(
     function: &Function,
+    facts: &BranchFacts,
     order: &[BlockId],
     parameters: &HashMap<ValueId, Range>,
 ) -> HashMap<ValueId, Range> {
@@ -227,9 +238,14 @@ fn instruction_ranges(
             let IrType::Integer(integer) = function.value_types[instruction.result.0] else {
                 continue;
             };
-            if let Some((range, _)) =
-                range_of_operation(function, &ranges, &instruction.operation, integer)
-            {
+            if let Some((range, _)) = instruction_range(
+                function,
+                facts,
+                &mut ranges,
+                block.0,
+                &instruction.operation,
+                integer,
+            ) {
                 ranges.insert(instruction.result, range);
             }
         }
@@ -241,25 +257,145 @@ fn instruction_ranges(
 struct BranchFacts {
     predecessors: Vec<Vec<BlockId>>,
     comparisons: HashMap<ValueId, (Comparison, ValueId, ValueId)>,
+    /// `x + k` с константой `k ≥ 0`: ответ → (`x`, `k`, проверяемое ли сложение).
+    additions: HashMap<ValueId, (ValueId, i128, bool)>,
 }
 
 impl BranchFacts {
     fn new(function: &Function) -> BranchFacts {
         let mut comparisons = HashMap::new();
+        let mut constants: HashMap<ValueId, i128> = HashMap::new();
         for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
-            if let Operation::Compare {
-                comparison,
-                left,
-                right,
-            } = instruction.operation
-            {
-                comparisons.insert(instruction.result, (comparison, left, right));
+            if let Operation::Constant(Constant::Integer(number)) = instruction.operation {
+                constants.insert(instruction.result, number);
+            }
+        }
+        let mut additions = HashMap::new();
+        for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+            match instruction.operation {
+                Operation::Compare {
+                    comparison,
+                    left,
+                    right,
+                } => {
+                    comparisons.insert(instruction.result, (comparison, left, right));
+                }
+                Operation::Binary {
+                    operator: BinaryOperator::Add,
+                    mode: mode @ (ArithmeticMode::Checked | ArithmeticMode::Wrapping),
+                    left,
+                    right,
+                } => {
+                    let found = match (constants.get(&left), constants.get(&right)) {
+                        (_, Some(constant)) => Some((left, *constant)),
+                        (Some(constant), None) => Some((right, *constant)),
+                        (None, None) => None,
+                    };
+                    if let Some((value, constant)) = found
+                        && constant >= 0
+                    {
+                        additions.insert(
+                            instruction.result,
+                            (value, constant, mode == ArithmeticMode::Checked),
+                        );
+                    }
+                }
+                _ => {}
             }
         }
         BranchFacts {
             predecessors: function.predecessors(),
             comparisons,
+            additions,
         }
+    }
+
+    /// Условия, верные во всём блоке `block`: ветвления, через которые в него пришли (вверх
+    /// по блокам с одним входом), как `левое <условие> правое`.
+    fn conditions(&self, function: &Function, block: usize) -> Vec<(Comparison, ValueId, ValueId)> {
+        let mut found = Vec::new();
+        let mut current = block;
+        for _ in 0..FACT_DEPTH {
+            let [single] = self.predecessors[current].as_slice() else {
+                break;
+            };
+            if single.0 == current {
+                break;
+            }
+            if let Terminator::Branch {
+                condition,
+                if_true,
+                if_false,
+            } = function.blocks[single.0].terminator
+                && if_true != if_false
+                && let Some((comparison, left, right)) = self.comparisons.get(&condition)
+            {
+                let comparison = if if_true.0 == current {
+                    *comparison
+                } else {
+                    negated(*comparison)
+                };
+                found.push((comparison, *left, *right));
+            }
+            current = single.0;
+        }
+        found
+    }
+
+    /// Насколько `left` заведомо не меньше `right` в блоке `block` (у беззнаковых): `k`,
+    /// если `left ≥ right + k` следует из условия ветвления над блоком (`right` там может
+    /// быть и `right + k`, сложение без переполнения). `None` — не известно.
+    fn least_difference(
+        &self,
+        function: &Function,
+        ranges: &HashMap<ValueId, Range>,
+        block: usize,
+        left: ValueId,
+        right: ValueId,
+    ) -> Option<i128> {
+        // `x` как `right + k`: сам `right` (k = 0) или сложение без переполнения.
+        let offset_of = |value: ValueId| -> Option<i128> {
+            if value == right {
+                return Some(0);
+            }
+            let (base, constant, is_checked) = *self.additions.get(&value)?;
+            if base != right {
+                return None;
+            }
+            let fits = is_checked
+                || match (
+                    range_of(function, ranges, base),
+                    &function.value_types[value.0],
+                ) {
+                    (Some(range), IrType::Integer(integer)) => range
+                        .high
+                        .checked_add(constant)
+                        .is_some_and(|high| high <= integer.maximum()),
+                    _ => false,
+                };
+            fits.then_some(constant)
+        };
+        let mut best: Option<i128> = None;
+        for (comparison, first, second) in self.conditions(function, block) {
+            // В виде `left <условие> x`.
+            let (comparison, other) = if first == left {
+                (comparison, second)
+            } else if second == left {
+                (mirrored(comparison), first)
+            } else {
+                continue;
+            };
+            let Some(offset) = offset_of(other) else {
+                continue;
+            };
+            let difference = match comparison {
+                Comparison::GreaterOrEqual | Comparison::Equal => offset,
+                Comparison::Greater => offset + 1,
+                _ => continue,
+            };
+            best = Some(best.map_or(difference, |known| known.max(difference)));
+        }
+        best
     }
 
     /// Диапазон `value` в конце блока `block` с условиями ветвлений, через которые туда
@@ -410,6 +546,86 @@ fn parameter_ranges(
         }
     }
     found
+}
+
+/// Диапазон ответа команды в блоке `block` и можно ли снять с неё проверку переполнения:
+/// операнды — с условиями ветвлений над блоком, `a - b` при известном `a ≥ b + k` (у
+/// беззнаковых) — не меньше `k` и без переполнения.
+fn instruction_range(
+    function: &Function,
+    facts: &BranchFacts,
+    ranges: &mut HashMap<ValueId, Range>,
+    block: usize,
+    operation: &Operation,
+    integer: IntegerType,
+) -> Option<(Range, bool)> {
+    let refined = refined_operands(function, facts, ranges, block, operation);
+    let found = range_of_operation(function, ranges, operation, integer);
+    restore(ranges, refined);
+    let (mut range, mut is_overflow_impossible) = found?;
+    if let Operation::Binary {
+        operator: BinaryOperator::Subtract,
+        mode: ArithmeticMode::Checked | ArithmeticMode::Wrapping,
+        left,
+        right,
+    } = operation
+        && !integer.is_signed
+        && let Some(difference) = facts.least_difference(function, ranges, block, *left, *right)
+    {
+        let high = range_of(function, ranges, *left)
+            .zip(range_of(function, ranges, *right))
+            .map_or(integer.maximum(), |(first, second)| {
+                (first.high - second.low).min(integer.maximum())
+            });
+        let low = difference.max(range.low.max(0)).min(high);
+        range = Range { low, high };
+        is_overflow_impossible = true;
+    }
+    Some((range, is_overflow_impossible))
+}
+
+/// Диапазоны операндов команды в блоке `block` с условиями ветвлений над ним (`x - 1`
+/// под `x != 0` не переполняется): кладёт их в `ranges` на время подсчёта ответа и
+/// возвращает прежние, чтобы вернуть (`restore`). Ответ команды верен всюду: команда
+/// выполняется только в этом блоке.
+fn refined_operands(
+    function: &Function,
+    facts: &BranchFacts,
+    ranges: &mut HashMap<ValueId, Range>,
+    block: usize,
+    operation: &Operation,
+) -> Vec<(ValueId, Option<Range>)> {
+    let mut saved = Vec::new();
+    for operand in operation.operands() {
+        if saved.iter().any(|(known, _)| *known == operand) {
+            continue;
+        }
+        let Some(range) = range_of(function, ranges, operand) else {
+            continue;
+        };
+        // Сюда прийти нельзя: ничего не уточняем (команда всё равно не выполнится).
+        let Some(refined) = facts.refine(function, ranges, block, operand, range) else {
+            continue;
+        };
+        if refined != range {
+            saved.push((operand, ranges.insert(operand, refined)));
+        }
+    }
+    saved
+}
+
+/// Возвращает диапазоны, которые подменил `refined_operands`.
+fn restore(ranges: &mut HashMap<ValueId, Range>, saved: Vec<(ValueId, Option<Range>)>) {
+    for (value, previous) in saved.into_iter().rev() {
+        match previous {
+            Some(range) => {
+                ranges.insert(value, range);
+            }
+            None => {
+                ranges.remove(&value);
+            }
+        }
+    }
 }
 
 /// Диапазон значения: посчитанный или весь тип.

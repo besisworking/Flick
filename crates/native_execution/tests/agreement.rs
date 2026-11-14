@@ -5822,6 +5822,84 @@ fn structures_left_in_memory_are_read_by_fields() {
     assert_eq!(assert_agreement(&module, "game.Walk", &inputs), 4);
 }
 
+/// Сколько параметров-структур у блоков функции (кроме входа: там параметры функции).
+fn struct_block_parameters(module: &Module, name: &str) -> usize {
+    use intermediate_representation::IrType;
+    let id = module.function_by_name(name).expect(name);
+    let function = &module.functions[id.0];
+    function
+        .blocks
+        .iter()
+        .skip(1)
+        .flat_map(|block| &block.parameters)
+        .filter(|parameter| matches!(function.value_types[parameter.0], IrType::Struct(_)))
+        .count()
+}
+
+/// Лучшее найденное, которое цикл передаёт через ветки и выход (`break`) и которое выходит
+/// целиком (`return`), идёт по полям: параметров-структур у блоков не остаётся, структура
+/// собирается один раз перед `return`. Начало из параметра функции разбирается на поля
+/// перед циклом. Ответы прежние.
+#[test]
+fn structures_carried_out_of_loops_travel_by_fields() {
+    let module = compile_one(&[
+        "struct Best",
+        "{",
+        "    uint64 length",
+        "    uint64 distance",
+        "}",
+        "function Best Search(uint64 seed, uint64 limit)",
+        "{",
+        "    var best = Best{length: 0, distance: 0}",
+        "    mutable uint64 state = seed",
+        "    mutable uint64 steps = 0",
+        "    while (steps < limit)",
+        "    {",
+        "        state = state.MultiplyWrapping(6364136223846793005).AddWrapping(1442695040888963407)",
+        "        let length = (state >> 33) % 64",
+        "        if (length > best.length)",
+        "        {",
+        "            best = Best{length: length, distance: steps}",
+        "            if (length >= 60)",
+        "            {",
+        "                break",
+        "            }",
+        "        }",
+        "        steps = steps + 1",
+        "    }",
+        "    return best",
+        "}",
+        "function Best Improve(Best start, uint64 seed)",
+        "{",
+        "    var best = start",
+        "    mutable uint64 state = seed",
+        "    for (let step in uint64.From(0)..20)",
+        "    {",
+        "        state = state.MultiplyWrapping(6364136223846793005).AddWrapping(1442695040888963407)",
+        "        let length = (state >> 40) % 100",
+        "        if (length > best.length)",
+        "        {",
+        "            best = Best{length: length, distance: best.distance + step}",
+        "        }",
+        "    }",
+        "    return best",
+        "}",
+        "function uint64 Score(uint64 seed, uint64 limit)",
+        "{",
+        "    let found = Improve(Search(seed, limit), seed + 1)",
+        "    return found.length * 1000 + found.distance",
+        "}",
+    ]);
+    for name in ["game.Search", "game.Improve", "game.Score"] {
+        assert_eq!(struct_block_parameters(&module, name), 0, "{name}");
+    }
+    let inputs: Vec<Vec<Value>> = [(0, 0), (1, 50), (7, 3), (12345, 50), (99, 1000)]
+        .iter()
+        .map(|(seed, limit)| vec![Value::Integer(*seed), Value::Integer(*limit)])
+        .collect();
+    assert_eq!(assert_agreement(&module, "game.Score", &inputs), 5);
+}
+
 /// Сколько проверяемых сложений и вычитаний целых осталось в функции и сколько блоков
 /// получают `boolean` параметром.
 fn checked_and_boolean_parameters(module: &Module, name: &str) -> (usize, usize) {
@@ -5935,6 +6013,78 @@ fn known_conditions_remove_checks_only_where_proven() {
     ];
     assert!(assert_agreement(&module, "game.Last", &integer_pairs(&edges)) > 0);
     assert!(assert_agreement(&module, "game.Known", &integers(&edges)) > 0);
+}
+
+/// Условия ветвлений над командой уточняют её операнды: `candidate - 1` под
+/// `candidate != 0`; разность `a - b` под `b < a` (или `b + 3 <= a`, тогда она не меньше
+/// трёх, и `(a - b).Minimum(258) - 1` тоже без проверки). Без условия проверка остаётся,
+/// ответы прежние.
+#[test]
+fn branch_conditions_bound_differences() {
+    let module = compile_one(&[
+        "function uint64 Previous(uint64 candidate)",
+        "{",
+        "    if (candidate != 0)",
+        "    {",
+        "        return candidate - 1",
+        "    }",
+        "    return 99",
+        "}",
+        "function uint64 Distance(uint64 position, uint64 start)",
+        "{",
+        "    if (start >= position)",
+        "    {",
+        "        return 0",
+        "    }",
+        "    return position - start",
+        "}",
+        "function uint64 LastIndex(uint64 count, uint64 position)",
+        "{",
+        "    if (position + 3 > count)",
+        "    {",
+        "        return 0",
+        "    }",
+        "    let limit = (count - position).Minimum(258)",
+        "    return limit - 1",
+        "}",
+        "function uint64 Unknown(uint64 first, uint64 second)",
+        "{",
+        "    if (first != 0)",
+        "    {",
+        "        return second - first",
+        "    }",
+        "    return 1",
+        "}",
+    ]);
+    // Остаётся только `position + 3` (оно может переполниться) и вычитание без условия.
+    assert_eq!(
+        checked_and_boolean_parameters(&module, "game.Previous").0,
+        0
+    );
+    assert_eq!(
+        checked_and_boolean_parameters(&module, "game.Distance").0,
+        0
+    );
+    assert_eq!(
+        checked_and_boolean_parameters(&module, "game.LastIndex").0,
+        1
+    );
+    assert_eq!(checked_and_boolean_parameters(&module, "game.Unknown").0, 1);
+    let edges: Vec<i128> = vec![
+        0,
+        1,
+        2,
+        3,
+        4,
+        258,
+        262,
+        i128::from(u64::MAX) - 2,
+        i128::from(u64::MAX),
+    ];
+    assert!(assert_agreement(&module, "game.Previous", &integers(&edges)) > 0);
+    assert!(assert_agreement(&module, "game.Distance", &integer_pairs(&edges)) > 0);
+    assert!(assert_agreement(&module, "game.LastIndex", &integer_pairs(&edges)) > 0);
+    assert!(assert_agreement(&module, "game.Unknown", &integer_pairs(&edges)) > 0);
 }
 
 /// Сколько остановок `maximum_iterations` осталось в функции после оптимизации.

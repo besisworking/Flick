@@ -11,9 +11,9 @@
 //! в начало и только из блоков раньше него; регистр занят от перехода в цикл до конца
 //! отрезка, и на этом отрезке его не должен занимать никто другой.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use intermediate_representation::{Function, Operation, ValueId};
+use intermediate_representation::{Function, Operation, Terminator, ValueId};
 
 use super::ValueClass;
 use super::allocation::{ALLOCATABLE, CALL_CLOBBERED, VECTOR_ALLOCATABLE};
@@ -154,10 +154,12 @@ pub(super) fn assign_loop_registers(inputs: &Inputs) -> Vec<LoopRegister> {
             .map(|(block, _)| 8u64.saturating_pow(depth[*block].min(6)))
             .fold(0, u64::saturating_add);
         let entry_weight = 8u64.saturating_pow(region.depth.saturating_sub(1).min(6));
+        let written = written_inside(function, region);
         for (value, weight) in weights {
             if inputs.unsuitable[value]
                 || inputs.registers[value].is_some()
                 || inputs.vector_registers[value].is_some()
+                || written.contains(&value)
             {
                 continue;
             }
@@ -327,7 +329,11 @@ pub(super) fn assign_loop_registers(inputs: &Inputs) -> Vec<LoopRegister> {
             .map(|(block, _)| 8u64.saturating_pow(depth[*block].min(6)))
             .fold(0, u64::saturating_add);
         let entry_weight = 8u64.saturating_pow(region.depth.saturating_sub(1).min(6));
+        let written = written_inside(function, region);
         for (array, weight) in weights {
+            if written.contains(&array) {
+                continue;
+            }
             let Some((defined, _)) = inputs.intervals[array] else {
                 continue;
             };
@@ -398,6 +404,26 @@ pub(super) fn assign_loop_registers(inputs: &Inputs) -> Vec<LoopRegister> {
         });
     }
     assigned
+}
+
+/// Параметры блоков, в которые переходят из блоков области: их ячейки пишутся внутри неё.
+/// Отрезок блоков — не всегда ровно тело цикла: если обратный переход цикла стоит в блоке
+/// с большим номером (добавлен в конец функции), в отрезок попадает и код после выхода, с
+/// обратным переходом внешнего цикла. Регистр на время цикла у параметра его начала
+/// перехватил бы запись нового значения — ячейка осталась бы прежней.
+fn written_inside(function: &Function, region: &Region) -> HashSet<usize> {
+    let mut written = HashSet::new();
+    for block in &function.blocks[region.first..=region.last] {
+        if let Terminator::Jump { target, .. } = &block.terminator {
+            written.extend(
+                function.blocks[target.0]
+                    .parameters
+                    .iter()
+                    .map(|parameter| parameter.0),
+            );
+        }
+    }
+    written
 }
 
 /// Отрезки-циклы: начало — цель обратного перехода, конец — самый дальний блок, который

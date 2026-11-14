@@ -1559,6 +1559,16 @@ impl<'a> FunctionGenerator<'a> {
                 return Ok(());
             }
         }
+        // Число из регистра — прямо в ячейку, без пересылки через `rax`.
+        if let Some(origin) = self.register_of(source)
+            && matches!(
+                self.classes[source.0],
+                ValueClass::Integer(_) | ValueClass::Boolean | ValueClass::Address
+            )
+            && self.classes[destination.0] == self.classes[source.0]
+        {
+            return self.store(destination, origin);
+        }
         self.load(Register::Rax, source)?;
         self.store(destination, Register::Rax)
     }
