@@ -12,15 +12,31 @@
 //!   `for (place in 0..values.count)` после поворота цикла проверяет `place + 1 < count`
 //!   в конце шага и `0 < count` перед входом.
 //!
-//! Факты считаются от пустых наборов вверх, пока они растут (наименьшая неподвижная точка):
-//! каждый факт выведен из настоящего условия, а не из самого себя по кругу.
+//! Факты внутри блока, по порядку команд:
+//! - после проверенного обращения `A[x]` программа идёт дальше, только если `x < count(A)`;
+//! - выбор (`select`) из двух значений с фактом `(_, A)` — тоже меньше `count(A)`;
+//! - `x & y`, `x >> y`, `x / y` (без знака не больше `x`) и `x % y` (меньше `y`) получают
+//!   факт своего операнда, `x % A.count` — факт `(_, A)`.
+//!
+//! Так обращения к выбранному потомку в пирамиде (`values[child]` после сравнения
+//! `values[child]` и `values[child + 1]`) и к «дыре», которая сама — прошлый выбранный
+//! потомок, идут без проверки.
+//!
+//! Факты считаются сверху вниз: ещё не достигнутый блок знает «всё» и не сужает
+//! пересечение, наборы только сужаются, пока не перестанут меняться (наибольшая неподвижная
+//! точка). Это верно по индукции: факт на входе в цикл верен до первого шага (его дал вход
+//! перед циклом), и если он верен в начале шага, то верен и в конце (факты не перестают
+//! быть верными: значения SSA и число элементов не меняются). Так условие `place < count`
+//! перед циклом действует на каждом его шаге.
+//!
 //! Доказанное обращение становится `element_address.inside` — машинный код без проверки;
 //! интерпретатор проверяет и его, так что ошибка доказательства была бы видна в тестах.
 
 use std::collections::{HashMap, HashSet};
 
 use intermediate_representation::{
-    Comparison, Function, IntegerType, IrType, Operation, Terminator, ValueId,
+    BinaryOperator, Block, Comparison, Function, IntegerType, IrType, Operation, Terminator,
+    ValueId,
 };
 
 /// Значение и массив: значение меньше числа элементов массива.
@@ -86,23 +102,47 @@ pub fn remove_proven_bounds_checks(function: &mut Function) -> bool {
         }
     };
 
-    let mut entry: Vec<HashSet<Fact>> = vec![HashSet::new(); block_count];
+    // Факты на входе блоков; `None` — блок ещё не достигнут (все факты сразу: такой вход не
+    // сужает пересечение). Наборы только сужаются, пока не перестанут меняться.
+    let order = function.reverse_postorder();
+    let mut entry: Vec<Option<HashSet<Fact>>> = vec![None; block_count];
+    // Факты на конце блока (вход и команды) — пересчитываются, когда меняется вход.
+    let mut exit: Vec<Option<HashSet<Fact>>> = vec![None; block_count];
+    let exit_of = |block: usize, facts_at_entry: &HashSet<Fact>| {
+        let mut facts = facts_at_entry.clone();
+        after_instructions(
+            &function.blocks[block],
+            &function.value_types,
+            &definitions,
+            &mut facts,
+            |_, _| {},
+        );
+        facts
+    };
+    entry[0] = Some(HashSet::new());
+    exit[0] = Some(exit_of(0, &HashSet::new()));
     loop {
         let mut is_changed = false;
-        for block in 1..block_count {
-            let incoming = &predecessors[block];
-            if incoming.is_empty() {
+        for block in order
+            .iter()
+            .map(|block| block.0)
+            .filter(|block| *block != 0)
+        {
+            // Факты на конце каждого достигнутого входящего перехода.
+            let mut sources = Vec::new();
+            let mut outgoing: Vec<HashSet<Fact>> = Vec::new();
+            for &from in &predecessors[block] {
+                let Some(facts_at_exit) = &exit[from] else {
+                    continue;
+                };
+                let mut facts = facts_at_exit.clone();
+                facts.extend(edge_fact(from, block));
+                sources.push(from);
+                outgoing.push(facts);
+            }
+            if outgoing.is_empty() {
                 continue;
             }
-            // Факты на конце каждого входящего перехода.
-            let outgoing: Vec<HashSet<Fact>> = incoming
-                .iter()
-                .map(|&from| {
-                    let mut facts = entry[from].clone();
-                    facts.extend(edge_fact(from, block));
-                    facts
-                })
-                .collect();
             let mut facts: HashSet<Fact> = outgoing[0]
                 .iter()
                 .filter(|fact| outgoing[1..].iter().all(|other| other.contains(fact)))
@@ -110,7 +150,7 @@ pub fn remove_proven_bounds_checks(function: &mut Function) -> bool {
                 .collect();
             for (position, parameter) in function.blocks[block].parameters.iter().enumerate() {
                 let mut arrays: Option<HashSet<ValueId>> = None;
-                for (&from, facts_at_edge) in incoming.iter().zip(&outgoing) {
+                for (&from, facts_at_edge) in sources.iter().zip(&outgoing) {
                     let Terminator::Jump { arguments, .. } = &function.blocks[from].terminator
                     else {
                         arrays = Some(HashSet::new());
@@ -131,8 +171,9 @@ pub fn remove_proven_bounds_checks(function: &mut Function) -> bool {
                     facts.insert((*parameter, array));
                 }
             }
-            if facts.len() != entry[block].len() {
-                entry[block] = facts;
+            if entry[block].as_ref() != Some(&facts) {
+                exit[block] = Some(exit_of(block, &facts));
+                entry[block] = Some(facts);
                 is_changed = true;
             }
         }
@@ -141,16 +182,102 @@ pub fn remove_proven_bounds_checks(function: &mut Function) -> bool {
         }
     }
 
-    let mut is_changed = false;
-    for (block, facts) in function.blocks.iter_mut().zip(&entry) {
-        for instruction in &mut block.instructions {
-            if let Operation::ArrayElementAddress { array, index } = instruction.operation
-                && facts.contains(&(index, array))
-            {
-                instruction.operation = Operation::ArrayElementAddressInside { array, index };
-                is_changed = true;
-            }
+    // Доказанные обращения внутри блоков: по фактам входа и команд выше.
+    let mut proven: Vec<(usize, usize)> = Vec::new();
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        let Some(facts_at_entry) = &entry[block_index] else {
+            continue;
+        };
+        let mut facts = facts_at_entry.clone();
+        after_instructions(
+            block,
+            &function.value_types,
+            &definitions,
+            &mut facts,
+            |number, is_proven| {
+                if is_proven {
+                    proven.push((block_index, number));
+                }
+            },
+        );
+    }
+    let is_changed = !proven.is_empty();
+    for (block, number) in proven {
+        let instruction = &mut function.blocks[block].instructions[number];
+        if let Operation::ArrayElementAddress { array, index } = instruction.operation {
+            instruction.operation = Operation::ArrayElementAddressInside { array, index };
         }
     }
     is_changed
+}
+
+/// Добавляет факты команд блока по порядку: после проверенного обращения `values[x]`
+/// программа идёт дальше, только если `x < count`; выбор из двух значений с фактом, `x & y`,
+/// `x >> y`, `x / y` (без знака — не больше `x`) и `x % count` тоже меньше `count`.
+/// `on_access(номер, доказано)` — для каждого проверенного обращения: доказано ли оно
+/// фактами выше.
+fn after_instructions(
+    block: &Block,
+    value_types: &[IrType],
+    definitions: &HashMap<ValueId, &Operation>,
+    facts: &mut HashSet<Fact>,
+    mut on_access: impl FnMut(usize, bool),
+) {
+    let arrays_of = |facts: &HashSet<Fact>, value: ValueId| -> Vec<ValueId> {
+        facts
+            .iter()
+            .filter(|(known, _)| *known == value)
+            .map(|(_, array)| *array)
+            .collect()
+    };
+    for (number, instruction) in block.instructions.iter().enumerate() {
+        let result = instruction.result;
+        match &instruction.operation {
+            Operation::ArrayElementAddress { array, index } => {
+                on_access(number, facts.contains(&(*index, *array)));
+                facts.insert((*index, *array));
+            }
+            Operation::ArrayElementAddressInside { array, index } => {
+                facts.insert((*index, *array));
+            }
+            Operation::Select {
+                if_true, if_false, ..
+            } => {
+                for array in arrays_of(facts, *if_true) {
+                    if facts.contains(&(*if_false, array)) {
+                        facts.insert((result, array));
+                    }
+                }
+            }
+            Operation::Binary {
+                operator,
+                left,
+                right,
+                ..
+            } if value_types[result.0] == IrType::Integer(IntegerType::INDEX) => {
+                let mut arrays = Vec::new();
+                match operator {
+                    BinaryOperator::BitwiseAnd => {
+                        arrays.extend(arrays_of(facts, *left));
+                        arrays.extend(arrays_of(facts, *right));
+                    }
+                    BinaryOperator::ShiftRight | BinaryOperator::Divide => {
+                        arrays.extend(arrays_of(facts, *left));
+                    }
+                    BinaryOperator::Remainder => {
+                        arrays.extend(arrays_of(facts, *left));
+                        arrays.extend(arrays_of(facts, *right));
+                        if let Some(Operation::ArrayCount { array }) = definitions.get(right) {
+                            arrays.push(*array);
+                        }
+                    }
+                    _ => {}
+                }
+                for array in arrays {
+                    facts.insert((result, array));
+                }
+            }
+            _ => {}
+        }
+    }
 }

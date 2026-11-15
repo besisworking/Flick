@@ -1096,6 +1096,101 @@ fn bounds_checks_are_removed_only_where_proven() {
 }
 
 #[test]
+fn bounds_checks_follow_from_earlier_checks() {
+    let module = compile_one(&[
+        "constant Array<int64> Numbers = [5, 7, 9, 11]",
+        "",
+        "function int64 PickLarger(index place)",
+        "{",
+        "    let values = Numbers",
+        "    let left = values[place]",
+        "    let right = values[place + 1]",
+        "    mutable index chosen = place",
+        "    if (left < right)",
+        "    {",
+        "        chosen = place + 1",
+        "    }",
+        "    return values[chosen] * 10",
+        "}",
+        "",
+        "function int64 Wrapped(index step)",
+        "{",
+        "    let values = Numbers",
+        "    return values[step % values.count] + values[(step / 2) & 1]",
+        "}",
+        "",
+        "function int64 GuardedLoop(index place, index times)",
+        "{",
+        "    let values = Numbers",
+        "    mutable int64 total = 0",
+        "    if (place < values.count)",
+        "    {",
+        "        for (let _ in 0..times)",
+        "        {",
+        "            total = total + values[place]",
+        "        }",
+        "    }",
+        "    return total",
+        "}",
+        "",
+        "function int64 Descend(index start)",
+        "{",
+        "    let values = Numbers",
+        "    mutable int64 total = values[start]",
+        "    mutable index hole = start",
+        "    while (hole < 2) maximum_iterations 8",
+        "    {",
+        "        let child = hole * 2 + 1",
+        "        total = total + values[child]",
+        "        hole = child",
+        "    }",
+        "    return total * 100 + values[hole]",
+        "}",
+    ]);
+    // Выбор из двух проверенных номеров — без проверки.
+    assert_eq!(bounds_checks(&module, "game.PickLarger"), (1, 2));
+    // `% count` меньше `count`; `(x / 2) & 1` проверяется: про `x` ничего не известно.
+    assert_eq!(bounds_checks(&module, "game.Wrapped"), (1, 1));
+    // Условие перед циклом верно и на каждом его шаге.
+    assert_eq!(bounds_checks(&module, "game.GuardedLoop"), (1, 0));
+    // `hole` — либо `start`, либо `child`: оба проверены.
+    assert_eq!(bounds_checks(&module, "game.Descend"), (1, 2));
+    let places = integers(&[0, 1, 2, 3, 4, 7]);
+    assert_eq!(assert_agreement(&module, "game.PickLarger", &places), 3);
+    assert_eq!(
+        assert_agreement(&module, "game.Wrapped", &integers(&[0, 1, 2, 5, 9, 1000])),
+        6
+    );
+    assert_eq!(assert_agreement(&module, "game.Descend", &places), 4);
+    assert_eq!(
+        assert_agreement(
+            &module,
+            "game.GuardedLoop",
+            &integer_pairs(&[0, 1, 3, 4, 9])
+        ),
+        25
+    );
+    let call = |name: &str, arguments: Vec<Value>| {
+        let function = module.function_by_name(name).expect(name);
+        Machine::new(&module).call(function, arguments)
+    };
+    // values[1] = 7 < values[2] = 9: выбран 2 → 90; у 3 соседа нет — остановка.
+    assert_eq!(
+        call("game.PickLarger", vec![Value::Integer(1)]),
+        Ok(Value::Integer(90))
+    );
+    assert!(matches!(
+        call("game.PickLarger", vec![Value::Integer(3)]),
+        Err(interpreter::Trap::IndexOutOfBounds { .. })
+    ));
+    // 0 → 1 → 3: (5 + 7 + 11)·100 + 11.
+    assert_eq!(
+        call("game.Descend", vec![Value::Integer(0)]),
+        Ok(Value::Integer(2311))
+    );
+}
+
+#[test]
 fn repeated_loads_see_every_write_that_may_change_them() {
     let module = compile_one(&[
         "struct Pair",
