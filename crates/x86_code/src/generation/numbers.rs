@@ -1440,6 +1440,23 @@ impl FunctionGenerator<'_> {
             }
             _ => (self.classes[result.0], None),
         };
+        // Целое со знаком (узкое в регистре уже расширено) в дробное — одной командой из
+        // регистра источника прямо в регистр результата. Регистр результата сначала
+        // обнуляется: `vcvtsi2ss` дописывает его старшие биты и иначе ждал бы прежнего
+        // значения.
+        if option.is_none()
+            && let ValueClass::Integer(from) = source
+            && (from.bits < 64 || from.is_signed)
+            && matches!(target, ValueClass::Float32 | ValueClass::Float64)
+        {
+            let kind = float_kind(target)?;
+            let from_register = self.address_register(value, Register::Rax)?;
+            let to_register = self.vector_register_of(result).unwrap_or(XMM0);
+            self.assembler.zero_vector(to_register);
+            self.assembler
+                .integer_to_float(kind, Width::Quad, to_register, from_register);
+            return self.store_float(kind, result, to_register);
+        }
         // Значение — в `rax` (целое) или `xmm0` (дробное); `rdx` = 1, если помещается.
         let payload = match (source, target) {
             (ValueClass::Integer(_) | ValueClass::Boolean, ValueClass::Integer(to)) => {

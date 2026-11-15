@@ -406,12 +406,20 @@ fn link(
     pieces: Vec<Piece>,
     entry_piece: usize,
 ) -> GenerationResult<GeneratedProgram> {
+    // Для замеров генератора: `FLICK_OWN_CODE_SHIFT=N` сдвигает начало каждой функции на
+    // N байт от границы 16 — так видно, сколько времени зависит от места кода в памяти
+    // (предсказатель переходов и кеш команд процессора чувствительны к адресам).
+    let shift: usize = std::env::var("FLICK_OWN_CODE_SHIFT")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(0);
     let mut bytes = Vec::new();
     let mut starts = Vec::new();
     for piece in &pieces {
         while !bytes.len().is_multiple_of(16) {
             bytes.push(0xCC);
         }
+        bytes.resize(bytes.len() + shift, 0xCC);
         starts.push(bytes.len());
         bytes.extend_from_slice(&piece.code.bytes);
     }

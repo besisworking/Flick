@@ -217,6 +217,12 @@ fn instruction_clobbers(inputs: &Inputs, result: ValueId, operation: &Operation)
                 ValueClass::Integer(_),
             ) => 0,
             (ConversionMode::Bits, from, to) if is_simple(from) && is_simple(to) => 0,
+            // Целое со знаком (или узкое) → дробное: одна команда из регистра в регистр.
+            (
+                ConversionMode::Exact | ConversionMode::Nearest,
+                ValueClass::Integer(from),
+                ValueClass::Float32 | ValueClass::Float64,
+            ) if from.bits < 64 || from.is_signed => 0,
             _ => ALL_SCRATCH,
         },
         Operation::Math {

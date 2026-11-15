@@ -458,3 +458,115 @@ fn cycles_are_found_in_any_graph() {
         vec![true, true, true, true, false, false]
     );
 }
+
+fn float32() -> IrType {
+    IrType::Float32
+}
+
+fn float_operation(
+    builder: &mut FunctionBuilder,
+    operator: BinaryOperator,
+    left: intermediate_representation::ValueId,
+    right: intermediate_representation::ValueId,
+) -> intermediate_representation::ValueId {
+    builder.append(
+        Operation::Binary {
+            operator,
+            mode: ArithmeticMode::Checked,
+            left,
+            right,
+        },
+        float32(),
+    )
+}
+
+/// Шаг цикла `next = x·x − y·y + real; y = 2·x·y + imaginary; x = next`: блок 2 — тело.
+/// `is_swapped` — на обратном переходе `x` и `y` меняются местами (`jump (y, next)`).
+fn recurrence(is_swapped: bool) -> (Function, [intermediate_representation::ValueId; 5]) {
+    let mut builder =
+        FunctionBuilder::new("Escape".to_string(), vec![float32(), float32()], float32());
+    let (real, imaginary) = (builder.parameters()[0], builder.parameters()[1]);
+    let zero = builder.append(Operation::Constant(Constant::Float(0.0)), float32());
+    let four = builder.append(Operation::Constant(Constant::Float(4.0)), float32());
+    let (header, body, exit) = (
+        builder.create_block(),
+        builder.create_block(),
+        builder.create_block(),
+    );
+    let x = builder.add_block_parameter(header, float32());
+    let y = builder.add_block_parameter(header, float32());
+    builder.jump(header, vec![zero, zero]);
+
+    builder.switch_to(header);
+    let x_squared = float_operation(&mut builder, BinaryOperator::Multiply, x, x);
+    let y_squared = float_operation(&mut builder, BinaryOperator::Multiply, y, y);
+    let sum = float_operation(&mut builder, BinaryOperator::Add, x_squared, y_squared);
+    let is_inside = builder.append(
+        Operation::Compare {
+            comparison: Comparison::LessOrEqual,
+            left: sum,
+            right: four,
+        },
+        IrType::Boolean,
+    );
+    builder.terminate(Terminator::Branch {
+        condition: is_inside,
+        if_true: body,
+        if_false: exit,
+    });
+
+    builder.switch_to(body);
+    let difference = float_operation(&mut builder, BinaryOperator::Subtract, x_squared, y_squared);
+    let next = float_operation(&mut builder, BinaryOperator::Add, difference, real);
+    let doubled = float_operation(&mut builder, BinaryOperator::Add, x, x);
+    let product = float_operation(&mut builder, BinaryOperator::Multiply, doubled, y);
+    let next_y = float_operation(&mut builder, BinaryOperator::Add, product, imaginary);
+    let arguments = if is_swapped {
+        vec![y, next]
+    } else {
+        vec![next, next_y]
+    };
+    builder.jump(header, arguments);
+
+    builder.switch_to(exit);
+    builder.terminate(Terminator::Return(Some(sum)));
+    (
+        builder.finish(),
+        [difference, next, doubled, product, next_y],
+    )
+}
+
+fn order_of(function: &Function, block: usize) -> Vec<intermediate_representation::ValueId> {
+    function.blocks[block]
+        .instructions
+        .iter()
+        .map(|instruction| instruction.result)
+        .collect()
+}
+
+#[test]
+fn jump_arguments_wait_for_the_last_read_of_their_parameter() {
+    // `next` заменит `x`, но `x` ещё читает `x + x`: `next` встаёт за этим чтением и за
+    // цепочкой, которая из него вырастает (`doubled` → `product` → `next_y`), — и тогда
+    // занимает регистр `x` без пересылки.
+    let (mut function, [difference, next, doubled, product, next_y]) = recurrence(false);
+    assert!(crate::place_jump_arguments(&mut function));
+    assert_eq!(
+        order_of(&function, 2),
+        [difference, doubled, product, next_y, next]
+    );
+    // Второй раз переносить нечего.
+    assert!(!crate::place_jump_arguments(&mut function));
+    render(function);
+}
+
+#[test]
+fn jump_arguments_stay_when_their_parameter_lives_on() {
+    // На переходе `jump (y, next)` значение `next` заменяет `y`, а сам `y` уходит дальше
+    // аргументом: переход читает его последним, и ниже этого чтения `next` не поставить.
+    let (mut function, [difference, next, doubled, product, next_y]) = recurrence(true);
+    let before = order_of(&function, 2);
+    assert_eq!(before, [difference, next, doubled, product, next_y]);
+    assert!(!crate::place_jump_arguments(&mut function));
+    assert_eq!(order_of(&function, 2), before);
+}

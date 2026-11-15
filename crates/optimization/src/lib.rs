@@ -25,6 +25,10 @@
 //!    Доказанные обещания `maximum_iterations` не проверяются (`iteration_limits`).
 //! 8. **Снятие доказанных проверок границ** (`bounds_checks`): `values[place]` под
 //!    условием `place < values.count`.
+//! 9. **Порядок команд для регистров**: сравнение, по которому ветвится блок, — последней
+//!    командой; аргумент обратного перехода цикла — ниже последнего чтения параметра,
+//!    который он заменяет (`jump_arguments`: тогда он занимает регистр параметра без
+//!    пересылки).
 //!
 //! Шаги 2–6 повторяются, пока что-то меняется (каждый открывает работу другим).
 //!
@@ -42,6 +46,7 @@ mod dead_code;
 mod field_accesses;
 mod inlining;
 mod iteration_limits;
+mod jump_arguments;
 mod loop_invariants;
 mod loop_rotation;
 mod memory_to_registers;
@@ -63,6 +68,7 @@ pub use branch_selects::convert_branches_to_selects;
 pub use constant_folding::fold_constants;
 pub use dead_code::remove_dead_code;
 pub use inlining::inline_small_functions;
+pub use jump_arguments::place_jump_arguments;
 pub use loop_invariants::hoist_loop_invariants;
 pub use loop_rotation::rotate_loops;
 pub use memory_to_registers::promote_memory_to_registers;
@@ -236,6 +242,7 @@ pub fn optimize_function_with_types(function: &mut Function, types: TypeTable) {
     if simplification::place_branch_conditions(function) {
         remove_dead_code(function);
     }
+    jump_arguments::place_jump_arguments(function);
     function.renumber_values();
 }
 

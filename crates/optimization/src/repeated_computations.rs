@@ -86,7 +86,7 @@ pub fn remove_repeated_computations(function: &mut Function) -> bool {
 }
 
 /// Ответ зависит только от значений-операндов.
-fn is_pure(operation: &Operation) -> bool {
+pub(crate) fn is_pure(operation: &Operation) -> bool {
     match operation {
         Operation::Constant(_)
         | Operation::Select { .. }

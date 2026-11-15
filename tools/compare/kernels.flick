@@ -1,0 +1,771 @@
+module kernels
+
+// Те же задачи, что в `tools/compare/kernels.c`: маленькие ядра, каждое — про одну сторону
+// генератора кода (массивы, вызовы, ветвления, дробные числа, структуры, память).
+//   flick run tools/compare/kernels.flick        — ответы (те же, что у C)
+//   flick benchmark tools/compare/kernels.flick  — время
+
+import standard.random.RandomNumbers
+
+constant index SieveLimit = 2000000
+
+/// 1. Решето Эратосфена: простые числа меньше 2 000 000.
+function uint64 Sieve(shared Region frame)
+{
+    var composite = match (frame.NewArray(SieveLimit, uint8.From(0)))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    mutable uint64 count = 0
+    for (let number in 2..SieveLimit)
+    {
+        if (composite[number] != 0)
+        {
+            continue
+        }
+        count = count + 1
+        mutable index multiple = number * number
+        while (multiple < SieveLimit)
+        {
+            composite[multiple] = 1
+            multiple = multiple + number
+        }
+    }
+    return count
+}
+
+constant index MatrixSide = 96
+
+/// 2. Произведение матриц 96 × 96 (float64).
+function uint64 MatrixProduct(shared Region frame)
+{
+    let cells = MatrixSide * MatrixSide
+    float64 zero = 0.0
+    var a = match (frame.NewArray(cells, zero))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    var b = match (frame.NewArray(cells, zero))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    var c = match (frame.NewArray(cells, zero))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    for (let i in 0..cells)
+    {
+        a[i] = float64.FromNearest(i % 17) * 0.5
+        b[i] = float64.FromNearest(i % 13) - 6.0
+    }
+    for (let row in 0..MatrixSide)
+    {
+        for (let column in 0..MatrixSide)
+        {
+            mutable float64 sum = 0.0
+            for (let k in 0..MatrixSide)
+            {
+                sum = sum + a[row * MatrixSide + k] * b[k * MatrixSide + column]
+            }
+            c[row * MatrixSide + column] = sum
+        }
+    }
+    mutable float64 total = 0.0
+    for (let i in 0..cells)
+    {
+        total = total + c[i]
+    }
+    return total.Bits()
+}
+
+struct Body
+{
+    float64 x
+    float64 y
+    float64 z
+    float64 vx
+    float64 vy
+    float64 vz
+    float64 mass
+}
+
+constant index BodyCount = 8
+
+/// 3. Задача тел: 8 тел, 2000 шагов.
+function uint64 Bodies(shared Region frame)
+{
+    let still = Body{x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, mass: 0.0}
+    var bodies = match (frame.NewArray(BodyCount, still))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    for (let i in 0..BodyCount)
+    {
+        let n = float64.FromNearest(i)
+        bodies[i] = Body{
+            x: n * 1.5,
+            y: n * n * 0.25,
+            z: 3.0 - n,
+            vx: 0.1 * n,
+            vy: 0.5 - 0.05 * n,
+            vz: 0.02 * n,
+            mass: 1.0 + 0.5 * n
+        }
+    }
+    for (let _ in 0..2000)
+    {
+        for (let i in 0..BodyCount)
+        {
+            for (let j in i + 1..BodyCount)
+            {
+                let dx = bodies[i].x - bodies[j].x
+                let dy = bodies[i].y - bodies[j].y
+                let dz = bodies[i].z - bodies[j].z
+                let squared = dx * dx + dy * dy + dz * dz + 0.01
+                let magnitude = 0.001 / (squared * squared.SquareRoot())
+                bodies[i].vx = bodies[i].vx - dx * bodies[j].mass * magnitude
+                bodies[i].vy = bodies[i].vy - dy * bodies[j].mass * magnitude
+                bodies[i].vz = bodies[i].vz - dz * bodies[j].mass * magnitude
+                bodies[j].vx = bodies[j].vx + dx * bodies[i].mass * magnitude
+                bodies[j].vy = bodies[j].vy + dy * bodies[i].mass * magnitude
+                bodies[j].vz = bodies[j].vz + dz * bodies[i].mass * magnitude
+            }
+        }
+        for (let i in 0..BodyCount)
+        {
+            bodies[i].x = bodies[i].x + 0.01 * bodies[i].vx
+            bodies[i].y = bodies[i].y + 0.01 * bodies[i].vy
+            bodies[i].z = bodies[i].z + 0.01 * bodies[i].vz
+        }
+    }
+    mutable float64 energy = 0.0
+    for (let i in 0..BodyCount)
+    {
+        let speed = bodies[i].vx * bodies[i].vx + bodies[i].vy * bodies[i].vy + bodies[i].vz * bodies[i].vz
+        energy = energy + 0.5 * bodies[i].mass * speed
+    }
+    return energy.Bits()
+}
+
+/// 4. Числа Фибоначчи рекурсией: вызовы функций.
+function uint64 Fibonacci(uint64 number)
+{
+    if (number < 2)
+    {
+        return number
+    }
+    return Fibonacci(number - 1) + Fibonacci(number - 2)
+}
+
+constant index TableSlots = 65536
+
+function index TableSlot(shared Array<uint64> keys, uint64 key)
+{
+    mutable index slot = index.From(key.MultiplyWrapping(0x9E3779B97F4A7C15) >> 48)
+    while (keys[slot] != 0 && keys[slot] != key)
+    {
+        slot = (slot + 1) & (TableSlots - 1)
+    }
+    return slot
+}
+
+/// 5. Хеш-таблица с открытой адресацией: 40 000 вставок и 80 000 поисков.
+function uint64 HashTable(shared Region frame)
+{
+    var keys = match (frame.NewArray(TableSlots, uint64.From(0)))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    var values = match (frame.NewArray(TableSlots, uint64.From(0)))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    var random = RandomNumbers.Seeded(99)
+    for (uint64 i in 0..40000)
+    {
+        let key = (random.NextUInt64() >> 20) | 1
+        let slot = TableSlot(keys, key)
+        keys[slot] = key
+        values[slot] = values[slot] + i
+    }
+    var again = RandomNumbers.Seeded(99)
+    mutable uint64 total = 0
+    for (uint64 i in 0..80000)
+    {
+        mutable uint64 key = (again.NextUInt64() >> 20) | 1
+        if (i % 2 == 1)
+        {
+            key = key + 2
+        }
+        let slot = TableSlot(keys, key)
+        if (keys[slot] == key)
+        {
+            total = total + values[slot]
+        }
+    }
+    return total
+}
+
+constant index TextCount = 524288
+
+/// 6. Разбор текста: слова и числа в 512 КБ байтов.
+function uint64 TextScan(shared Region frame)
+{
+    var text = match (frame.NewArray(TextCount, uint8.From(0)))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    var random = RandomNumbers.Seeded(5)
+    for (let i in 0..text.count)
+    {
+        let pick = random.NextBelow(32)
+        if (pick < 5)
+        {
+            text[i] = 32
+        }
+        else if (pick < 12)
+        {
+            text[i] = uint8.FromWrapping(48 + pick - 5)
+        }
+        else
+        {
+            text[i] = uint8.FromWrapping(97 + pick - 12)
+        }
+    }
+    mutable uint64 words = 0
+    mutable uint64 numbers = 0
+    mutable uint64 value = 0
+    mutable boolean inside = false
+    for (let i in 0..text.count)
+    {
+        let byte = text[i]
+        if (byte == 32)
+        {
+            inside = false
+            numbers = numbers + value
+            value = 0
+        }
+        else
+        {
+            if (!inside)
+            {
+                words = words + 1
+            }
+            inside = true
+            if (byte >= 48 && byte <= 57)
+            {
+                value = (value * 10 + uint64.From(byte - 48)) & 0xFFFFFF
+            }
+        }
+    }
+    return words * 1000003 + numbers + value
+}
+
+constant index SearchCount = 65536
+
+/// 7. Двоичный поиск: 200 000 запросов в 65 536 числах.
+function uint64 BinarySearch(shared Region frame)
+{
+    var numbers = match (frame.NewArray(SearchCount, uint32.From(0)))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    for (let i in 0..numbers.count)
+    {
+        numbers[i] = uint32.FromWrapping(i * 3 + 1)
+    }
+    var random = RandomNumbers.Seeded(321)
+    mutable uint64 total = 0
+    for (let _ in 0..200000)
+    {
+        let wanted = uint32.FromWrapping(random.NextBelow(196608))
+        mutable index low = 0
+        mutable index high = SearchCount
+        while (low < high)
+        {
+            let middle = (low + high) / 2
+            if (numbers[middle] < wanted)
+            {
+                low = middle + 1
+            }
+            else
+            {
+                high = middle
+            }
+        }
+        total = total + uint64.From(low)
+    }
+    return total
+}
+
+/// Сортирует `values[low..high)`.
+function void QuickSortRange(exclusive Array<uint32> values, index from, index to)
+{
+    mutable index low = from
+    mutable index high = to
+    while (high - low > 1)
+    {
+        let pivot = values[low + (high - low - 1) / 2]
+        mutable index left = low
+        mutable index right = high - 1
+        loop
+        {
+            while (values[left] < pivot)
+            {
+                left = left + 1
+            }
+            while (values[right] > pivot)
+            {
+                right = right - 1
+            }
+            if (left >= right)
+            {
+                break
+            }
+            let swapped = values[left]
+            values[left] = values[right]
+            values[right] = swapped
+            left = left + 1
+            right = right - 1
+        }
+        QuickSortRange(values, low, right + 1)
+        low = right + 1
+    }
+}
+
+constant index QuickCount = 100000
+
+/// 8. Быстрая сортировка 100 000 чисел (рекурсия, обмены).
+function uint64 QuickSort(shared Region frame)
+{
+    var numbers = match (frame.NewArray(QuickCount, uint32.From(0)))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    var random = RandomNumbers.Seeded(777)
+    for (let i in 0..numbers.count)
+    {
+        numbers[i] = random.NextUInt32()
+    }
+    QuickSortRange(numbers, 0, QuickCount)
+    return uint64.From(numbers[QuickCount / 2]) + uint64.From(numbers[0]) + uint64.From(numbers[QuickCount - 1])
+}
+
+/// 9. Самая длинная цепочка Коллатца для начал меньше 100 000.
+function uint64 Collatz()
+{
+    mutable uint64 best = 0
+    mutable uint64 bestStart = 0
+    for (uint64 start in 1..100000)
+    {
+        mutable uint64 number = start
+        mutable uint64 steps = 0
+        while (number != 1)
+        {
+            if (number % 2 == 0)
+            {
+                number = number / 2
+            }
+            else
+            {
+                number = number * 3 + 1
+            }
+            steps = steps + 1
+        }
+        if (steps > best)
+        {
+            best = steps
+            bestStart = start
+        }
+    }
+    return bestStart * 1000 + best
+}
+
+/// 10. Перемешивание битов: splitmix64, подсчёт единиц, вращения — 2 млн шагов.
+function uint64 BitMix()
+{
+    mutable uint64 state = 0x1234567
+    mutable uint64 total = 0
+    for (let _ in 0..2000000)
+    {
+        state = state.AddWrapping(0x9E3779B97F4A7C15)
+        mutable uint64 z = state
+        z = (z ^ (z >> 30)).MultiplyWrapping(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> 27)).MultiplyWrapping(0x94D049BB133111EB)
+        z = z ^ (z >> 31)
+        total = total.AddWrapping(z.OnesCount().AddWrapping((z << 13) | (z >> 51)))
+    }
+    return total
+}
+
+constant index VectorCount = 4096
+
+/// 11. Скалярное произведение и y += a·x над float32: 4096 чисел, 256 раз.
+function uint64 FloatArrays(shared Region frame)
+{
+    float32 zero = 0.0
+    var x = match (frame.NewArray(VectorCount, zero))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    var y = match (frame.NewArray(VectorCount, zero))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    for (let i in 0..VectorCount)
+    {
+        x[i] = float32.FromNearest(i % 31) * 0.125
+        y[i] = float32.FromNearest(i % 7) - 3.0
+    }
+    mutable float32 total = 0.0
+    for (let _ in 0..256)
+    {
+        mutable float32 dot = 0.0
+        for (let i in 0..VectorCount)
+        {
+            dot = dot + x[i] * y[i]
+        }
+        mutable float32 scale = -0.0001
+        if (dot > 0.0)
+        {
+            scale = 0.0001
+        }
+        for (let i in 0..VectorCount)
+        {
+            y[i] = y[i] + scale * x[i]
+        }
+        total = total + dot * 0.001
+    }
+    return uint64.From(total.Bits())
+}
+
+constant index LifeSide = 128
+
+/// 12. «Жизнь» на поле 128 × 128, 60 поколений.
+function uint64 Life(shared Region frame)
+{
+    let cells = LifeSide * LifeSide
+    var now = match (frame.NewArray(cells, uint8.From(0)))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    var next = match (frame.NewArray(cells, uint8.From(0)))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    var random = RandomNumbers.Seeded(2024)
+    for (let i in 0..cells)
+    {
+        if (random.NextBelow(3) == 0)
+        {
+            now[i] = 1
+        }
+    }
+    for (let _ in 0..60)
+    {
+        for (let row in 1..LifeSide - 1)
+        {
+            for (let column in 1..LifeSide - 1)
+            {
+                let at = row * LifeSide + column
+                next[at] = LifeCell(now, at)
+            }
+        }
+        let swapped = now
+        now = next
+        next = swapped
+    }
+    mutable uint64 alive = 0
+    for (let i in 0..cells)
+    {
+        alive = alive + uint64.From(now[i])
+    }
+    return alive
+}
+
+function uint8 LifeCell(shared Array<uint8> field, index at)
+{
+    let above = field[at - LifeSide - 1] + field[at - LifeSide] + field[at - LifeSide + 1]
+    let beside = field[at - 1] + field[at + 1]
+    let below = field[at + LifeSide - 1] + field[at + LifeSide] + field[at + LifeSide + 1]
+    let around = above + beside + below
+    if (around == 3 || (around == 2 && field[at] != 0))
+    {
+        return 1
+    }
+    return 0
+}
+
+struct Command
+{
+    uint8 code
+    uint8 target
+    uint8 source
+    uint64 value
+}
+
+constant uint8 OperationLoad = 0
+constant uint8 OperationAdd = 1
+constant uint8 OperationMultiply = 2
+constant uint8 OperationXorShift = 3
+constant uint8 OperationDecrement = 4
+constant uint8 OperationJumpIfNotZero = 5
+constant uint8 OperationHalt = 6
+
+/// 13. Виртуальная машина: разбор команд по номеру — 2 млн команд.
+function uint64 VirtualMachine(shared Region frame)
+{
+    let halt = Command{code: OperationHalt, target: 0, source: 0, value: 0}
+    var program = match (frame.NewArray(9, halt))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    program[0] = Command{code: OperationLoad, target: 0, source: 0, value: 400000}
+    program[1] = Command{code: OperationLoad, target: 1, source: 0, value: 1}
+    program[2] = Command{code: OperationLoad, target: 2, source: 0, value: 7}
+    program[3] = Command{code: OperationMultiply, target: 1, source: 2, value: 0}
+    program[4] = Command{code: OperationAdd, target: 1, source: 0, value: 0}
+    program[5] = Command{code: OperationXorShift, target: 1, source: 0, value: 13}
+    program[6] = Command{code: OperationDecrement, target: 0, source: 0, value: 0}
+    program[7] = Command{code: OperationJumpIfNotZero, target: 0, source: 0, value: 3}
+    var slots = match (frame.NewArray(4, uint64.From(0)))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    mutable index at = 0
+    mutable uint64 executed = 0
+    loop
+    {
+        let command = program[at]
+        executed = executed + 1
+        let target = index.From(command.target)
+        if (command.code == OperationLoad)
+        {
+            slots[target] = command.value
+            at = at + 1
+        }
+        else if (command.code == OperationAdd)
+        {
+            slots[target] = slots[target].AddWrapping(slots[index.From(command.source)])
+            at = at + 1
+        }
+        else if (command.code == OperationMultiply)
+        {
+            slots[target] = slots[target].MultiplyWrapping(slots[index.From(command.source)])
+            at = at + 1
+        }
+        else if (command.code == OperationXorShift)
+        {
+            slots[target] = slots[target] ^ (slots[target] >> command.value)
+            at = at + 1
+        }
+        else if (command.code == OperationDecrement)
+        {
+            slots[target] = slots[target].SubtractWrapping(1)
+            at = at + 1
+        }
+        else if (command.code == OperationJumpIfNotZero)
+        {
+            if (slots[target] != 0)
+            {
+                at = index.From(command.value)
+            }
+            else
+            {
+                at = at + 1
+            }
+        }
+        else
+        {
+            break
+        }
+    }
+    return slots[1].AddWrapping(executed)
+}
+
+struct Node
+{
+    uint32 left
+    uint32 right
+    uint64 value
+}
+
+/// Строит поддерево в `pool` начиная с места `used`; ответ — сколько узлов занято теперь.
+function index BuildTree(exclusive Array<Node> pool, index used, uint32 depth, uint64 value)
+{
+    let place = used
+    mutable index next = used + 1
+    pool[place].value = value
+    if (depth > 0)
+    {
+        pool[place].left = uint32.FromWrapping(next)
+        next = BuildTree(pool, next, depth - 1, value * 2)
+        pool[place].right = uint32.FromWrapping(next)
+        next = BuildTree(pool, next, depth - 1, value * 2 + 1)
+    }
+    return next
+}
+
+function uint64 SumTree(shared Array<Node> pool, uint32 place)
+{
+    if (place == 0xFFFFFFFF)
+    {
+        return 0
+    }
+    let node = pool[index.From(place)]
+    return node.value + SumTree(pool, node.left) + SumTree(pool, node.right)
+}
+
+/// 14. Дерево: 65 535 узлов, выделенных по одному; сумма по обходу.
+function uint64 Tree(shared Region frame)
+{
+    let leaf = Node{left: 0xFFFFFFFF, right: 0xFFFFFFFF, value: 0}
+    var pool = match (frame.NewArray(65536, leaf))
+    {
+        Ok(created) => created
+        Error(_) => return 0
+    }
+    let used = BuildTree(pool, 0, 15, 1)
+    return SumTree(pool, 0) + uint64.From(used)
+}
+
+benchmark SieveOfPrimes
+{
+    region frame capacity 4 * 1024 * 1024
+    {
+        Benchmark.Keep(Sieve(frame))
+    }
+}
+
+benchmark MatrixProducts
+{
+    region frame capacity 1024 * 1024
+    {
+        Benchmark.Keep(MatrixProduct(frame))
+    }
+}
+
+benchmark BodySteps
+{
+    region frame capacity 64 * 1024
+    {
+        Benchmark.Keep(Bodies(frame))
+    }
+}
+
+benchmark FibonacciCalls
+{
+    Benchmark.Keep(Fibonacci(30))
+}
+
+benchmark HashTables
+{
+    region frame capacity 2 * 1024 * 1024
+    {
+        Benchmark.Keep(HashTable(frame))
+    }
+}
+
+benchmark TextScans
+{
+    region frame capacity 1024 * 1024
+    {
+        Benchmark.Keep(TextScan(frame))
+    }
+}
+
+benchmark BinarySearches
+{
+    region frame capacity 1024 * 1024
+    {
+        Benchmark.Keep(BinarySearch(frame))
+    }
+}
+
+benchmark QuickSorts
+{
+    region frame capacity 1024 * 1024
+    {
+        Benchmark.Keep(QuickSort(frame))
+    }
+}
+
+benchmark CollatzChains
+{
+    Benchmark.Keep(Collatz())
+}
+
+benchmark BitMixes
+{
+    Benchmark.Keep(BitMix())
+}
+
+benchmark FloatArraySums
+{
+    region frame capacity 1024 * 1024
+    {
+        Benchmark.Keep(FloatArrays(frame))
+    }
+}
+
+benchmark LifeGenerations
+{
+    region frame capacity 1024 * 1024
+    {
+        Benchmark.Keep(Life(frame))
+    }
+}
+
+benchmark VirtualMachines
+{
+    region frame capacity 64 * 1024
+    {
+        Benchmark.Keep(VirtualMachine(frame))
+    }
+}
+
+benchmark TreeNodes
+{
+    region frame capacity 4 * 1024 * 1024
+    {
+        Benchmark.Keep(Tree(frame))
+    }
+}
+
+public may_block function int32 Main()
+{
+    region frame capacity 32 * 1024 * 1024
+    {
+        Console.PrintLine(Sieve(frame))
+        Console.PrintLine(MatrixProduct(frame))
+        Console.PrintLine(Bodies(frame))
+        Console.PrintLine(Fibonacci(30))
+        Console.PrintLine(HashTable(frame))
+        Console.PrintLine(TextScan(frame))
+        Console.PrintLine(BinarySearch(frame))
+        Console.PrintLine(QuickSort(frame))
+        Console.PrintLine(Collatz())
+        Console.PrintLine(BitMix())
+        Console.PrintLine(FloatArrays(frame))
+        Console.PrintLine(Life(frame))
+        Console.PrintLine(VirtualMachine(frame))
+        Console.PrintLine(Tree(frame))
+    }
+    return 0
+}

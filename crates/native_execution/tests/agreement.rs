@@ -1231,6 +1231,81 @@ fn values_live_through_inner_loops_give_their_registers_to_them() {
 }
 
 #[test]
+fn new_loop_state_waits_for_the_last_read_of_the_old() {
+    // `next` вычислено, пока старое `x` ещё читается: команда `next` переносится ниже этого
+    // чтения и занимает регистр `x` (без пересылки на каждом шаге). Ответы — те же.
+    let module = compile_one(&[
+        "function uint32 Escape(float32 real)",
+        "{",
+        "    let imaginary = real * 0.5",
+        "    var x = 0.0",
+        "    var y = 0.0",
+        "    var count = uint32.From(0)",
+        "    while (count < 50 && x * x + y * y <= 4.0) maximum_iterations 50",
+        "    {",
+        "        let next = x * x - y * y + real",
+        "        y = 2.0 * x * y + imaginary",
+        "        x = next",
+        "        count = count + 1",
+        "    }",
+        "    return count",
+        "}",
+        "",
+        "function uint64 Mix(uint64 seed)",
+        "{",
+        "    mutable uint64 a = seed",
+        "    mutable uint64 b = seed ^ 12345",
+        "    mutable uint64 c = seed.MultiplyWrapping(7)",
+        "    for (index step in 0..20)",
+        "    {",
+        "        let next = (a ^ c).MultiplyWrapping(31)",
+        "        c = c.AddWrapping(a >> 3)",
+        "        b = b ^ (a << 5) ^ c",
+        "        a = next",
+        "    }",
+        "    return a ^ b ^ c",
+        "}",
+    ]);
+    let points = floats(&[-2.0, -1.5, -0.75, -0.5, -0.1, 0.0, 0.25, 0.3, 0.5, 1.0]);
+    assert_eq!(assert_agreement(&module, "game.Escape", &points), 10);
+    let seeds = integers(&[0, 1, 2, 3, 17, 1000, 123456789, 9876543210]);
+    assert_eq!(assert_agreement(&module, "game.Mix", &seeds), 8);
+    // В теле цикла `Escape` оба новых значения (`y` и `x`) стоят после удвоения старого `x`.
+    let escape = &module.functions[module.function_by_name("game.Escape").expect("Escape").0];
+    let float_sum =
+        |instruction: &intermediate_representation::Instruction| match instruction.operation {
+            intermediate_representation::Operation::Binary {
+                operator: intermediate_representation::BinaryOperator::Add,
+                left,
+                right,
+                ..
+            } if escape.value_types[instruction.result.0]
+                == intermediate_representation::IrType::Float32 =>
+            {
+                Some(left == right)
+            }
+            _ => None,
+        };
+    let sums_after_doubling = escape
+        .blocks
+        .iter()
+        .find_map(|block| {
+            let doubling = block
+                .instructions
+                .iter()
+                .position(|instruction| float_sum(instruction) == Some(true))?;
+            Some(
+                block.instructions[doubling + 1..]
+                    .iter()
+                    .filter(|instruction| float_sum(instruction) == Some(false))
+                    .count(),
+            )
+        })
+        .expect("the loop doubles `x`");
+    assert_eq!(sums_after_doubling, 2);
+}
+
+#[test]
 fn indices_below_the_length_of_a_constant_table_need_no_check() {
     // Постоянная таблица из 4 элементов: `x & 3`, `(x >> 62)`, `x % 4` в неё всегда
     // попадают, `x & 7` — нет.
