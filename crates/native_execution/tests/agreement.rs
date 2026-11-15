@@ -1231,6 +1231,43 @@ fn values_live_through_inner_loops_give_their_registers_to_them() {
 }
 
 #[test]
+fn indices_below_the_length_of_a_constant_table_need_no_check() {
+    // Постоянная таблица из 4 элементов: `x & 3`, `(x >> 62)`, `x % 4` в неё всегда
+    // попадают, `x & 7` — нет.
+    let module = compile_one(&[
+        "constant Array<int64> Table = [5, 7, 9, 11]",
+        "",
+        "function int64 Masked(uint64 x)",
+        "{",
+        "    let table = Table",
+        "    return table[index.From(x & 3)] + table[index.From(x >> 62)] * 10 + table[index.From(x % 4)] * 100",
+        "}",
+        "",
+        "function int64 Wide(uint64 x)",
+        "{",
+        "    let table = Table",
+        "    return table[index.From(x & 7)]",
+        "}",
+        "",
+        "function int64 Bytes(uint8 byte)",
+        "{",
+        "    let table = Table",
+        "    return table[index.From(byte >> 6)]",
+        "}",
+    ]);
+    assert_eq!(bounds_checks(&module, "game.Masked"), (3, 0));
+    assert_eq!(bounds_checks(&module, "game.Wide"), (0, 1));
+    assert_eq!(bounds_checks(&module, "game.Bytes"), (1, 0));
+    let values = integers(&[0, 1, 2, 3, 5, 6, 7, 1000, 9223372036854775807]);
+    assert_eq!(assert_agreement(&module, "game.Masked", &values), 9);
+    assert_eq!(assert_agreement(&module, "game.Wide", &values), 5);
+    assert_eq!(
+        assert_agreement(&module, "game.Bytes", &integers(&[0, 63, 64, 128, 255])),
+        5
+    );
+}
+
+#[test]
 fn bounds_checks_follow_from_earlier_checks() {
     let module = compile_one(&[
         "constant Array<int64> Numbers = [5, 7, 9, 11]",
@@ -1284,8 +1321,8 @@ fn bounds_checks_follow_from_earlier_checks() {
     ]);
     // Выбор из двух проверенных номеров — без проверки.
     assert_eq!(bounds_checks(&module, "game.PickLarger"), (1, 2));
-    // `% count` меньше `count`; `(x / 2) & 1` проверяется: про `x` ничего не известно.
-    assert_eq!(bounds_checks(&module, "game.Wrapped"), (1, 1));
+    // `% count` меньше `count`; `(x / 2) & 1` не больше 1 — меньше длины постоянной таблицы.
+    assert_eq!(bounds_checks(&module, "game.Wrapped"), (2, 0));
     // Условие перед циклом верно и на каждом его шаге.
     assert_eq!(bounds_checks(&module, "game.GuardedLoop"), (1, 0));
     // `hole` — либо `start`, либо `child`: оба проверены.

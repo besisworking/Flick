@@ -18,6 +18,10 @@
 //! - `x & y`, `x >> y`, `x / y` (без знака не больше `x`) и `x % y` (меньше `y`) получают
 //!   факт своего операнда, `x % A.count` — факт `(_, A)`.
 //!
+//! У постоянного массива число элементов известно при сборке: номер, который его меньше
+//! (`table[(crc ^ byte) & 0xFF]` у таблицы из 256 элементов, `x >> 62` у таблицы из 4,
+//! `x % n`), проверки не требует.
+//!
 //! Так обращения к выбранному потомку в пирамиде (`values[child]` после сравнения
 //! `values[child]` и `values[child + 1]`) и к «дыре», которая сама — прошлый выбранный
 //! потомок, идут без проверки.
@@ -211,6 +215,82 @@ pub fn remove_proven_bounds_checks(function: &mut Function) -> bool {
     is_changed
 }
 
+/// Номер меньше числа элементов массива, которое известно при сборке (постоянный массив):
+/// `table[(crc ^ byte) & 0xFF]` у таблицы из 256 элементов не выходит за границы.
+fn fits_known_count(
+    definitions: &HashMap<ValueId, &Operation>,
+    value_types: &[IrType],
+    array: ValueId,
+    index: ValueId,
+) -> bool {
+    let Some(Operation::ConstantArray { elements }) = definitions.get(&array) else {
+        return false;
+    };
+    largest_value(definitions, value_types, index, 0)
+        .is_some_and(|largest| largest < elements.len() as u128)
+}
+
+/// Наибольшее значение целого без знака по его определению (без знака: `x & y` — не больше
+/// меньшего, `x >> c`, `x % c`, расширение узкого, чтение узкого), если оно известно.
+fn largest_value(
+    definitions: &HashMap<ValueId, &Operation>,
+    value_types: &[IrType],
+    value: ValueId,
+    depth: usize,
+) -> Option<u128> {
+    let IrType::Integer(integer) = value_types[value.0] else {
+        return None;
+    };
+    if integer.is_signed || depth > 8 {
+        return None;
+    }
+    let by_type = if integer.bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << integer.bits) - 1
+    };
+    let largest = |operand: ValueId| largest_value(definitions, value_types, operand, depth + 1);
+    let known = match definitions.get(&value) {
+        Some(Operation::Constant(intermediate_representation::Constant::Integer(bits))) => {
+            u128::try_from(*bits).ok()
+        }
+        Some(Operation::Binary {
+            operator: BinaryOperator::BitwiseAnd,
+            left,
+            right,
+            ..
+        }) => match (largest(*left), largest(*right)) {
+            (Some(first), Some(second)) => Some(first.min(second)),
+            (Some(only), None) | (None, Some(only)) => Some(only),
+            (None, None) => None,
+        },
+        Some(Operation::Binary {
+            operator: BinaryOperator::ShiftRight,
+            left,
+            right,
+            ..
+        }) => match definitions.get(right) {
+            Some(Operation::Constant(intermediate_representation::Constant::Integer(shift)))
+                if (0..128).contains(shift) =>
+            {
+                Some(largest(*left).unwrap_or(by_type) >> *shift)
+            }
+            _ => None,
+        },
+        Some(Operation::Binary {
+            operator: BinaryOperator::Remainder,
+            right,
+            ..
+        }) => largest(*right).map(|divisor| divisor.saturating_sub(1)),
+        Some(Operation::Convert { value: source, .. }) => match value_types[source.0] {
+            IrType::Integer(from) if !from.is_signed => largest(*source),
+            _ => None,
+        },
+        _ => None,
+    };
+    Some(known.unwrap_or(by_type).min(by_type))
+}
+
 /// Добавляет факты команд блока по порядку: после проверенного обращения `values[x]`
 /// программа идёт дальше, только если `x < count`; выбор из двух значений с фактом, `x & y`,
 /// `x >> y`, `x / y` (без знака — не больше `x`) и `x % count` тоже меньше `count`.
@@ -234,7 +314,9 @@ fn after_instructions(
         let result = instruction.result;
         match &instruction.operation {
             Operation::ArrayElementAddress { array, index } => {
-                on_access(number, facts.contains(&(*index, *array)));
+                let is_known = facts.contains(&(*index, *array))
+                    || fits_known_count(definitions, value_types, *array, *index);
+                on_access(number, is_known);
                 facts.insert((*index, *array));
             }
             Operation::ArrayElementAddressInside { array, index } => {

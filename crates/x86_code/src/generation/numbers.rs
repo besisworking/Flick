@@ -406,13 +406,12 @@ impl FunctionGenerator<'_> {
             BinaryOperator::BitwiseAnd => ArithmeticOperation::And,
             BinaryOperator::BitwiseOr => ArithmeticOperation::Or,
             BinaryOperator::BitwiseXor => ArithmeticOperation::Xor,
-            // `imul` со знаком; без знака 64 бита — сдвиг на степень двойки или `mul` (общий
-            // путь).
-            BinaryOperator::Multiply if integer.is_signed || !is_wide => {
-                ArithmeticOperation::Compare
-            }
+            // На степень двойки без проверки (любое) и с проверкой (без знака 64 бита) —
+            // сдвиг; остальное — `imul` (младшие биты у всех одни), кроме проверки без знака
+            // 64 бит — там `mul` (общий путь).
             BinaryOperator::Multiply
-                if matches!(mode, ArithmeticMode::Checked | ArithmeticMode::Wrapping)
+                if (mode == ArithmeticMode::Wrapping
+                    || (mode == ArithmeticMode::Checked && !integer.is_signed && is_wide))
                     && self
                         .constant_of(right)
                         .is_some_and(|bits| bits > 0 && (bits as u64).is_power_of_two()) =>
@@ -440,8 +439,16 @@ impl FunctionGenerator<'_> {
                         shift,
                     );
                 }
+                if mode == ArithmeticMode::Wrapping {
+                    self.normalize(target, integer);
+                }
                 self.store(result, target)?;
                 return Ok(true);
+            }
+            BinaryOperator::Multiply
+                if integer.is_signed || !is_wide || mode == ArithmeticMode::Wrapping =>
+            {
+                ArithmeticOperation::Compare
             }
             _ => return Ok(false),
         };

@@ -2365,16 +2365,16 @@ fn fused_compares(
                 | ValueClass::Composite
         )
     };
-    // Целое сравнение, которое нужно только условием нескольким `select` своего блока
-    // (выбор номера и выбор значения по нему): `cmp` + `cmov` у каждого. Операнды сравнения
-    // доживают до последнего из них.
+    // Целое сравнение, которое нужно только условием `select` своего блока (одному не сразу
+    // за ним или нескольким: выбор номера и выбор значения по нему): `cmp` + `cmov` у
+    // каждого. Операнды сравнения доживают до последнего из них.
     for (block_index, block) in function.blocks.iter().enumerate() {
         for (number, instruction) in block.instructions.iter().enumerate() {
             let Operation::Compare { left, right, .. } = &instruction.operation else {
                 continue;
             };
             let condition = instruction.result;
-            if uses[condition.0] < 2
+            if uses[condition.0] == 0
                 || !matches!(
                     classes[left.0],
                     ValueClass::Integer(_) | ValueClass::Boolean | ValueClass::Address
