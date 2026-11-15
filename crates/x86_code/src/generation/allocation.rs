@@ -88,14 +88,18 @@ pub(super) struct Allocation {
 /// через вызов: функции среды (System V) и свои функции меняют все регистры SIMD.
 /// `clobbers` — рабочие регистры, которые пишет код каждого места (`clobbers`): значение
 /// получает рабочий регистр, только если ни одно место на его отрезках его не пишет.
+/// `extra_operands` — что команда (блок, номер) читает сверх своих операндов (массив и
+/// номер слитого с ней адреса элемента).
 pub(super) fn allocate_registers(
     function: &Function,
     classes: &[ValueClass],
     excluded: &[bool],
     clobbers: &[u8],
+    extra_operands: &std::collections::HashMap<(usize, usize), Vec<ValueId>>,
 ) -> Allocation {
     let value_count = classes.len();
-    let (intervals, mut ranges, calls, live_in) = live_intervals(function, classes, value_count);
+    let (intervals, mut ranges, calls, live_in) =
+        live_intervals(function, classes, value_count, extra_operands);
     // Дыры в циклах, где регистров не хватает (`loop_holes`).
     let is_general = |class: ValueClass| {
         matches!(
@@ -225,11 +229,19 @@ pub(super) fn allocate_registers(
             registers: &registers,
             vector_registers: &vector_registers,
             intervals: &intervals,
+            ranges: &ranges,
             calls: &calls,
             clobbers,
         });
-    let (hole_stores, hole_reloads) =
-        needed_holes(function, &holes, &registers, &ranges, clobbers, &calls);
+    let (hole_stores, hole_reloads) = needed_holes(
+        function,
+        &holes,
+        &registers,
+        &ranges,
+        clobbers,
+        &calls,
+        &loop_registers,
+    );
     Allocation {
         registers,
         vector_registers,
@@ -242,8 +254,9 @@ pub(super) fn allocate_registers(
 }
 
 /// Записи и чтения дыр, которые нужны: у значения есть регистр, и внутри цикла его
-/// занимает другое значение, пишет код какого-то места или меняет вызов. Иначе регистр
-/// держит значение через весь цикл и так.
+/// занимает другое значение (в том числе на время внутреннего цикла, `loop_registers`),
+/// пишет код какого-то места или меняет вызов. Иначе регистр держит значение через весь
+/// цикл и так.
 #[allow(clippy::type_complexity)]
 fn needed_holes(
     function: &Function,
@@ -252,6 +265,7 @@ fn needed_holes(
     ranges: &[Vec<(usize, usize)>],
     clobbers: &[u8],
     calls: &[usize],
+    loop_registers: &[super::loop_registers::LoopRegister],
 ) -> (
     Vec<Vec<ValueId>>,
     std::collections::HashMap<(usize, usize), Vec<ValueId>>,
@@ -306,7 +320,26 @@ fn needed_holes(
             });
         let is_called =
             CALL_CLOBBERED.contains(&register) && calls.iter().any(|call| inside(*call));
-        if !(is_taken || is_written || is_called) {
+        // Регистр на время цикла внутри дыры (от перехода в цикл до его конца).
+        let is_lent = loop_registers.iter().any(|loop_register| {
+            let held = match loop_register.place {
+                super::loop_registers::LoopPlace::General(held)
+                | super::loop_registers::LoopPlace::ArrayData(held) => held,
+                super::loop_registers::LoopPlace::Vector(_) => return false,
+            };
+            let first = loop_register
+                .entries
+                .iter()
+                .map(|entry| block_places(*entry).1)
+                .min()
+                .unwrap_or(block_places(loop_register.first_block).0);
+            let last = block_places(loop_register.last_block).1;
+            held == register
+                && places
+                    .iter()
+                    .any(|(start, end)| *start <= last && first <= *end)
+        });
+        if !(is_taken || is_written || is_called || is_lent) {
             continue;
         }
         for entry in &hole.entries {
@@ -789,6 +822,7 @@ fn live_intervals(
     function: &Function,
     classes: &[ValueClass],
     value_count: usize,
+    extra_operands: &std::collections::HashMap<(usize, usize), Vec<ValueId>>,
 ) -> (
     Vec<Option<(usize, usize)>>,
     Vec<Vec<(usize, usize)>>,
@@ -830,7 +864,15 @@ fn live_intervals(
             if calls_function(function, classes, &instruction.operation) {
                 calls.push(at);
             }
-            for operand in instruction.operation.operands() {
+            let extra = extra_operands
+                .get(&(index, number))
+                .map_or(&[][..], Vec::as_slice);
+            for operand in instruction
+                .operation
+                .operands()
+                .into_iter()
+                .chain(extra.iter().copied())
+            {
                 if !has(&killed[index], operand.0) {
                     set(&mut generated[index], operand);
                 }
@@ -910,7 +952,15 @@ fn live_intervals(
         }
         for (number, instruction) in block.instructions.iter().enumerate() {
             let at = starts[index] + 1 + number;
-            for operand in instruction.operation.operands() {
+            let extra = extra_operands
+                .get(&(index, number))
+                .map_or(&[][..], Vec::as_slice);
+            for operand in instruction
+                .operation
+                .operands()
+                .into_iter()
+                .chain(extra.iter().copied())
+            {
                 note(operand.0, at);
             }
             note(instruction.result.0, at);

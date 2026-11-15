@@ -186,8 +186,11 @@ impl<'a> FunctionGenerator<'a> {
                 }
             }
         }
-        let fused = fused_compares(function, &classes);
-        let folded = folded_addresses(function, layout, &classes);
+        let (fused, fused_reads) = fused_compares(function, &classes);
+        let (folded, mut extra_operands) = folded_addresses(function, layout, &classes);
+        for (place, values) in fused_reads {
+            extra_operands.entry(place).or_default().extend(values);
+        }
         let scaled = scaled_products(function, &classes, &constants);
         let excluded: Vec<bool> = (0..classes.len())
             .map(|value| {
@@ -209,8 +212,13 @@ impl<'a> FunctionGenerator<'a> {
         for (clobber, extra) in clobbers.iter_mut().zip(extra_clobbers) {
             *clobber |= extra;
         }
-        let allocation =
-            super::allocation::allocate_registers(function, &classes, &excluded, &clobbers);
+        let allocation = super::allocation::allocate_registers(
+            function,
+            &classes,
+            &excluded,
+            &clobbers,
+            &extra_operands,
+        );
         let mut block_starts = Vec::with_capacity(function.blocks.len());
         let mut start = 0;
         for block in &function.blocks {
@@ -330,6 +338,69 @@ impl<'a> FunctionGenerator<'a> {
         })
     }
 
+    /// Порядок вывода блоков: по номерам, но блок, в который ведёт только переход из
+    /// только что выведенного, идёт сразу за ним (переход в него — провал без `jmp`:
+    /// обратный переход цикла сразу за ветвлением, а не прыжок на него). Блоки-остановки
+    /// (холодные) — в конце, чтобы горячий путь шёл подряд и не перепрыгивал через вызов
+    /// остановки.
+    fn block_order(&self, is_cold: &dyn Fn(usize) -> bool) -> Vec<usize> {
+        let blocks = &self.function.blocks;
+        let count = blocks.len();
+        let emitted = |index: usize| self.forwarded[index] == index;
+        // Куда на деле ведут переходы блока (через ступеньки) — кроме переходов с кусочком
+        // чтений дыр: в них не провалиться.
+        let successors = |index: usize| -> Vec<usize> {
+            let targets = match &blocks[index].terminator {
+                Terminator::Branch {
+                    if_true, if_false, ..
+                } => vec![*if_false, *if_true],
+                terminator => terminator.targets(),
+            };
+            targets
+                .into_iter()
+                .filter(|target| !self.edge_stubs.contains_key(&(index, target.0)))
+                .map(|target| self.forwarded[target.0])
+                .collect()
+        };
+        let mut incoming = vec![0usize; count];
+        for index in (0..count).filter(|index| emitted(*index)) {
+            for target in blocks[index].terminator.targets() {
+                incoming[self.forwarded[target.0]] += 1;
+            }
+        }
+        let depth = super::allocation::loop_depths(self.function);
+        let mut placed = vec![false; count];
+        let mut order = Vec::with_capacity(count);
+        for start in 0..count {
+            if placed[start] || !emitted(start) || is_cold(start) {
+                continue;
+            }
+            let mut current = start;
+            loop {
+                placed[current] = true;
+                order.push(current);
+                // Из подходящих — тот, что глубже в циклах (тело, а не выход), затем
+                // раньше по номеру.
+                let next = successors(current)
+                    .into_iter()
+                    .filter(|target| {
+                        !placed[*target]
+                            && *target != 0
+                            && emitted(*target)
+                            && !is_cold(*target)
+                            && incoming[*target] == 1
+                    })
+                    .min_by_key(|target| (std::cmp::Reverse(depth[*target]), *target));
+                match next {
+                    Some(target) => current = target,
+                    None => break,
+                }
+            }
+        }
+        order.extend((0..count).filter(|index| emitted(*index) && is_cold(*index)));
+        order
+    }
+
     /// Пишет значения с дырой в цикле в их ячейки (перед входом в цикл).
     fn store_hole_values(&mut self, index: usize) -> GenerationResult<()> {
         for value in self.hole_stores[index].clone() {
@@ -434,11 +505,7 @@ impl<'a> FunctionGenerator<'a> {
                     Terminator::Trap(_) | Terminator::Unreachable
                 )
         };
-        let emitted = |index: &usize| self.forwarded[*index] == *index;
-        let order: Vec<usize> = (0..blocks.len())
-            .filter(|index| emitted(index) && !is_cold(*index))
-            .chain((0..blocks.len()).filter(|index| emitted(index) && is_cold(*index)))
-            .collect();
+        let order = self.block_order(&is_cold);
         for (place, &index) in order.iter().enumerate() {
             let block = &self.function.blocks[index];
             let next = order.get(place + 1).map(|later| self.blocks[*later]);
@@ -2096,13 +2163,21 @@ fn integer_constants(function: &Function, classes: &[ValueClass]) -> Vec<Option<
 
 /// Сравнения целых, `boolean` и адресов, которые стоят последними в блоке и нужны только
 /// его ветвлению.
-/// Адреса элементов, которые читает или пишет только следующая команда (простое
-/// значение, элемент в 1, 2, 4 или 8 байт): такой адрес сливается с командой памяти.
+/// Адреса элементов, которые читает или пишет только одна команда памяти того же блока
+/// (простое значение, элемент в 1, 2, 4 или 8 байт): такой адрес сливается с ней. Адрес с
+/// проверкой — только у следующей команды (проверка не переезжает через другие команды);
+/// доказанный (`inside`) — и у более поздней: `values[hole] = values[child]` пишет прямо
+/// в `[данные + hole·4]`. Тогда массив и номер читает эта команда — им нужно дожить до неё
+/// (второй ответ: место команды → значения, которые она читает сверх своих операндов).
+#[allow(clippy::type_complexity)]
 fn folded_addresses(
     function: &Function,
     layout: &DataLayout,
     classes: &[ValueClass],
-) -> Vec<Option<(ValueId, ValueId, bool)>> {
+) -> (
+    Vec<Option<(ValueId, ValueId, bool)>>,
+    std::collections::HashMap<(usize, usize), Vec<ValueId>>,
+) {
     let mut uses = vec![0usize; classes.len()];
     for block in &function.blocks {
         for instruction in &block.instructions {
@@ -2125,14 +2200,16 @@ fn folded_addresses(
         )
     };
     let mut folded = vec![None; classes.len()];
-    for block in &function.blocks {
-        for pair in block.instructions.windows(2) {
-            let (array, index, checked) = match &pair[0].operation {
+    let mut extra_operands: std::collections::HashMap<(usize, usize), Vec<ValueId>> =
+        std::collections::HashMap::new();
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for (number, instruction) in block.instructions.iter().enumerate() {
+            let (array, index, checked) = match &instruction.operation {
                 Operation::ArrayElementAddress { array, index } => (*array, *index, true),
                 Operation::ArrayElementAddressInside { array, index } => (*array, *index, false),
                 _ => continue,
             };
-            let address = pair[0].result;
+            let address = instruction.result;
             if uses[address.0] != 1 {
                 continue;
             }
@@ -2142,19 +2219,41 @@ fn folded_addresses(
             if crate::encoding::Scale::of_size(layout.layout_of(element_type).size).is_none() {
                 continue;
             }
-            let fits = match &pair[1].operation {
-                Operation::Load { pointer } => *pointer == address && is_plain(pair[1].result),
+            let Some(user) = (number + 1..block.instructions.len()).find(|later| {
+                block.instructions[*later]
+                    .operation
+                    .operands()
+                    .contains(&address)
+            }) else {
+                continue;
+            };
+            if checked && user != number + 1 {
+                continue;
+            }
+            let fits = match &block.instructions[user].operation {
+                Operation::Load { pointer } => {
+                    *pointer == address && is_plain(block.instructions[user].result)
+                }
                 Operation::Store { pointer, value } => {
                     *pointer == address && *value != address && is_plain(*value)
                 }
                 _ => false,
             };
-            if fits {
-                folded[address.0] = Some((array, index, checked));
+            if !fits {
+                continue;
+            }
+            folded[address.0] = Some((array, index, checked));
+            // Следующей команде продлевать не нужно: результат чтения может занять регистр
+            // номера (адрес читается до записи ответа), а больше там никто не начинается.
+            if user != number + 1 {
+                extra_operands
+                    .entry((block_index, user))
+                    .or_default()
+                    .extend([array, index]);
             }
         }
     }
-    folded
+    (folded, extra_operands)
 }
 
 /// Произведения 64-битного целого на 2, 4 или 8 без проверки переполнения, которые нужны
@@ -2233,7 +2332,16 @@ fn scaled_products(
     scaled
 }
 
-fn fused_compares(function: &Function, classes: &[ValueClass]) -> Vec<bool> {
+/// Второй ответ — что команда (блок, номер) читает сверх своих операндов: операнды
+/// сравнения, слитого с несколькими `select`, читает каждый из них.
+#[allow(clippy::type_complexity)]
+fn fused_compares(
+    function: &Function,
+    classes: &[ValueClass],
+) -> (
+    Vec<bool>,
+    std::collections::HashMap<(usize, usize), Vec<ValueId>>,
+) {
     let mut uses = vec![0usize; classes.len()];
     for block in &function.blocks {
         for instruction in &block.instructions {
@@ -2246,6 +2354,73 @@ fn fused_compares(function: &Function, classes: &[ValueClass]) -> Vec<bool> {
         }
     }
     let mut fused = vec![false; classes.len()];
+    let mut reads: std::collections::HashMap<(usize, usize), Vec<ValueId>> =
+        std::collections::HashMap::new();
+    let is_general = |class: ValueClass| {
+        matches!(
+            class,
+            ValueClass::Integer(_)
+                | ValueClass::Boolean
+                | ValueClass::Address
+                | ValueClass::Composite
+        )
+    };
+    // Целое сравнение, которое нужно только условием нескольким `select` своего блока
+    // (выбор номера и выбор значения по нему): `cmp` + `cmov` у каждого. Операнды сравнения
+    // доживают до последнего из них.
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for (number, instruction) in block.instructions.iter().enumerate() {
+            let Operation::Compare { left, right, .. } = &instruction.operation else {
+                continue;
+            };
+            let condition = instruction.result;
+            if uses[condition.0] < 2
+                || !matches!(
+                    classes[left.0],
+                    ValueClass::Integer(_) | ValueClass::Boolean | ValueClass::Address
+                )
+            {
+                continue;
+            }
+            let users: Vec<usize> = (number + 1..block.instructions.len())
+                .filter(|later| {
+                    block.instructions[*later]
+                        .operation
+                        .operands()
+                        .contains(&condition)
+                })
+                .collect();
+            let are_selections = users.iter().all(|later| {
+                let user = &block.instructions[*later];
+                matches!(
+                    user.operation,
+                    Operation::Select { condition: chosen, if_true, if_false }
+                        if chosen == condition && if_true != condition && if_false != condition
+                ) && is_general(classes[user.result.0])
+            });
+            let count: usize = users
+                .iter()
+                .map(|later| {
+                    block.instructions[*later]
+                        .operation
+                        .operands()
+                        .iter()
+                        .filter(|operand| **operand == condition)
+                        .count()
+                })
+                .sum();
+            if !are_selections || count != uses[condition.0] {
+                continue;
+            }
+            fused[condition.0] = true;
+            for later in users.into_iter().filter(|later| *later != number + 1) {
+                reads
+                    .entry((block_index, later))
+                    .or_default()
+                    .extend([*left, *right]);
+            }
+        }
+    }
     // Сравнение, которое нужно только `select` сразу за ним: `cmp` + `cmov`.
     for block in &function.blocks {
         for pair in block.instructions.windows(2) {
@@ -2341,7 +2516,7 @@ fn fused_compares(function: &Function, classes: &[ValueClass]) -> Vec<bool> {
             }
         }
     }
-    fused
+    (fused, reads)
 }
 
 /// Раскладывает кадр: ячейки значений, места составных значений, промежуточное место

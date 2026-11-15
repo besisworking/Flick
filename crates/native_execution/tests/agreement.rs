@@ -1115,6 +1115,69 @@ fn scaled_sums_are_one_address_computation() {
 }
 
 #[test]
+fn one_comparison_serves_several_selections_and_late_stores() {
+    // Одно сравнение — условие двух `select` (меньшее и большее): `cmp` + `cmov` у
+    // каждого. Доказанный адрес `values[i]` считается до чтения соседа, а пишется после:
+    // запись сливается с ним (массив и номер доживают до записи).
+    let module = compile_one(&[
+        "function int64 Order(int64 first, int64 second)",
+        "{",
+        "    mutable int64 low = second",
+        "    mutable int64 high = first",
+        "    if (first < second)",
+        "    {",
+        "        low = first",
+        "        high = second",
+        "    }",
+        "    return low * 1000 + high",
+        "}",
+        "",
+        "function Result<int64, MemoryError> SpreadIn(index count)",
+        "{",
+        "    region scratch capacity 4096",
+        "    {",
+        "        var values = try scratch.NewArray(count, int64.From(3))",
+        "        for (index i in 0..values.count)",
+        "        {",
+        "            values[i] = int64.FromWrapping(i) * 7 - 20",
+        "        }",
+        "        for (index i in 0..values.count)",
+        "        {",
+        "            values[i] = values[(i + 1) % values.count] * 2 + values[i]",
+        "        }",
+        "        mutable int64 total = 0",
+        "        for (let value in values)",
+        "        {",
+        "            total = total.MultiplyWrapping(31).AddWrapping(value)",
+        "        }",
+        "        return ok(total)",
+        "    }",
+        "}",
+        "",
+        "function int64 Spread(index count)",
+        "{",
+        "    return match (SpreadIn(count))",
+        "    {",
+        "        Ok(total) => total",
+        "        Error(_) => -1",
+        "    }",
+        "}",
+    ]);
+    assert_eq!(
+        assert_agreement(
+            &module,
+            "game.Order",
+            &integer_pairs(&[-5, 0, 3, 3, 100, -100])
+        ),
+        36
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.Spread", &integers(&[1, 2, 3, 10, 57])),
+        5
+    );
+}
+
+#[test]
 fn values_live_through_inner_loops_give_their_registers_to_them() {
     // Внешнее состояние (`c`–`h`, `total`) живёт через внутренний цикл, но в нём не нужно:
     // внутри цикла его регистры берут значения цикла, на выходах (по условию и по `break`)

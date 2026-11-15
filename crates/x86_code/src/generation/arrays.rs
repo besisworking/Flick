@@ -193,15 +193,16 @@ impl FunctionGenerator<'_> {
             } => {
                 let width = byte_width(*width)?;
                 self.byte_run_address(*array, *index, width)?;
+                let target = self.register_of(result).unwrap_or(Register::Rax);
                 self.assembler
-                    .zero_extend(width, Register::Rax, Memory::at(Register::Rax, 0));
+                    .zero_extend(width, target, Memory::at(Register::Rax, 0));
                 if *big_endian {
-                    self.assembler.byte_swap(width, Register::Rax);
+                    self.assembler.byte_swap(width, target);
                 }
                 if let ValueClass::Integer(integer) = self.classes[result.0] {
-                    self.normalize(Register::Rax, integer);
+                    self.normalize(target, integer);
                 }
-                self.store(result, Register::Rax)?;
+                self.store(result, target)?;
             }
             Operation::WriteBytes {
                 array,
@@ -570,10 +571,12 @@ impl FunctionGenerator<'_> {
         index: ValueId,
         width: Width,
     ) -> GenerationResult<()> {
-        self.load(Register::Rsi, array)?;
+        // Ручка — из своего регистра или через `rdx` (рабочие `rsi`, `rdi`, `r11` могут
+        // держать значения).
+        let handle = self.address_register(array, Register::Rdx)?;
         self.load(Register::Rax, index)?;
         self.assembler
-            .load(Width::Quad, Register::Rcx, Memory::at(Register::Rsi, 8));
+            .load(Width::Quad, Register::Rcx, Memory::at(handle, 8));
         self.assembler.arithmetic_immediate(
             ArithmeticOperation::Subtract,
             Width::Quad,
@@ -592,7 +595,7 @@ impl FunctionGenerator<'_> {
             ArithmeticOperation::Add,
             Width::Quad,
             Register::Rax,
-            Memory::at(Register::Rsi, 0),
+            Memory::at(handle, 0),
         );
         Ok(())
     }

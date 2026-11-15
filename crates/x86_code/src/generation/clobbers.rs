@@ -250,6 +250,7 @@ fn instruction_clobbers(inputs: &Inputs, result: ValueId, operation: &Operation)
                 R11
             }
         }
+        Operation::ReadBytes { .. } | Operation::WriteBytes { .. } => 0,
         Operation::Load { .. } if is_simple(classes[result.0]) => 0,
         Operation::Store { value, .. } if is_simple(classes[value.0]) => 0,
         Operation::ExtractField { .. }

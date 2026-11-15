@@ -9,8 +9,8 @@ use runtime_interface::{FLOAT32_REMAINDER_NAME, FLOAT64_REMAINDER_NAME, RuntimeT
 use super::function::FunctionGenerator;
 use super::{GenerationResult, ValueClass};
 use crate::encoding::{
-    ArithmeticOperation, Condition, FloatKind, FloatOperation, Memory, Register, Rounding, Scale,
-    ShiftOperation, UnaryOperation, VectorRegister, Width,
+    ArithmeticOperation, Condition, FloatKind, FloatOperation, Location, Memory, Register,
+    Rounding, Scale, ShiftOperation, UnaryOperation, VectorRegister, Width,
 };
 
 const XMM0: VectorRegister = VectorRegister(0);
@@ -1242,6 +1242,33 @@ impl FunctionGenerator<'_> {
             };
             self.assembler
                 .conditional_move(take_second, Width::Quad, target, source);
+            return self.store(result, target);
+        }
+        // 64 бита: прямо из регистра (или ячейки) значения в регистр ответа.
+        if width == Width::Quad
+            && let MathFunction::CountOnes
+            | MathFunction::LeadingZeros
+            | MathFunction::TrailingZeros = function
+        {
+            let target = self.register_of(result).unwrap_or(Register::Rax);
+            let source: Location = match self.register_of(first) {
+                Some(register) => register.into(),
+                None if self.constant_of(first).is_some() => {
+                    self.load(target, first)?;
+                    target.into()
+                }
+                None => self.home(first)?.into(),
+            };
+            match function {
+                MathFunction::CountOnes => self.assembler.count_ones(Width::Quad, target, source),
+                MathFunction::LeadingZeros => {
+                    self.assembler
+                        .count_leading_zeros(Width::Quad, target, source);
+                }
+                _ => self
+                    .assembler
+                    .count_trailing_zeros(Width::Quad, target, source),
+            }
             return self.store(result, target);
         }
         self.load(Register::Rax, first)?;

@@ -53,6 +53,8 @@ pub(super) struct Inputs<'a> {
     pub(super) registers: &'a [Option<Register>],
     pub(super) vector_registers: &'a [Option<VectorRegister>],
     pub(super) intervals: &'a [Option<(usize, usize)>],
+    /// Отрезки жизни по блокам (с дырами).
+    pub(super) ranges: &'a [Vec<(usize, usize)>],
     pub(super) calls: &'a [usize],
     /// Рабочие регистры, которые пишет код каждого места (`clobbers`).
     pub(super) clobbers: &'a [u8],
@@ -118,16 +120,22 @@ pub(super) fn assign_loop_registers(inputs: &Inputs) -> Vec<LoopRegister> {
         }
         places
     };
-    // Занятость регистров: (начало, конец) значений с регистром на всю жизнь.
+    // Занятость регистров: отрезки жизни значений с регистром на всю жизнь (с дырами: где
+    // значение не живо, его регистр свободен — в том числе в дыре цикла, `loop_holes`).
     let mut general_busy: HashMap<Register, Vec<(usize, usize)>> = HashMap::new();
     let mut vector_busy: HashMap<VectorRegister, Vec<(usize, usize)>> = HashMap::new();
-    for (value, interval) in inputs.intervals.iter().enumerate() {
-        let Some(interval) = *interval else { continue };
+    for (value, value_ranges) in inputs.ranges.iter().enumerate() {
         if let Some(register) = inputs.registers[value] {
-            general_busy.entry(register).or_default().push(interval);
+            general_busy
+                .entry(register)
+                .or_default()
+                .extend(value_ranges.iter().copied());
         }
         if let Some(register) = inputs.vector_registers[value] {
-            vector_busy.entry(register).or_default().push(interval);
+            vector_busy
+                .entry(register)
+                .or_default()
+                .extend(value_ranges.iter().copied());
         }
     }
     // Кандидаты: (выгода, значение, область, начало, конец, вызовы внутри).
