@@ -130,14 +130,16 @@ impl FunctionGenerator<'_> {
     }
 
     /// Флаги: «равно» — число в регистре помещается в тип. Портит `r11`.
+    /// Сравнивает регистр с его расширением из младших битов типа (копия — в `rcx`: там, где
+    /// это зовут, `rcx` уже не нужен; рабочие `rsi`, `rdi`, `r11` могут держать значения).
     fn compare_with_extension(&mut self, register: Register, integer: IntegerType) {
         self.assembler
-            .move_register(Width::Quad, Register::R11, register);
-        self.normalize(Register::R11, integer);
+            .move_register(Width::Quad, Register::Rcx, register);
+        self.normalize(Register::Rcx, integer);
         self.assembler.arithmetic(
             ArithmeticOperation::Compare,
             Width::Quad,
-            Register::R11,
+            Register::Rcx,
             register,
         );
     }
@@ -150,6 +152,14 @@ impl FunctionGenerator<'_> {
         left: ValueId,
         right: ValueId,
     ) -> GenerationResult<()> {
+        // `k·x + y`, где произведение нужно только этому сложению, — одной `lea`.
+        if operator == BinaryOperator::Add && mode == ArithmeticMode::Wrapping {
+            for (product, other) in [(left, right), (right, left)] {
+                if let Some((multiplicand, scale)) = self.scaled[product.0] {
+                    return self.generate_scaled_add(result, multiplicand, scale, other);
+                }
+            }
+        }
         let integer = match self.classes[left.0] {
             ValueClass::Integer(integer) => integer,
             // `boolean` в побитовых действиях — целое из одного бита: те же команды.
@@ -272,6 +282,47 @@ impl FunctionGenerator<'_> {
         }
         self.store(result, target)?;
         Ok(true)
+    }
+
+    /// `scale·multiplicand + other` одной `lea` (`scaled_products`).
+    fn generate_scaled_add(
+        &mut self,
+        result: ValueId,
+        multiplicand: ValueId,
+        scale: u8,
+        other: ValueId,
+    ) -> GenerationResult<()> {
+        let target = self.register_of(result).unwrap_or(Register::Rax);
+        let index = match self.register_of(multiplicand) {
+            Some(register) => register,
+            None => {
+                self.load(Register::Rcx, multiplicand)?;
+                Register::Rcx
+            }
+        };
+        let address = match (self.constant_of(other), self.register_of(other)) {
+            // Только `2·x + c` (так решил `scaled_products`).
+            (Some(bits), _) => Memory::indexed(index, index, Scale::One, bits as i32),
+            (None, Some(base)) => {
+                let scale = match scale {
+                    2 => Scale::Two,
+                    4 => Scale::Four,
+                    _ => Scale::Eight,
+                };
+                Memory::indexed(base, index, scale, 0)
+            }
+            (None, None) => {
+                self.load(Register::Rax, other)?;
+                let scale = match scale {
+                    2 => Scale::Two,
+                    4 => Scale::Four,
+                    _ => Scale::Eight,
+                };
+                Memory::indexed(Register::Rax, index, scale, 0)
+            }
+        };
+        self.assembler.load_address(target, address);
+        self.store(result, target)
     }
 
     /// 64-битное сложение, вычитание константы и умножение на 2, 3, 5 или 9 без проверки
@@ -1165,6 +1216,34 @@ impl FunctionGenerator<'_> {
         second: Option<ValueId>,
     ) -> GenerationResult<()> {
         let width = Width::of_bits(integer.bits).expect("checked in class_of");
+        if let MathFunction::Minimum | MathFunction::Maximum = function {
+            let second = second.ok_or_else(|| format!("`{}` needs two values", function.name()))?;
+            // Прямо в регистре результата: `mov r, a; cmp r, b; cmova r, b` (`b` — из своего
+            // регистра).
+            let target = match self.register_of(result) {
+                Some(register) if self.register_of(second) != Some(register) => register,
+                _ => Register::Rax,
+            };
+            self.load(target, first)?;
+            let source = match self.register_of(second) {
+                Some(register) => register,
+                None => {
+                    self.load(Register::Rcx, second)?;
+                    Register::Rcx
+                }
+            };
+            self.assembler
+                .arithmetic(ArithmeticOperation::Compare, Width::Quad, target, source);
+            let take_second = match (function, integer.is_signed) {
+                (MathFunction::Minimum, true) => Condition::Greater,
+                (MathFunction::Minimum, false) => Condition::Above,
+                (_, true) => Condition::Less,
+                (_, false) => Condition::Below,
+            };
+            self.assembler
+                .conditional_move(take_second, Width::Quad, target, source);
+            return self.store(result, target);
+        }
         self.load(Register::Rax, first)?;
         match function {
             MathFunction::CountOnes => {
@@ -1207,29 +1286,6 @@ impl FunctionGenerator<'_> {
                 }
                 self.assembler
                     .count_trailing_zeros(Width::Quad, Register::Rax, Register::Rax);
-            }
-            MathFunction::Minimum | MathFunction::Maximum => {
-                let second =
-                    second.ok_or_else(|| format!("`{}` needs two values", function.name()))?;
-                self.load(Register::Rcx, second)?;
-                self.assembler.arithmetic(
-                    ArithmeticOperation::Compare,
-                    Width::Quad,
-                    Register::Rax,
-                    Register::Rcx,
-                );
-                let take_second = match (function, integer.is_signed) {
-                    (MathFunction::Minimum, true) => Condition::Greater,
-                    (MathFunction::Minimum, false) => Condition::Above,
-                    (_, true) => Condition::Less,
-                    (_, false) => Condition::Below,
-                };
-                self.assembler.conditional_move(
-                    take_second,
-                    Width::Quad,
-                    Register::Rax,
-                    Register::Rcx,
-                );
             }
             _ => return Err(format!("`{}` of integers", function.name())),
         }

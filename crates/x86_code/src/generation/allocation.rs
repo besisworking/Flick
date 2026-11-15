@@ -5,8 +5,10 @@
 //! вызовами); дробные и векторы — `xmm4`–`xmm15` (между вызовами). Это регистры,
 //! которые сохраняют обе системы (System V и Windows) — значит, их сохраняют и функции
 //! среды выполнения; свои функции сохраняют те из них, которые используют. Поэтому значение
-//! в регистре переживает любой вызов. Остальные регистры — рабочие у команд (`rax`, `rcx`,
-//! `rdx`, `rsi`, `rdi`, `r8`–`r11`) и никогда не держат значения между командами.
+//! в регистре переживает любой вызов. Рабочие регистры команд `rsi`, `rdi` и `r11` тоже
+//! держат значения — там, где их не пишет код ни одного места на отрезках значения
+//! (`clobbers`): так у простого кода между вызовами 11 регистров. `rax`, `rcx` и `rdx` —
+//! только рабочие и никогда не держат значения между командами.
 //!
 //! Время жизни значения — отрезки номеров команд по блокам, где оно живо (от входа в блок
 //! или определения до выхода или последнего чтения), с «дырами» между ними. Два значения
@@ -16,6 +18,10 @@
 //! не хватает, в памяти остаётся значение с самой редкой работой на длину жизни. Результат
 //! берёт, если можно, регистр операнда, который на нём кончается (`add r, x` без `mov`), или
 //! регистр, где его ждёт параметр блока (переход тогда ничего не пересылает).
+//!
+//! Значение, которое живёт через цикл, но внутри не нужно, там, где регистров не хватает,
+//! получает «дыру» на блоках цикла (`loop_holes`): внутри цикла его регистр берут другие,
+//! а само оно перед входом пишется в ячейку и на выходах читается обратно.
 //!
 //! Значение, которое живёт через вызовы, может взять и регистр, который вызов меняет
 //! (`r8`–`r10`, `xmm4`–`xmm15`): тогда перед каждым таким вызовом оно сохраняется в свою
@@ -28,6 +34,7 @@ use intermediate_representation::{
 };
 
 use super::ValueClass;
+use super::clobbers::{ALL_SCRATCH, SCRATCH_ALLOCATABLE};
 use crate::encoding::{Register, VectorRegister};
 
 /// Регистры для значений — те, что сохраняют все.
@@ -68,6 +75,10 @@ pub(super) struct Allocation {
     pub(super) preserved: std::collections::HashMap<(usize, usize), Vec<ValueId>>,
     /// Значения из памяти с регистром на время цикла (`loop_registers`).
     pub(super) loop_registers: Vec<super::loop_registers::LoopRegister>,
+    /// Дыры в циклах (`loop_holes`): по блоку — значения, которые перед его переходом
+    /// пишутся в ячейку; по переходу (откуда, куда) — которые на нём читаются из ячейки.
+    pub(super) hole_stores: Vec<Vec<ValueId>>,
+    pub(super) hole_reloads: std::collections::HashMap<(usize, usize), Vec<ValueId>>,
     /// Живые на входе каждого блока (биты по номерам значений).
     pub(super) live_in: Vec<Vec<u64>>,
 }
@@ -75,13 +86,38 @@ pub(super) struct Allocation {
 /// Раскладывает значения по регистрам. Значения из `excluded` (константы, слитые
 /// сравнения) регистра не получают. Дробные получают регистр SIMD, только если не живут
 /// через вызов: функции среды (System V) и свои функции меняют все регистры SIMD.
+/// `clobbers` — рабочие регистры, которые пишет код каждого места (`clobbers`): значение
+/// получает рабочий регистр, только если ни одно место на его отрезках его не пишет.
 pub(super) fn allocate_registers(
     function: &Function,
     classes: &[ValueClass],
     excluded: &[bool],
+    clobbers: &[u8],
 ) -> Allocation {
     let value_count = classes.len();
-    let (intervals, ranges, calls, live_in) = live_intervals(function, classes, value_count);
+    let (intervals, mut ranges, calls, live_in) = live_intervals(function, classes, value_count);
+    // Дыры в циклах, где регистров не хватает (`loop_holes`).
+    let is_general = |class: ValueClass| {
+        matches!(
+            class,
+            ValueClass::Integer(_)
+                | ValueClass::Boolean
+                | ValueClass::Address
+                | ValueClass::Composite
+        )
+    };
+    let hole_candidates: Vec<bool> = (0..value_count)
+        .map(|value| is_general(classes[value]) && !excluded[value])
+        .collect();
+    let holes = super::loop_holes::punch_holes(
+        function,
+        &hole_candidates,
+        &mut ranges,
+        &live_in,
+        ALLOCATABLE.len() + CALL_CLOBBERED.len() + SCRATCH_ALLOCATABLE.len(),
+    );
+    let mut scratch_permitted = scratch_permissions(&ranges, clobbers);
+    forbid_clobbered_write_sites(function, clobbers, &mut scratch_permitted);
     let preservable = preservable_values(function, classes, &ranges, &calls);
     // Вызовы, которые читают все свои аргументы до перехода и без раскладки по регистрам
     // среды: свои функции (аргументы — в стек) и `keep`.
@@ -108,6 +144,7 @@ pub(super) fn allocate_registers(
         function,
         &ALLOCATABLE,
         &CALL_CLOBBERED,
+        (&SCRATCH_ALLOCATABLE, &scratch_permitted),
         |class| {
             matches!(
                 class,
@@ -129,6 +166,7 @@ pub(super) fn allocate_registers(
         function,
         &[],
         &VECTOR_ALLOCATABLE,
+        (&[], &[]),
         |class| {
             matches!(
                 class,
@@ -188,14 +226,166 @@ pub(super) fn allocate_registers(
             vector_registers: &vector_registers,
             intervals: &intervals,
             calls: &calls,
+            clobbers,
         });
+    let (hole_stores, hole_reloads) =
+        needed_holes(function, &holes, &registers, &ranges, clobbers, &calls);
     Allocation {
         registers,
         vector_registers,
         preserved,
         loop_registers,
         live_in,
+        hole_stores,
+        hole_reloads,
     }
+}
+
+/// Записи и чтения дыр, которые нужны: у значения есть регистр, и внутри цикла его
+/// занимает другое значение, пишет код какого-то места или меняет вызов. Иначе регистр
+/// держит значение через весь цикл и так.
+#[allow(clippy::type_complexity)]
+fn needed_holes(
+    function: &Function,
+    holes: &[super::loop_holes::Hole],
+    registers: &[Option<Register>],
+    ranges: &[Vec<(usize, usize)>],
+    clobbers: &[u8],
+    calls: &[usize],
+) -> (
+    Vec<Vec<ValueId>>,
+    std::collections::HashMap<(usize, usize), Vec<ValueId>>,
+) {
+    let mut stores = vec![Vec::new(); function.blocks.len()];
+    let mut reloads: std::collections::HashMap<(usize, usize), Vec<ValueId>> =
+        std::collections::HashMap::new();
+    if holes.is_empty() {
+        return (stores, reloads);
+    }
+    let mut starts = Vec::with_capacity(function.blocks.len());
+    let mut position = 0;
+    for block in &function.blocks {
+        starts.push(position);
+        position += 2 + block.instructions.len();
+    }
+    let block_places = |block: usize| {
+        (
+            starts[block],
+            starts[block] + 1 + function.blocks[block].instructions.len(),
+        )
+    };
+    for hole in holes {
+        let Some(register) = registers[hole.value.0] else {
+            continue;
+        };
+        let places: Vec<(usize, usize)> = hole
+            .blocks
+            .iter()
+            .map(|block| block_places(*block))
+            .collect();
+        let inside = |position: usize| {
+            places
+                .iter()
+                .any(|(start, end)| *start <= position && position <= *end)
+        };
+        let scratch = super::clobbers::scratch_bit(register);
+        let is_taken = registers.iter().enumerate().any(|(other, other_register)| {
+            other != hole.value.0
+                && *other_register == Some(register)
+                && ranges[other].iter().any(|(start, end)| {
+                    places
+                        .iter()
+                        .any(|(place_start, place_end)| start <= place_end && place_start <= end)
+                })
+        });
+        let is_written = scratch != 0
+            && places.iter().any(|(start, end)| {
+                clobbers[*start..=*end]
+                    .iter()
+                    .any(|clobber| clobber & scratch != 0)
+            });
+        let is_called =
+            CALL_CLOBBERED.contains(&register) && calls.iter().any(|call| inside(*call));
+        if !(is_taken || is_written || is_called) {
+            continue;
+        }
+        for entry in &hole.entries {
+            if !stores[*entry].contains(&hole.value) {
+                stores[*entry].push(hole.value);
+            }
+        }
+        for exit in &hole.exits {
+            let list = reloads.entry(*exit).or_default();
+            if !list.contains(&hole.value) {
+                list.push(hole.value);
+            }
+        }
+    }
+    (stores, reloads)
+}
+
+/// Параметр блока пишут пересылки перехода в блок — на месте перехода, вне отрезков
+/// параметра; пересылки обратного перехода цикла (блок только с переходом) могут стоять и
+/// на месте ветвления перед ним, до сравнения. Код этих мест после пересылок не должен
+/// менять регистр параметра: параметр не берёт рабочие регистры, которые там пишутся.
+fn forbid_clobbered_write_sites(function: &Function, clobbers: &[u8], permitted: &mut [u8]) {
+    let mut terminators = Vec::with_capacity(function.blocks.len());
+    let mut position = 0;
+    for block in &function.blocks {
+        terminators.push(position + 1 + block.instructions.len());
+        position += 2 + block.instructions.len();
+    }
+    let predecessors = function.predecessors();
+    for (index, block) in function.blocks.iter().enumerate() {
+        let mut written = clobbers[terminators[index]];
+        if block.instructions.is_empty() && block.parameters.is_empty() {
+            for predecessor in &predecessors[index] {
+                written |= clobbers[terminators[predecessor.0]];
+            }
+        }
+        if written == 0 {
+            continue;
+        }
+        for target in block.terminator.targets() {
+            for parameter in &function.blocks[target.0].parameters {
+                permitted[parameter.0] &= !written;
+            }
+        }
+    }
+}
+
+/// Какие рабочие регистры может держать каждое значение (биты по `SCRATCH_ALLOCATABLE`):
+/// те, что не пишет ни одно место на его отрезках (включая концы: там значение пишется или
+/// читается).
+fn scratch_permissions(ranges: &[Vec<(usize, usize)>], clobbers: &[u8]) -> Vec<u8> {
+    // Сколько мест до каждого номера пишут каждый рабочий регистр.
+    let mut before = vec![[0u32; SCRATCH_ALLOCATABLE.len()]; clobbers.len() + 1];
+    for (position, mask) in clobbers.iter().enumerate() {
+        let mut counts = before[position];
+        for (bit, count) in counts.iter_mut().enumerate() {
+            *count += u32::from((mask >> bit) & 1);
+        }
+        before[position + 1] = counts;
+    }
+    ranges
+        .iter()
+        .map(|value_ranges| {
+            let mut permitted = ALL_SCRATCH;
+            for (start, end) in value_ranges {
+                let end = (*end).min(clobbers.len().saturating_sub(1));
+                if *start > end {
+                    continue;
+                }
+                let (first, last) = (before[*start], before[end + 1]);
+                for (bit, (low, high)) in first.iter().zip(&last).enumerate() {
+                    if high > low {
+                        permitted &= !(1 << bit);
+                    }
+                }
+            }
+            permitted
+        })
+        .collect()
 }
 
 /// Номер каждой команды в порядке `live_intervals` → (блок, номер команды в блоке).
@@ -281,7 +471,9 @@ fn preservable_values(
 /// `clobbered` — нет: их получает только значение, отрезок которого не содержит вызова
 /// (включая вызов, который читает значение последним: аргументы среды раскладываются по
 /// регистрам по очереди и могли бы затереть друг друга). Таким значениям сначала даются
-/// `clobbered`, чтобы `safe` оставались тем, что живёт через вызовы.
+/// `clobbered`, чтобы `safe` оставались тем, что живёт через вызовы. Рабочие регистры
+/// (`scratch`: регистры и маска разрешённых каждому значению) — раньше всех: их может
+/// взять не всякое значение.
 #[allow(clippy::too_many_arguments)]
 fn allocate_class<R: Copy + PartialEq>(
     intervals: &[Option<(usize, usize)>],
@@ -291,6 +483,7 @@ fn allocate_class<R: Copy + PartialEq>(
     function: &Function,
     safe: &[R],
     clobbered: &[R],
+    scratch: (&[R], &[u8]),
     suits: impl Fn(ValueClass) -> bool,
     calls: &[usize],
     preservable: &[bool],
@@ -354,10 +547,17 @@ fn allocate_class<R: Copy + PartialEq>(
                 .iter()
                 .all(|(_, other, held)| held != register || !interferes(*other))
         };
-        let allowed = |register: &R| {
-            !crosses_call
-                || safe.contains(register)
-                || (preservable[value] && clobbered.contains(register))
+        let (scratch_registers, scratch_permitted) = scratch;
+        let allowed = |register: &R| match scratch_registers
+            .iter()
+            .position(|scratch_register| scratch_register == register)
+        {
+            Some(place) => scratch_permitted[value] & (1 << place) != 0,
+            None => {
+                !crosses_call
+                    || safe.contains(register)
+                    || (preservable[value] && clobbered.contains(register))
+            }
         };
         // Сначала — регистр, где значение ждёт (или откуда приходит) параметр перехода,
         // потом — регистр кончившегося операнда.
@@ -376,7 +576,12 @@ fn allocate_class<R: Copy + PartialEq>(
         let order: Vec<R> = if crosses_call {
             safe.iter().chain(clobbered).copied().collect()
         } else {
-            clobbered.iter().chain(safe).copied().collect()
+            scratch_registers
+                .iter()
+                .chain(clobbered)
+                .chain(safe)
+                .copied()
+                .collect()
         };
         let choice = order
             .into_iter()

@@ -31,7 +31,9 @@
 mod allocation;
 mod arrays;
 mod assembly;
+mod clobbers;
 mod function;
+mod loop_holes;
 mod loop_registers;
 mod numbers;
 mod services;
@@ -170,13 +172,7 @@ pub fn generate_program(
     let mut pieces = Vec::new();
     for id in &functions {
         let function = &module.functions[id.0];
-        let piece = FunctionGenerator::new(&mut program, module, &layout, function)
-            .and_then(FunctionGenerator::generate)
-            .map_err(|message| GenerationError {
-                function: function.name.clone(),
-                message,
-            })?;
-        pieces.push(piece);
+        pieces.push(generate_function(&mut program, module, &layout, function)?);
     }
     let entry_function = &module.functions[entry.0];
     let entry_symbol = program.function_symbols[&entry];
@@ -210,6 +206,84 @@ pub fn generate_program(
         function: entry_function.name.clone(),
         message,
     })
+}
+
+/// Код одной функции. Если код места писал рабочий регистр, которого нет в таблице
+/// (`clobbers`), — это ошибка таблицы: в отладочной сборке (и с `FLICK_STRICT_REGISTERS`)
+/// — ошибка вывода, иначе место получает эти регистры и функция раскладывается и выводится
+/// заново (а после нескольких попыток — без рабочих регистров у значений).
+fn generate_function(
+    program: &mut ProgramState,
+    module: &Module,
+    layout: &DataLayout,
+    function: &Function,
+) -> Result<Piece, GenerationError> {
+    let failed = |message: String| GenerationError {
+        function: function.name.clone(),
+        message,
+    };
+    let strict = cfg!(debug_assertions) || std::env::var_os("FLICK_STRICT_REGISTERS").is_some();
+    let mut extra_clobbers: Vec<u8> = Vec::new();
+    for attempt in 0.. {
+        let (piece, unexpected) =
+            FunctionGenerator::new(program, module, layout, function, &extra_clobbers)
+                .and_then(FunctionGenerator::generate)
+                .map_err(failed)?;
+        if unexpected.is_empty() {
+            return Ok(piece);
+        }
+        if strict {
+            let places: Vec<String> = unexpected
+                .iter()
+                .map(|(position, registers)| {
+                    format!(
+                        "{} writes {registers:#05b}",
+                        describe_position(function, *position)
+                    )
+                })
+                .collect();
+            return Err(failed(format!(
+                "places write scratch registers missing from their table: {}",
+                places.join("; ")
+            )));
+        }
+        let positions = function
+            .blocks
+            .iter()
+            .map(|block| 2 + block.instructions.len())
+            .sum();
+        extra_clobbers.resize(positions, 0);
+        for (position, registers) in unexpected {
+            extra_clobbers[position] |= registers;
+        }
+        if attempt >= 3 {
+            extra_clobbers.fill(clobbers::ALL_SCRATCH);
+        }
+    }
+    unreachable!("the attempts above end with a function without scratch values")
+}
+
+/// Место функции по номеру (как у раскладки) — для сообщений об ошибках.
+fn describe_position(function: &Function, position: usize) -> String {
+    let mut start = 0;
+    for (index, block) in function.blocks.iter().enumerate() {
+        let end = start + 1 + block.instructions.len();
+        if position == start {
+            return format!("entry of block {index}");
+        }
+        if position < end {
+            let instruction = &block.instructions[position - start - 1];
+            return format!(
+                "block {index}, v{} = {:?}",
+                instruction.result.0, instruction.operation
+            );
+        }
+        if position == end {
+            return format!("block {index}, {:?}", block.terminator);
+        }
+        start = end + 1;
+    }
+    format!("place {position}")
 }
 
 /// Функции, до которых можно дойти из `entry` вызовами, адресами функций и задачами

@@ -1096,6 +1096,78 @@ fn bounds_checks_are_removed_only_where_proven() {
 }
 
 #[test]
+fn scaled_sums_are_one_address_computation() {
+    // `2·x + 1`, `4·x + y`, `8·y + x` без проверки переполнения: произведение, которое нужно
+    // только сложению, выводится вместе с ним одной `lea`.
+    let module = compile_one(&[
+        "function uint64 Scaled(uint64 x)",
+        "{",
+        "    let y = x ^ 12345",
+        "    let first = x.MultiplyWrapping(2).AddWrapping(1)",
+        "    let second = x.MultiplyWrapping(4).AddWrapping(y)",
+        "    let third = y.AddWrapping(x.MultiplyWrapping(8))",
+        "    let fourth = uint64.From(2).MultiplyWrapping(y).AddWrapping(4294967295)",
+        "    return first ^ (second << 1) ^ (third << 2) ^ (fourth << 3)",
+        "}",
+    ]);
+    let values = integers(&[0, 1, 2, 3, 1000, 4294967296, 9223372036854775807, 77777]);
+    assert_eq!(assert_agreement(&module, "game.Scaled", &values), 8);
+}
+
+#[test]
+fn values_live_through_inner_loops_give_their_registers_to_them() {
+    // Внешнее состояние (`c`–`h`, `total`) живёт через внутренний цикл, но в нём не нужно:
+    // внутри цикла его регистры берут значения цикла, на выходах (по условию и по `break`)
+    // оно читается обратно.
+    let module = compile_one(&[
+        "function uint64 Pressure(uint64 seed)",
+        "{",
+        "    mutable uint64 a = seed + 1",
+        "    mutable uint64 b = seed.MultiplyWrapping(3)",
+        "    mutable uint64 c = seed ^ 85",
+        "    mutable uint64 d = seed + 7",
+        "    mutable uint64 e = seed.MultiplyWrapping(5)",
+        "    mutable uint64 f = seed ^ 170",
+        "    mutable uint64 g = seed + 11",
+        "    mutable uint64 h = seed.MultiplyWrapping(7)",
+        "    mutable uint64 total = 0",
+        "    for (index outer in 0..4)",
+        "    {",
+        "        mutable uint64 x = a",
+        "        mutable uint64 y = b",
+        "        mutable uint64 z = 0",
+        "        mutable uint64 w = 1",
+        "        mutable uint64 v = 2",
+        "        for (index inner in 0..6)",
+        "        {",
+        "            x = x.MultiplyWrapping(31).AddWrapping(y)",
+        "            y = y ^ (x >> 3)",
+        "            z = z.AddWrapping(x ^ y)",
+        "            w = w.MultiplyWrapping(3) ^ z",
+        "            v = v.AddWrapping(w >> 1)",
+        "            if (v % 7 == 3)",
+        "            {",
+        "                break",
+        "            }",
+        "        }",
+        "        total = total.AddWrapping(x ^ y ^ z ^ w ^ v)",
+        "        a = a.AddWrapping(c)",
+        "        c = c ^ d",
+        "        d = d.AddWrapping(e)",
+        "        e = e ^ f",
+        "        f = f.AddWrapping(g)",
+        "        g = g ^ h",
+        "        h = h.AddWrapping(total)",
+        "        b = b.AddWrapping(a)",
+        "    }",
+        "    return total ^ a ^ b ^ c ^ d ^ e ^ f ^ g ^ h",
+        "}",
+    ]);
+    let seeds = integers(&[0, 1, 2, 3, 17, 1000, 123456789, 9876543210]);
+    assert_eq!(assert_agreement(&module, "game.Pressure", &seeds), 8);
+}
+
+#[test]
 fn bounds_checks_follow_from_earlier_checks() {
     let module = compile_one(&[
         "constant Array<int64> Numbers = [5, 7, 9, 11]",

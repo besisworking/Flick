@@ -13,15 +13,9 @@ use crate::encoding::{
     VectorLocation, VectorRegister, Width,
 };
 
-/// Регистры, через которые идут значения при переходе (параллельное копирование).
-const COPY_REGISTERS: [Register; 6] = [
-    Register::Rax,
-    Register::Rcx,
-    Register::Rdx,
-    Register::Rsi,
-    Register::Rdi,
-    Register::R11,
-];
+/// Регистры, через которые идут значения при переходе (параллельное копирование; больше
+/// трёх — через стек). Рабочие `rsi`, `rdi` и `r11` могут держать значения.
+const COPY_REGISTERS: [Register; 3] = [Register::Rax, Register::Rcx, Register::Rdx];
 
 /// Размер страницы: кадр больше страницы трогается по странице (пробы стека).
 const PAGE_SIZE: u32 = 4096;
@@ -122,6 +116,9 @@ pub(super) struct FunctionGenerator<'a> {
     /// считается, команда памяти берёт `[данные + номер × размер]` (массив, номер, с
     /// проверкой ли границ).
     pub(super) folded: Vec<Option<(ValueId, ValueId, bool)>>,
+    /// Произведения, которые выводит следующее за ними сложение (`scaled_products`):
+    /// множимое и множитель.
+    pub(super) scaled: Vec<Option<(ValueId, u8)>>,
     /// Дробные константы: метка их битов в таблице после кода функции (дробные команды
     /// берут число прямо из памяти, регистр константа не занимает).
     float_constants: std::collections::HashMap<ValueId, Label>,
@@ -147,14 +144,30 @@ pub(super) struct FunctionGenerator<'a> {
     live_in: Vec<Vec<u64>>,
     /// Сколько переходов ведёт в каждый блок.
     predecessor_counts: Vec<usize>,
+    /// Рабочие регистры, которые пишет код каждого места (`clobbers`), и номер места входа
+    /// каждого блока (как у раскладки).
+    clobbers: Vec<u8>,
+    block_starts: Vec<usize>,
+    /// Записи рабочих регистров, которых нет в таблице: место и регистры.
+    unexpected_writes: Vec<(usize, u8)>,
+    /// Дыры в циклах (`loop_holes`): значения, которые блок пишет в свои ячейки перед
+    /// переходом, и чтения на переходах (откуда, куда).
+    hole_stores: Vec<Vec<ValueId>>,
+    hole_reloads: std::collections::HashMap<(usize, usize), Vec<ValueId>>,
+    /// Переходы ветвлений с чтениями: метка кусочка после функции (чтения и переход в
+    /// цель).
+    edge_stubs: std::collections::HashMap<(usize, usize), Label>,
 }
 
 impl<'a> FunctionGenerator<'a> {
+    /// `extra_clobbers` — рабочие регистры, которые места пишут сверх таблицы (так их
+    /// нашёл прошлый вывод этой функции).
     pub(super) fn new(
         program: &'a mut ProgramState,
         module: &'a Module,
         layout: &'a DataLayout,
         function: &'a Function,
+        extra_clobbers: &[u8],
     ) -> GenerationResult<FunctionGenerator<'a>> {
         let classes = function
             .value_types
@@ -175,14 +188,41 @@ impl<'a> FunctionGenerator<'a> {
         }
         let fused = fused_compares(function, &classes);
         let folded = folded_addresses(function, layout, &classes);
+        let scaled = scaled_products(function, &classes, &constants);
         let excluded: Vec<bool> = (0..classes.len())
-            .map(|value| constants[value].is_some() || fused[value] || folded[value].is_some())
+            .map(|value| {
+                constants[value].is_some()
+                    || fused[value]
+                    || folded[value].is_some()
+                    || scaled[value].is_some()
+            })
             .collect();
-        let allocation = super::allocation::allocate_registers(function, &classes, &excluded);
+        let mut clobbers = super::clobbers::position_clobbers(&super::clobbers::Inputs {
+            function,
+            layout,
+            classes: &classes,
+            constants: &constants,
+            fused: &fused,
+            folded: &folded,
+            scaled: &scaled,
+        });
+        for (clobber, extra) in clobbers.iter_mut().zip(extra_clobbers) {
+            *clobber |= extra;
+        }
+        let allocation =
+            super::allocation::allocate_registers(function, &classes, &excluded, &clobbers);
+        let mut block_starts = Vec::with_capacity(function.blocks.len());
+        let mut start = 0;
+        for block in &function.blocks {
+            block_starts.push(start);
+            start += 2 + block.instructions.len();
+        }
         frame.registers = allocation.registers;
         frame.vector_registers = allocation.vector_registers;
         let preserved = allocation.preserved;
         let live_in = allocation.live_in;
+        let hole_stores = allocation.hole_stores;
+        let hole_reloads = allocation.hole_reloads;
         let mut predecessor_counts = vec![0usize; function.blocks.len()];
         for block in &function.blocks {
             for target in block.terminator.targets() {
@@ -210,6 +250,14 @@ impl<'a> FunctionGenerator<'a> {
             }
         }
         let mut assembler = Assembler::new();
+        let mut edge_stubs = std::collections::HashMap::new();
+        let mut edges: Vec<(usize, usize)> = hole_reloads.keys().copied().collect();
+        edges.sort_unstable();
+        for (from, to) in edges {
+            if matches!(function.blocks[from].terminator, Terminator::Branch { .. }) {
+                edge_stubs.insert((from, to), assembler.new_label());
+            }
+        }
         let float_constants = (0..classes.len())
             .filter(|value| {
                 constants[*value].is_some()
@@ -261,6 +309,7 @@ impl<'a> FunctionGenerator<'a> {
             constants,
             fused,
             folded,
+            scaled,
             float_constants,
             vector_constants,
             preserved,
@@ -272,11 +321,97 @@ impl<'a> FunctionGenerator<'a> {
             forwarded: Vec::new(),
             live_in,
             predecessor_counts,
+            clobbers,
+            block_starts,
+            unexpected_writes: Vec::new(),
+            hole_stores,
+            hole_reloads,
+            edge_stubs,
         })
     }
 
-    pub(super) fn generate(mut self) -> GenerationResult<Piece> {
+    /// Пишет значения с дырой в цикле в их ячейки (перед входом в цикл).
+    fn store_hole_values(&mut self, index: usize) -> GenerationResult<()> {
+        for value in self.hole_stores[index].clone() {
+            if let Some(register) = self.frame.registers[value.0] {
+                let home = self.spill_slot(value)?;
+                self.assembler.store(Width::Quad, home, register);
+            }
+        }
+        Ok(())
+    }
+
+    /// Читает значения с дырой в цикле из ячеек на выходе `(from, to)`.
+    fn reload_hole_values(&mut self, from: usize, to: usize) -> GenerationResult<u8> {
+        let Some(values) = self.hole_reloads.get(&(from, to)).cloned() else {
+            return Ok(0);
+        };
+        let mut written = 0;
+        for value in values {
+            if let Some(register) = self.frame.registers[value.0] {
+                let home = self.spill_slot(value)?;
+                self.assembler.load(Width::Quad, register, home);
+                written |= super::clobbers::scratch_bit(register);
+            }
+        }
+        Ok(written)
+    }
+
+    /// Куда ведёт переход ветвления `from` → `to`: в кусочек с чтениями, если они есть.
+    fn edge_label(&self, from: usize, to: BlockId) -> Label {
+        match self.edge_stubs.get(&(from, to.0)) {
+            Some(stub) => *stub,
+            None => self.block_label(to),
+        }
+    }
+
+    /// Рабочие регистры среди регистров значений.
+    fn scratch_of_values(&self, values: impl IntoIterator<Item = ValueId>) -> u8 {
+        values
+            .into_iter()
+            .filter_map(|value| self.frame.registers[value.0])
+            .fold(0, |mask, register| {
+                mask | super::clobbers::scratch_bit(register)
+            })
+    }
+
+    /// Проверка таблицы: код места `position` с прошлой проверки писал только рабочие
+    /// регистры из таблицы и регистры своих результатов (`results`).
+    fn check_written(&mut self, position: usize, results: u8) {
+        let written = super::clobbers::scratch_of_written(self.assembler.take_written());
+        let unexpected = written & !self.clobbers[position] & !results;
+        if unexpected != 0 {
+            self.unexpected_writes.push((position, unexpected));
+        }
+    }
+
+    /// Регистры, в которые переход в конце блока `index` пишет параметры (у ветвления —
+    /// и пересылки обратного перехода цикла, которые стоят перед сравнением).
+    fn terminator_results(&self, index: usize) -> u8 {
+        let blocks = &self.function.blocks;
+        let parameters_of = |target: BlockId| blocks[target.0].parameters.iter().copied();
+        match &blocks[index].terminator {
+            Terminator::Jump { target, .. } => self.scratch_of_values(parameters_of(*target)),
+            Terminator::Branch {
+                if_true, if_false, ..
+            } => [if_true, if_false]
+                .into_iter()
+                .filter_map(|edge| match &blocks[edge.0].terminator {
+                    Terminator::Jump { target, .. } => {
+                        Some(self.scratch_of_values(parameters_of(*target)))
+                    }
+                    _ => None,
+                })
+                .fold(0, |mask, results| mask | results),
+            _ => 0,
+        }
+    }
+
+    /// Код функции и записи рабочих регистров, которых нет в таблице (место, регистры):
+    /// если они есть, функцию надо вывести заново, добавив их в таблицу.
+    pub(super) fn generate(mut self) -> GenerationResult<(Piece, Vec<(usize, u8)>)> {
         self.emit_prologue()?;
+        self.assembler.take_written();
         self.forwarded = self.forwarding_targets();
         // Место в исходнике на входе каждого блока — по исходному порядку (остановка без
         // своего места сообщает место перед ней).
@@ -316,10 +451,13 @@ impl<'a> FunctionGenerator<'a> {
                     self.position = instruction.position;
                 }
                 let result = instruction.result.0;
+                let position = self.block_starts[index] + 1 + number;
                 if self.constants[result].is_some()
                     || self.fused[result]
                     || self.folded[result].is_some()
+                    || self.scaled[result].is_some()
                 {
+                    self.check_written(position, 0);
                     continue;
                 }
                 // Флаги дробного сравнения переживают только следующее сравнение.
@@ -337,17 +475,37 @@ impl<'a> FunctionGenerator<'a> {
                 if let Some(places) = self.loop_reloads.get(&(index, number)).cloned() {
                     self.load_loop_places(&places)?;
                 }
+                let results = self.scratch_of_values([instruction.result]);
+                self.check_written(position, results);
             }
             if block.position.is_some() {
                 self.position = block.position;
             }
             // Переход в цикл: значения, которые там живут в регистрах, — в регистры
             // (`mov` флагов не трогает: слитое сравнение перехода идёт после).
+            self.store_hole_values(index)?;
             let entering = self.entry_loads[index].clone();
             self.load_loop_places(&entering)?;
-            self.generate_terminator(index, &block.terminator, next)?;
+            let reloaded = self.generate_terminator(index, &block.terminator, next)?;
+            // Перед переходом в цикл пишутся его регистры значений из памяти.
+            let loaded = entering
+                .iter()
+                .filter_map(|(_, place)| match place {
+                    LoopPlace::General(register) | LoopPlace::ArrayData(register) => {
+                        Some(super::clobbers::scratch_bit(*register))
+                    }
+                    LoopPlace::Vector(_) => None,
+                })
+                .fold(0, |mask, bit| mask | bit);
+            let results = self.terminator_results(index) | loaded | reloaded;
+            self.check_written(
+                self.block_starts[index] + 1 + block.instructions.len(),
+                results,
+            );
         }
-        // Остановки — в конце функции, вне пути выполнения.
+        // Выходы из циклов с чтениями значений с дырой, затем остановки — в конце функции,
+        // вне пути выполнения.
+        self.emit_edge_stubs()?;
         for (label, trap, site) in std::mem::take(&mut self.traps) {
             self.assembler.bind(label);
             self.emit_trap_call(trap, site);
@@ -384,10 +542,13 @@ impl<'a> FunctionGenerator<'a> {
             }
         }
         let code = self.assembler.finish()?;
-        Ok(Piece {
-            code,
-            call_sites: self.call_sites,
-        })
+        Ok((
+            Piece {
+                code,
+                call_sites: self.call_sites,
+            },
+            self.unexpected_writes,
+        ))
     }
 
     /// `push rbp; mov rbp, rsp; sub rsp, кадр` — с пробами стека, если кадр больше страницы.
@@ -1291,8 +1452,11 @@ impl<'a> FunctionGenerator<'a> {
                     && target.0 != index
                     && block.parameters.is_empty()
                     && block.instructions.is_empty()
-                    // Вход в цикл читает значения в регистры цикла — блок не пустой.
+                    // Вход в цикл читает значения в регистры цикла — блок не пустой; так же
+                    // запись значений с дырой перед циклом и чтение после.
                     && self.entry_loads[index].is_empty()
+                    && self.hole_stores[index].is_empty()
+                    && !self.hole_reloads.contains_key(&(index, target.0))
                     && arguments.iter().zip(&blocks[target.0].parameters).all(
                         |(argument, parameter)| !self.argument_needs_move(*argument, *parameter),
                     );
@@ -1346,6 +1510,9 @@ impl<'a> FunctionGenerator<'a> {
                 && block.parameters.is_empty()
                 && block.instructions.is_empty()
                 && self.entry_loads[edge.0].is_empty()
+                && self.hole_stores[edge.0].is_empty()
+                && !self.hole_reloads.contains_key(&(index, edge.0))
+                && !self.hole_reloads.contains_key(&(edge.0, target.0))
                 && arguments.len() == target_parameters.len();
             if !is_edge {
                 continue;
@@ -1400,11 +1567,17 @@ impl<'a> FunctionGenerator<'a> {
             // Другая ветвь (и всё после неё) не видит того, что перезаписано. Если она —
             // пустые блоки без пересылок, её аргументы уже лежат на местах параметров
             // блока, куда она ведёт: и они не должны перезаписываться.
+            // Значения с дырой, которые на этом выходе читаются из ячеек, перезаписывать
+            // можно.
+            let reloaded = self
+                .hole_reloads
+                .get(&(index, other.0))
+                .map_or(&[][..], Vec::as_slice);
             let other = self.forwarded[other.0];
             let live = &self.live_in[other];
             let is_clobbering_other = (0..self.classes.len())
                 .filter(|value| live[value / 64] & (1 << (value % 64)) != 0)
-                .any(|value| clobbers(ValueId(value)))
+                .any(|value| !reloaded.contains(&ValueId(value)) && clobbers(ValueId(value)))
                 || blocks[other]
                     .parameters
                     .iter()
@@ -1431,20 +1604,26 @@ impl<'a> FunctionGenerator<'a> {
         !same_register
     }
 
+    /// Ответ — рабочие регистры, в которые переход читает значения с дырой (выход из
+    /// цикла).
     fn generate_terminator(
         &mut self,
         index: usize,
         terminator: &Terminator,
         next: Option<Label>,
-    ) -> GenerationResult<()> {
+    ) -> GenerationResult<u8> {
         // `next` — следующий выводимый блок: в него можно не прыгать, а провалиться.
         match terminator {
             Terminator::Jump { target, arguments } => {
                 self.copy_block_arguments(*target, arguments)?;
+                // Выход из цикла: значения с дырой — обратно в регистры (после пересылок:
+                // те могли читать регистры цикла).
+                let reloaded = self.reload_hole_values(index, target.0)?;
                 let label = self.block_label(*target);
                 if next != Some(label) {
                     self.assembler.jump(label);
                 }
+                return Ok(reloaded);
             }
             Terminator::Branch {
                 condition,
@@ -1469,11 +1648,11 @@ impl<'a> FunctionGenerator<'a> {
                         (when_true.opposite(), *if_true)
                     };
                     self.assembler.jump_if(stay, self.block_label(header));
-                    let other = self.block_label(other);
+                    let other = self.edge_label(index, other);
                     if next != Some(other) {
                         self.assembler.jump(other);
                     }
-                    return Ok(());
+                    return Ok(0);
                 }
                 // Слитое сравнение — флаги прямо здесь; иначе — проверка `boolean`.
                 let when_true = if self.fused[condition.0] {
@@ -1482,7 +1661,10 @@ impl<'a> FunctionGenerator<'a> {
                     self.test_boolean(*condition)?;
                     Condition::NotEqual
                 };
-                let (if_true, if_false) = (self.block_label(*if_true), self.block_label(*if_false));
+                let (if_true, if_false) = (
+                    self.edge_label(index, *if_true),
+                    self.edge_label(index, *if_false),
+                );
                 if next == Some(if_true) {
                     self.assembler.jump_if(when_true.opposite(), if_false);
                 } else {
@@ -1542,6 +1724,23 @@ impl<'a> FunctionGenerator<'a> {
                 let site = self.program.site(self.position);
                 self.emit_trap_call(trap, site);
             }
+        }
+        Ok(0)
+    }
+
+    /// Кусочки выходов из циклов с ветвлений: чтения значений с дырой и переход в цель.
+    fn emit_edge_stubs(&mut self) -> GenerationResult<()> {
+        let mut stubs: Vec<((usize, usize), Label)> = self
+            .edge_stubs
+            .iter()
+            .map(|(edge, label)| (*edge, *label))
+            .collect();
+        stubs.sort_unstable_by_key(|(edge, _)| *edge);
+        for ((from, to), label) in stubs {
+            self.assembler.bind(label);
+            self.reload_hole_values(from, to)?;
+            let target = self.block_label(BlockId(to));
+            self.assembler.jump(target);
         }
         Ok(())
     }
@@ -1956,6 +2155,82 @@ fn folded_addresses(
         }
     }
     folded
+}
+
+/// Произведения 64-битного целого на 2, 4 или 8 без проверки переполнения, которые нужны
+/// только следующему за ними сложению без проверки: сложение выводится одной `lea`
+/// (`lea 1(x, x, 1)` для `2·x + 1`, `lea (y, x, 4)` для `4·x + y`), а произведение — нигде.
+/// Ответ — множимое и множитель.
+fn scaled_products(
+    function: &Function,
+    classes: &[ValueClass],
+    constants: &[Option<i64>],
+) -> Vec<Option<(ValueId, u8)>> {
+    let mut uses = vec![0usize; classes.len()];
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            for operand in instruction.operation.operands() {
+                uses[operand.0] += 1;
+            }
+        }
+        for operand in block.terminator.operands() {
+            uses[operand.0] += 1;
+        }
+    }
+    let is_wide = |value: ValueId| matches!(classes[value.0], ValueClass::Integer(integer) if integer.bits == 64);
+    let mut scaled = vec![None; classes.len()];
+    for block in &function.blocks {
+        for pair in block.instructions.windows(2) {
+            let Operation::Binary {
+                operator: intermediate_representation::BinaryOperator::Multiply,
+                mode: intermediate_representation::ArithmeticMode::Wrapping,
+                left,
+                right,
+            } = &pair[0].operation
+            else {
+                continue;
+            };
+            let product = pair[0].result;
+            let factor = |value: ValueId| {
+                constants[value.0].and_then(|bits| match bits {
+                    2 | 4 | 8 => Some(bits as u8),
+                    _ => None,
+                })
+            };
+            let (multiplicand, scale) = match (factor(*right), factor(*left)) {
+                (Some(scale), _) if constants[left.0].is_none() => (*left, scale),
+                (_, Some(scale)) if constants[right.0].is_none() => (*right, scale),
+                _ => continue,
+            };
+            if uses[product.0] != 1 || !is_wide(product) {
+                continue;
+            }
+            let Operation::Binary {
+                operator: intermediate_representation::BinaryOperator::Add,
+                mode: intermediate_representation::ArithmeticMode::Wrapping,
+                left,
+                right,
+            } = &pair[1].operation
+            else {
+                continue;
+            };
+            let other = match (*left == product, *right == product) {
+                (true, false) => *right,
+                (false, true) => *left,
+                _ => continue,
+            };
+            // С числом — только `2·x + c` (`lea c(x, x, 1)`): `lea c(, x, 4)` без основы
+            // сборщик не умеет.
+            let fits = match constants[other.0] {
+                Some(bits) => scale == 2 && i32::try_from(bits).is_ok(),
+                None => true,
+            };
+            if fits && is_wide(pair[1].result) {
+                scaled[product.0] = Some((multiplicand, scale));
+            }
+        }
+    }
+    scaled
 }
 
 fn fused_compares(function: &Function, classes: &[ValueClass]) -> Vec<bool> {

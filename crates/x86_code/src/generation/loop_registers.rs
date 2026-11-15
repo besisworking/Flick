@@ -9,7 +9,8 @@
 //!
 //! Цикл здесь — отрезок блоков подряд `[начало, конец]`, куда снаружи входят только
 //! в начало и только из блоков раньше него; регистр занят от перехода в цикл до конца
-//! отрезка, и на этом отрезке его не должен занимать никто другой.
+//! отрезка, и на этом отрезке его не должен занимать никто другой. Рабочий регистр
+//! (`rsi`, `rdi`, `r11`) годится, если его не пишет ни одно место отрезка.
 
 use std::collections::{HashMap, HashSet};
 
@@ -17,6 +18,7 @@ use intermediate_representation::{Function, Operation, Terminator, ValueId};
 
 use super::ValueClass;
 use super::allocation::{ALLOCATABLE, CALL_CLOBBERED, VECTOR_ALLOCATABLE};
+use super::clobbers::SCRATCH_ALLOCATABLE;
 use crate::encoding::{Register, VectorRegister};
 
 /// Где значение живёт внутри цикла.
@@ -52,6 +54,23 @@ pub(super) struct Inputs<'a> {
     pub(super) vector_registers: &'a [Option<VectorRegister>],
     pub(super) intervals: &'a [Option<(usize, usize)>],
     pub(super) calls: &'a [usize],
+    /// Рабочие регистры, которые пишет код каждого места (`clobbers`).
+    pub(super) clobbers: &'a [u8],
+}
+
+/// Рабочие регистры, которые не пишет ни одно место отрезка `[start, end]`.
+fn untouched_scratch(clobbers: &[u8], start: usize, end: usize) -> Vec<Register> {
+    let written = clobbers
+        .get(start..=end.min(clobbers.len().saturating_sub(1)))
+        .unwrap_or(&[])
+        .iter()
+        .fold(0u8, |mask, clobber| mask | clobber);
+    SCRATCH_ALLOCATABLE
+        .iter()
+        .enumerate()
+        .filter(|(place, _)| written & (1 << place) == 0)
+        .map(|(_, register)| *register)
+        .collect()
 }
 
 /// Отрезок блоков подряд, похожий на цикл: обратный переход в `first`, все входы снаружи —
@@ -250,6 +269,7 @@ pub(super) fn assign_loop_registers(inputs: &Inputs) -> Vec<LoopRegister> {
             if clobbered_allowed {
                 order.extend(CALL_CLOBBERED);
             }
+            order.extend(untouched_scratch(inputs.clobbers, start, end));
             order
                 .into_iter()
                 .find(|register| {
@@ -375,6 +395,7 @@ pub(super) fn assign_loop_registers(inputs: &Inputs) -> Vec<LoopRegister> {
         if calls_inside.is_empty() || weight > call_cost.saturating_mul(2) {
             order.extend(CALL_CLOBBERED);
         }
+        order.extend(untouched_scratch(inputs.clobbers, start, end));
         let Some(register) = order.into_iter().find(|register| {
             !overlaps(
                 general_busy.get(register).map_or(&[][..], Vec::as_slice),

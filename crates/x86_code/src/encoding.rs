@@ -408,11 +408,48 @@ pub struct Assembler {
     relocations: Vec<Relocation>,
     /// `(место 8 байт, метка)`: абсолютный адрес метки.
     absolute_labels: Vec<(u32, Label)>,
+    /// Регистры общего назначения, которые писали команды с прошлого `take_written` (бит —
+    /// номер регистра). Вызов пишет все регистры, которые меняет вызов. Байты, собранные
+    /// через `emit_bytes`, не учитываются.
+    written: u16,
 }
 
 impl Assembler {
     pub fn new() -> Assembler {
         Assembler::default()
+    }
+
+    /// Какие регистры писали команды с прошлого вызова (бит — номер регистра); счёт
+    /// начинается заново.
+    pub fn take_written(&mut self) -> u16 {
+        std::mem::take(&mut self.written)
+    }
+
+    fn wrote(&mut self, register: Register) {
+        self.written |= 1 << register.number();
+    }
+
+    fn wrote_location(&mut self, location: Location) {
+        if let Location::Register(register) = location {
+            self.wrote(register);
+        }
+    }
+
+    /// Вызов меняет все регистры, которые не сохраняет вызываемый (System V).
+    fn wrote_call_clobbered(&mut self) {
+        for register in [
+            Register::Rax,
+            Register::Rcx,
+            Register::Rdx,
+            Register::Rsi,
+            Register::Rdi,
+            Register::R8,
+            Register::R9,
+            Register::R10,
+            Register::R11,
+        ] {
+            self.wrote(register);
+        }
     }
 
     /// Сколько байтов уже собрано (смещение следующей команды).
@@ -707,6 +744,7 @@ impl Assembler {
 
     /// `mov` регистр ← регистр.
     pub fn move_register(&mut self, width: Width, destination: Register, source: Register) {
+        self.wrote(destination);
         self.encode_sized(
             width,
             &[0x88],
@@ -719,6 +757,7 @@ impl Assembler {
 
     /// Число в регистр (весь регистр, 64 бита) самой короткой командой.
     pub fn move_immediate(&mut self, destination: Register, value: i64) {
+        self.wrote(destination);
         if let Ok(value) = u32::try_from(value) {
             // `mov r32, imm32` обнуляет старшую половину.
             if destination.is_extended() {
@@ -746,6 +785,7 @@ impl Assembler {
 
     /// `mov` регистр ← память.
     pub fn load(&mut self, width: Width, destination: Register, source: Memory) {
+        self.wrote(destination);
         self.encode_sized(
             width,
             &[0x8A],
@@ -788,6 +828,7 @@ impl Assembler {
 
     /// `movzx`/`mov r32`: младшие `from` байтов источника, дополненные нулями до 64 бит.
     pub fn zero_extend(&mut self, from: Width, destination: Register, source: impl Into<Location>) {
+        self.wrote(destination);
         let source = source.into();
         match from {
             Width::Byte | Width::Word => {
@@ -832,6 +873,7 @@ impl Assembler {
 
     /// `movsx`/`movsxd`: младшие `from` байтов источника, расширенные знаком до 64 бит.
     pub fn sign_extend(&mut self, from: Width, destination: Register, source: impl Into<Location>) {
+        self.wrote(destination);
         let source = source.into();
         let opcode: &[u8] = match from {
             Width::Byte => &[0x0F, 0xBE],
@@ -857,6 +899,7 @@ impl Assembler {
 
     /// `lea`: адрес в регистр.
     pub fn load_address(&mut self, destination: Register, source: Memory) {
+        self.wrote(destination);
         self.encode(
             false,
             None,
@@ -878,6 +921,7 @@ impl Assembler {
         source: impl Into<Location>,
     ) {
         assert_ne!(width, Width::Byte, "cmov has no byte form");
+        self.wrote(destination);
         self.encode_sized(
             width,
             &[],
@@ -898,13 +942,17 @@ impl Assembler {
         destination: impl Into<Location>,
         source: Register,
     ) {
+        let destination = destination.into();
+        if operation != ArithmeticOperation::Compare {
+            self.wrote_location(destination);
+        }
         let base = (operation as u8) << 3;
         self.encode_sized(
             width,
             &[base],
             &[base + 1],
             Reg::Register(source),
-            destination.into(),
+            destination,
             &[],
         );
     }
@@ -917,6 +965,9 @@ impl Assembler {
         destination: Register,
         source: Memory,
     ) {
+        if operation != ArithmeticOperation::Compare {
+            self.wrote(destination);
+        }
         let base = (operation as u8) << 3;
         self.encode_sized(
             width,
@@ -937,6 +988,9 @@ impl Assembler {
         value: i32,
     ) {
         let destination = destination.into();
+        if operation != ArithmeticOperation::Compare {
+            self.wrote_location(destination);
+        }
         let reg = operation as u8;
         if width == Width::Byte {
             self.encode_sized(
@@ -993,6 +1047,7 @@ impl Assembler {
     /// `imul регистр, место` — младшая половина произведения; OF — если не поместилось.
     pub fn multiply(&mut self, width: Width, destination: Register, source: impl Into<Location>) {
         assert_ne!(width, Width::Byte, "imul r, r/m has no byte form");
+        self.wrote(destination);
         self.encode_sized(
             width,
             &[],
@@ -1013,6 +1068,7 @@ impl Assembler {
         value: i32,
     ) {
         assert_ne!(width, Width::Byte, "imul r, r/m, imm has no byte form");
+        self.wrote(destination);
         // Число в байт — короткая форма `6B` (как у ассемблера GNU).
         let (opcode, immediate) = match (i8::try_from(value), width) {
             (Ok(short), _) => (0x6B, vec![short as u8]),
@@ -1031,18 +1087,27 @@ impl Assembler {
 
     /// Группа F6/F7: `not`, `neg`, `mul`, `imul`, `div`, `idiv` с одним операндом.
     pub fn unary(&mut self, operation: UnaryOperation, width: Width, operand: impl Into<Location>) {
+        let operand = operand.into();
+        match operation {
+            UnaryOperation::Not | UnaryOperation::Negate => self.wrote_location(operand),
+            _ => {
+                self.wrote(Register::Rax);
+                self.wrote(Register::Rdx);
+            }
+        }
         self.encode_sized(
             width,
             &[0xF6],
             &[0xF7],
             Reg::Extension(operation as u8),
-            operand.into(),
+            operand,
             &[],
         );
     }
 
     /// `cwd`/`cdq`/`cqo`: знак `rax` во весь `rdx` (перед `idiv`).
     pub fn sign_extend_accumulator(&mut self, width: Width) {
+        self.wrote(Register::Rdx);
         match width {
             Width::Byte => panic!("cbw is not needed: 8-bit division uses ax"),
             Width::Word => self.bytes.extend_from_slice(&[0x66, 0x99]),
@@ -1058,12 +1123,14 @@ impl Assembler {
         width: Width,
         destination: impl Into<Location>,
     ) {
+        let destination = destination.into();
+        self.wrote_location(destination);
         self.encode_sized(
             width,
             &[0xD2],
             &[0xD3],
             Reg::Extension(operation as u8),
-            destination.into(),
+            destination,
             &[],
         );
     }
@@ -1076,18 +1143,22 @@ impl Assembler {
         destination: impl Into<Location>,
         amount: u8,
     ) {
+        let destination = destination.into();
+        self.wrote_location(destination);
         self.encode_sized(
             width,
             &[0xC0],
             &[0xC1],
             Reg::Extension(operation as u8),
-            destination.into(),
+            destination,
             &[amount],
         );
     }
 
     /// `setcc`: байт 0 или 1.
     pub fn set_condition(&mut self, condition: Condition, destination: impl Into<Location>) {
+        let destination = destination.into();
+        self.wrote_location(destination);
         self.encode(
             false,
             None,
@@ -1095,7 +1166,7 @@ impl Assembler {
             ByteRegisters::Operand,
             &[0x0F, 0x90 + condition as u8],
             0,
-            destination.into(),
+            destination,
             &[],
         );
     }
@@ -1135,6 +1206,7 @@ impl Assembler {
 
     fn bit_count(&mut self, opcode: u8, width: Width, destination: Register, source: Location) {
         assert_ne!(width, Width::Byte, "bit counting has no byte form");
+        self.wrote(destination);
         self.encode(
             width == Width::Word,
             Some(0xF3),
@@ -1190,6 +1262,7 @@ impl Assembler {
 
     /// `call символ` (функция программы).
     pub fn call(&mut self, target: Symbol) {
+        self.wrote_call_clobbered();
         self.bytes.push(0xE8);
         let position = self.position();
         self.relocations.push(Relocation {
@@ -1203,6 +1276,7 @@ impl Assembler {
 
     /// `jmp символ`.
     pub fn jump_to_symbol(&mut self, target: Symbol) {
+        self.wrote_call_clobbered();
         self.bytes.push(0xE9);
         let position = self.position();
         self.relocations.push(Relocation {
@@ -1216,6 +1290,7 @@ impl Assembler {
 
     /// `call место` — по адресу в регистре или в памяти.
     pub fn call_indirect(&mut self, target: impl Into<Location>) {
+        self.wrote_call_clobbered();
         self.encode(
             false,
             None,
@@ -1254,6 +1329,7 @@ impl Assembler {
     }
 
     pub fn pop(&mut self, register: Register) {
+        self.wrote(register);
         if register.is_extended() {
             self.bytes.push(0x41);
         }
@@ -1262,6 +1338,7 @@ impl Assembler {
 
     /// Порядок байтов наоборот: `bswap` (32 и 64 бита) или `rol r16, 8` (16 бит).
     pub fn byte_swap(&mut self, width: Width, register: Register) {
+        self.wrote(register);
         match width {
             Width::Byte => {}
             Width::Word => {
@@ -1314,11 +1391,16 @@ impl Assembler {
 
     /// `rep movsb`: копирует `rcx` байтов из `[rsi]` в `[rdi]`.
     pub fn repeat_move_bytes(&mut self) {
+        self.wrote(Register::Rsi);
+        self.wrote(Register::Rdi);
+        self.wrote(Register::Rcx);
         self.bytes.extend_from_slice(&[0xF3, 0xA4]);
     }
 
     /// `rep stosb`: пишет `al` в `rcx` байтов по `[rdi]`.
     pub fn repeat_store_bytes(&mut self) {
+        self.wrote(Register::Rdi);
+        self.wrote(Register::Rcx);
         self.bytes.extend_from_slice(&[0xF3, 0xAA]);
     }
 
@@ -1334,11 +1416,14 @@ impl Assembler {
 
     /// `rdtsc`: счётчик тактов в `edx:eax`.
     pub fn read_timestamp_counter(&mut self) {
+        self.wrote(Register::Rax);
+        self.wrote(Register::Rdx);
         self.bytes.extend_from_slice(&[0x0F, 0x31]);
     }
 
     /// `lock xadd место, регистр`: прибавляет и возвращает прежнее значение.
     pub fn atomic_exchange_add(&mut self, width: Width, destination: Memory, source: Register) {
+        self.wrote(source);
         self.bytes.push(0xF0);
         self.encode_sized(
             width,
@@ -1353,6 +1438,7 @@ impl Assembler {
     /// `lock cmpxchg место, регистр`: если `[место] == rax` — пишет регистр, иначе читает
     /// `[место]` в `rax`. ZF — удалось ли.
     pub fn atomic_compare_exchange(&mut self, width: Width, destination: Memory, source: Register) {
+        self.wrote(Register::Rax);
         self.bytes.push(0xF0);
         self.encode_sized(
             width,
@@ -1366,6 +1452,7 @@ impl Assembler {
 
     /// `xchg место, регистр` (с памятью — всегда атомарно).
     pub fn exchange(&mut self, width: Width, destination: Memory, source: Register) {
+        self.wrote(source);
         self.encode_sized(
             width,
             &[0x86],
@@ -1517,6 +1604,7 @@ impl Assembler {
         destination: Register,
         source: VectorRegister,
     ) {
+        self.wrote(destination);
         self.encode_vex(
             OpcodeMap::Map0F,
             1,
@@ -1611,6 +1699,7 @@ impl Assembler {
         destination: Register,
         source: VectorRegister,
     ) {
+        self.wrote(destination);
         self.encode_vex(
             OpcodeMap::Map0F,
             kind.prefix_field(),

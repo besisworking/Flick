@@ -324,7 +324,9 @@ impl FunctionGenerator<'_> {
         checked: bool,
     ) -> GenerationResult<()> {
         let size = self.element_size(array)?;
-        let handle = self.address_register(array, Register::Rsi)?;
+        // Ручка — из своего регистра или через `rcx` (рабочие `rsi`, `rdi`, `r11` могут
+        // держать значения).
+        let handle = self.address_register(array, Register::Rcx)?;
         if let (Some(index_register), Some(scale)) = (self.register_of(index), Scale::of_size(size))
         {
             if checked {
@@ -375,9 +377,9 @@ impl FunctionGenerator<'_> {
             );
             return self.store(result, target);
         }
-        if handle != Register::Rsi {
+        if handle != Register::Rcx {
             self.assembler
-                .move_register(Width::Quad, Register::Rsi, handle);
+                .move_register(Width::Quad, Register::Rcx, handle);
         }
         self.load(Register::Rax, index)?;
         if checked {
@@ -385,7 +387,7 @@ impl FunctionGenerator<'_> {
                 ArithmeticOperation::Compare,
                 Width::Quad,
                 Register::Rax,
-                Memory::at(Register::Rsi, 8),
+                Memory::at(Register::Rcx, 8),
             );
             self.trap_if(Condition::AboveOrEqual, RuntimeTrap::IndexOutOfBounds);
         }
@@ -394,13 +396,15 @@ impl FunctionGenerator<'_> {
             ArithmeticOperation::Add,
             Width::Quad,
             Register::Rax,
-            Memory::at(Register::Rsi, 0),
+            Memory::at(Register::Rcx, 0),
         );
         self.store(result, Register::Rax)
     }
 
     /// Место элемента слитого адреса (`folded`): проверка границ, адрес данных — в
-    /// `scratch`, ответ — `[scratch + номер × размер]` (номер не в регистре — в `r11`).
+    /// `scratch`, ответ — `[scratch + номер × размер]` (номер не в регистре — в `rdx`).
+    /// Других регистров не трогает: чтение пишет результат через `rax`, запись берёт
+    /// значение из `rax`.
     pub(super) fn folded_element(
         &mut self,
         address: ValueId,
@@ -414,8 +418,8 @@ impl FunctionGenerator<'_> {
         let index_register = match self.register_of(index) {
             Some(register) => register,
             None => {
-                self.load(Register::R11, index)?;
-                Register::R11
+                self.load(Register::Rdx, index)?;
+                Register::Rdx
             }
         };
         // Адрес данных уже в регистре на время цикла: ручка нужна только проверке.

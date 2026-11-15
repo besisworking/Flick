@@ -45,8 +45,10 @@ impl FunctionGenerator<'_> {
                     return Err("`field` of a value that is not a struct".to_string());
                 };
                 let offset = self.layout.structs[layout.0].field_offsets[*field];
-                self.load(Register::Rsi, *value)?;
-                self.read_from_memory(result, Memory::at(Register::Rsi, offset as i32))
+                // Адрес структуры — прямо из её регистра (или через `rax`): рабочие `rsi` и
+                // `rdi` могут держать значения.
+                let base = self.address_register(*value, Register::Rax)?;
+                self.read_from_memory(result, Memory::at(base, offset as i32))
             }
             Operation::MakeVariant {
                 layout,
@@ -101,10 +103,16 @@ impl FunctionGenerator<'_> {
                     return Ok(());
                 }
                 if self.folded[pointer.0].is_some() {
-                    let source = self.folded_element(*pointer, Register::Rsi)?;
+                    let source = self.folded_element(*pointer, Register::Rax)?;
                     return self.read_from_memory(result, source);
                 }
-                let base = self.address_register(*pointer, Register::Rsi)?;
+                // Составное копируется через `rax`: адрес — в `rsi`. Простое — через `rax`.
+                let scratch = if self.classes[result.0] == ValueClass::Composite {
+                    Register::Rsi
+                } else {
+                    Register::Rax
+                };
+                let base = self.address_register(*pointer, scratch)?;
                 if self.classes[result.0] == ValueClass::Composite {
                     // Снимок: место, на которое указывает адрес, может измениться позже.
                     let size = self.type_layout(self.function.value_type(result)).size;
@@ -120,10 +128,16 @@ impl FunctionGenerator<'_> {
                 }
                 let value_type = self.function.value_type(*value).clone();
                 if self.folded[pointer.0].is_some() {
-                    let destination = self.folded_element(*pointer, Register::Rdi)?;
+                    let destination = self.folded_element(*pointer, Register::Rcx)?;
                     return self.write_to_memory(destination, *value, &value_type);
                 }
-                let base = self.address_register(*pointer, Register::Rdi)?;
+                // Простое значение пишется из своего регистра или через `rax`: адрес — в
+                // `rcx`. Составное копируется через `rax`, `rcx`, `rsi`: адрес — в `rdi`.
+                let scratch = match self.classes[value.0] {
+                    ValueClass::Composite | ValueClass::Vector(_) => Register::Rdi,
+                    _ => Register::Rcx,
+                };
+                let base = self.address_register(*pointer, scratch)?;
                 self.write_to_memory(Memory::at(base, 0), *value, &value_type)
             }
             Operation::FieldAddress { pointer, field } => {
@@ -147,10 +161,11 @@ impl FunctionGenerator<'_> {
                 self.store(result, Register::Rax)
             }
             Operation::TextByteCount { text } | Operation::ArrayCount { array: text } => {
-                self.load(Register::Rsi, *text)?;
+                let handle = self.address_register(*text, Register::Rax)?;
+                let target = self.register_of(result).unwrap_or(Register::Rax);
                 self.assembler
-                    .load(Width::Quad, Register::Rax, Memory::at(Register::Rsi, 8));
-                self.store(result, Register::Rax)
+                    .load(Width::Quad, target, Memory::at(handle, 8));
+                self.store(result, target)
             }
             Operation::TextHash { text } => {
                 self.load(Register::Rax, *text)?;

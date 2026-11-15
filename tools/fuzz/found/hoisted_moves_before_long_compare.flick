@@ -1,0 +1,41 @@
+module fuzz
+
+// Пересылки обратного перехода цикла стоят перед сравнением с длинным числом (оно идёт
+// через рабочий `r11`): параметры цикла не живут в регистре, который это место пишет.
+
+function uint64 Doubling(uint32 start)
+{
+    mutable uint64 total = 0
+    mutable uint32 value = start
+    while (value < 2740681500) maximum_iterations 31
+    {
+        total = total + uint64.From(value)
+        value = value * 2 + 1
+    }
+    return total
+}
+
+function uint64 Mixed(uint32 start)
+{
+    mutable uint64 hash = 14695981039346656037
+    mutable uint32 value = start
+    mutable int32 outer = 0
+    while (outer <= 4) maximum_iterations 3
+    {
+        outer = outer + 2
+        while (value < 2740681500) maximum_iterations 31
+        {
+            hash = (hash ^ uint64.From(value)).MultiplyWrapping(1099511628211)
+            value = value * 2 + 1
+        }
+        hash = hash ^ uint64.From(value)
+    }
+    return hash
+}
+
+public may_block function int32 Main()
+{
+    Console.PrintLine(Doubling(1))
+    Console.PrintLine(Mixed(1))
+    return 0
+}
