@@ -1,0 +1,17 @@
+# Базовая линия `tools/dev/kernels.sh`: ядро, отношение Flick/C (медиана пар),
+# лучшее время C и Flick в мс.
+Sieve 0.976 4.851 4.595
+MatrixProduct 2.005 0.341 0.678
+Bodies 1.423 0.207 0.284
+Fibonacci 1.926 1.462 2.943
+HashTable 0.801 1.710 1.314
+TextScan 1.167 3.609 4.213
+BinarySearch 0.412 18.334 6.756
+QuickSort 1.346 6.487 7.713
+Collatz 1.864 10.257 20.123
+BitMix 1.589 1.614 2.564
+FloatArrays 1.857 0.566 1.000
+Life 1.716 3.120 5.352
+VirtualMachine 1.057 3.637 3.208
+Tree 1.828 0.331 0.509
+GEOMETRIC_MEAN 1.324

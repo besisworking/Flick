@@ -1,7 +1,8 @@
 // Те же задачи, что в kernels.flick: маленькие ядра, каждое — про одну сторону генератора
 // кода (массивы, вызовы, ветвления, дробные числа, структуры, память). Сравнение Flick с C:
 //   clang -O3 -march=x86-64-v3 -ffp-contract=off -o kernels kernels.c -lm && ./kernels
-// Печатает «задача лучшее медиана ответ» (мс), как compare.c.
+// Печатает «задача лучшее медиана ответ» (мс), как compare.c. Таблицу сравнения с Flick
+// печатает `tools/dev/kernels.sh`.
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -368,11 +369,14 @@ static int Compare(const void *a, const void *b) {
 static volatile uint64_t sink;
 static volatile uint64_t fibonacciInput = 30;
 
-int main(void) {
+// Без аргументов — все ядра; с именем ядра — только оно (так `tools/dev/kernels.sh` мерит
+// C и Flick по очереди, ядро за ядром).
+int main(int argc, char **argv) {
     static double times[1000];
     const char *names[] = {"Sieve", "MatrixProduct", "Bodies", "Fibonacci", "HashTable", "TextScan", "BinarySearch",
                            "QuickSort", "Collatz", "BitMix", "FloatArrays", "Life", "VirtualMachine", "Tree"};
     for (int which = 0; which < 14; which++) {
+        if (argc > 1 && strcmp(argv[1], names[which]) != 0) continue;
         int runs = 0;
         double began = Now();
         uint64_t answer = 0;
