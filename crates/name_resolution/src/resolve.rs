@@ -1,5 +1,6 @@
 //! Второй проход: сигнатуры и тела объявлений, команды, выражения и шаблоны `match`.
 
+use diagnostics::codes;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
@@ -39,6 +40,7 @@ impl Resolver<'_> {
             .collect();
         for (path, span) in unused {
             self.warning(
+                codes::UNUSED_IMPORT,
                 span,
                 format!("import `{path}` is never used"),
                 Some("remove the import".to_string()),
@@ -134,6 +136,7 @@ impl Resolver<'_> {
                             format!("known permissions: {}", HARDWARE_PERMISSIONS.join(", "))
                         });
                     self.error(
+                        codes::UNKNOWN_PERMISSION,
                         permission.span,
                         format!("unknown hardware permission `{}`", permission.text),
                         Some(help),
@@ -182,6 +185,7 @@ impl Resolver<'_> {
     fn resolve_contract_method(&mut self, declaration: &FunctionDeclaration) {
         if declaration.receiver.is_none() {
             self.error(
+                codes::INVALID_CONTRACT,
                 declaration.name.span,
                 format!(
                     "method `{}` of a contract must take `this`",
@@ -235,6 +239,7 @@ impl Resolver<'_> {
             if type_reference.is_dynamic {
                 if kind != SymbolKind::Contract {
                     self.error(
+                        codes::WRONG_KIND_OF_NAME,
                         type_reference.path.span,
                         format!(
                             "`dynamic` needs a contract, but `{}` is {} {}",
@@ -247,6 +252,7 @@ impl Resolver<'_> {
                 }
             } else if !kind.is_type() {
                 self.error(
+                    codes::WRONG_KIND_OF_NAME,
                     type_reference.path.span,
                     format!(
                         "`{}` is {} {}, not a type",
@@ -258,6 +264,7 @@ impl Resolver<'_> {
                 );
             } else if let Some(extra) = segments.get(consumed) {
                 self.error(
+                    codes::UNKNOWN_TYPE,
                     extra.span,
                     format!(
                         "`{}` has no nested type `{}`",
@@ -352,6 +359,7 @@ impl Resolver<'_> {
                         "continue"
                     };
                     self.error(
+                        codes::OUTSIDE_LOOP,
                         statement.span,
                         format!("`{keyword}` outside of a loop"),
                         None,
@@ -422,6 +430,7 @@ impl Resolver<'_> {
                     {
                         let name = self.symbol(symbol).name.clone();
                         self.error(
+                            codes::NOT_CALLABLE,
                             callee.span,
                             format!("`{name}` is a type, so it cannot be called"),
                             Some(format!(
@@ -560,6 +569,7 @@ impl Resolver<'_> {
                 for choice in choices {
                     if let Some(name) = first_binding(choice) {
                         self.error(
+                            codes::INVALID_PATTERN,
                             name.span,
                             format!(
                                 "a pattern with `|` cannot name values, but `{}` is a new name",
@@ -616,6 +626,7 @@ impl<'a> MemberNames<'a> {
             Entry::Occupied(entry) => {
                 let first = resolver.describe_location(resolver.location(*entry.get()));
                 resolver.error(
+                    codes::DUPLICATE_DECLARATION,
                     name.span,
                     format!(
                         "{} `{}` is declared twice in `{}`",

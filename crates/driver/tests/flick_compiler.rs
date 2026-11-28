@@ -36,7 +36,7 @@ fn source_file_of(path: &Path) -> SourceFile {
     SourceFile::new(path.display().to_string(), text)
 }
 
-/// Сообщения по одному на строку: `error: текст [начало..конец]` и `  help: подсказка`.
+/// Сообщения по одному на строку: `error[код]: текст [начало..конец]` и `  help: подсказка`.
 fn render_diagnostics(diagnostics: &[diagnostics::Diagnostic], output: &mut String) {
     for diagnostic in diagnostics {
         let severity = match diagnostic.severity {
@@ -44,8 +44,8 @@ fn render_diagnostics(diagnostics: &[diagnostics::Diagnostic], output: &mut Stri
             diagnostics::Severity::Warning => "warning",
         };
         output.push_str(&format!(
-            "{severity}: {} [{}..{}]\n",
-            diagnostic.message, diagnostic.span.start, diagnostic.span.end
+            "{severity}[{}]: {} [{}..{}]\n",
+            diagnostic.code, diagnostic.message, diagnostic.span.start, diagnostic.span.end
         ));
         if let Some(help) = &diagnostic.help {
             output.push_str(&format!("  help: {help}\n"));

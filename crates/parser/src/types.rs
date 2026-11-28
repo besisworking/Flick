@@ -1,6 +1,7 @@
 //! Разбор ссылок на типы (`int32`, `Array<Projectile>`, `engine.math.Vector3`)
 //! и списков параметров типа у обобщённых объявлений (`struct Box<T>`).
 
+use diagnostics::codes;
 use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
@@ -140,6 +141,7 @@ impl Parser<'_> {
         )?;
         if type_parameters.is_empty() {
             self.report_error(
+                codes::INVALID_TYPE_PARAMETERS,
                 brackets,
                 "a list of type parameters cannot be empty",
                 Some("remove `<>` if the declaration is not generic"),
@@ -164,6 +166,7 @@ impl Parser<'_> {
         if contracts.len() > 1 {
             let span = contracts[contracts.len() - 1].span;
             self.report_error(
+                codes::INVALID_TYPE_PARAMETERS,
                 span,
                 "contracts must be followed by the name of the type parameter",
                 Some("`<Comparable + Hashable T>`"),

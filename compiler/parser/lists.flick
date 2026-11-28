@@ -150,7 +150,7 @@ extend Parser
             }
             if (this.At(closing))
             {
-                this.Report(
+                this.Report("trailing-comma",
                     comma.start,
                     comma.end,
                     "trailing commas are not allowed",

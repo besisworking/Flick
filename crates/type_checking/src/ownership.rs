@@ -17,6 +17,7 @@
 //! выброшенных значений. Владелец, отданный только на части путей, в конце своей области —
 //! ошибка: скрытых флагов «отдан ли» во время работы нет.
 
+use diagnostics::codes;
 use std::collections::{BTreeSet, HashMap};
 
 use name_resolution::{Resolution, SymbolId, SymbolKind};
@@ -167,7 +168,12 @@ impl Checker<'_> {
                 .extend(parameters);
         }
         for (start, end, message, help) in walk.errors {
-            self.error(Span::new(start, end), message, Some(help));
+            self.error(
+                codes::RESOURCE_OWNERSHIP,
+                Span::new(start, end),
+                message,
+                Some(help),
+            );
         }
     }
 
@@ -863,6 +869,7 @@ impl Checker<'_> {
         for scrutinee in &match_expression.scrutinees {
             if self.holds_resource(scrutinee) {
                 self.error(
+                    codes::RESOURCE_OWNERSHIP,
                     scrutinee.span,
                     "a `match` with several values cannot take a resource".to_string(),
                     Some("match the resource on its own: `match (resource) { ... }`".to_string()),

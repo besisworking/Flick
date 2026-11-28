@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use diagnostics::Diagnostic;
+use diagnostics::{Code, Diagnostic, codes};
 use name_resolution::{
     Location, ModuleId, ProgramFile, Resolution, ResolvedProgram, SymbolId, SymbolKind,
 };
@@ -83,8 +83,8 @@ impl<'a> EffectChecker<'a> {
         self.diagnostics
     }
 
-    fn error(&mut self, span: Span, message: String, help: Option<String>) {
-        let mut diagnostic = Diagnostic::error(message, span);
+    fn error(&mut self, code: Code, span: Span, message: String, help: Option<String>) {
+        let mut diagnostic = Diagnostic::error(code, message, span);
         if let Some(help) = help {
             diagnostic = diagnostic.with_help(help);
         }
@@ -234,6 +234,7 @@ impl<'a> EffectChecker<'a> {
             for (is_problem, what) in problems {
                 if is_problem {
                     self.error(
+                        codes::CONTRACT_EFFECTS,
                         span,
                         format!("`{name}` fulfills `{contract_name}`, which is {what}"),
                         Some(
@@ -291,6 +292,7 @@ impl<'a> EffectChecker<'a> {
             }
             for (first, second, span, reason) in found {
                 self.error(
+                    codes::CONFLICTING_EFFECTS,
                     span,
                     format!(
                         "a function cannot be both `{}` and `{}`",
@@ -409,7 +411,7 @@ impl<'a> EffectChecker<'a> {
                     self.check_call(for_statement.iterable.span, next, context);
                     if effects.is_bounded() && for_statement.maximum_iterations.is_none() {
                         let word = self.bounded_word(context);
-                        self.error(
+                        self.error(codes::UNBOUNDED_LOOP,
                             statement.span,
                             format!("a loop over a cursor in `{word}` code needs `maximum_iterations`"),
                             Some(
@@ -428,6 +430,7 @@ impl<'a> EffectChecker<'a> {
                 if effects.is_bounded() && while_statement.maximum_iterations.is_none() {
                     let word = self.bounded_word(context);
                     self.error(
+                        codes::UNBOUNDED_LOOP,
                         statement.span,
                         format!("`while` in `{word}` code needs `maximum_iterations`"),
                         Some(
@@ -446,6 +449,7 @@ impl<'a> EffectChecker<'a> {
                 if effects.is_bounded() {
                     let word = self.bounded_word(context);
                     self.error(
+                        codes::UNBOUNDED_LOOP,
                         statement.span,
                         format!("an endless `loop` is not allowed in `{word}` code"),
                         Some("use `while (condition) maximum_iterations N`".to_string()),
@@ -481,7 +485,7 @@ impl<'a> EffectChecker<'a> {
                 // Кусок другого региона (`in frame`) — сдвиг указателя: можно везде.
                 if effects.is_bounded() && region.parent.is_none() {
                     let word = self.bounded_word(context);
-                    self.error(
+                    self.error(codes::REALTIME_VIOLATION,
                         statement.span,
                         format!("a region cannot be created in `{word}` code"),
                         Some(
@@ -565,7 +569,7 @@ impl<'a> EffectChecker<'a> {
                         let in_test = matches!(context, Context::Function(caller)
                             if self.functions[caller].declaration.kind == syntax_tree::FunctionKind::Test);
                         if function.effects.interrupt_handler && in_test {
-                            self.error(
+                            self.error(codes::INTERRUPT_HANDLER,
                                 expression.span,
                                 format!(
                                     "`{value_name}` is the processor's entry of an interrupt handler and cannot be called"
@@ -780,6 +784,7 @@ impl<'a> EffectChecker<'a> {
             if self.functions[index].declaration.kernel.is_some() {
                 let name = self.functions[index].display_name.clone();
                 self.error(
+                    codes::INVALID_FUNCTION_VALUE,
                     span,
                     format!("kernel `{name}` cannot be a function value"),
                     Some(format!("start it with `Gpu.Run({name}, ...)`")),
@@ -831,6 +836,7 @@ impl<'a> EffectChecker<'a> {
         {
             let name = self.functions[index].display_name.clone();
             self.error(
+                codes::GPU_FUNCTION_CALLED,
                 span,
                 format!("`{name}` is a kernel: it runs on the GPU, so it is started, not called"),
                 Some(format!("start it with `Gpu.Run({name}, threads, ...)`")),
@@ -842,7 +848,7 @@ impl<'a> EffectChecker<'a> {
         {
             let name = self.functions[index].display_name.clone();
             let stage = shader.stage.keyword();
-            self.error(
+            self.error(codes::GPU_FUNCTION_CALLED,
                 span,
                 format!(
                     "`{name}` is a {stage} shader: the GPU runs it while drawing, so it is not called"
@@ -873,7 +879,7 @@ impl<'a> EffectChecker<'a> {
             if let Context::Constant(constant_name) = context
                 && !callee.compile_time
             {
-                self.error(
+                self.error(codes::COMPILE_TIME_VIOLATION,
                     span,
                     format!(
                         "constant `{constant_name}` can only call `compile_time` functions; `{callee_name}` is not one"
@@ -892,7 +898,7 @@ impl<'a> EffectChecker<'a> {
         let caller_is_test =
             self.functions[caller_index].declaration.kind == syntax_tree::FunctionKind::Test;
         if callee.interrupt_handler && !caller_is_test {
-            self.error(
+            self.error(codes::INTERRUPT_HANDLER,
                 span,
                 format!("`{callee_name}` is an interrupt handler: only the processor calls it"),
                 Some(
@@ -903,7 +909,7 @@ impl<'a> EffectChecker<'a> {
         }
 
         if caller.compile_time && !callee.compile_time {
-            self.error(
+            self.error(codes::COMPILE_TIME_VIOLATION,
                 span,
                 format!(
                     "`compile_time` function `{caller_name}` can only call `compile_time` functions; `{callee_name}` is not one"
@@ -916,12 +922,14 @@ impl<'a> EffectChecker<'a> {
             let word = self.bounded_word(context);
             if callee.may_block {
                 self.error(
+                    codes::REALTIME_VIOLATION,
                     span,
                     format!("`{word}` code cannot call `{callee_name}`: it may block"),
                     Some("pass the work to non-realtime code through a queue".to_string()),
                 );
             } else if !callee.is_bounded() {
                 self.error(
+                    codes::REALTIME_VIOLATION,
                     span,
                     format!(
                         "`{caller_name}` is `{word}`, but it calls `{callee_name}`, which is not"
@@ -935,6 +943,7 @@ impl<'a> EffectChecker<'a> {
             }
         } else if callee.may_block && !caller.may_block {
             self.error(
+                codes::MISSING_EFFECT,
                 span,
                 format!("`{callee_name}` may block, so `{caller_name}` must be marked `may_block`"),
                 Some(
@@ -945,7 +954,7 @@ impl<'a> EffectChecker<'a> {
         }
 
         if callee.touches_hardware && !caller.touches_hardware {
-            self.error(
+            self.error(codes::MISSING_EFFECT,
                 span,
                 format!(
                     "`{callee_name}` touches hardware, so `{caller_name}` must be marked `touches_hardware`"
@@ -965,12 +974,14 @@ impl<'a> EffectChecker<'a> {
         let name = self.functions[index].display_name.clone();
         if effects.compile_time {
             self.error(
+                codes::COMPILE_TIME_VIOLATION,
                 span,
                 format!("`compile_time` function `{name}` cannot use `hardware`"),
                 None,
             );
         } else if !effects.touches_hardware {
             self.error(
+                codes::MISSING_EFFECT,
                 span,
                 format!("`{name}` uses `hardware`, so it must be marked `touches_hardware`"),
                 Some("add `touches_hardware` before `function`".to_string()),
@@ -982,6 +993,7 @@ impl<'a> EffectChecker<'a> {
         {
             let module_path = self.program.modules[module.0].path.clone();
             self.error(
+                codes::MISSING_PERMISSION,
                 span,
                 format!("module `{module_path}` uses `hardware` but has no `hardware_permissions`"),
                 Some(
@@ -1002,7 +1014,7 @@ impl<'a> EffectChecker<'a> {
             let module_path = module.map_or(String::new(), |module| {
                 self.program.modules[module.0].path.clone()
             });
-            self.error(
+            self.error(codes::MISSING_PERMISSION,
                 span,
                 format!(
                     "using {what} needs the permission `{permission}`, but module `{module_path}` does not list it"
@@ -1038,7 +1050,7 @@ impl<'a> EffectChecker<'a> {
             let module_path = module.map_or(String::new(), |module| {
                 self.program.modules[module.0].path.clone()
             });
-            self.error(
+            self.error(codes::MISSING_PERMISSION,
                 span,
                 format!(
                     "`{}` sets the memory order by hand, but module `{module_path}` does not list `concurrency_primitives`",
@@ -1100,7 +1112,7 @@ impl<'a> EffectChecker<'a> {
                     names.join(", ")
                 )
             };
-            self.error(
+            self.error(codes::UNBOUNDED_RECURSION,
                 span,
                 message,
                 Some(

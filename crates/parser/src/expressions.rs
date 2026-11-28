@@ -4,6 +4,7 @@
 //! и оператор с более высоким уровнем связывает свои операнды раньше. Порядок уровней
 //! зафиксирован в `docs/grammar-v1.md`.
 
+use diagnostics::codes;
 use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
@@ -106,7 +107,7 @@ impl Parser<'_> {
             if found.operator == BinaryOperator::LogicalOr
                 && (is_logical_and(&left) || is_logical_and(&right))
             {
-                self.report_error(
+                self.report_error(codes::NEEDS_PARENTHESES,
                     operator_token.span,
                     "`&&` and `||` cannot be mixed without parentheses",
                     Some("add parentheses to show the intended grouping, for example `(a && b) || c`"),
@@ -135,6 +136,7 @@ impl Parser<'_> {
                 };
                 let span = self.current().span;
                 self.report_error(
+                    codes::NEEDS_PARENTHESES,
                     span,
                     message,
                     Some("add parentheses to show the intended order"),
@@ -323,6 +325,7 @@ impl Parser<'_> {
         let has_positional = fields.iter().any(|field| field.name.is_none());
         if has_named && has_positional {
             self.report_error(
+                codes::INVALID_VALUE_LITERAL,
                 braces,
                 "value fields must be either all named or all positional",
                 Some("write `Type{name: value, ...}` or `Type{value, ...}`"),

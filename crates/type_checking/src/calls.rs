@@ -1,5 +1,6 @@
 //! Вызовы: функции, конструкторы вариантов, методы и встроенные преобразования чисел.
 
+use diagnostics::codes;
 use name_resolution::{Resolution, SymbolId, SymbolKind};
 use source_files::Span;
 use syntax_tree::{
@@ -24,7 +25,12 @@ impl Checker<'_> {
     ) -> Type {
         let result = self.call_unchecked(callee, type_arguments, arguments, expected, span);
         if let Some(problem) = self.resource_array_problem(callee, arguments, &result) {
-            self.error(span, problem.0, Some(problem.1));
+            self.error(
+                codes::INVALID_TYPE_ARGUMENT,
+                span,
+                problem.0,
+                Some(problem.1),
+            );
             return Type::Error;
         }
         // `frame.NewColumns(count, initial)`: столбцами хранятся только поля структуры.
@@ -38,7 +44,7 @@ impl Checker<'_> {
             && matches!(&callee.kind, ExpressionKind::Member { member, .. } if member.text == "NewColumns")
             && let Some(problem) = self.columns_problem(&element)
         {
-            self.error(span, problem, None);
+            self.error(codes::INVALID_TYPE_ARGUMENT, span, problem, None);
             return Type::Error;
         }
         result
@@ -196,6 +202,7 @@ impl Checker<'_> {
                     ("a benchmark", "benchmarks are run by `flick benchmark`")
                 };
                 self.error(
+                    codes::NOT_CALLABLE,
                     callee.span,
                     format!("`{name}` is {what}, so it cannot be called"),
                     Some(format!("{command}; move shared code into a function")),
@@ -219,6 +226,7 @@ impl Checker<'_> {
                     if let Some(type_symbol) = self.referenced_type(object) {
                         let type_name = self.symbol_name(type_symbol);
                         self.error(
+                            codes::UNKNOWN_MEMBER,
                             member.span,
                             format!("`{type_name}` has no method `{}`", member.text),
                             self.similar_method_hint(type_symbol, &member.text),
@@ -243,7 +251,7 @@ impl Checker<'_> {
                             "a value of type `{}` cannot be called",
                             self.describe(&callee_type)
                         );
-                        self.error(callee.span, message, None);
+                        self.error(codes::NOT_CALLABLE, callee.span, message, None);
                     }
                 }
                 self.check_loose_arguments(arguments);
@@ -270,6 +278,7 @@ impl Checker<'_> {
                 Type::Error => return Type::Error,
                 _ => {
                     self.error(
+                        codes::BUILTIN_CALL,
                         type_reference.span,
                         "`NewDynamic` takes a `dynamic` type: `NewDynamic<dynamic Shape>`"
                             .to_string(),
@@ -280,6 +289,7 @@ impl Checker<'_> {
             },
             _ => {
                 self.error(
+                    codes::BUILTIN_CALL,
                     span,
                     "`NewDynamic` takes one type: `NewDynamic<dynamic Shape>`".to_string(),
                     None,
@@ -300,13 +310,18 @@ impl Checker<'_> {
         };
         let contract = explicit.or(from_expected);
         let [argument] = arguments else {
-            self.error(span, "`NewDynamic` takes one value".to_string(), None);
+            self.error(
+                codes::BUILTIN_CALL,
+                span,
+                "`NewDynamic` takes one value".to_string(),
+                None,
+            );
             self.check_loose_arguments(arguments);
             return Type::Error;
         };
         let value_type = self.check_expression(&argument.value, None);
         let Some(contract) = contract else {
-            self.error(
+            self.error(codes::BUILTIN_CALL,
                 span,
                 "the contract of `NewDynamic` is not known here".to_string(),
                 Some(
@@ -328,6 +343,7 @@ impl Checker<'_> {
                 self.describe(&value_type)
             );
             self.error(
+                codes::CONTRACT_NOT_FULFILLED,
                 argument.value.span,
                 message,
                 Some(format!(
@@ -340,7 +356,7 @@ impl Checker<'_> {
         // Ресурс может лежать только в `dynamic` ресурсного контракта: у такой ручки один
         // владелец, и в конце она освобождает то, что держит.
         if self.is_resource(&value_type) && !self.resource_contracts.contains(&contract) {
-            self.error(
+            self.error(codes::CONTRACT_NOT_FULFILLED,
                 argument.value.span,
                 format!(
                     "`{}` is a resource, but `{contract_name}` is not a `resource contract`",
@@ -426,6 +442,7 @@ impl Checker<'_> {
         let name = self.symbol_name(variant);
         if info.payload.is_empty() {
             self.error(
+                codes::VARIANT_DATA,
                 callee.span,
                 format!("variant `{name}` carries no data"),
                 Some(format!("write it without parentheses: `{name}`")),
@@ -530,6 +547,7 @@ impl Checker<'_> {
         let display_name = format!("{}.{method_name}", self.symbol_name(owner));
         if signature.receiver.is_some() {
             self.error(
+                codes::METHOD_RECEIVER,
                 callee.span,
                 format!("`{display_name}` works on a value"),
                 Some(format!("call it on a value: `value.{method_name}(...)`")),
@@ -566,6 +584,7 @@ impl Checker<'_> {
                     self.describe(&element)
                 );
                 self.error(
+                    codes::HARDWARE_ACCESS,
                     span,
                     message,
                     Some("write the width: `Port.Read<uint8>(port)`".to_string()),
@@ -593,6 +612,7 @@ impl Checker<'_> {
                 self.describe(&element)
             );
             self.error(
+                codes::GPU_CALL,
                 span,
                 message,
                 Some("GPU atomic operations work on 32-bit integers".to_string()),
@@ -685,7 +705,7 @@ impl Checker<'_> {
                 format!("`{type_name}` has no method `{}`", member.text)
             };
             let help = owner.and_then(|owner| self.similar_method_hint(owner, &member.text));
-            self.error(member.span, message, help);
+            self.error(codes::UNKNOWN_MEMBER, member.span, message, help);
             self.check_loose_arguments(arguments);
             return Type::Error;
         };
@@ -717,6 +737,7 @@ impl Checker<'_> {
         };
         let Some(signature) = signature.filter(|signature| signature.receiver.is_some()) else {
             self.error(
+                codes::METHOD_RECEIVER,
                 member.span,
                 format!("`{method_name}` does not take `this`"),
                 Some(format!(
@@ -733,7 +754,7 @@ impl Checker<'_> {
             && method_name == "ShareWithGroup"
             && !self.in_kernel
         {
-            self.error(
+            self.error(codes::GROUP_SHARING,
                 member.span,
                 "only a kernel shares values with its group of threads".to_string(),
                 Some(
@@ -750,6 +771,7 @@ impl Checker<'_> {
             })
         {
             self.error(
+                codes::BUILTIN_CALL,
                 member.span,
                 format!("`{method_name}` needs an integer `Atomic`, not `Atomic<boolean>`"),
                 Some("use `Store` or `Exchange` for a flag".to_string()),
@@ -801,6 +823,7 @@ impl Checker<'_> {
                     self.describe(&element)
                 );
                 self.error(
+                    codes::HARDWARE_ACCESS,
                     span,
                     message,
                     Some("write the type: `buffer.Read<uint32>(offset)`".to_string()),
@@ -827,6 +850,7 @@ impl Checker<'_> {
                 self.describe(element)
             );
             self.error(
+                codes::INVALID_TYPE_ARGUMENT,
                 span,
                 message,
                 Some("share bigger data between tasks through a queue".to_string()),
@@ -1923,7 +1947,7 @@ impl Checker<'_> {
         });
         let Some(kernel) = kernel else {
             let at = arguments.first().map_or(span, |first| first.value.span);
-            self.error(
+            self.error(codes::GPU_CALL,
                 at,
                 "`Gpu.Run` starts a kernel: its first argument is a function declared `kernel(...)`"
                     .to_string(),
@@ -1994,6 +2018,7 @@ impl Checker<'_> {
                 && (writes || *other_writes)
             {
                 self.error(
+                    codes::GPU_CALL,
                     argument.value.span,
                     format!(
                         "`{}` is passed to `{kernel_name}` twice, and the kernel writes into it",
@@ -2051,7 +2076,7 @@ impl Checker<'_> {
             (vertex, fragment)
         else {
             let at = arguments.first().map_or(span, |first| first.value.span);
-            self.error(
+            self.error(codes::GPU_CALL,
                 at,
                 format!(
                     "`{call_name}` draws with two shaders: first a `vertex function`, then a `fragment function`"
@@ -2093,7 +2118,12 @@ impl Checker<'_> {
                     ),
                 )
             };
-            self.error(arguments[0].value.span, message, Some(help));
+            self.error(
+                codes::GPU_CALL,
+                arguments[0].value.span,
+                message,
+                Some(help),
+            );
             self.check_loose_arguments(arguments.get(2..).unwrap_or_default());
             return Type::Error;
         }
@@ -2113,6 +2143,7 @@ impl Checker<'_> {
                 self.describe(&vertex_signature.return_type)
             );
             self.error(
+                codes::GPU_CALL,
                 arguments[1].value.span,
                 message,
                 Some(
@@ -2237,7 +2268,7 @@ impl Checker<'_> {
             if let Some((_, other_writes)) = passed.iter().find(|(other, _)| *other == symbol)
                 && (writes || *other_writes)
             {
-                self.error(
+                self.error(codes::GPU_CALL,
                     argument.value.span,
                     format!(
                         "`{}` is passed to `{call_name}` twice, and the drawing writes into it",
@@ -2557,6 +2588,7 @@ impl Checker<'_> {
             self.program.modules[module.0].path.clone()
         });
         self.error(
+            codes::NOT_PUBLIC,
             span,
             format!("method `{}` is not public", symbol.name),
             Some(format!(
@@ -2587,7 +2619,12 @@ impl Checker<'_> {
                     self.check_expression_against(&argument.value, &bytes);
                 }
                 _ => {
-                    self.error(span, format!("`{callee}` takes one `Array<uint8>`"), None);
+                    self.error(
+                        codes::BUILTIN_CALL,
+                        span,
+                        format!("`{callee}` takes one `Array<uint8>`"),
+                        None,
+                    );
                     self.check_loose_arguments(arguments);
                 }
             }
@@ -2598,6 +2635,7 @@ impl Checker<'_> {
             [argument] => {
                 if let Some(name) = &argument.name {
                     self.error(
+                        codes::BUILTIN_CALL,
                         name.span,
                         format!("`{callee}` takes one value without a name"),
                         None,
@@ -2611,6 +2649,7 @@ impl Checker<'_> {
                         self.describe(&value_type)
                     );
                     self.error(
+                        codes::BUILTIN_CALL,
                         argument.value.span,
                         message,
                         Some("print the fields one by one".to_string()),
@@ -2623,7 +2662,12 @@ impl Checker<'_> {
                 } else {
                     "one value"
                 };
-                self.error(span, format!("`{callee}` takes {expected}"), None);
+                self.error(
+                    codes::BUILTIN_CALL,
+                    span,
+                    format!("`{callee}` takes {expected}"),
+                    None,
+                );
                 self.check_loose_arguments(arguments);
             }
         }
@@ -2654,6 +2698,7 @@ impl Checker<'_> {
                         self.describe(&actual_type)
                     );
                     self.error(
+                        codes::BUILTIN_CALL,
                         actual.value.span,
                         message,
                         Some("compare the fields one by one".to_string()),
@@ -2666,7 +2711,12 @@ impl Checker<'_> {
                 } else {
                     "two values: the actual one and the expected one"
                 };
-                self.error(span, format!("`{callee}` takes {expected}"), None);
+                self.error(
+                    codes::BUILTIN_CALL,
+                    span,
+                    format!("`{callee}` takes {expected}"),
+                    None,
+                );
                 self.check_loose_arguments(arguments);
             }
         }
@@ -2676,7 +2726,12 @@ impl Checker<'_> {
     /// `Hash.Of(value)` → `uint64`: равные значения дают равные отпечатки.
     fn hash_call(&mut self, arguments: &[Argument], span: Span) -> Type {
         let [argument] = arguments else {
-            self.error(span, "`Hash.Of` takes one value".to_string(), None);
+            self.error(
+                codes::BUILTIN_CALL,
+                span,
+                "`Hash.Of` takes one value".to_string(),
+                None,
+            );
             self.check_loose_arguments(arguments);
             return Type::Primitive(Primitive::UInt64);
         };
@@ -2687,6 +2742,7 @@ impl Checker<'_> {
                 self.describe(&value_type)
             );
             self.error(
+                codes::BUILTIN_CALL,
                 argument.value.span,
                 message,
                 Some("a fraction is not a good key: `0.0 == -0.0`, but `NaN != NaN`".to_string()),
@@ -2701,6 +2757,7 @@ impl Checker<'_> {
     fn interrupt_entry_call(&mut self, arguments: &[Argument], span: Span) -> Type {
         if self.hardware_depth == 0 {
             self.error(
+                codes::HARDWARE_ACCESS,
                 span,
                 "`Processor.InterruptEntryAddress` can only be used inside `hardware`".to_string(),
                 Some("wrap it: `hardware { ... }`".to_string()),
@@ -2708,6 +2765,7 @@ impl Checker<'_> {
         }
         let [argument] = arguments else {
             self.error(
+                codes::INTERRUPT_HANDLER,
                 span,
                 "`Processor.InterruptEntryAddress` takes one interrupt handler".to_string(),
                 None,
@@ -2724,6 +2782,7 @@ impl Checker<'_> {
                 self.describe(&handler_type)
             );
             self.error(
+                codes::INTERRUPT_HANDLER,
                 argument.value.span,
                 message,
                 Some(
@@ -2737,7 +2796,12 @@ impl Checker<'_> {
 
     fn keep_call(&mut self, arguments: &[Argument], span: Span) -> Type {
         let [argument] = arguments else {
-            self.error(span, "`Benchmark.Keep` takes one value".to_string(), None);
+            self.error(
+                codes::BUILTIN_CALL,
+                span,
+                "`Benchmark.Keep` takes one value".to_string(),
+                None,
+            );
             self.check_loose_arguments(arguments);
             return Type::void();
         };
@@ -2756,6 +2820,7 @@ impl Checker<'_> {
                 self.describe(&value_type)
             );
             self.error(
+                codes::BUILTIN_CALL,
                 argument.value.span,
                 message,
                 Some(
@@ -2783,7 +2848,12 @@ impl Checker<'_> {
     /// `frame.TextOf(value)`: проверка значения (тип результата — из подписи).
     fn check_text_of_argument(&mut self, arguments: &[Argument], span: Span) {
         let [argument] = arguments else {
-            self.error(span, "`TextOf` takes one value".to_string(), None);
+            self.error(
+                codes::BUILTIN_CALL,
+                span,
+                "`TextOf` takes one value".to_string(),
+                None,
+            );
             self.check_loose_arguments(arguments);
             return;
         };
@@ -2794,7 +2864,12 @@ impl Checker<'_> {
                 "`TextOf` shows numbers, `boolean`, `Text` and vectors, found `{}`",
                 self.describe(&value_type)
             );
-            self.error(argument.value.span, message, None);
+            self.error(
+                codes::INVALID_TEXT_VALUE,
+                argument.value.span,
+                message,
+                None,
+            );
         }
     }
 
@@ -2805,12 +2880,22 @@ impl Checker<'_> {
         let result = self.option_of(Type::Primitive(target));
         let callee = format!("{}.Parse", target.name());
         if !(target.is_integer() || target.is_float()) {
-            self.error(span, format!("`{callee}` reads only numbers"), None);
+            self.error(
+                codes::BUILTIN_CALL,
+                span,
+                format!("`{callee}` reads only numbers"),
+                None,
+            );
             self.check_loose_arguments(arguments);
             return result;
         }
         let [argument] = arguments else {
-            self.error(span, format!("`{callee}` takes one text"), None);
+            self.error(
+                codes::BUILTIN_CALL,
+                span,
+                format!("`{callee}` takes one text"),
+                None,
+            );
             self.check_loose_arguments(arguments);
             return result;
         };
@@ -2843,12 +2928,18 @@ impl Checker<'_> {
         };
         let callee = format!("{}.{method_name}", target.name());
         let [argument] = arguments else {
-            self.error(span, format!("`{callee}` takes one value"), None);
+            self.error(
+                codes::BUILTIN_CALL,
+                span,
+                format!("`{callee}` takes one value"),
+                None,
+            );
             self.check_loose_arguments(arguments);
             return result;
         };
         if let Some(name) = &argument.name {
             self.error(
+                codes::BUILTIN_CALL,
                 name.span,
                 format!("`{callee}` takes one value without a name"),
                 None,
@@ -2870,7 +2961,7 @@ impl Checker<'_> {
                     "`{callee}` converts numbers, found `{}`",
                     self.describe(&source)
                 );
-                self.error(argument.value.span, message, None);
+                self.error(codes::BUILTIN_CALL, argument.value.span, message, None);
                 return result;
             }
         };
@@ -2879,6 +2970,7 @@ impl Checker<'_> {
         if method_name == "FromWrapping" && !(source_primitive.is_integer() && target.is_integer())
         {
             self.error(
+                codes::BUILTIN_CALL,
                 span,
                 format!("`{callee}` converts an integer to an integer"),
                 Some(
@@ -2888,6 +2980,7 @@ impl Checker<'_> {
         }
         if method_name == "FromNearest" && !target.is_float() {
             self.error(
+                codes::BUILTIN_CALL,
                 span,
                 format!("`{callee}` makes a `float32` or `float64`"),
                 Some(format!(
@@ -2899,7 +2992,7 @@ impl Checker<'_> {
         if method_name == "From" && !source_primitive.converts_losslessly_to(target) {
             let source_name = source_primitive.name();
             let target_name = target.name();
-            self.error(
+            self.error(codes::LOSSY_CONVERSION,
                 argument.value.span,
                 format!(
                     "`{callee}` cannot take `{source_name}`: not every `{source_name}` value fits in `{target_name}`"
@@ -2929,7 +3022,7 @@ impl Checker<'_> {
     ) -> Type {
         for argument in arguments.iter().filter(|argument| argument.is_split) {
             if !self.parallel_calls.contains(&span) {
-                self.error(
+                self.error(codes::INVALID_PARALLEL,
                     argument.value.span,
                     "`split` divides an array between the pieces of a task in `parallel`".to_string(),
                     Some("write it in a task call of a `parallel` block: `parallel { Move(split bodies) }`".to_string()),
@@ -2969,6 +3062,7 @@ impl Checker<'_> {
             match &argument.name {
                 None if seen_named => {
                     self.error(
+                        codes::INVALID_ARGUMENTS,
                         argument.value.span,
                         "positional arguments must come before named ones".to_string(),
                         None,
@@ -2986,7 +3080,7 @@ impl Checker<'_> {
                             arguments.len(),
                             if arguments.len() == 1 { "was" } else { "were" }
                         );
-                        self.error(argument.value.span, message, None);
+                        self.error(codes::INVALID_ARGUMENTS, argument.value.span, message, None);
                     }
                     self.check_expression(&argument.value, None);
                 }
@@ -2997,7 +3091,12 @@ impl Checker<'_> {
                     });
                     match position {
                         Some(position) if assigned[position].is_some() => {
-                            self.error(name.span, format!("`{}` is given twice", name.text), None);
+                            self.error(
+                                codes::INVALID_ARGUMENTS,
+                                name.span,
+                                format!("`{}` is given twice", name.text),
+                                None,
+                            );
                             self.check_expression(&argument.value, None);
                         }
                         Some(position) => assigned[position] = Some(argument),
@@ -3009,6 +3108,7 @@ impl Checker<'_> {
                             let help = most_similar(&name.text, &known)
                                 .map(|similar| format!("did you mean `{similar}`?"));
                             self.error(
+                                codes::INVALID_ARGUMENTS,
                                 name.span,
                                 format!("`{callee_name}` has no parameter `{}`", name.text),
                                 help,
@@ -3077,7 +3177,7 @@ impl Checker<'_> {
                     quote_list(&missing)
                 )
             };
-            self.error(span, message, None);
+            self.error(codes::INVALID_ARGUMENTS, span, message, None);
         }
 
         let known: Vec<(TypeParameter, Type)> = signature
@@ -3111,6 +3211,7 @@ impl Checker<'_> {
                 })
                 .collect();
             self.error(
+                codes::CANNOT_INFER_TYPE,
                 span,
                 format!(
                     "cannot infer the type of {} for `{callee_name}`",

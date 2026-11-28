@@ -1,5 +1,6 @@
 //! Разбор объявлений верхнего уровня: функции, структуры, перечисления, регистры и так далее.
 
+use diagnostics::codes;
 use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
@@ -57,6 +58,7 @@ impl Parser<'_> {
             }
             TokenKind::Keyword(Keyword::Module) => {
                 self.report_error(
+                    codes::DUPLICATE_MODULE_DECLARATION,
                     token.span,
                     "a file can only have one `module` declaration",
                     Some("the `module` declaration must be the first line of the file"),
@@ -105,6 +107,7 @@ impl Parser<'_> {
             let help = matches!(kind, ItemKind::Extend(_))
                 .then_some("mark each method inside `extend` as `public` instead");
             self.report_error(
+                codes::MISPLACED_PUBLIC,
                 public_token.span,
                 "`public` cannot be applied to this declaration",
                 help,
@@ -267,7 +270,12 @@ impl Parser<'_> {
         while let Some(kind) = effect_kind(self.current().kind) {
             let token = self.advance();
             if effects.iter().any(|effect| effect.kind == kind) {
-                self.report_error(token.span, format!("duplicate `{}`", kind.keyword()), None);
+                self.report_error(
+                    codes::DUPLICATE_EFFECT,
+                    token.span,
+                    format!("duplicate `{}`", kind.keyword()),
+                    None,
+                );
             } else {
                 effects.push(Effect {
                     kind,
@@ -307,13 +315,19 @@ impl Parser<'_> {
                 ParameterElement::Parameter(parameter) => parameters.push(parameter),
                 ParameterElement::Receiver(this) if !self.is_inside_extend => {
                     self.report_error(
+                        codes::MISPLACED_THIS,
                         this.span,
                         "`this` can only be a parameter of a method inside `extend`",
                         Some("declare methods in a block `extend TypeName { ... }`"),
                     );
                 }
                 ParameterElement::Receiver(this) if position != 0 => {
-                    self.report_error(this.span, "`this` must be the first parameter", None);
+                    self.report_error(
+                        codes::MISPLACED_THIS,
+                        this.span,
+                        "`this` must be the first parameter",
+                        None,
+                    );
                 }
                 ParameterElement::Receiver(this) => receiver = Some(this),
             }
@@ -421,7 +435,12 @@ impl Parser<'_> {
         let mut seen: Vec<String> = Vec::new();
         for (name, value, setting_span, value_span) in settings {
             if seen.contains(&name) {
-                self.report_error(setting_span, format!("`{name}` is set twice"), None);
+                self.report_error(
+                    codes::INVALID_SHADER_SETTING,
+                    setting_span,
+                    format!("`{name}` is set twice"),
+                    None,
+                );
                 continue;
             }
             seen.push(name.clone());
@@ -432,7 +451,7 @@ impl Parser<'_> {
                         span: value_span,
                     });
                 } else {
-                    self.report_error(
+                    self.report_error(codes::INVALID_SHADER_SETTING,
                         setting_span,
                         format!("a vertex shader has no setting `{name}`"),
                         Some("a vertex shader has only `instance: parameter` (drawing with copies); blending and faces are settings of the fragment shader"),
@@ -445,6 +464,7 @@ impl Parser<'_> {
                 ("blend", "alpha") => declaration.blending = Blending::Alpha,
                 ("blend", "add") => declaration.blending = Blending::Add,
                 ("blend", _) => self.report_error(
+                    codes::INVALID_SHADER_SETTING,
                     setting_span,
                     format!("unknown blending `{value}`"),
                     Some("`blend: replace`, `blend: alpha` or `blend: add`"),
@@ -452,11 +472,13 @@ impl Parser<'_> {
                 ("faces", "both") => declaration.faces = Faces::Both,
                 ("faces", "front") => declaration.faces = Faces::Front,
                 ("faces", _) => self.report_error(
+                    codes::INVALID_SHADER_SETTING,
                     setting_span,
                     format!("unknown faces `{value}`"),
                     Some("`faces: both` or `faces: front`"),
                 ),
                 _ => self.report_error(
+                    codes::INVALID_SHADER_SETTING,
                     setting_span,
                     format!("unknown drawing setting `{name}`"),
                     Some("a fragment shader has `blend` and `faces`"),
@@ -500,13 +522,17 @@ impl Parser<'_> {
         for (size, size_span) in sizes {
             match size {
                 Some(size) if size > 0 => group_size.push(size),
-                _ => {
-                    self.report_error(size_span, "a group size is a positive decimal number", None)
-                }
+                _ => self.report_error(
+                    codes::INVALID_KERNEL_GROUP,
+                    size_span,
+                    "a group size is a positive decimal number",
+                    None,
+                ),
             }
         }
         if !(1..=3).contains(&group_size.len()) {
             self.report_error(
+                codes::INVALID_KERNEL_GROUP,
                 span,
                 "a kernel group has 1, 2 or 3 dimensions: `kernel(64)`, `kernel(8, 8)`",
                 None,
@@ -570,7 +596,12 @@ impl Parser<'_> {
     fn parse_extend(&mut self) -> ParseResult<ExtendDeclaration> {
         let extend_token = self.advance(); // `extend`
         if self.is_inside_extend {
-            self.report_error(extend_token.span, "`extend` cannot be nested", None);
+            self.report_error(
+                codes::INVALID_EXTEND,
+                extend_token.span,
+                "`extend` cannot be nested",
+                None,
+            );
         }
         let type_name = self.expect_identifier()?;
         let type_parameters = self.parse_type_parameters()?;
@@ -593,6 +624,7 @@ impl Parser<'_> {
                 methods.push(member);
             } else {
                 self.report_error(
+                    codes::INVALID_EXTEND,
                     member.span,
                     "only functions can be declared inside `extend`",
                     None,

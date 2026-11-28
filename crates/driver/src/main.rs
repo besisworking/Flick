@@ -38,7 +38,12 @@ flick: the Flick compiler (early development)
 Usage:
   flick tokens <file>    print the tokens of a source file (lexer debugging)
   flick parse <file>     print the syntax tree of a source file (parser debugging)
-  flick check <path>     check a program: a .flick file or a folder with .flick files
+  flick check [--json] <path>
+                         check a program: a .flick file or a folder with .flick files;
+                         --json prints the messages as one JSON object for tools: every
+                         message has a stable code, its place, help and ready fixes
+  flick explain [<code>] explain a message code (from `error[code]`) with an example;
+                         without a code: list all codes
   flick names <path>     print what every name in the program refers to
   flick types <path>     print the type of every expression in the program
   flick build [-o <file>] <path>
@@ -121,6 +126,11 @@ fn main_on_a_large_stack() -> ExitCode {
         [command, path] if command == "check" => {
             run_on_program(path, &ProgramOutput::DiagnosticsOnly)
         }
+        [command, flag, path] if command == "check" && flag == "--json" => {
+            run_on_program(path, &ProgramOutput::DiagnosticsJson)
+        }
+        [command] if command == "explain" => list_codes(),
+        [command, code] if command == "explain" => explain_code(code),
         [command, path] if command == "types" => run_on_program(path, &ProgramOutput::Types),
         [command, path, output] if command == "gpu" => run_on_program(
             path,
@@ -231,6 +241,64 @@ fn main_on_a_large_stack() -> ExitCode {
     }
 }
 
+/// Отчёт `flick check --json`: число файлов, ошибок и предупреждений и все сообщения —
+/// по одному на строку, чтобы отчёт читался и глазами.
+fn diagnostics_json(source_files: &[SourceFile], diagnostics: &[Vec<Diagnostic>]) -> String {
+    let mut lines = Vec::new();
+    let mut error_count = 0;
+    let mut warning_count = 0;
+    for (source_file, file_diagnostics) in source_files.iter().zip(diagnostics) {
+        for diagnostic in file_diagnostics {
+            match diagnostic.severity {
+                Severity::Error => error_count += 1,
+                Severity::Warning => warning_count += 1,
+            }
+            lines.push(diagnostic.render_json(source_file));
+        }
+    }
+    let list = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}\n", lines.join(",\n"))
+    };
+    format!(
+        "{{\"files\":{},\"errors\":{error_count},\"warnings\":{warning_count},\"diagnostics\":[{list}]}}\n",
+        source_files.len()
+    )
+}
+
+/// `flick explain`: все коды сообщений с первой строкой объяснения.
+fn list_codes() -> ExitCode {
+    let mut text = String::from("Message codes (flick explain <code> shows one):\n\n");
+    let width = diagnostics::codes::ALL
+        .iter()
+        .map(|code| code.name().len())
+        .max()
+        .unwrap_or(0);
+    for code in diagnostics::codes::ALL {
+        text.push_str(&format!("  {:width$}  {}\n", code.name(), code.summary()));
+    }
+    print_to_standard_output(&text).unwrap_or(ExitCode::SUCCESS)
+}
+
+/// `flick explain <код>`: объяснение с неверным и исправленным примером.
+fn explain_code(name: &str) -> ExitCode {
+    let name = name
+        .trim_start_matches("error[")
+        .trim_start_matches("warning[");
+    let name = name.trim_end_matches(']');
+    match diagnostics::Code::from_name(name) {
+        Some(code) => {
+            let text = format!("{}\n\n{}\n", code.name(), code.explanation());
+            print_to_standard_output(&text).unwrap_or(ExitCode::SUCCESS)
+        }
+        None => {
+            eprintln!("error: there is no message code `{name}`; `flick explain` lists them all");
+            ExitCode::from(2)
+        }
+    }
+}
+
 // ----- Команды для одного файла -----
 
 /// Читает файл, выполняет команду, печатает её вывод и сообщения об ошибках.
@@ -291,6 +359,8 @@ fn show_syntax_tree(source_file: &SourceFile) -> (String, Vec<Diagnostic>) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProgramOutput {
     DiagnosticsOnly,
+    /// Сообщения одним объектом JSON на стандартный вывод (`flick check --json`).
+    DiagnosticsJson,
     Names,
     Types,
     /// Перевести в IR и напечатать (только для программы без ошибок).
@@ -441,6 +511,7 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     }
     let output = match output_kind {
         ProgramOutput::DiagnosticsOnly
+        | ProgramOutput::DiagnosticsJson
         | ProgramOutput::Documentation { .. }
         | ProgramOutput::Ir { .. }
         | ProgramOutput::Gpu { .. }
@@ -455,6 +526,18 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
     };
     if let Some(exit_code) = print_to_standard_output(&output) {
         return exit_code;
+    }
+
+    if let ProgramOutput::DiagnosticsJson = output_kind {
+        let report = diagnostics_json(&source_files, &checked.diagnostics);
+        if let Some(exit_code) = print_to_standard_output(&report) {
+            return exit_code;
+        }
+        return if checked.has_errors() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
     }
 
     let mut error_count = 0;

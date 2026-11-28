@@ -1,5 +1,6 @@
 //! Сбор сигнатур объявлений и перевод записей типов (`Array<Projectile>`) в типы компилятора.
 
+use diagnostics::codes;
 use std::collections::HashSet;
 
 use name_resolution::{Resolution, SymbolId, SymbolKind};
@@ -128,6 +129,7 @@ impl<'a> Checker<'a> {
                                 .or(function.shader.as_ref().map(|shader| shader.span));
                             if let Some(span) = span {
                                 self.error(
+                                    codes::KERNEL_DECLARATION,
                                     span,
                                     "kernels and shaders are functions, not methods".to_string(),
                                     Some("declare it outside `extend`".to_string()),
@@ -163,6 +165,7 @@ impl<'a> Checker<'a> {
             || !function.type_parameters.is_empty()
         {
             self.error(
+                codes::SHADER_DECLARATION,
                 function.name.span,
                 format!("{word} shader `{name}` must be a plain function without type parameters"),
                 None,
@@ -171,6 +174,7 @@ impl<'a> Checker<'a> {
         for effect in &function.effects {
             if effect.kind != syntax_tree::EffectKind::Realtime {
                 self.error(
+                    codes::SHADER_DECLARATION,
                     effect.span,
                     format!("a shader cannot be `{}`", effect.kind.keyword()),
                     Some(
@@ -182,7 +186,7 @@ impl<'a> Checker<'a> {
         match (function.parameters.first(), signature.parameters.first()) {
             (Some(parameter), Some(info))
                 if parameter.passing.is_none() && self.is_shader_interface(&info.field_type) => {}
-            _ => self.error(
+            _ => self.error(codes::SHADER_DECLARATION,
                 function.name.span,
                 format!(
                     "the first parameter of {word} shader `{name}` is a struct of 32-bit numbers and vectors: its inputs"
@@ -210,7 +214,7 @@ impl<'a> Checker<'a> {
                     first_value = 2;
                     self.instanced_shaders.insert(symbol);
                 }
-                _ => self.error(
+                _ => self.error(codes::SHADER_DECLARATION,
                     instance.span,
                     format!(
                         "`instance: {}` names the second parameter of vertex shader `{name}`: a struct of 32-bit numbers and vectors, the data of one copy",
@@ -236,7 +240,7 @@ impl<'a> Checker<'a> {
                 && !self.is_gpu_texture(&info.field_type)
                 && self.gpu_array_element(&info.field_type).is_none();
             if !passing_fits || is_resource {
-                self.error(
+                self.error(codes::SHADER_DECLARATION,
                     parameter.span,
                     format!(
                         "shader parameter `{}` is a value for the whole drawing: a plain or `shared` value (or a `shared GpuTexture` or `GpuArray`), not a resource",
@@ -267,7 +271,7 @@ impl<'a> Checker<'a> {
                     format!("fragment shader `{name}` returns the color: `vector4_float32`")
                 }
             };
-            self.error(function.name.span, message, None);
+            self.error(codes::SHADER_DECLARATION, function.name.span, message, None);
         }
         self.shaders.insert(symbol, shader.stage);
     }
@@ -333,6 +337,7 @@ impl<'a> Checker<'a> {
             .product();
         if threads > 1024 {
             self.error(
+                codes::INVALID_KERNEL_GROUP,
                 kernel.span,
                 format!("a group of {threads} threads is too large: at most 1024"),
                 Some("1024 threads per group is what every Vulkan GPU supports".to_string()),
@@ -343,6 +348,7 @@ impl<'a> Checker<'a> {
             || !signature.return_type.is_void()
         {
             self.error(
+                codes::KERNEL_DECLARATION,
                 function.name.span,
                 format!("kernel `{name}` must be a `function void` without type parameters"),
                 Some("a kernel writes its results into `GpuArray` parameters".to_string()),
@@ -351,6 +357,7 @@ impl<'a> Checker<'a> {
         for effect in &function.effects {
             if effect.kind != syntax_tree::EffectKind::Realtime {
                 self.error(
+                    codes::KERNEL_DECLARATION,
                     effect.span,
                     format!("a kernel cannot be `{}`", effect.kind.keyword()),
                     Some(
@@ -367,6 +374,7 @@ impl<'a> Checker<'a> {
             (Some(parameter), Some(info))
                 if parameter.passing.is_none() && is_thread(self, &info.field_type) => {}
             _ => self.error(
+                codes::KERNEL_DECLARATION,
                 function.name.span,
                 format!("the first parameter of kernel `{name}` is `GpuThread thread`"),
                 Some("it tells each thread which element is its own".to_string()),
@@ -385,7 +393,7 @@ impl<'a> Checker<'a> {
                     parameter.passing,
                     None | Some(syntax_tree::PassingMode::Shared)
                 ) {
-                    self.error(
+                    self.error(codes::KERNEL_DECLARATION,
                         parameter.span,
                         format!(
                             "kernel parameter `{}` is a `GpuArrayAtomic`, so it is `shared`",
@@ -408,6 +416,7 @@ impl<'a> Checker<'a> {
                         self.describe(&element)
                     );
                     self.error(
+                        codes::KERNEL_DECLARATION,
                         parameter.span,
                         message,
                         Some("GPU atomic operations work on 32-bit integers".to_string()),
@@ -421,7 +430,7 @@ impl<'a> Checker<'a> {
                 Some(syntax_tree::PassingMode::Owned) => false,
             };
             if !allowed {
-                self.error(
+                self.error(codes::KERNEL_DECLARATION,
                     parameter.span,
                     format!(
                         "kernel parameter `{}` can only be `shared`{}",
@@ -454,6 +463,7 @@ impl<'a> Checker<'a> {
                     ItemKind::Function(function) => {
                         if let Some(operator) = function.operator {
                             self.error(
+                                codes::OPERATOR_DECLARATION,
                                 operator.span,
                                 "only a method of a math type can be an operator".to_string(),
                                 Some(
@@ -502,7 +512,7 @@ impl<'a> Checker<'a> {
             arguments: Vec::new(),
         };
         if !self.is_math_type(&owner_type, 0) {
-            self.error(
+            self.error(codes::OPERATOR_DECLARATION,
                 operator.span,
                 format!("`{type_name}` is not a math type, so it has no operators"),
                 Some(
@@ -530,6 +540,7 @@ impl<'a> Checker<'a> {
             });
         if !shape_fits {
             self.error(
+                codes::OPERATOR_DECLARATION,
                 operator.span,
                 format!("`operator({symbol})` is a method `(this, other)` that returns the result"),
                 Some(
@@ -554,6 +565,7 @@ impl<'a> Checker<'a> {
         });
         if duplicate {
             self.error(
+                codes::OPERATOR_DECLARATION,
                 operator.span,
                 format!("`{type_name}` already has `operator({symbol})` for this kind of value"),
                 None,
@@ -595,7 +607,7 @@ impl<'a> Checker<'a> {
             for item in &file.tree.items {
                 match &item.kind {
                     ItemKind::Function(function) if function.is_cleanup => {
-                        self.error(
+                        self.error(codes::CLEANUP_DECLARATION,
                             function.name.span,
                             "only a method of a resource can be `cleanup`".to_string(),
                             Some(
@@ -636,6 +648,7 @@ impl<'a> Checker<'a> {
         let type_name = self.program.symbol(owner).name.clone();
         if !self.resource_types.contains(&owner) {
             self.error(
+                codes::CLEANUP_DECLARATION,
                 name.span,
                 format!("`{type_name}` is not a resource, so it has nothing to clean up"),
                 Some(format!(
@@ -656,7 +669,7 @@ impl<'a> Checker<'a> {
             || !function.type_parameters.is_empty()
             || !returns_void
         {
-            self.error(
+            self.error(codes::CLEANUP_DECLARATION,
                 name.span,
                 "a `cleanup` method is `function void Name(owned this)`".to_string(),
                 Some(
@@ -669,6 +682,7 @@ impl<'a> Checker<'a> {
         if let Some(&existing) = self.cleanups.methods.get(&owner) {
             let existing = self.program.symbol(existing).name.clone();
             self.error(
+                codes::CLEANUP_DECLARATION,
                 name.span,
                 format!("`{type_name}` already has a `cleanup` method, `{existing}`"),
                 None,
@@ -737,6 +751,7 @@ impl<'a> Checker<'a> {
                             self.describe(&held)
                         );
                         self.error(
+                            codes::RESOURCE_OWNERSHIP,
                             type_reference.span,
                             message,
                             Some(format!("write `resource {what} {}`", name.text)),
@@ -772,7 +787,7 @@ impl<'a> Checker<'a> {
                         continue;
                     }
                     if self.program.symbol(contract).location.is_none() {
-                        self.error(
+                        self.error(codes::INVALID_FULFILLS,
                             contract_name.span,
                             format!(
                                 "`{}` is built in: a type satisfies it by what it is, not by `fulfills`",
@@ -812,6 +827,7 @@ impl<'a> Checker<'a> {
                 .copied();
             let Some(implementation) = implementation else {
                 self.error(
+                    codes::CONTRACT_NOT_FULFILLED,
                     contract_name.span,
                     format!(
                         "`{type_name}` fulfills `{}` but has no method `{method_name}`",
@@ -886,6 +902,7 @@ impl<'a> Checker<'a> {
                 let file = location.map_or(self.current_file, |location| location.file);
                 let saved = std::mem::replace(&mut self.current_file, file);
                 self.error(
+                    codes::CONTRACT_NOT_FULFILLED,
                     span,
                     format!(
                         "method `{method_name}` of `{type_name}` does not match contract `{}`",
@@ -996,6 +1013,7 @@ impl<'a> Checker<'a> {
                 };
                 if contracts.contains(&contract) {
                     self.error(
+                        codes::INVALID_FULFILLS,
                         written.span,
                         format!("contract `{}` is written twice", written.text),
                         Some("write each contract once".to_string()),
@@ -1037,6 +1055,7 @@ impl<'a> Checker<'a> {
                     )
                 };
                 self.error(
+                    codes::INVALID_EXTEND,
                     first_written.span,
                     format!(
                         "the contract of a type parameter is set where `{type_name}` is declared"
@@ -1075,6 +1094,7 @@ impl<'a> Checker<'a> {
                 )
             };
             self.error(
+                codes::INVALID_EXTEND,
                 declaration.type_name.span,
                 format!(
                     "`{name}` has {expected} type parameter{}, but this `extend` names {given}",
@@ -1288,6 +1308,7 @@ impl<'a> Checker<'a> {
                     let saved_file = self.current_file;
                     self.current_file = file;
                     self.error(
+                        codes::RECURSIVE_TYPE,
                         span,
                         format!(
                             "distinct type `{}` is defined through itself",
@@ -1349,6 +1370,7 @@ impl<'a> Checker<'a> {
             self.current_file = file;
             let name = self.symbol_name(start).to_string();
             self.error(
+                codes::RECURSIVE_TYPE,
                 span,
                 format!("`{name}` contains itself, so its size would be infinite"),
                 Some(
@@ -1414,7 +1436,7 @@ impl<'a> Checker<'a> {
             });
             if let Some(method_name) = generic_method {
                 let contract_name = self.symbol_name(*symbol).to_string();
-                self.error(
+                self.error(codes::INVALID_DYNAMIC,
                     type_reference.span,
                     format!(
                         "`dynamic {contract_name}` is not possible: its method `{method_name}` has type parameters"
@@ -1440,7 +1462,7 @@ impl<'a> Checker<'a> {
                 EffectKind::MayBlock => effects.may_block = true,
                 EffectKind::TouchesHardware => effects.touches_hardware = true,
                 EffectKind::InterruptHandler => effects.interrupt_handler = true,
-                other => self.error(
+                other => self.error(codes::INVALID_FUNCTION_VALUE,
                     effect.span,
                     format!("`{}` cannot describe a function value", other.keyword()),
                     Some(
@@ -1475,6 +1497,7 @@ impl<'a> Checker<'a> {
         if kind == SymbolKind::TypeParameter {
             if !arguments.is_empty() {
                 self.error(
+                    codes::TYPE_ARGUMENT_COUNT,
                     span,
                     format!("type parameter `{name}` takes no type arguments"),
                     None,
@@ -1489,7 +1512,12 @@ impl<'a> Checker<'a> {
             && let Some(primitive) = Primitive::from_name(name)
         {
             if !arguments.is_empty() {
-                self.error(span, format!("`{name}` takes no type arguments"), None);
+                self.error(
+                    codes::TYPE_ARGUMENT_COUNT,
+                    span,
+                    format!("`{name}` takes no type arguments"),
+                    None,
+                );
             }
             return Type::Primitive(primitive);
         }
@@ -1532,6 +1560,7 @@ impl<'a> Checker<'a> {
                 self.describe(element)
             );
             self.error(
+                codes::INVALID_TYPE_ARGUMENT,
                 span,
                 message,
                 Some("share bigger data between tasks through a queue".to_string()),
@@ -1544,7 +1573,7 @@ impl<'a> Checker<'a> {
             && !matches!(element, Type::Error | Type::Parameter(_))
             && let Some(problem) = self.columns_problem(element)
         {
-            self.error(span, problem, None);
+            self.error(codes::INVALID_TYPE_ARGUMENT, span, problem, None);
             return Type::Error;
         }
         if kind == SymbolKind::TypeAlias {
@@ -1569,7 +1598,7 @@ impl<'a> Checker<'a> {
                 if given == 1 { "was" } else { "were" }
             )
         };
-        self.error(span, message, None);
+        self.error(codes::TYPE_ARGUMENT_COUNT, span, message, None);
     }
 
     /// Во что раскрывается псевдоним `type Grid<T> = Array<Array<T>>`.
@@ -1585,6 +1614,7 @@ impl<'a> Checker<'a> {
                     let saved_file = self.current_file;
                     self.current_file = file;
                     self.error(
+                        codes::RECURSIVE_TYPE,
                         span,
                         format!("type alias `{}` refers to itself", self.symbol_name(symbol)),
                         None,
@@ -1634,7 +1664,12 @@ impl<'a> Checker<'a> {
                         "a register must have an unsigned integer type such as `uint32`, found `{}`",
                         self.describe(other)
                     );
-                    self.error(register.type_reference.span, message, None);
+                    self.error(
+                        codes::REGISTER_DECLARATION,
+                        register.type_reference.span,
+                        message,
+                        None,
+                    );
                     continue;
                 }
             };
@@ -1642,6 +1677,7 @@ impl<'a> Checker<'a> {
             for field in &register.fields {
                 if field.name.text == crate::registers::WHOLE_REGISTER_FIELD {
                     self.error(
+                        codes::REGISTER_DECLARATION,
                         field.name.span,
                         format!(
                             "a bit field cannot be named `{}`: it means the whole register",
@@ -1661,12 +1697,14 @@ impl<'a> Checker<'a> {
                 };
                 if first_bit > last_bit {
                     self.error(
+                        codes::REGISTER_DECLARATION,
                         field.span,
                         format!("bit range `{}..{}` goes backwards", first.text, last.text),
                         Some(format!("write `{}..{}`", last.text, first.text)),
                     );
                 } else if last_bit >= u128::from(width) {
                     self.error(
+                        codes::REGISTER_DECLARATION,
                         field.span,
                         format!(
                             "bit {} does not exist in the {width}-bit register `{}`",

@@ -1,6 +1,6 @@
 //! Ядро парсера: чтение токенов, сообщения об ошибках и восстановление после них.
 
-use diagnostics::Diagnostic;
+use diagnostics::{Code, Diagnostic, Fix, codes};
 use lexer::{Keyword, Token, TokenKind};
 use source_files::{SourceFile, Span};
 use syntax_tree::{Item, ModuleDeclaration, Name, Path, SyntaxTree};
@@ -145,6 +145,7 @@ impl<'source> Parser<'source> {
         let token = self.current();
         if token.kind != TokenKind::Keyword(Keyword::Module) {
             self.report_error(
+                codes::MISSING_MODULE_DECLARATION,
                 token.span,
                 "a Flick file must begin with a `module` declaration",
                 Some("add a first line such as `module game.simulation`"),
@@ -347,6 +348,7 @@ impl<'source> Parser<'source> {
                 let token = self.current();
                 let found = self.describe_token(token);
                 self.report_error(
+                    codes::EXPECTED_END_OF_LINE,
                     token.span,
                     format!("expected end of line, found {found}"),
                     Some("every statement goes on its own line (Flick has no semicolons)"),
@@ -378,10 +380,16 @@ impl<'source> Parser<'source> {
             };
             if self.at(closing) {
                 self.report_error(
+                    codes::TRAILING_COMMA,
                     comma.span,
                     "trailing commas are not allowed",
                     Some("remove the comma after the last element"),
                 );
+                if let Some(diagnostic) = self.diagnostics.last_mut() {
+                    diagnostic
+                        .fixes
+                        .push(Fix::replace("remove the comma", comma.span, ""));
+                }
                 break;
             }
         }
@@ -497,11 +505,12 @@ impl<'source> Parser<'source> {
     /// Записывает ошибку и не прерывает разбор (для случаев, когда дерево можно построить дальше).
     pub(crate) fn report_error(
         &mut self,
+        code: Code,
         span: Span,
         message: impl Into<String>,
         help: Option<&str>,
     ) {
-        let mut diagnostic = Diagnostic::error(message, span);
+        let mut diagnostic = Diagnostic::error(code, message, span);
         if let Some(help) = help {
             diagnostic = diagnostic.with_help(help);
         }
@@ -515,6 +524,7 @@ impl<'source> Parser<'source> {
         if token.kind != TokenKind::Invalid {
             let found = self.describe_token(token);
             self.report_error(
+                codes::UNEXPECTED_TOKEN,
                 token.span,
                 format!("expected {expected}, found {found}"),
                 None,

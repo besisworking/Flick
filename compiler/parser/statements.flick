@@ -219,7 +219,7 @@ extend Parser
             Index => {}
             _ =>
             {
-                this.Report(
+                this.Report("cannot-assign",
                     target.start,
                     target.end,
                     "cannot assign to this expression",

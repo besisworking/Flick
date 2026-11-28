@@ -5,6 +5,7 @@
 //! (`Option.None` там, где ожидается `Option<int32>`). Сама функция `check_expression`
 //! о несовпадении с ожиданием не сообщает — это делает `check_expression_against`.
 
+use diagnostics::codes;
 use name_resolution::{Resolution, SymbolId, SymbolKind};
 use source_files::Span;
 use syntax_tree::{
@@ -75,7 +76,7 @@ impl Checker<'_> {
                             "a text shows numbers, `boolean`, `Text` and vectors, found `{}`",
                             self.describe(&value_type)
                         );
-                        self.error(value.span, message, None);
+                        self.error(codes::INVALID_TEXT_VALUE, value.span, message, None);
                         continue;
                     }
                     let Some(digits) = fraction_digits else {
@@ -90,6 +91,7 @@ impl Checker<'_> {
                             self.describe(&value_type)
                         );
                         self.error(
+                            codes::INVALID_TEXT_VALUE,
                             digits.span,
                             message,
                             Some("remove `:` and the number".to_string()),
@@ -98,6 +100,7 @@ impl Checker<'_> {
                     if parse_integer(&digits.text).is_none_or(|count| count > MOST_FRACTION_DIGITS)
                     {
                         self.error(
+                            codes::INVALID_TEXT_VALUE,
                             digits.span,
                             format!(
                                 "a text shows at most {MOST_FRACTION_DIGITS} digits after the point"
@@ -107,7 +110,7 @@ impl Checker<'_> {
                     }
                 }
                 if self.template_allowed_at != Some(expression.span) {
-                    self.error(
+                    self.error(codes::INVALID_TEXT_VALUE,
                         expression.span,
                         "a text with values has no memory of its own, so it is written only as an argument".to_string(),
                         Some(
@@ -138,6 +141,7 @@ impl Checker<'_> {
                     self.check_expression_against(index, &Type::Primitive(Primitive::UInt32));
                     if !self.in_kernel && !self.in_shader {
                         self.error(
+                            codes::GPU_CALL,
                             expression.span,
                             "elements of a `GpuArray` are indexed only inside a kernel or shader"
                                 .to_string(),
@@ -157,6 +161,7 @@ impl Checker<'_> {
                 if self.gpu_atomic_array_element(&object_type).is_some() {
                     self.check_expression_against(index, &Type::Primitive(Primitive::UInt32));
                     self.error(
+                        codes::GPU_CALL,
                         expression.span,
                         "elements of a `GpuArrayAtomic` change only through its atomic operations"
                             .to_string(),
@@ -172,6 +177,7 @@ impl Checker<'_> {
                         self.check_expression_against(start, &Type::index());
                         self.check_expression_against(end, &Type::index());
                         self.error(
+                            codes::INVALID_INDEX,
                             index.span,
                             "`Columns` has no slices".to_string(),
                             Some("slice one column: `particles.position[start..end]`".to_string()),
@@ -190,7 +196,7 @@ impl Checker<'_> {
                         if self.is_resource(&element) {
                             // Срез — вторая ручка на те же элементы: у ресурса был бы второй
                             // владелец.
-                            self.error(
+                            self.error(codes::INVALID_INDEX,
                                 index.span,
                                 "an array of resources has no slices: its elements would get a second owner".to_string(),
                                 Some("pass the whole array, or take an element: `slots.Take(i)`".to_string()),
@@ -208,6 +214,7 @@ impl Checker<'_> {
                         let message =
                             format!("`{}` cannot be indexed", self.describe(&object_type));
                         self.error(
+                            codes::INVALID_INDEX,
                             object.span,
                             message,
                             Some("only an `Array` has elements `[...]`".to_string()),
@@ -277,7 +284,7 @@ impl Checker<'_> {
                 }
             };
             if !actual.is_error() && !self.is_known_at_compile_time(element) {
-                self.error(
+                self.error(codes::ARRAY_LITERAL,
                     element.span,
                     "an element of `[...]` must be known at compile time".to_string(),
                     Some(
@@ -289,6 +296,7 @@ impl Checker<'_> {
         }
         let Some(element_type) = element_type else {
             self.error(
+                codes::CANNOT_INFER_TYPE,
                 span,
                 "the element type of `[]` is unknown".to_string(),
                 Some("write the type: `Array<int32> empty = []`".to_string()),
@@ -374,6 +382,7 @@ impl Checker<'_> {
         };
         let Some(magnitude) = parse_integer(text) else {
             self.error(
+                codes::NUMBER_OUT_OF_RANGE,
                 span,
                 format!("`{written}` is too large for any integer type"),
                 None,
@@ -393,7 +402,7 @@ impl Checker<'_> {
                     "`{written}` may not fit in `{}`, which can be any number type",
                     self.describe(parameter)
                 );
-                self.error(
+                self.error(codes::NUMBER_OUT_OF_RANGE,
                     span,
                     message,
                     Some(format!(
@@ -425,6 +434,7 @@ impl Checker<'_> {
                     self.describe(&target)
                 );
                 self.error(
+                    codes::NUMBER_OUT_OF_RANGE,
                     span,
                     message,
                     Some("write it as a fraction, for example `16777216.0`".to_string()),
@@ -442,7 +452,7 @@ impl Checker<'_> {
                     "`{}` holds values from {minimum} to {maximum}",
                     primitive.name()
                 );
-                self.error(span, message, Some(help));
+                self.error(codes::NUMBER_OUT_OF_RANGE, span, message, Some(help));
             }
         }
         target
@@ -468,7 +478,7 @@ impl Checker<'_> {
                 "`{written}` is a fraction, but `{}` can be an integer type",
                 self.describe(parameter)
             );
-            self.error(
+            self.error(codes::NUMBER_OUT_OF_RANGE,
                 span,
                 message,
                 Some("generic code takes only whole numbers from 0 to 127; pass the fraction as a `T` parameter".to_string()),
@@ -494,6 +504,7 @@ impl Checker<'_> {
                 text.to_string()
             };
             self.error(
+                codes::NUMBER_OUT_OF_RANGE,
                 span,
                 format!("`{written}` is too large for `float32`"),
                 None,
@@ -517,7 +528,7 @@ impl Checker<'_> {
             .find(|(lent, _)| *lent == symbol)
             .cloned()
         {
-            self.error(
+            self.error(codes::VALUE_LENT,
                 name.span,
                 format!(
                     "`{}` is lent to the region `{inner}` until the end of its block",
@@ -558,6 +569,7 @@ impl Checker<'_> {
             SymbolKind::Task => {
                 let function_name = self.symbol_name(symbol);
                 self.error(
+                    codes::WRONG_KIND_OF_NAME,
                     name.span,
                     format!("`{function_name}` is a function, not a value"),
                     Some(format!("call it: `{function_name}(...)`")),
@@ -567,6 +579,7 @@ impl Checker<'_> {
             kind if kind.is_type() => {
                 let type_name = self.symbol_name(symbol);
                 self.error(
+                    codes::WRONG_KIND_OF_NAME,
                     name.span,
                     format!("`{type_name}` is a type, not a value"),
                     None,
@@ -588,6 +601,7 @@ impl Checker<'_> {
             SymbolKind::Method { owner } if self.symbol_kind(owner) == SymbolKind::Contract);
         if signature.receiver.is_some() || is_contract_method {
             self.error(
+                codes::INVALID_FUNCTION_VALUE,
                 span,
                 format!("`{name}` works on a value (`this`), so it cannot be a function value"),
                 Some(
@@ -626,7 +640,7 @@ impl Checker<'_> {
             let solved = expected.is_some_and(|expected| inference.unify(&own_type, expected))
                 && inference.unknown_parameters().is_empty();
             if !solved {
-                self.error(
+                self.error(codes::INVALID_FUNCTION_VALUE,
                     span,
                     format!("the types of generic function `{name}` are not known here"),
                     Some(format!(
@@ -670,7 +684,7 @@ impl Checker<'_> {
                         "`{name}` touches hardware, so the function value must be `touches_hardware`"
                     )
                 };
-                self.error(span, reason, None);
+                self.error(codes::INVALID_FUNCTION_VALUE, span, reason, None);
                 return Type::Error;
             }
             let mut adjusted = function.as_ref().clone();
@@ -694,6 +708,7 @@ impl Checker<'_> {
         let variant_name = self.symbol_name(variant);
         if has_payload {
             self.error(
+                codes::VARIANT_DATA,
                 span,
                 format!("variant `{variant_name}` carries data"),
                 Some(format!("create it with its values: `{variant_name}(...)`")),
@@ -718,7 +733,7 @@ impl Checker<'_> {
             }
             _ => {
                 let enumeration_name = self.symbol_name(enumeration);
-                self.error(
+                self.error(codes::CANNOT_INFER_TYPE,
                     span,
                     format!("the type arguments of `{enumeration_name}` cannot be inferred here"),
                     Some(format!(
@@ -752,6 +767,7 @@ impl Checker<'_> {
         if let Some(type_symbol) = self.referenced_type(object) {
             let type_name = self.symbol_name(type_symbol);
             self.error(
+                codes::UNKNOWN_MEMBER,
                 member.span,
                 format!("`{type_name}` has no member `{}`", member.text),
                 None,
@@ -868,7 +884,7 @@ impl Checker<'_> {
         }
         let type_name = self.symbol_name(structure);
         let module_path = self.module_path_of(structure);
-        self.error(
+        self.error(codes::NOT_PUBLIC,
             member.span,
             format!("field `{}` of `{type_name}` is not public", member.text),
             Some(format!(
@@ -894,6 +910,7 @@ impl Checker<'_> {
     fn report_unknown_member(&mut self, object_type: &Type, member: &Name, known: &[String]) {
         if self.has_method(object_type, &member.text) {
             self.error(
+                codes::WRONG_KIND_OF_NAME,
                 member.span,
                 format!("`{}` is a method, not a field", member.text),
                 Some(format!("call it: `{}(...)`", member.text)),
@@ -907,7 +924,7 @@ impl Checker<'_> {
             self.describe(object_type),
             member.text
         );
-        self.error(member.span, message, help);
+        self.error(codes::UNKNOWN_MEMBER, member.span, message, help);
     }
 
     // ----- Операции -----
@@ -1146,7 +1163,7 @@ impl Checker<'_> {
                             self.describe(left_type),
                             self.describe(&right_type)
                         );
-                        self.error(span, message, None);
+                        self.error(codes::OPERATOR_NOT_SUPPORTED, span, message, None);
                     }
                     return Type::Error;
                 }
@@ -1197,6 +1214,7 @@ impl Checker<'_> {
             self.describe(right)
         );
         self.error(
+            codes::OPERAND_TYPES_DIFFER,
             span,
             message,
             Some("Flick has no implicit conversions; convert one side explicitly".to_string()),
@@ -1222,7 +1240,7 @@ impl Checker<'_> {
             "`{symbol}` cannot be applied to `{}`",
             self.describe(operand_type)
         );
-        self.error(span, message, help);
+        self.error(codes::OPERATOR_NOT_SUPPORTED, span, message, help);
     }
 
     // ----- try, ok, error -----
@@ -1246,7 +1264,7 @@ impl Checker<'_> {
                 "`try` needs a `Result`, found `{}`",
                 self.describe(&inner_type)
             );
-            self.error(inner.span, message, None);
+            self.error(codes::INVALID_TRY, inner.span, message, None);
             return Type::Error;
         };
         match function_result {
@@ -1255,7 +1273,7 @@ impl Checker<'_> {
                     "`try` can only be used in a function that returns a `Result`; this one returns `{}`",
                     self.describe(&self.current_return_type.clone())
                 );
-                self.error(span, message, None);
+                self.error(codes::INVALID_TRY, span, message, None);
                 return Type::Error;
             }
             Some((_, function_error)) if !function_error.is_compatible_with(&error) => {
@@ -1265,6 +1283,7 @@ impl Checker<'_> {
                     self.describe(&function_error)
                 );
                 self.error(
+                    codes::INVALID_TRY,
                     span,
                     message,
                     Some("convert the error explicitly with `match`".to_string()),
@@ -1291,6 +1310,7 @@ impl Checker<'_> {
             }
             if expected.is_none_or(|expected| !expected.is_error()) {
                 self.error(
+                    codes::CANNOT_INFER_TYPE,
                     span,
                     format!("the type of `{keyword}(...)` is unknown here"),
                     Some(
@@ -1314,7 +1334,7 @@ impl Checker<'_> {
                     "`ok()` needs a value of type `{}`",
                     self.describe(&inner_type)
                 );
-                self.error(span, message, None);
+                self.error(codes::INVALID_RETURN, span, message, None);
             }
             None => {}
         }
@@ -1367,7 +1387,7 @@ impl Checker<'_> {
                                 "values of `{}` cannot be created with braces",
                                 self.describe(&other)
                             );
-                            self.error(span, message, None);
+                            self.error(codes::INVALID_VALUE_LITERAL, span, message, None);
                             self.check_loose_arguments(fields);
                             return Type::Error;
                         }
@@ -1433,7 +1453,7 @@ impl Checker<'_> {
                 .any(|(structure, _)| *structure == target_symbol)
         {
             let module_path = self.module_path_of(target_symbol);
-            self.error(
+            self.error(codes::NOT_PUBLIC,
                 span,
                 format!("`{type_name}` has fields that are not public, so only module `{module_path}` can create it with braces"),
                 Some(format!("call a function of `{type_name}` that creates it, or make its fields `public`")),
@@ -1461,6 +1481,7 @@ impl Checker<'_> {
                     .contains_key(&target_symbol)
                     .then(|| format!("create an enum value with a variant: `{type_name}.Variant`"));
                 self.error(
+                    codes::INVALID_VALUE_LITERAL,
                     span,
                     format!("values of `{type_name}` cannot be created with braces"),
                     help,
@@ -1488,6 +1509,7 @@ impl Checker<'_> {
                     )
                 };
                 self.error(
+                    codes::INVALID_VALUE_LITERAL,
                     span,
                     "values without field names are only for types with one field".to_string(),
                     Some(help),
@@ -1503,6 +1525,7 @@ impl Checker<'_> {
                 };
                 if is_distinct {
                     self.error(
+                        codes::INVALID_VALUE_LITERAL,
                         name.span,
                         format!("`{type_name}` holds one value without a name"),
                         Some(format!("write `{type_name}{{value}}`")),
@@ -1516,6 +1539,7 @@ impl Checker<'_> {
                 {
                     Some(position) if assigned[position].is_some() => {
                         self.error(
+                            codes::INVALID_VALUE_LITERAL,
                             name.span,
                             format!("field `{}` is given twice", name.text),
                             None,
@@ -1535,6 +1559,7 @@ impl Checker<'_> {
                         let help = most_similar(&name.text, &known)
                             .map(|similar| format!("did you mean `{similar}`?"));
                         self.error(
+                            codes::UNKNOWN_MEMBER,
                             name.span,
                             format!("`{type_name}` has no field `{}`", name.text),
                             help,
@@ -1575,6 +1600,7 @@ impl Checker<'_> {
                 )
             };
             self.error(
+                codes::INVALID_VALUE_LITERAL,
                 span,
                 message,
                 Some("Flick has no default values: every field is written".to_string()),

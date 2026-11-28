@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use diagnostics::codes;
 use name_resolution::{Location, Resolution, SymbolId, SymbolKind};
 use source_files::{FileId, Span};
 use syntax_tree::{
@@ -71,7 +72,7 @@ impl EffectChecker<'_> {
                     };
                     if reported.insert((file.0, span.start, span.end, message.clone())) {
                         self.current_file = file;
-                        self.error(span, message, Some(help));
+                        self.error(codes::GPU_RESTRICTION, span, message, Some(help));
                     }
                 }
             }

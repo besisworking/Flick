@@ -1,5 +1,6 @@
 //! Тела функций: команды, `match` и шаблоны.
 
+use diagnostics::codes;
 use name_resolution::{Resolution, SymbolId, SymbolKind};
 use source_files::{FileId, Span};
 use syntax_tree::{
@@ -103,7 +104,12 @@ impl Checker<'_> {
                 "end every path with `return` and a value of type `{}`",
                 self.describe(return_type)
             );
-            self.error(declaration.name.span, message, Some(help));
+            self.error(
+                codes::MISSING_RETURN,
+                declaration.name.span,
+                message,
+                Some(help),
+            );
         }
     }
 
@@ -114,6 +120,7 @@ impl Checker<'_> {
     fn check_parallel_block(&mut self, block: &Block) {
         if block.statements.is_empty() {
             self.error(
+                codes::INVALID_PARALLEL,
                 block.span,
                 "a `parallel` block needs at least one task call".to_string(),
                 None,
@@ -147,6 +154,7 @@ impl Checker<'_> {
             {
                 let name = self.symbol_name(task).to_string();
                 self.error(
+                    codes::INVALID_PARALLEL,
                     statement.span,
                     format!("the task `{name}` returns a value, so it cannot run in `parallel`"),
                     Some(
@@ -157,6 +165,7 @@ impl Checker<'_> {
             }
             if !is_task_call {
                 self.error(
+                    codes::INVALID_PARALLEL,
                     statement.span,
                     "a `parallel` block may only call tasks".to_string(),
                     Some("declare the work as `task void Name(...)` and call it here".to_string()),
@@ -190,6 +199,7 @@ impl Checker<'_> {
                 {
                     let description = self.describe(&argument_type);
                     self.error(
+                        codes::INVALID_PARALLEL,
                         argument.value.span,
                         format!("only an `Array` or `Columns` can be split, not `{description}`"),
                         None,
@@ -198,7 +208,7 @@ impl Checker<'_> {
                 continue;
             }
             if parameter.passing == Some(syntax_tree::PassingMode::Exclusive) {
-                self.error(
+                self.error(codes::INVALID_PARALLEL,
                     argument.value.span,
                     format!(
                         "every piece of `{task_name}` would change this at the same time: it is `exclusive` but not split"
@@ -207,7 +217,7 @@ impl Checker<'_> {
                 );
             } else if matches!(self.underlying(&argument_type), Type::Named { symbol, .. } if Some(symbol) == self.library.region)
             {
-                self.error(
+                self.error(codes::INVALID_PARALLEL,
                     argument.value.span,
                     format!("every piece of `{task_name}` would allocate in this region at the same time"),
                     Some("give the task its results as split `exclusive` arrays instead".to_string()),
@@ -223,6 +233,7 @@ impl Checker<'_> {
             if has_exited && !reported_unreachable {
                 reported_unreachable = true;
                 self.warning(
+                    codes::UNREACHABLE_CODE,
                     statement.span,
                     "this code is never reached".to_string(),
                     Some("the command before it always leaves the block".to_string()),
@@ -248,6 +259,7 @@ impl Checker<'_> {
                         let variable_type = self.check_expression(&declaration.initializer, None);
                         if variable_type.is_void() {
                             self.error(
+                                codes::VOID_VALUE,
                                 declaration.initializer.span,
                                 "this expression has no value: it is `void`".to_string(),
                                 None,
@@ -292,7 +304,7 @@ impl Checker<'_> {
                 let element_type = if iterable_type.is_error() {
                     Type::Error
                 } else if self.columns_element(&iterable_type).is_some() {
-                    self.error(
+                    self.error(codes::INVALID_LOOP,
                         for_statement.iterable.span,
                         "a loop over `Columns` goes by number: each element is spread over its columns"
                             .to_string(),
@@ -302,7 +314,7 @@ impl Checker<'_> {
                 } else if let Some(element) = self.array_element(&iterable_type)
                     && self.is_resource(&element)
                 {
-                    self.error(
+                    self.error(codes::INVALID_LOOP,
                         for_statement.iterable.span,
                         "a loop over an array of resources would copy each one".to_string(),
                         Some("go by number and lend each in place: `for (let i in 0..slots.count) { match (slots[i]) { ... } }`".to_string()),
@@ -318,6 +330,7 @@ impl Checker<'_> {
                     // Символ — код Unicode; байтов у него от одного до четырёх.
                     if variable.passing == Some(PassingMode::Exclusive) {
                         self.error(
+                            codes::INVALID_LOOP,
                             for_statement.iterable.span,
                             "the characters of a text cannot be changed: a text never changes"
                                 .to_string(),
@@ -328,7 +341,7 @@ impl Checker<'_> {
                 } else if let Some((method, element)) = self.cursor_element(&iterable_type) {
                     // Курсор отдаёт копии элементов: менять через переменную цикла нечего.
                     if variable.passing == Some(PassingMode::Exclusive) {
-                        self.error(
+                        self.error(codes::INVALID_LOOP,
                             for_statement.iterable.span,
                             "a cursor gives copies of its elements, so `exclusive` cannot change them"
                                 .to_string(),
@@ -343,7 +356,12 @@ impl Checker<'_> {
                         "`for` goes over an `Array`, a range `first..last`, `text.Characters()` or a cursor (a type with `Next(exclusive this)` giving `Option`), found `{}`",
                         self.describe(&iterable_type)
                     );
-                    self.error(for_statement.iterable.span, message, None);
+                    self.error(
+                        codes::INVALID_LOOP,
+                        for_statement.iterable.span,
+                        message,
+                        None,
+                    );
                     Type::Error
                 };
 
@@ -360,7 +378,7 @@ impl Checker<'_> {
                                 self.describe(&declared),
                                 self.describe(&element_type)
                             );
-                            self.error(declared_type.span, message, None);
+                            self.error(codes::INVALID_LOOP, declared_type.span, message, None);
                         }
                         declared
                     }
@@ -453,12 +471,13 @@ impl Checker<'_> {
                     "this function must return a value of type `{}`",
                     self.describe(&return_type)
                 );
-                self.error(span, message, None);
+                self.error(codes::INVALID_RETURN, span, message, None);
             }
             None => {}
             Some(value) if return_type.is_void() => {
                 self.check_expression(value, None);
                 self.error(
+                    codes::INVALID_RETURN,
                     value.span,
                     "a `void` function cannot return a value".to_string(),
                     Some("remove the value or declare the type of the result".to_string()),
@@ -490,6 +509,7 @@ impl Checker<'_> {
         let value_type = self.check_expression(expression, None);
         if self.result_parts(&value_type).is_some() {
             self.error(
+                codes::IGNORED_RESULT,
                 expression.span,
                 "the `Result` of this expression is ignored".to_string(),
                 Some("handle the error with `try` or `match`".to_string()),
@@ -500,6 +520,7 @@ impl Checker<'_> {
                 self.describe(&value_type)
             );
             self.warning(
+                codes::UNUSED_VALUE,
                 expression.span,
                 message,
                 Some(
@@ -515,7 +536,7 @@ impl Checker<'_> {
                 "the value of this expression (`{}`) is not used",
                 self.describe(&value_type)
             );
-            self.warning(expression.span, message, None);
+            self.warning(codes::UNUSED_VALUE, expression.span, message, None);
         }
     }
 
@@ -538,12 +559,14 @@ impl Checker<'_> {
                     format!("use a 64-bit general register: {}", REGISTERS.join(", "))
                 };
                 self.error(
+                    codes::ASSEMBLY,
                     operand.register.span,
                     format!("`{register}` cannot be an operand of `assembly`"),
                     Some(help),
                 );
             } else if seen.contains(&register) {
                 self.error(
+                    codes::ASSEMBLY,
                     operand.register.span,
                     format!("register `{register}` is named twice in `assembly`"),
                     Some("for a register that is read and written use `inout`".to_string()),
@@ -564,7 +587,7 @@ impl Checker<'_> {
                     "a register of `assembly` holds an integer, not `{}`",
                     self.describe(&value_type)
                 );
-                self.error(value.span, message, None);
+                self.error(codes::ASSEMBLY, value.span, message, None);
             }
             if matches!(
                 operand.kind,
@@ -578,6 +601,7 @@ impl Checker<'_> {
         }
         if assembly.instructions.is_empty() {
             self.error(
+                codes::ASSEMBLY,
                 span,
                 "`assembly` has no commands".to_string(),
                 Some("write the commands in quotes, one per line".to_string()),
@@ -610,7 +634,12 @@ impl Checker<'_> {
             let command = match x86_assembly::assemble(text) {
                 Ok(command) => command,
                 Err(error) => {
-                    self.error(*span, format!("cannot assemble `{text}`: {error}"), None);
+                    self.error(
+                        codes::ASSEMBLY,
+                        *span,
+                        format!("cannot assemble `{text}`: {error}"),
+                        None,
+                    );
                     is_complete = false;
                     continue;
                 }
@@ -619,6 +648,7 @@ impl Checker<'_> {
                 if !defined.contains(register) {
                     let name = REGISTER_NAMES[register as usize];
                     self.error(
+                        codes::ASSEMBLY,
                         *span,
                         format!("`{text}` reads `{name}`, which has no value here"),
                         Some(format!(
@@ -630,7 +660,7 @@ impl Checker<'_> {
             for register in command.writes.registers() {
                 if !changeable.contains(register) {
                     let name = REGISTER_NAMES[register as usize];
-                    self.error(
+                    self.error(codes::ASSEMBLY,
                         *span,
                         format!("`{text}` changes `{name}`, which `assembly` does not declare"),
                         Some(format!(
@@ -651,6 +681,7 @@ impl Checker<'_> {
                 && !written.contains(register)
             {
                 self.error(
+                    codes::ASSEMBLY,
                     operand.register.span,
                     format!(
                         "`out {}` is never written by the commands",
@@ -690,7 +721,7 @@ impl Checker<'_> {
             .iter()
             .all(|parameter| matches!(parameter.passing, None | Some(PassingMode::Shared)));
         if !fits || signature.receiver.is_some() {
-            self.error(
+            self.error(codes::INTERRUPT_HANDLER,
                 declaration.name.span,
                 format!(
                     "interrupt handler `{}` takes `InterruptFrame frame` and, for some exceptions, `uint64 errorCode`",
@@ -701,6 +732,7 @@ impl Checker<'_> {
         }
         if !signature.return_type.is_void() && !signature.return_type.is_error() {
             self.error(
+                codes::INTERRUPT_HANDLER,
                 declaration.return_type.span,
                 format!(
                     "interrupt handler `{}` cannot return a value",
@@ -786,7 +818,7 @@ impl Checker<'_> {
                 MatchArmBody::Block(block) => {
                     self.check_block(block);
                     if !as_statement && !block_always_exits(block, Exit::AnyJump) {
-                        self.error(
+                        self.error(codes::INVALID_MATCH,
                             block.span,
                             "a block in a `match` that gives a value must end with `return`, `break` or `continue`"
                                 .to_string(),
@@ -826,6 +858,7 @@ impl Checker<'_> {
             }
             PatternKind::Tuple(parts) => {
                 self.error(
+                    codes::INVALID_PATTERN,
                     pattern.span,
                     format!(
                         "`match` takes {} values, but the pattern has {}",
@@ -839,6 +872,7 @@ impl Checker<'_> {
                 }
             }
             _ => self.error(
+                codes::INVALID_PATTERN,
                 pattern.span,
                 format!(
                     "`match` takes {} values: write a pattern for each in parentheses",
@@ -857,6 +891,7 @@ impl Checker<'_> {
             PatternKind::Wildcard => {}
             PatternKind::Alternatives(choices) => {
                 self.error(
+                    codes::INVALID_PATTERN,
                     pattern.span,
                     "patterns with `|` stand only for a whole arm of a `match`".to_string(),
                     Some("write a separate arm for each choice".to_string()),
@@ -866,7 +901,7 @@ impl Checker<'_> {
                 }
             }
             PatternKind::Tuple(parts) => {
-                self.error(
+                self.error(codes::INVALID_PATTERN,
                     pattern.span,
                     "a set of patterns `(..., ...)` stands only for a whole arm of a `match` with several values"
                         .to_string(),
@@ -895,6 +930,7 @@ impl Checker<'_> {
                             && !payload.is_empty()
                         {
                             self.error(
+                                codes::VARIANT_DATA,
                                 pattern.span,
                                 format!("variant `{}` carries data", last.text),
                                 Some(format!(
@@ -924,6 +960,7 @@ impl Checker<'_> {
                 if payload.len() != arguments.len() && !empty_void {
                     let name = path.segments.last().map_or("", |last| last.text.as_str());
                     self.error(
+                        codes::VARIANT_DATA,
                         pattern.span,
                         format!(
                             "variant `{name}` has {} value{}, but the pattern has {}",
@@ -982,7 +1019,7 @@ impl Checker<'_> {
                     name.text,
                     self.describe(other)
                 );
-                self.error(span, message, None);
+                self.error(codes::INVALID_PATTERN, span, message, None);
                 return None;
             }
         };
@@ -1002,6 +1039,7 @@ impl Checker<'_> {
                 .collect();
             let message = format!("enum `{enumeration_name}` has no variant `{}`", name.text);
             self.error(
+                codes::UNKNOWN_VARIANT,
                 name.span,
                 message,
                 Some(format!("its variants are {}", names.join(", "))),

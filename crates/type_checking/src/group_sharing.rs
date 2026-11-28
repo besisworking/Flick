@@ -6,6 +6,7 @@
 //! для группы. Отсюда план ядра: «остов» (общий для группы ход: такие `if` и циклы, обмены,
 //! общие `let`) и «отрезки» между обменами, которые каждый поток выполняет сам.
 
+use diagnostics::codes;
 use std::collections::BTreeSet;
 
 use name_resolution::{Location, SymbolId, SymbolKind};
@@ -191,7 +192,7 @@ impl Checker<'_> {
                         || for_statement.variable.is_mutable
                         || for_statement.variable.passing.is_some()
                     {
-                        self.error(
+                        self.error(codes::GROUP_SHARING,
                             for_statement.iterable.span,
                             "a loop with `ShareWithGroup` inside goes over a range: `for (let step in 0..count)`"
                                 .to_string(),
@@ -249,7 +250,7 @@ impl Checker<'_> {
     }
 
     fn nested_share_error(&mut self, span: Span) {
-        self.error(
+        self.error(codes::GROUP_SHARING,
             span,
             "`ShareWithGroup` makes the whole group wait, so every thread of the group must reach it"
                 .to_string(),
@@ -262,6 +263,7 @@ impl Checker<'_> {
 
     fn loop_exit_error(&mut self, span: Span) {
         self.error(
+            codes::GROUP_SHARING,
             span,
             "a loop with `ShareWithGroup` inside ends by its condition".to_string(),
             Some(
@@ -290,7 +292,7 @@ impl Checker<'_> {
 
     fn require_uniform(&mut self, expression: &Expression, scope: &Scope, word: &str) {
         if !self.is_uniform(expression, scope) {
-            self.error(
+            self.error(codes::GROUP_SHARING,
                 expression.span,
                 format!(
                     "the condition of this `{word}` must be the same for the whole group: there is `ShareWithGroup` inside"

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use diagnostics::Diagnostic;
+use diagnostics::{Code, Diagnostic, codes};
 use source_files::{FileId, Span};
 
 /// Начало имени файлов стандартной библиотеки (`standard_library::FILES`).
@@ -286,16 +286,22 @@ impl<'a> Resolver<'a> {
         self.resolutions.insert(location, resolution);
     }
 
-    pub(crate) fn error(&mut self, span: Span, message: String, help: Option<String>) {
-        let mut diagnostic = Diagnostic::error(message, span);
+    pub(crate) fn error(&mut self, code: Code, span: Span, message: String, help: Option<String>) {
+        let mut diagnostic = Diagnostic::error(code, message, span);
         if let Some(help) = help {
             diagnostic = diagnostic.with_help(help);
         }
         self.diagnostics[self.current_file.0].push(diagnostic);
     }
 
-    pub(crate) fn warning(&mut self, span: Span, message: String, help: Option<String>) {
-        let mut diagnostic = Diagnostic::warning(message, span);
+    pub(crate) fn warning(
+        &mut self,
+        code: Code,
+        span: Span,
+        message: String,
+        help: Option<String>,
+    ) {
+        let mut diagnostic = Diagnostic::warning(code, message, span);
         if let Some(help) = help {
             diagnostic = diagnostic.with_help(help);
         }
@@ -351,6 +357,7 @@ impl<'a> Resolver<'a> {
             .convert(&name.text)
             .map(|converted| format!("rename it to `{converted}`"));
         self.error(
+            codes::NAMING_STYLE,
             name.span,
             format!("{what} `{}` must be in {}", name.text, style.description()),
             help,
@@ -387,7 +394,12 @@ impl<'a> Resolver<'a> {
                 SymbolKind::Parameter => "remove the parameter or use it",
                 _ => "remove it or use it",
             };
-            self.warning(location.span, message, Some(help.to_string()));
+            self.warning(
+                codes::UNUSED_NAME,
+                location.span,
+                message,
+                Some(help.to_string()),
+            );
         }
     }
 
@@ -423,9 +435,10 @@ impl<'a> Resolver<'a> {
                 "{}; Flick does not let one name hide another, so choose a different name",
                 self.describe_declaration_place(existing)
             );
-            self.error(name.span, message, Some(help));
+            self.error(codes::DUPLICATE_DECLARATION, name.span, message, Some(help));
         } else if self.is_module_prefix_seen_here(&name.text) {
             self.error(
+                codes::DUPLICATE_DECLARATION,
                 name.span,
                 format!("`{}` is already the name of a module", name.text),
                 Some(format!(
@@ -472,6 +485,7 @@ impl<'a> Resolver<'a> {
                 .map(|similar| format!("did you mean `{similar}`?"))
                 .unwrap_or_else(|| format!("the built-in contracts are {}", CONTRACTS.join(", ")));
             self.error(
+                codes::UNKNOWN_CONTRACT,
                 name.span,
                 format!("unknown contract `{}`", name.text),
                 Some(help),
@@ -482,6 +496,7 @@ impl<'a> Resolver<'a> {
         if self.kind_of(symbol) != SymbolKind::Contract {
             let description = self.kind_of(symbol).description();
             self.error(
+                codes::WRONG_KIND_OF_NAME,
                 name.span,
                 format!("`{}` is a {description}, not a contract", name.text),
                 Some(format!(
@@ -500,6 +515,7 @@ impl<'a> Resolver<'a> {
                 self.record(span, Resolution::Reference(receiver));
             }
             _ => self.error(
+                codes::MISPLACED_THIS,
                 span,
                 "`this` can only be used in a method that takes `this`".to_string(),
                 Some(
@@ -629,7 +645,7 @@ impl<'a> Resolver<'a> {
                         self.symbol(symbol).name,
                         variant_name.text
                     );
-                    self.error(variant_name.span, message, help);
+                    self.error(codes::UNKNOWN_VARIANT, variant_name.span, message, help);
                     return None;
                 }
             }
@@ -671,6 +687,7 @@ impl<'a> Resolver<'a> {
                 .take(5)
                 .collect();
             self.error(
+                codes::UNKNOWN_MODULE,
                 span_of(segments),
                 format!("unknown module `{written}`"),
                 Some(format!("known modules here: {}", known.join(", "))),
@@ -689,6 +706,7 @@ impl<'a> Resolver<'a> {
                 PathPosition::Type => "a type",
             };
             self.error(
+                codes::WRONG_KIND_OF_NAME,
                 span_of(segments),
                 format!("`{module_path}` is a module, not {what}"),
                 None,
@@ -708,6 +726,7 @@ impl<'a> Resolver<'a> {
             )
             .map(|similar| format!("did you mean `{similar}`?"));
             self.error(
+                codes::UNKNOWN_MODULE_MEMBER,
                 item_name.span,
                 format!(
                     "module `{module_path}` has no declaration `{}`",
@@ -734,20 +753,20 @@ impl<'a> Resolver<'a> {
             .map_or(String::new(), |module| self.modules[module.0].path.clone());
         let message = format!("`{}` is not public", symbol.name);
         let help = format!("add `public` to its declaration in module `{module_path}`");
-        self.error(span, message, Some(help));
+        self.error(codes::NOT_PUBLIC, span, message, Some(help));
     }
 
     fn report_unknown_name(&mut self, name: &Name, position: PathPosition) {
-        let message = match position {
-            PathPosition::Value => format!("unknown name `{}`", name.text),
-            PathPosition::Type => format!("unknown type `{}`", name.text),
+        let (code, message) = match position {
+            PathPosition::Value => (codes::UNKNOWN_NAME, format!("unknown name `{}`", name.text)),
+            PathPosition::Type => (codes::UNKNOWN_TYPE, format!("unknown type `{}`", name.text)),
         };
         let help = match position {
             PathPosition::Value => self.variant_hint(&name.text),
             PathPosition::Type => None,
         }
         .or_else(|| self.similar_name_hint(&name.text, position));
-        self.error(name.span, message, help);
+        self.error(code, name.span, message, help);
     }
 
     /// `MouseMoved` без имени перечисления: подсказка, как написать полностью.

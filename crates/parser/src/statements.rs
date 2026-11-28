@@ -1,5 +1,6 @@
 //! Разбор блоков и команд.
 
+use diagnostics::codes;
 use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
@@ -181,6 +182,7 @@ impl Parser<'_> {
             ExpressionKind::Name(_) | ExpressionKind::Member { .. } | ExpressionKind::Index { .. }
         ) {
             self.report_error(
+                codes::CANNOT_ASSIGN,
                 expression.span,
                 "cannot assign to this expression",
                 Some("only a variable, a field or an element can be assigned to"),

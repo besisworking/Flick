@@ -9,7 +9,7 @@
 //! - приведение файла к одному виду (`flick format`).
 
 mod completion;
-mod json;
+pub mod json;
 mod outline;
 mod positions;
 mod protocol;
@@ -306,6 +306,7 @@ impl Server {
                                 Severity::Warning => 2,
                             }),
                         ),
+                        ("code", Json::text(diagnostic.code.name())),
                         ("source", Json::text("flick")),
                         ("message", Json::text(message)),
                     ])

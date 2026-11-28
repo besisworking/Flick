@@ -101,7 +101,13 @@ extend Parser
 
     function void ReportPublicNotAllowed(exclusive this, index start, index end, Text help)
     {
-        this.Report(start, end, "`public` cannot be applied to this declaration", help)
+        this.Report(
+            "misplaced-public",
+            start,
+            end,
+            "`public` cannot be applied to this declaration",
+            help
+        )
     }
 
     /// Объявление, которое начинается с `token` (`public` уже прочитано).
@@ -130,7 +136,7 @@ extend Parser
                     HardwarePermissions => return this.ParseHardwarePermissions()
                     Module =>
                     {
-                        this.Report(
+                        this.Report("duplicate-module-declaration",
                             token.start,
                             token.end,
                             "a file can only have one `module` declaration",
@@ -354,7 +360,7 @@ extend Parser
                     let token = this.Advance()
                     if ((seenEffects & EffectBit(effect)) != 0)
                     {
-                        this.ReportQuoted(
+                        this.ReportQuoted("duplicate-effect",
                             token.start,
                             token.end,
                             "duplicate `",
@@ -411,7 +417,7 @@ extend Parser
                     let receiver = this.nodes[element]
                     if (!this.isInsideExtend)
                     {
-                        this.Report(
+                        this.Report("misplaced-this",
                             receiver.start,
                             receiver.end,
                             "`this` can only be a parameter of a method inside `extend`",
@@ -420,7 +426,7 @@ extend Parser
                     }
                     else if (position != 0)
                     {
-                        this.Report(
+                        this.Report("misplaced-this",
                             receiver.start,
                             receiver.end,
                             "`this` must be the first parameter",
@@ -541,7 +547,15 @@ extend Parser
             let value = this.NodeText(node.second)
             if (this.IsSettingBefore(settings.first, setting, name))
             {
-                this.ReportQuoted(node.start, node.end, "`", name, "` is set twice", "")
+                this.ReportQuoted(
+                    "invalid-shader-setting",
+                    node.start,
+                    node.end,
+                    "`",
+                    name,
+                    "` is set twice",
+                    ""
+                )
             }
             else if (stage == ShaderStage.Vertex)
             {
@@ -552,7 +566,7 @@ extend Parser
                 }
                 else
                 {
-                    this.ReportQuoted(
+                    this.ReportQuoted("invalid-shader-setting",
                         node.start,
                         node.end,
                         "a vertex shader has no setting `",
@@ -578,7 +592,7 @@ extend Parser
                 }
                 else
                 {
-                    this.ReportQuoted(
+                    this.ReportQuoted("invalid-shader-setting",
                         node.start,
                         node.end,
                         "unknown blending `",
@@ -600,7 +614,7 @@ extend Parser
                 }
                 else
                 {
-                    this.ReportQuoted(
+                    this.ReportQuoted("invalid-shader-setting",
                         node.start,
                         node.end,
                         "unknown faces `",
@@ -612,7 +626,7 @@ extend Parser
             }
             else
             {
-                this.ReportQuoted(
+                this.ReportQuoted("invalid-shader-setting",
                     node.start,
                     node.end,
                     "unknown drawing setting `",
@@ -687,7 +701,7 @@ extend Parser
                 }
                 None =>
                 {
-                    this.Report(
+                    this.Report("invalid-kernel-group",
                         node.start,
                         node.end,
                         "a group size is a positive decimal number",
@@ -699,7 +713,7 @@ extend Parser
         }
         if (dimensionCount < 1 || dimensionCount > 3)
         {
-            this.Report(
+            this.Report("invalid-kernel-group",
                 start,
                 end,
                 "a kernel group has 1, 2 or 3 dimensions: `kernel(64)`, `kernel(8, 8)`",
@@ -746,7 +760,13 @@ extend Parser
         let extendToken = this.Advance()
         if (this.isInsideExtend)
         {
-            this.Report(extendToken.start, extendToken.end, "`extend` cannot be nested", "")
+            this.Report(
+                "invalid-extend",
+                extendToken.start,
+                extendToken.end,
+                "`extend` cannot be nested",
+                ""
+            )
         }
         let typeName = try this.ExpectIdentifier()
         let typeParameters = try this.ParseTypeParameters()
@@ -776,7 +796,7 @@ extend Parser
                 Function(_, _, _) => this.Append(methods, member)
                 _ =>
                 {
-                    this.Report(
+                    this.Report("invalid-extend",
                         node.start,
                         node.end,
                         "only functions can be declared inside `extend`",

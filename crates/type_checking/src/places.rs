@@ -4,6 +4,7 @@
 //! параметр `exclusive` или `owned`, `exclusive this`. Поле (`state.buttons`) и элемент
 //! (`values[index]`) изменяемы, если изменяем их корень (`state`, `values`).
 
+use diagnostics::codes;
 use name_resolution::{Resolution, SymbolId, SymbolKind};
 use syntax_tree::{Expression, ExpressionKind};
 
@@ -56,6 +57,7 @@ impl Checker<'_> {
             && self.is_vector_value(object)
         {
             self.error(
+                codes::CANNOT_ASSIGN,
                 place.span,
                 "a component of a SIMD vector cannot be passed to be changed".to_string(),
                 Some(
@@ -70,6 +72,7 @@ impl Checker<'_> {
             && crate::expressions::is_range(index)
         {
             self.error(
+                codes::CANNOT_ASSIGN,
                 place.span,
                 "a slice cannot be assigned".to_string(),
                 Some("change its elements: `slice[index] = value`".to_string()),
@@ -86,7 +89,12 @@ impl Checker<'_> {
                     None => format!("cannot change `{name}`: it is {}", reason.description()),
                     Some(action) => format!("{action}, but `{name}` is {}", reason.description()),
                 };
-                self.error(place.span, message, Some(reason.help().to_string()));
+                self.error(
+                    codes::CANNOT_ASSIGN,
+                    place.span,
+                    message,
+                    Some(reason.help().to_string()),
+                );
             }
             PlaceRoot::Constant(symbol) => {
                 let name = self.symbol_name(symbol);
@@ -94,11 +102,12 @@ impl Checker<'_> {
                     None => format!("cannot change the constant `{name}`"),
                     Some(action) => format!("{action}, but `{name}` is a constant"),
                 };
-                self.error(place.span, message, None);
+                self.error(codes::CANNOT_ASSIGN, place.span, message, None);
             }
             // Временное значение можно отдать `exclusive`-параметру: оно принадлежит вызову.
             PlaceRoot::Temporary if action.is_none() => {
                 self.error(
+                    codes::CANNOT_ASSIGN,
                     place.span,
                     "cannot change a temporary value".to_string(),
                     Some("store it in a `var` first".to_string()),

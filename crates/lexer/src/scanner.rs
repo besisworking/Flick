@@ -6,7 +6,7 @@
 //! - последний токен всегда `EndOfFile`;
 //! - диапазоны токенов не пересекаются и идут по порядку (пробелы между ними пропускаются).
 
-use diagnostics::Diagnostic;
+use diagnostics::{Code, Diagnostic, Fix, codes};
 use source_files::{SourceFile, Span};
 
 use crate::token::{Keyword, Token, TokenKind};
@@ -54,6 +54,7 @@ impl Scanner<'_> {
                     let start = self.position;
                     self.open_templates.clear();
                     self.report_error(
+                        codes::UNCLOSED_TEXT_VALUE,
                         Span::new(start, start),
                         "a value in a text ends with `}` on the same line",
                         Some("close the value: `$\"Счёт: {score}\"`"),
@@ -101,6 +102,7 @@ impl Scanner<'_> {
         if !self.open_templates.is_empty() {
             self.open_templates.clear();
             self.report_error(
+                codes::UNCLOSED_TEXT_VALUE,
                 Span::new(end_of_file, end_of_file),
                 "a value in a text ends with `}` on the same line",
                 Some("close the value: `$\"Счёт: {score}\"`"),
@@ -132,8 +134,14 @@ impl Scanner<'_> {
             .push(Token::new(kind, Span::new(start, self.position)));
     }
 
-    fn report_error(&mut self, span: Span, message: impl Into<String>, help: Option<&str>) {
-        let mut diagnostic = Diagnostic::error(message, span);
+    fn report_error(
+        &mut self,
+        code: Code,
+        span: Span,
+        message: impl Into<String>,
+        help: Option<&str>,
+    ) {
+        let mut diagnostic = Diagnostic::error(code, message, span);
         if let Some(help) = help {
             diagnostic = diagnostic.with_help(help);
         }
@@ -142,8 +150,8 @@ impl Scanner<'_> {
 
     /// Сообщает об ошибке во всём тексте от `start` до текущей позиции
     /// и выдаёт на его месте токен `Invalid`.
-    fn reject(&mut self, start: usize, message: impl Into<String>, help: Option<&str>) {
-        self.report_error(Span::new(start, self.position), message, help);
+    fn reject(&mut self, code: Code, start: usize, message: impl Into<String>, help: Option<&str>) {
+        self.report_error(code, Span::new(start, self.position), message, help);
         self.push_token(TokenKind::Invalid, start);
     }
 
@@ -159,9 +167,14 @@ impl Scanner<'_> {
 
         if contains_tab {
             let span = Span::new(start, self.position);
+            let spaces = self.text[start..self.position]
+                .bytes()
+                .map(|byte| if byte == b'\t' { "    " } else { " " })
+                .collect::<String>();
             self.diagnostics.push(
-                Diagnostic::warning("tab character in source code", span)
-                    .with_help("Flick indents with 4 spaces; replace the tab with spaces"),
+                Diagnostic::warning(codes::TAB_CHARACTER, "tab character in source code", span)
+                    .with_help("Flick indents with 4 spaces; replace the tab with spaces")
+                    .with_fix(Fix::replace("replace the tab with 4 spaces", span, spaces)),
             );
         }
     }
@@ -180,6 +193,7 @@ impl Scanner<'_> {
         } else {
             self.position += 1;
             self.reject(
+                codes::STRAY_CARRIAGE_RETURN,
                 start,
                 "stray carriage return (`\\r` without `\\n`)",
                 Some("use `\\n` or `\\r\\n` as the line ending"),
@@ -243,6 +257,7 @@ impl Scanner<'_> {
             None => self.text.len(),
         };
         self.report_error(
+            codes::BLOCK_COMMENT,
             opener,
             "block comments do not exist in Flick",
             Some("start every comment line with `//`"),
@@ -276,6 +291,7 @@ impl Scanner<'_> {
                 self.position += 2;
                 if self.consume_digits(|byte| byte.is_ascii_hexdigit()) == 0 {
                     self.report_error(
+                        codes::MALFORMED_NUMBER,
                         Span::new(start, self.position),
                         "hexadecimal literal has no digits",
                         Some("write at least one digit after `0x`, for example `0x1C`"),
@@ -287,6 +303,7 @@ impl Scanner<'_> {
                 self.position += 2;
                 if self.consume_digits(|byte| matches!(byte, b'0' | b'1')) == 0 {
                     self.report_error(
+                        codes::MALFORMED_NUMBER,
                         Span::new(start, self.position),
                         "binary literal has no digits",
                         Some("write at least one digit after `0b`, for example `0b1010`"),
@@ -296,6 +313,7 @@ impl Scanner<'_> {
                     let wrong_digits_start = self.position;
                     self.consume_digits(|byte| byte.is_ascii_digit());
                     self.report_error(
+                        codes::MALFORMED_NUMBER,
                         Span::new(wrong_digits_start, self.position),
                         "binary literal can only contain the digits 0 and 1",
                         None,
@@ -358,6 +376,7 @@ impl Scanner<'_> {
                 )
             };
             self.report_error(
+                codes::MALFORMED_NUMBER,
                 Span::new(trailing_start, self.position),
                 message,
                 Some(help),
@@ -412,6 +431,7 @@ impl Scanner<'_> {
                     let brace = self.position;
                     self.position += 1;
                     self.report_error(
+                        codes::LONE_CLOSING_BRACE,
                         Span::new(brace, self.position),
                         "a lone `}` in a text with values",
                         Some("write `}}` for the brace itself, or open a value with `{`"),
@@ -440,6 +460,7 @@ impl Scanner<'_> {
 
         self.open_templates.clear();
         self.reject(
+            codes::UNTERMINATED_TEXT,
             start,
             "unterminated string literal",
             Some("close the string with `\"` on the same line"),
@@ -454,7 +475,7 @@ impl Scanner<'_> {
             Some('n' | 'r' | 't' | '\\' | '"' | '0') => self.position += 1,
             Some(character) if character != '\n' && character != '\r' => {
                 self.position += character.len_utf8();
-                self.report_error(
+                self.report_error(codes::UNKNOWN_ESCAPE,
                     Span::new(start, self.position),
                     format!("unknown escape sequence `\\{}`", character.escape_debug()),
                     Some("supported escape sequences: \\n \\r \\t \\\\ \\\" \\0; values go into `$\"…{value}…\"`"),
@@ -473,10 +494,24 @@ impl Scanner<'_> {
         if byte == b';' {
             self.position += 1;
             self.reject(
+                codes::SEMICOLON,
                 start,
                 "Flick does not use semicolons",
                 Some("a statement ends at the end of the line; remove the `;`"),
             );
+            // Убрать `;` можно без человека, только если дальше на строке ничего нет:
+            // `a = 1; b = 2` надо разнести по строкам, а не склеить.
+            let rest_of_line = self.text[self.position..].split('\n').next().unwrap_or("");
+            let rest = rest_of_line.trim();
+            if (rest.is_empty() || rest.starts_with("//"))
+                && let Some(diagnostic) = self.diagnostics.last_mut()
+            {
+                diagnostic.fixes.push(Fix::replace(
+                    "remove the `;`",
+                    Span::new(start, self.position),
+                    "",
+                ));
+            }
             return;
         }
 
@@ -488,6 +523,7 @@ impl Scanner<'_> {
             None => {
                 self.position += 1;
                 self.reject(
+                    codes::UNEXPECTED_CHARACTER,
                     start,
                     format!("unexpected character `{}`", char::from(byte).escape_debug()),
                     None,
@@ -510,6 +546,7 @@ impl Scanner<'_> {
                 self.position += next.len_utf8();
             }
             self.reject(
+                codes::NON_ASCII_NAME,
                 start,
                 "identifiers can only contain ASCII letters, digits and `_`",
                 Some("rename it using English letters"),
@@ -524,7 +561,12 @@ impl Scanner<'_> {
             }
             _ => None,
         };
-        self.reject(start, format!("unexpected character `{character}`"), help);
+        self.reject(
+            codes::UNEXPECTED_CHARACTER,
+            start,
+            format!("unexpected character `{character}`"),
+            help,
+        );
     }
 }
 

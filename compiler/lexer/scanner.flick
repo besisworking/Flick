@@ -49,6 +49,7 @@ public may_block function Result<LexedFile, MemoryError> Tokenize(shared Region 
         Token{kind: TokenKind.EndOfFile, start: 0, end: 0}
     )
     let noMessage = LexerMessage{
+        code: "",
         severity: Severity.Error,
         message: "",
         help: "",
@@ -201,6 +202,7 @@ extend Scanner
 
     function void Report(
         exclusive this,
+        Text code,
         Severity severity,
         index start,
         index end,
@@ -211,6 +213,7 @@ extend Scanner
         if (this.messageCount < this.messages.count)
         {
             this.messages[this.messageCount] = LexerMessage{
+                code: code,
                 severity: severity,
                 message: message,
                 help: help,
@@ -222,9 +225,9 @@ extend Scanner
     }
 
     /// Ошибка во всём тексте от `start` до места чтения и токен `Invalid` на его месте.
-    function void Reject(exclusive this, index start, Text message, Text help)
+    function void Reject(exclusive this, Text code, index start, Text message, Text help)
     {
-        this.Report(Severity.Error, start, this.position, message, help)
+        this.Report(code, Severity.Error, start, this.position, message, help)
         this.PushToken(TokenKind.Invalid, start)
     }
 
@@ -240,7 +243,7 @@ extend Scanner
             else if ((byte == LineFeed || byte == CarriageReturn) && this.openTemplateCount > 0)
             {
                 this.openTemplateCount = 0
-                this.Report(
+                this.Report("unclosed-text-value",
                     Severity.Error,
                     this.position,
                     this.position,
@@ -315,7 +318,7 @@ extend Scanner
         if (this.openTemplateCount > 0)
         {
             this.openTemplateCount = 0
-            this.Report(
+            this.Report("unclosed-text-value",
                 Severity.Error,
                 endOfFile,
                 endOfFile,
@@ -341,7 +344,7 @@ extend Scanner
         }
         if (containsTab)
         {
-            this.Report(
+            this.Report("tab-character",
                 Severity.Warning,
                 start,
                 this.position,
@@ -362,7 +365,7 @@ extend Scanner
         else
         {
             this.position = this.position + 1
-            this.Reject(
+            this.Reject("stray-carriage-return",
                 start,
                 "stray carriage return (`\\r` without `\\n`)",
                 "use `\\n` or `\\r\\n` as the line ending"
@@ -460,7 +463,7 @@ extend Scanner
         {
             this.position = this.source.byteCount
         }
-        this.Report(
+        this.Report("block-comment",
             Severity.Error,
             start,
             start + 2,
@@ -525,7 +528,7 @@ extend Scanner
             this.position = this.position + 2
             if (this.ConsumeDigits(Digits.Hexadecimal) == 0)
             {
-                this.Report(
+                this.Report("malformed-number",
                     Severity.Error,
                     start,
                     this.position,
@@ -540,7 +543,7 @@ extend Scanner
             this.position = this.position + 2
             if (this.ConsumeDigits(Digits.Binary) == 0)
             {
-                this.Report(
+                this.Report("malformed-number",
                     Severity.Error,
                     start,
                     this.position,
@@ -553,7 +556,7 @@ extend Scanner
             {
                 let wrongDigitsStart = this.position
                 let _ = this.ConsumeDigits(Digits.Decimal)
-                this.Report(
+                this.Report("malformed-number",
                     Severity.Error,
                     wrongDigitsStart,
                     this.position,
@@ -604,7 +607,7 @@ extend Scanner
             }
             if (trailing == Underscore)
             {
-                this.Report(
+                this.Report("malformed-number",
                     Severity.Error,
                     trailingStart,
                     this.position,
@@ -614,7 +617,7 @@ extend Scanner
             }
             else
             {
-                this.Report(
+                this.Report("malformed-number",
                     Severity.Error,
                     trailingStart,
                     this.position,
@@ -668,7 +671,7 @@ extend Scanner
             {
                 let brace = this.position
                 this.position = this.position + 1
-                this.Report(
+                this.Report("lone-closing-brace",
                     Severity.Error,
                     brace,
                     this.position,
@@ -707,7 +710,7 @@ extend Scanner
             }
         }
         this.openTemplateCount = 0
-        this.Reject(
+        this.Reject("unterminated-text",
             start,
             "unterminated string literal",
             "close the string with `\"` on the same line"
@@ -743,7 +746,7 @@ extend Scanner
                 this.source.Part(characterStart, this.position)
             )
             let message = try frame.TextOf($"unknown escape sequence `\\{shown}`")
-            this.Report(
+            this.Report("unknown-escape",
                 Severity.Error,
                 start,
                 this.position,
@@ -765,7 +768,7 @@ extend Scanner
         if (byte == 0x3B)
         {
             this.position = this.position + 1
-            this.Reject(
+            this.Reject("semicolon",
                 start,
                 "Flick does not use semicolons",
                 "a statement ends at the end of the line; remove the `;`"
@@ -920,7 +923,7 @@ extend Scanner
                     this.source.Part(start, this.position)
                 )
                 let message = try frame.TextOf($"unexpected character `{shown}`")
-                this.Reject(start, message, "")
+                this.Reject("unexpected-character", start, message, "")
             }
         }
         return ok()
@@ -961,7 +964,7 @@ extend Scanner
                     this.position = this.position + this.CharacterLength(next)
                 }
             }
-            this.Reject(
+            this.Reject("non-ascii-name",
                 start,
                 "identifiers can only contain ASCII letters, digits and `_`",
                 "rename it using English letters"
@@ -973,7 +976,7 @@ extend Scanner
         let message = try frame.TextOf($"unexpected character `{character}`")
         if (code == 0x201C || code == 0x201D)
         {
-            this.Reject(
+            this.Reject("unexpected-character",
                 start,
                 message,
                 "typographic quotes are not allowed; use the plain quote `\"`"
@@ -981,7 +984,7 @@ extend Scanner
         }
         else
         {
-            this.Reject(start, message, "")
+            this.Reject("unexpected-character", start, message, "")
         }
         return ok()
     }

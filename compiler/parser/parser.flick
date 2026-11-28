@@ -44,6 +44,7 @@ struct DocumentationComment
 /// Сообщение парсера: текст — байты `textStart..textEnd` сборщика `messageText`.
 struct ParserMessage
 {
+    Text code
     index start
     index end
     index textStart
@@ -135,7 +136,7 @@ public may_block function Result<ParsedFile, MemoryError> Parse(
             }
         }
     }
-    let noMessage = ParserMessage{start: 0, end: 0, textStart: 0, textEnd: 0, help: ""}
+    let noMessage = ParserMessage{code: "", start: 0, end: 0, textStart: 0, textEnd: 0, help: ""}
     let messages = try frame.NewArray(tokenCount + 16, noMessage)
     let messageText = try TextBuilder.Create(frame, 256 * tokenCount + source.byteCount + 4096)
     let nodes = try frame.NewArray(4 * tokenCount + 64, Blank(NodeKind.Nothing, 0, 0))
@@ -290,7 +291,7 @@ extend Parser
         let token = this.Current()
         if (!IsKeyword(token.kind, Keyword.Module))
         {
-            this.Report(
+            this.Report("missing-module-declaration",
                 token.start,
                 token.end,
                 "a Flick file must begin with a `module` declaration",
@@ -582,7 +583,7 @@ extend Parser
                 let start = this.messageText.ByteCount()
                 let _ = this.messageText.Append("expected end of line, found ")
                 this.AppendTokenDescription(token)
-                this.AddMessage(
+                this.AddMessage("expected-end-of-line",
                     token.start,
                     token.end,
                     start,
@@ -620,16 +621,24 @@ extend Parser
     // ----- Сообщения -----
 
     /// Записывает ошибку с текстом `message` и подсказкой `help` (пустой — без неё).
-    function void Report(exclusive this, index start, index end, Text message, Text help)
+    function void Report(
+        exclusive this,
+        Text code,
+        index start,
+        index end,
+        Text message,
+        Text help
+    )
     {
         let textStart = this.messageText.ByteCount()
         let _ = this.messageText.Append(message)
-        this.AddMessage(start, end, textStart, help)
+        this.AddMessage(code, start, end, textStart, help)
     }
 
     /// Ошибка с текстом `before`, текстом исходника `start..end` и `after`.
     function void ReportQuoted(
         exclusive this,
+        Text code,
         index start,
         index end,
         Text before,
@@ -642,15 +651,23 @@ extend Parser
         let _ = this.messageText.Append(before)
         let _ = this.messageText.Append(quoted)
         let _ = this.messageText.Append(after)
-        this.AddMessage(start, end, textStart, help)
+        this.AddMessage(code, start, end, textStart, help)
     }
 
     /// Сообщение, текст которого — байты сборщика от `textStart` до конца.
-    function void AddMessage(exclusive this, index start, index end, index textStart, Text help)
+    function void AddMessage(
+        exclusive this,
+        Text code,
+        index start,
+        index end,
+        index textStart,
+        Text help
+    )
     {
         if (this.messageCount < this.messages.count)
         {
             this.messages[this.messageCount] = ParserMessage{
+                code: code,
                 start: start,
                 end: end,
                 textStart: textStart,
@@ -681,7 +698,7 @@ extend Parser
         let _ = this.messageText.Append(expected)
         let _ = this.messageText.Append(", found ")
         this.AppendTokenDescription(token)
-        this.AddMessage(token.start, token.end, start, "")
+        this.AddMessage("unexpected-token", token.start, token.end, start, "")
     }
 
     /// Как токен называется в сообщении: `identifier `name``, `end of line`, ...
@@ -915,6 +932,7 @@ extend Parser
         }
         let total = lexed.messageCount + this.messageCount
         let noMessage = LexerMessage{
+            code: "",
             severity: Severity.Error,
             message: "",
             help: "",
@@ -930,6 +948,7 @@ extend Parser
         {
             let message = this.messages[number]
             messages[lexed.messageCount + number] = LexerMessage{
+                code: message.code,
                 severity: Severity.Error,
                 message: all.Part(message.textStart, message.textEnd),
                 help: message.help,

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use diagnostics::Diagnostic;
+use diagnostics::{Diagnostic, codes};
 use intermediate_representation::{
     EnumId, EnumLayout, Function, FunctionBuilder, FunctionId, IntegerType, IrType, Module,
     StructId, StructLayout, Terminator, ValueId, VariantLayout,
@@ -561,6 +561,7 @@ impl<'a> Lowerer<'a> {
     fn report(&mut self, file: FileId, unsupported: Unsupported) {
         self.diagnostics[file.0].push(
             Diagnostic::error(
+                codes::NOT_SUPPORTED_YET,
                 format!("not supported by the IR yet: {}", unsupported.message),
                 unsupported.span,
             )

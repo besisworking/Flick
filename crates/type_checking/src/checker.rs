@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use diagnostics::Diagnostic;
+use diagnostics::{Code, Diagnostic, codes};
 use name_resolution::{ModuleId, ProgramFile, Resolution, ResolvedProgram, SymbolId, SymbolKind};
 use source_files::{FileId, Span};
 use syntax_tree::{Item, PassingMode};
@@ -717,16 +717,22 @@ impl<'a> Checker<'a> {
 
     // ----- Сообщения и места -----
 
-    pub(crate) fn error(&mut self, span: Span, message: String, help: Option<String>) {
-        let mut diagnostic = Diagnostic::error(message, span);
+    pub(crate) fn error(&mut self, code: Code, span: Span, message: String, help: Option<String>) {
+        let mut diagnostic = Diagnostic::error(code, message, span);
         if let Some(help) = help {
             diagnostic = diagnostic.with_help(help);
         }
         self.diagnostics[self.current_file.0].push(diagnostic);
     }
 
-    pub(crate) fn warning(&mut self, span: Span, message: String, help: Option<String>) {
-        let mut diagnostic = Diagnostic::warning(message, span);
+    pub(crate) fn warning(
+        &mut self,
+        code: Code,
+        span: Span,
+        message: String,
+        help: Option<String>,
+    ) {
+        let mut diagnostic = Diagnostic::warning(code, message, span);
         if let Some(help) = help {
             diagnostic = diagnostic.with_help(help);
         }
@@ -742,7 +748,7 @@ impl<'a> Checker<'a> {
         );
         let help = (self.is_numeric(expected) && self.is_numeric(actual))
             .then(|| "Flick has no implicit conversions between number types".to_string());
-        self.error(span, message, help);
+        self.error(codes::TYPE_MISMATCH, span, message, help);
     }
 
     pub(crate) fn location(&self, span: Span) -> Location {
@@ -955,7 +961,7 @@ impl<'a> Checker<'a> {
                     "`{}` is a resource, so it cannot be a type argument of `{owner_name}`",
                     self.describe(value),
                 );
-                self.error(
+                self.error(codes::INVALID_TYPE_ARGUMENT,
                     span,
                     message,
                     Some(
@@ -993,7 +999,7 @@ impl<'a> Checker<'a> {
                 ),
                 _ => format!("`{contract_name}` types are {}", contract.suitable_types()),
             };
-            self.error(span, message, Some(help));
+            self.error(codes::CONTRACT_NOT_FULFILLED, span, message, Some(help));
         }
     }
 

@@ -18,6 +18,7 @@
 //! - число, записанное в поле `bits a..b`, должно помещаться в поле: литерал проверяется
 //!   при компиляции, остальное — при выполнении (иначе остановка программы).
 
+use diagnostics::codes;
 use name_resolution::SymbolId;
 use source_files::Span;
 use syntax_tree::{Argument, BitPosition, Name, RegisterAccess, RegistersDeclaration};
@@ -177,6 +178,7 @@ impl Checker<'_> {
     pub(crate) fn require_hardware_block(&mut self, span: Span) {
         if self.hardware_depth == 0 {
             self.error(
+                codes::HARDWARE_ACCESS,
                 span,
                 "device registers, device memory and ports can only be used inside `hardware`"
                     .to_string(),
@@ -189,7 +191,7 @@ impl Checker<'_> {
     pub(crate) fn register_used_as_value(&mut self, block: SymbolId, member: &Name) -> Type {
         let block_name = self.symbol_name(block).to_string();
         if self.register_index(block, &member.text).is_some() {
-            self.error(
+            self.error(codes::WRONG_KIND_OF_NAME,
                 member.span,
                 format!("`{}` is a device register, not a value", member.text),
                 Some(
@@ -208,6 +210,7 @@ impl Checker<'_> {
             let help = crate::expressions::most_similar(&member.text, &names)
                 .map(|similar| format!("did you mean `{similar}`?"));
             self.error(
+                codes::UNKNOWN_MEMBER,
                 member.span,
                 format!("`{block_name}` has no register `{}`", member.text),
                 help,
@@ -235,6 +238,7 @@ impl Checker<'_> {
         let register = self.registers[&block][register_index].clone();
         let Some(operation) = RegisterOperation::from_name(&method.text) else {
             self.error(
+                codes::UNKNOWN_MEMBER,
                 method.span,
                 format!("a device register has no method `{}`", method.text),
                 Some("use `Read`, `Write`, `Modify` or `WriteValue`".to_string()),
@@ -264,6 +268,7 @@ impl Checker<'_> {
                 && register.access == Some(RegisterAccess::WriteOneToClear))
             .then(|| "write only the bits to clear: `.Write(flag: true)`".to_string());
             self.error(
+                codes::HARDWARE_ACCESS,
                 method.span,
                 format!(
                     "cannot `{}` the register `{}`: {reason}",
@@ -277,7 +282,12 @@ impl Checker<'_> {
         match operation {
             RegisterOperation::Read => {
                 if !arguments.is_empty() {
-                    self.error(span, "`Read` takes no values".to_string(), None);
+                    self.error(
+                        codes::HARDWARE_ACCESS,
+                        span,
+                        "`Read` takes no values".to_string(),
+                        None,
+                    );
                     self.check_loose_arguments(arguments);
                 }
                 Type::RegisterValue {
@@ -292,6 +302,7 @@ impl Checker<'_> {
                     }
                     _ => {
                         self.error(
+                            codes::HARDWARE_ACCESS,
                             span,
                             "`WriteValue` takes one value without a name".to_string(),
                             None,
@@ -318,6 +329,7 @@ impl Checker<'_> {
     ) {
         if operation == RegisterOperation::Modify && arguments.is_empty() {
             self.error(
+                codes::HARDWARE_ACCESS,
                 span,
                 "`Modify` needs at least one bit field to change".to_string(),
                 None,
@@ -327,6 +339,7 @@ impl Checker<'_> {
         for argument in arguments {
             let Some(name) = &argument.name else {
                 self.error(
+                    codes::HARDWARE_ACCESS,
                     argument.value.span,
                     "bit fields are written by name: `.Write(enable: true)`".to_string(),
                     Some("to write the whole number use `.WriteValue(number)`".to_string()),
@@ -343,6 +356,7 @@ impl Checker<'_> {
                 let help = crate::expressions::most_similar(&name.text, &names)
                     .map(|similar| format!("did you mean `{similar}`?"));
                 self.error(
+                    codes::UNKNOWN_MEMBER,
                     name.span,
                     format!(
                         "register `{}` has no bit field `{}`",
@@ -355,6 +369,7 @@ impl Checker<'_> {
             };
             if seen.contains(&field.name.as_str()) {
                 self.error(
+                    codes::HARDWARE_ACCESS,
                     name.span,
                     format!("bit field `{}` is given twice", field.name),
                     None,
@@ -373,6 +388,7 @@ impl Checker<'_> {
                 && value >> field.width() != 0
             {
                 self.error(
+                    codes::NUMBER_OUT_OF_RANGE,
                     argument.value.span,
                     format!(
                         "{} does not fit the {}-bit field `{}`",
@@ -428,6 +444,7 @@ impl Checker<'_> {
         let help = crate::expressions::most_similar(&member.text, &names)
             .map(|similar| format!("did you mean `{similar}`?"));
         self.error(
+            codes::UNKNOWN_MEMBER,
             member.span,
             format!(
                 "register `{}` has no bit field `{}`",

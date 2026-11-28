@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use crate::LoweredProgram;
-use diagnostics::Diagnostic;
+use diagnostics::{Diagnostic, codes};
 use intermediate_representation::{
     Constant, Function, FunctionId, Instruction, IrType, Operation, ValueId,
 };
@@ -51,6 +51,7 @@ pub(crate) fn evaluate_constants(lowered: &mut LoweredProgram) {
             Err(reason) => {
                 lowered.diagnostics[constant.file.0].push(
                     Diagnostic::error(
+                        codes::CONSTANT_EVALUATION,
                         format!(
                             "constant `{}` cannot be computed at compile time: {reason}",
                             constant.name

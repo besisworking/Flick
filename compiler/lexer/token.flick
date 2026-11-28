@@ -131,6 +131,8 @@ public enum Severity
 /// Сообщение лексера о байтах `start..end`. `help` — подсказка или пустой текст.
 public struct LexerMessage
 {
+    /// Устойчивый код сообщения (`semicolon`), как у компилятора на Rust.
+    public Text code
     public Severity severity
     public Text message
     public Text help

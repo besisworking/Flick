@@ -1,5 +1,6 @@
 //! Поток выполнения: полнота `match`, `return` на всех путях и недостижимый код.
 
+use diagnostics::codes;
 use name_resolution::{Resolution, SymbolId};
 use syntax_tree::{
     Block, ElseBranch, ExpressionKind, IfStatement, MatchArmBody, MatchExpression, Pattern,
@@ -136,6 +137,7 @@ impl Checker<'_> {
         for arm in &match_expression.arms {
             if has_catch_all {
                 self.warning(
+                    codes::UNREACHABLE_ARM,
                     arm.pattern.span,
                     "this arm is never reached".to_string(),
                     Some("an earlier arm already matches every value".to_string()),
@@ -155,6 +157,7 @@ impl Checker<'_> {
                 .all(|part| part.is_none_or(|pattern| self.is_irrefutable(pattern)));
             if is_catch_all && !rows.is_empty() && self.rows_cover(rows.clone(), types, 0) {
                 self.warning(
+                    codes::UNREACHABLE_ARM,
                     arm.pattern.span,
                     "this arm is never reached".to_string(),
                     Some("every combination is already handled above".to_string()),
@@ -167,7 +170,7 @@ impl Checker<'_> {
             let first = match_expression.scrutinees.first().map(|value| value.span);
             let last = match_expression.scrutinees.last().map(|value| value.span);
             if let (Some(first), Some(last)) = (first, last) {
-                self.error(
+                self.error(codes::NON_EXHAUSTIVE_MATCH,
                     first.join(last),
                     format!(
                         "`match` does not handle every combination of its values, for example `({})`",
@@ -272,6 +275,7 @@ impl Checker<'_> {
         for arm in &match_expression.arms {
             if has_catch_all {
                 self.warning(
+                    codes::UNREACHABLE_ARM,
                     arm.pattern.span,
                     "this arm is never reached".to_string(),
                     Some("an earlier arm already matches every value".to_string()),
@@ -290,6 +294,7 @@ impl Checker<'_> {
                 };
                 if everything_handled {
                     self.warning(
+                        codes::UNREACHABLE_ARM,
                         arm.pattern.span,
                         "this arm is never reached".to_string(),
                         Some("every value is already handled above".to_string()),
@@ -303,6 +308,7 @@ impl Checker<'_> {
             {
                 if covered_variants.contains(&variant) {
                     self.warning(
+                        codes::UNREACHABLE_ARM,
                         arm.pattern.span,
                         "this arm is never reached".to_string(),
                         Some(format!("`{name}` is already handled above")),
@@ -347,6 +353,7 @@ impl Checker<'_> {
                 .collect();
             if !missing.is_empty() {
                 self.error(
+                    codes::NON_EXHAUSTIVE_MATCH,
                     span,
                     format!("`match` does not handle {}", quote_list(&missing)),
                     Some("add an arm for each of them, or `_ => ...` for all the rest".to_string()),
@@ -359,7 +366,12 @@ impl Checker<'_> {
                 } else {
                     "true"
                 };
-                self.error(span, format!("`match` does not handle `{missing}`"), None);
+                self.error(
+                    codes::NON_EXHAUSTIVE_MATCH,
+                    span,
+                    format!("`match` does not handle `{missing}`"),
+                    None,
+                );
             }
         } else {
             let message = format!(
@@ -367,6 +379,7 @@ impl Checker<'_> {
                 self.describe(scrutinee_type)
             );
             self.error(
+                codes::NON_EXHAUSTIVE_MATCH,
                 span,
                 message,
                 Some("values of this type cannot all be listed".to_string()),

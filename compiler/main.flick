@@ -15,7 +15,7 @@ import standard.text.TextBuilder
 ///   <файл>` (лексер на Rust), а затем сообщения лексера;
 /// - `flick run compiler -- parse <файл>...` печатает дерево так же, как `flick parse
 ///   <файл>`, а затем сообщения лексера и парсера.
-/// Сообщения — по одному на строку: `error: текст [начало..конец]` и `  help: подсказка`.
+/// Сообщения — по одному на строку: `error[код]: текст [начало..конец]` и `  help: подсказка`.
 /// Файлов несколько — перед каждым строка `== <путь>`. Код выхода — 1, если были ошибки.
 public may_block function int32 Main(Array<Text> arguments)
 {
@@ -107,10 +107,11 @@ may_block function index PrintMessages(Array<LexerMessage> messages, index messa
             Error =>
             {
                 errorCount = errorCount + 1
-                Console.Print("error: ")
+                Console.Print("error")
             }
-            Warning => Console.Print("warning: ")
+            Warning => Console.Print("warning")
         }
+        Console.Print($"[{message.code}]: ")
         Console.PrintLine($"{message.message} [{message.start}..{message.end}]")
         if (message.help.byteCount > 0)
         {

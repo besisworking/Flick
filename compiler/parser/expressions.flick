@@ -129,7 +129,7 @@ extend Parser
         if (found.operator == BinaryOperator.LogicalOr &&
             (this.IsLogicalAnd(left) || this.IsLogicalAnd(right)))
         {
-            this.Report(
+            this.Report("needs-parentheses",
                 operatorToken.start,
                 operatorToken.end,
                 "`&&` and `||` cannot be mixed without parentheses",
@@ -160,7 +160,7 @@ extend Parser
                             message = "comparison operators cannot be chained"
                         }
                         let current = this.Current()
-                        this.Report(
+                        this.Report("needs-parentheses",
                             current.start,
                             current.end,
                             message,
@@ -362,7 +362,7 @@ extend Parser
         }
         if (hasNamed && hasPositional)
         {
-            this.Report(
+            this.Report("invalid-value-literal",
                 fields.start,
                 fields.end,
                 "value fields must be either all named or all positional",

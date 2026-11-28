@@ -132,7 +132,7 @@ extend Parser
         )
         if (parameters.first == NoNode)
         {
-            this.Report(
+            this.Report("invalid-type-parameters",
                 parameters.start,
                 parameters.end,
                 "a list of type parameters cannot be empty",
@@ -170,7 +170,7 @@ extend Parser
         let last = contracts.last
         if (contractCount > 1)
         {
-            this.Report(
+            this.Report("invalid-type-parameters",
                 this.nodes[last].start,
                 this.nodes[last].end,
                 "contracts must be followed by the name of the type parameter",

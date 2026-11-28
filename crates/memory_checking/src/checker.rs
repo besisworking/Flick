@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use diagnostics::Diagnostic;
+use diagnostics::{Code, Diagnostic, codes};
 use name_resolution::{Location, Resolution, ResolvedProgram, SymbolId, SymbolKind};
 use source_files::{FileId, Span};
 use syntax_tree::{
@@ -343,10 +343,10 @@ impl<'a> FunctionChecker<'a> {
         &self.program.symbol(symbol).name
     }
 
-    fn error(&mut self, span: Span, message: String, help: &str) {
+    fn error(&mut self, code: Code, span: Span, message: String, help: &str) {
         if self.pass == Pass::Check {
             self.diagnostics
-                .push(Diagnostic::error(message, span).with_help(help.to_string()));
+                .push(Diagnostic::error(code, message, span).with_help(help.to_string()));
         }
     }
 
@@ -578,7 +578,7 @@ impl<'a> FunctionChecker<'a> {
             ),
             None => format!("{what} cannot be stored in {into}: it would outlive its region"),
         };
-        self.error(
+        self.error(codes::REGION_ESCAPE,
             span,
             message,
             "data may only point to data that lives at least as long (regions further out, or the caller's data)",
@@ -603,6 +603,7 @@ impl<'a> FunctionChecker<'a> {
     fn reject_frozen_change(&mut self, origins: &BTreeSet<Origin>, span: Span, what: &str) {
         if origins.contains(&Origin::Frozen) {
             self.error(
+                codes::READ_ONLY_DATA,
                 span,
                 format!("{what} read-only data (a constant table or the bytes of a text)"),
                 "copy it into a region first: `var copy = try frame.CopyOf(table)`",
@@ -645,7 +646,7 @@ impl<'a> FunctionChecker<'a> {
                     })
                 });
                 if let Some((second_task, _)) = other {
-                    self.error(
+                    self.error(codes::PARALLEL_CONFLICT,
                         argument.span,
                         format!(
                             "the same region is passed to `{first_task}` and `{second_task}` in one `parallel` block"
@@ -674,7 +675,7 @@ impl<'a> FunctionChecker<'a> {
                         || "this value".to_string(),
                         |place| format!("`{}`", self.name_of(place.root)),
                     );
-                    self.error(
+                    self.error(codes::PARALLEL_CONFLICT,
                         argument.span,
                         format!(
                             "{name} is changed by `{changer}` and also used by `{user}` in the same `parallel` block"
@@ -777,7 +778,7 @@ impl<'a> FunctionChecker<'a> {
                 self.reject_region_copy(value);
                 for origin in origins {
                     if let Origin::Allocation { region, .. } = self.lifetime(origin) {
-                        self.error(
+                        self.error(codes::REGION_ESCAPE,
                             value.span,
                             format!(
                                 "data of region `{}` cannot be returned: the region ends with its block",
@@ -820,7 +821,7 @@ impl<'a> FunctionChecker<'a> {
         for origin in origins {
             if !self.outlives_local(*origin, local) {
                 let what = self.describe_origin(*origin);
-                self.error(
+                self.error(codes::REGION_ESCAPE,
                     span,
                     format!(
                         "{what} cannot be stored in `{}`: `{}` lives longer than the region",
@@ -881,6 +882,7 @@ impl<'a> FunctionChecker<'a> {
     fn check_not_locked(&mut self, symbol: SymbolId, span: Span) {
         if self.locked_roots.contains(&symbol) {
             self.error(
+                codes::EXCLUSIVE_ALIAS,
                 span,
                 format!(
                     "`{}` cannot be used while `for (exclusive ...)` changes its elements",
@@ -899,6 +901,7 @@ impl<'a> FunctionChecker<'a> {
     fn reject_region_copy(&mut self, value: &Expression) {
         if self.is_region_type(self.expression_type(value)) {
             self.error(
+                codes::REGION_MISUSE,
                 value.span,
                 "a region cannot be copied, stored or returned".to_string(),
                 "allocate in it (`frame.NewArray(...)`) or pass it to a `Region` parameter",
@@ -1015,7 +1018,7 @@ impl<'a> FunctionChecker<'a> {
         self.check_not_locked(symbol, span);
         match self.program.symbol(symbol).kind {
             SymbolKind::Region => {
-                self.error(
+                self.error(codes::REGION_MISUSE,
                     span,
                     "a region can only allocate or be passed to a `Region` parameter".to_string(),
                     "write `frame.NewArray(count, initial)` or pass `frame` to a function taking `shared Region frame`",
@@ -1033,7 +1036,7 @@ impl<'a> FunctionChecker<'a> {
                     .get(&symbol)
                     .is_some_and(|requirements| !requirements.is_empty())
                 {
-                    self.error(
+                    self.error(codes::INVALID_FUNCTION_VALUE,
                         span,
                         format!(
                             "`{}` stores data of one parameter in another, so it cannot be a function value",
@@ -1271,6 +1274,7 @@ impl<'a> FunctionChecker<'a> {
                 Some(other) => BTreeSet::from([other]),
                 None => {
                     self.error(
+                        codes::REGION_MISUSE,
                         receiver.span,
                         "a new text needs a region by its name".to_string(),
                         "write `frame.Concatenate(first, second)`",
@@ -1422,7 +1426,7 @@ impl<'a> FunctionChecker<'a> {
                 if is_stored || is_returned {
                     let name = self.program.symbol(target).name.clone();
                     let what = if is_stored { "keeps" } else { "returns" };
-                    self.error(
+                    self.error(codes::REGION_ESCAPE,
                         checked[index].span,
                         format!("`{name}` {what} this text, but a text with values lives only while the call runs"),
                         "make it in a region first: `let line = try frame.TextOf($\"...\")`",
@@ -1495,6 +1499,7 @@ impl<'a> FunctionChecker<'a> {
             Some(origin) => BTreeSet::from([origin]),
             None => {
                 self.error(
+                    codes::REGION_MISUSE,
                     value.span,
                     "only a region itself can be passed here".to_string(),
                     "pass the region by its name: `Spawn(frame)`",
@@ -1542,6 +1547,7 @@ impl<'a> FunctionChecker<'a> {
         };
         let Some(region_origin) = self.region_of(receiver) else {
             self.error(
+                codes::REGION_MISUSE,
                 receiver.span,
                 "`NewArray` needs a region by its name".to_string(),
                 "write `frame.NewArray(count, initial)`",
@@ -1578,7 +1584,7 @@ impl<'a> FunctionChecker<'a> {
                         || "this value".to_string(),
                         |place| format!("`{}`", self.name_of(place.root)),
                     );
-                    self.error(
+                    self.error(codes::EXCLUSIVE_ALIAS,
                         argument.span,
                         format!("{name} is passed as `exclusive` and also as another argument of the same call"),
                         "data changed through one name must not be visible through another at the same time (rule C)",

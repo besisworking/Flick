@@ -3,6 +3,7 @@
 //! После него известны все имена всех модулей, поэтому второй проход может ссылаться
 //! на объявление, которое стоит ниже в файле или лежит в другом файле.
 
+use diagnostics::codes;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
@@ -157,7 +158,7 @@ impl Resolver<'_> {
                     "`{}` is declared twice in module `{}`",
                     name.text, self.modules[module.0].path
                 );
-                self.error(name.span, message, Some(help));
+                self.error(codes::DUPLICATE_DECLARATION, name.span, message, Some(help));
             }
         }
 
@@ -201,7 +202,12 @@ impl Resolver<'_> {
                             "variant `{}` is declared twice in `{}`",
                             variant.name.text, name.text
                         );
-                        self.error(variant.name.span, message, Some(help));
+                        self.error(
+                            codes::DUPLICATE_DECLARATION,
+                            variant.name.span,
+                            message,
+                            Some(help),
+                        );
                     }
                 }
             }
@@ -217,6 +223,7 @@ impl Resolver<'_> {
             let help =
                 "methods can only be added to a type declared in the same module".to_string();
             self.error(
+                codes::UNKNOWN_TYPE,
                 type_name.span,
                 format!("there is no type `{}` in this module", type_name.text),
                 Some(help),
@@ -229,7 +236,7 @@ impl Resolver<'_> {
             owner_kind,
             SymbolKind::Struct | SymbolKind::Enum | SymbolKind::DistinctType
         ) {
-            self.error(
+            self.error(codes::INVALID_EXTEND,
                 type_name.span,
                 format!(
                     "methods can only be added to a struct, an enum or a distinct type; `{}` is a {}",
@@ -262,6 +269,7 @@ impl Resolver<'_> {
                 .is_some_and(|variants| variants.contains_key(&name.text))
             {
                 self.error(
+                    codes::DUPLICATE_DECLARATION,
                     name.span,
                     format!(
                         "`{}` is already a variant of `{}`",
@@ -275,6 +283,7 @@ impl Resolver<'_> {
             if let Some(&first) = methods.get(&name.text) {
                 let help = self.describe_declaration_place(first);
                 self.error(
+                    codes::DUPLICATE_DECLARATION,
                     name.span,
                     format!(
                         "method `{}` is declared twice for `{}`",
@@ -316,6 +325,7 @@ impl Resolver<'_> {
             let methods = self.methods.entry(owner).or_default();
             if methods.contains_key(&name.text) {
                 self.error(
+                    codes::DUPLICATE_DECLARATION,
                     name.span,
                     format!(
                         "method `{}` is declared twice in contract `{}`",
@@ -337,6 +347,7 @@ impl Resolver<'_> {
             .expect("путь в import не бывает пустым");
         if module_segments.is_empty() {
             self.error(
+                codes::INVALID_IMPORT,
                 path.span,
                 format!("`import {}` does not name a module", item_name.text),
                 Some(
@@ -351,7 +362,7 @@ impl Resolver<'_> {
         // `import standard.processor`: весь модуль не подключается — только одно объявление.
         let whole_path = join_segments(&segments);
         if self.module_by_path.contains_key(&whole_path) {
-            self.error(
+            self.error(codes::INVALID_IMPORT,
                 path.span,
                 format!("`{whole_path}` is a module; `import` brings in one declaration of it"),
                 Some(format!(
@@ -367,6 +378,7 @@ impl Resolver<'_> {
             )
             .map(|similar| format!("did you mean `{similar}`?"));
             self.error(
+                codes::UNKNOWN_MODULE,
                 span_of(module_segments),
                 format!("unknown module `{module_path}`"),
                 help,
@@ -394,6 +406,7 @@ impl Resolver<'_> {
             )
             .map(|similar| format!("did you mean `{similar}`?"));
             self.error(
+                codes::UNKNOWN_MODULE_MEMBER,
                 item_name.span,
                 format!(
                     "module `{module_path}` has no declaration `{}`",
@@ -410,6 +423,7 @@ impl Resolver<'_> {
             .expect("импорт разбирается только в файле с модулем");
         if module == current_module {
             self.warning(
+                codes::UNNECESSARY_IMPORT,
                 path.span,
                 format!(
                     "unnecessary import: `{}` is declared in this module",
@@ -424,6 +438,7 @@ impl Resolver<'_> {
         if let Some(&own) = self.modules[current_module.0].items.get(&item_name.text) {
             let help = self.describe_declaration_place(own);
             self.error(
+                codes::DUPLICATE_DECLARATION,
                 item_name.span,
                 format!("`{}` is already declared in this module", item_name.text),
                 Some(format!(
@@ -444,6 +459,7 @@ impl Resolver<'_> {
                 )
             };
             self.error(
+                codes::INVALID_IMPORT,
                 item_name.span,
                 message,
                 Some(format!(
