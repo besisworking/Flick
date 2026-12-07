@@ -16,7 +16,7 @@
 
 mod builtins;
 mod collect;
-mod naming;
+pub mod naming;
 mod render;
 mod resolve;
 mod resolver;
@@ -30,6 +30,7 @@ use diagnostics::Diagnostic;
 use source_files::{FileId, SourceFile, Span};
 use syntax_tree::SyntaxTree;
 
+pub use naming::NamingStyle;
 pub use render::render_resolutions;
 pub use symbols::{Module, ModuleId, Symbol, SymbolId, SymbolKind};
 

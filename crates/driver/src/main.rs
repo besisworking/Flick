@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 mod documentation;
 
-use diagnostics::{Diagnostic, Severity, has_errors};
+use diagnostics::{Diagnostic, Severity, TextEdit, has_errors};
 use intermediate_representation::{IrType, Module, render_module, verify_functions, verify_module};
 use interpreter::{Machine, Value};
 use lowering::lower_program;
@@ -44,6 +44,10 @@ Usage:
                          message has a stable code, its place, help and ready fixes
   flick explain [<code>] explain a message code (from `error[code]`) with an example;
                          without a code: list all codes
+  flick fix [--dry-run] <path>
+                         apply the ready fixes of the messages (naming style, missing
+                         or unused `import`, missing effects), up to 5 rounds;
+                         --dry-run only prints what would change
   flick names <path>     print what every name in the program refers to
   flick types <path>     print the type of every expression in the program
   flick build [-o <file>] <path>
@@ -131,6 +135,8 @@ fn main_on_a_large_stack() -> ExitCode {
         }
         [command] if command == "explain" => list_codes(),
         [command, code] if command == "explain" => explain_code(code),
+        [command, path] if command == "fix" => fix_files(path, false),
+        [command, flag, path] if command == "fix" && flag == "--dry-run" => fix_files(path, true),
         [command, path] if command == "types" => run_on_program(path, &ProgramOutput::Types),
         [command, path, output] if command == "gpu" => run_on_program(
             path,
@@ -1795,6 +1801,181 @@ fn parse_argument(written: &str, parameter_type: &IrType) -> Option<Value> {
 /// `flick format [--check] <путь>`: приводит файлы к одному виду (`formatter`). С
 /// `--check` ничего не пишет, а перечисляет файлы, которые изменились бы (код 1, если такие
 /// есть) — для проверки перед отправкой кода.
+/// Две замены одного файла конфликтуют, если задевают одни и те же байты (вставка
+/// внутрь замены — тоже; две вставки в одну точку — тоже). Границы не считаются.
+fn edits_conflict(first: &TextEdit, second: &TextEdit) -> bool {
+    let (first, second) = (first.span, second.span);
+    if first.is_empty() && second.is_empty() {
+        return first.start == second.start;
+    }
+    if first.is_empty() {
+        return second.start < first.start && first.start < second.end;
+    }
+    if second.is_empty() {
+        return first.start < second.start && second.start < first.end;
+    }
+    first.start < second.end && second.start < first.end
+}
+
+/// `flick fix [--dry-run]`: применяет готовые правки сообщений по кругу (до 5 кругов).
+/// Каждый круг программа проверяется заново: эффекты поднимаются по цепочке вызовов,
+/// а одни правки открывают следующие. Конфликтующие замены ждут следующего круга.
+fn fix_files(path: &str, dry_run: bool) -> ExitCode {
+    let file_paths = match collect_source_paths(Path::new(path)) {
+        Ok(file_paths) => file_paths,
+        Err(error) => {
+            eprintln!("error: cannot read `{path}`: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if file_paths.is_empty() {
+        eprintln!("error: there are no `.flick` files in `{path}`");
+        return ExitCode::from(2);
+    }
+    let names: Vec<String> = file_paths
+        .iter()
+        .map(|file_path| file_path.display().to_string())
+        .collect();
+    let mut texts = Vec::new();
+    for file_path in &file_paths {
+        match std::fs::read_to_string(file_path) {
+            Ok(text) => texts.push(text),
+            Err(error) => {
+                eprintln!("error: cannot read `{}`: {error}", file_path.display());
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let originals = texts.clone();
+    let mut report = String::new();
+    let mut applied = 0usize;
+    for _round in 0..5 {
+        let mut source_files: Vec<SourceFile> = names
+            .iter()
+            .zip(&texts)
+            .map(|(name, text)| SourceFile::new(name.clone(), text.clone()))
+            .collect();
+        program_checking::add_standard_library(&mut source_files);
+        let checked = program_checking::check_program(&source_files);
+        let mut chosen: Vec<Vec<TextEdit>> = vec![Vec::new(); names.len()];
+        for (file_index, diagnostics) in checked.diagnostics.iter().enumerate() {
+            for diagnostic in diagnostics {
+                let Some(fix) = diagnostic.fixes.first() else {
+                    continue;
+                };
+                let mut mapped: Vec<(usize, TextEdit)> = Vec::new();
+                let mut writable = true;
+                for edit in &fix.edits {
+                    let target = match &edit.file {
+                        None => file_index,
+                        Some(name) => match names.iter().position(|own| own == name) {
+                            Some(index) => index,
+                            None => {
+                                writable = false;
+                                break;
+                            }
+                        },
+                    };
+                    if target >= names.len() {
+                        writable = false;
+                        break;
+                    }
+                    mapped.push((target, edit.clone()));
+                }
+                if !writable || mapped.is_empty() {
+                    continue;
+                }
+                if mapped.iter().any(|(target, edit)| {
+                    chosen[*target]
+                        .iter()
+                        .any(|accepted| edits_conflict(accepted, edit))
+                }) {
+                    continue;
+                }
+                for (target, edit) in mapped {
+                    chosen[target].push(edit);
+                }
+                applied += 1;
+                let place = source_files[file_index].locate(diagnostic.span.start);
+                report.push_str(&format!(
+                    "{}:{}: {}\n",
+                    names[file_index], place.line, fix.description
+                ));
+            }
+        }
+        let mut changed_this_round = false;
+        for (index, edits) in chosen.iter_mut().enumerate() {
+            if edits.is_empty() {
+                continue;
+            }
+            changed_this_round = true;
+            edits.sort_by_key(|edit| (edit.span.start, edit.span.end));
+            for edit in edits.iter().rev() {
+                texts[index].replace_range(edit.span.start..edit.span.end, &edit.replacement);
+            }
+        }
+        if !changed_this_round {
+            break;
+        }
+    }
+    finish_fix(
+        &file_paths,
+        &names,
+        &texts,
+        &originals,
+        &report,
+        applied,
+        dry_run,
+    )
+}
+
+/// Записывает исправленные файлы (если не `--dry-run`), печатает отчёт и оставшиеся ошибки.
+fn finish_fix(
+    file_paths: &[PathBuf],
+    names: &[String],
+    texts: &[String],
+    originals: &[String],
+    report: &str,
+    applied: usize,
+    dry_run: bool,
+) -> ExitCode {
+    if !dry_run {
+        for ((file_path, text), original) in file_paths.iter().zip(texts).zip(originals) {
+            if text != original
+                && let Err(error) = std::fs::write(file_path, text)
+            {
+                eprintln!("error: cannot write `{}`: {error}", file_path.display());
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let verb = if dry_run { "would apply" } else { "applied" };
+    let summary = format!("{report}{verb} {applied} fix(es)\n");
+    if let Some(exit_code) = print_to_standard_output(&summary) {
+        return exit_code;
+    }
+    // Итог: что осталось после правок (ошибки, которым нужна рука человека).
+    let mut source_files: Vec<SourceFile> = names
+        .iter()
+        .zip(texts)
+        .map(|(name, text)| SourceFile::new(name.clone(), text.clone()))
+        .collect();
+    program_checking::add_standard_library(&mut source_files);
+    let checked = program_checking::check_program(&source_files);
+    for (source_file, diagnostics) in source_files.iter().zip(&checked.diagnostics) {
+        for diagnostic in diagnostics {
+            if diagnostic.severity == Severity::Error {
+                eprintln!("\n{}", diagnostic.render(source_file));
+            }
+        }
+    }
+    if checked.has_errors() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn format_files(path: &str, only_check: bool) -> ExitCode {
     let file_paths = match collect_source_paths(Path::new(path)) {
         Ok(file_paths) => file_paths,

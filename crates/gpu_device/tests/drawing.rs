@@ -851,9 +851,9 @@ fn on_the_card(program: &GpuProgram, scene: &Scene, in_shared_memory: bool) -> O
         target.copy_from_slice(layout.bytes(layout.target, pixels * 4));
         for (value, chunk) in depth
             .iter_mut()
-            .zip(layout.bytes(layout.depth, pixels * 4).chunks_exact(4))
+            .zip(layout.bytes(layout.depth, pixels * 4).as_chunks::<4>().0)
         {
-            *value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            *value = f32::from_le_bytes(*chunk);
         }
         device.release_shared(layout.memory.id);
     }

@@ -1660,10 +1660,10 @@ fn float_textures_keep_any_values() {
             })
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(trap, None);
-        let gpu_total = buffers[1].chunks_exact(4).fold(0u64, |total, lane| {
+        let gpu_total = buffers[1].as_chunks::<4>().0.iter().fold(0u64, |total, lane| {
             total
                 .wrapping_mul(31)
-                .wrapping_add(u64::from(u32::from_le_bytes(lane.try_into().unwrap())))
+                .wrapping_add(u64::from(u32::from_le_bytes(*lane)))
         });
         let processor = Machine::new(&module)
             .call_by_name(
@@ -1849,7 +1849,7 @@ fn sampling_modes_match_the_processor() {
         // Ближайшая точка — ровно одна из точек картинки.
         for place in 0..count as usize {
             let color = &outputs[1][place * 4..place * 4 + 4];
-            let found = painted.chunks_exact(4).any(|texel| texel == color);
+            let found = painted.as_chunks::<4>().0.iter().any(|texel| texel.as_slice() == color);
             assert!(found, "nearest {place}: {color:?} is not a point of the picture");
         }
     }
@@ -2048,7 +2048,7 @@ fn srgb_textures_match_the_processor() {
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(trap, None);
         let mut total = 0u64;
-        for texel in painted.chunks_exact(4) {
+        for texel in painted.as_chunks::<4>().0 {
             total = mix_texel(total, texel, true);
         }
         for place in 0..count as usize {

@@ -25,6 +25,67 @@ fn quoted(text: &str) -> String {
 }
 
 #[test]
+fn quick_fixes_offer_the_ready_repairs_of_the_messages() {
+    let folder = std::env::temp_dir().join(format!("flick-lsp-fix-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("main.flick");
+    let text = "module game\n\nfunction int32 tick(int32 value)\n{\n    return value + 1\n}\n";
+    std::fs::write(&path, text).unwrap();
+    let uri = uri_of_path(&path);
+    let replies = talk(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":{},"languageId":"flick","version":1,"text":{}}}}}}}"#,
+            quoted(&uri),
+            quoted(text)
+        ),
+        // Выделена строка объявления `tick`: под курсором — ошибка стиля имени.
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{{"textDocument":{{"uri":{}}},"range":{{"start":{{"line":0,"character":0}},"end":{{"line":5,"character":0}}}},"context":{{"diagnostics":[]}}}}}}"#,
+            quoted(&uri)
+        ),
+        r#"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#.to_string(),
+        r#"{"jsonrpc":"2.0","method":"exit"}"#.to_string(),
+    ]);
+    std::fs::remove_dir_all(&folder).ok();
+    let reply = |id: usize| {
+        replies
+            .iter()
+            .find(|reply| reply.get("id").and_then(Json::as_index) == Some(id))
+            .unwrap_or_else(|| panic!("no reply {id}"))
+    };
+    assert_eq!(
+        reply(1).at(&["result", "capabilities", "codeActionProvider"]),
+        Some(&Json::Boolean(true))
+    );
+    let Some(Json::Array(actions)) = reply(2).get("result") else {
+        panic!("список быстрых исправлений: {:?}", reply(2));
+    };
+    let titles: Vec<&str> = actions
+        .iter()
+        .filter_map(|action| action.get("title").and_then(Json::as_text))
+        .collect();
+    assert!(titles.contains(&"rename `tick` to `Tick`"), "{titles:?}");
+    let rename = actions
+        .iter()
+        .find(|action| {
+            action.get("title").and_then(Json::as_text) == Some("rename `tick` to `Tick`")
+        })
+        .unwrap();
+    assert_eq!(rename.get("kind").and_then(Json::as_text), Some("quickfix"));
+    let Some(Json::Array(edits)) = rename.at(&["edit", "changes", &uri]) else {
+        panic!("замены в файле: {rename:?}");
+    };
+    let edit = &edits[0];
+    assert_eq!(edit.get("newText").and_then(Json::as_text), Some("Tick"));
+    assert_eq!(
+        edit.at(&["range", "start", "line"])
+            .and_then(Json::as_index),
+        Some(2)
+    );
+}
+
+#[test]
 fn the_server_checks_explains_and_formats() {
     let folder = std::env::temp_dir().join(format!("flick-lsp-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();

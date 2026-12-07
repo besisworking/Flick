@@ -1776,10 +1776,10 @@ impl Machine<'_, '_> {
             let bytes = &self.buffers[binding as usize][offset..offset + 16];
             return Ok(Value::Composite(
                 bytes
-                    .chunks_exact(4)
-                    .map(|lane| {
-                        Value::Float(f32::from_le_bytes([lane[0], lane[1], lane[2], lane[3]]))
-                    })
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|lane| Value::Float(f32::from_le_bytes(*lane)))
                     .collect(),
             ));
         }

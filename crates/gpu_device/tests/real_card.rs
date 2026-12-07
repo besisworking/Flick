@@ -155,8 +155,10 @@ mod engine {
                 if image.is_some_and(|image| image.float) {
                     let lanes = |bytes: &[u8]| -> Vec<f32> {
                         bytes
-                            .chunks_exact(4)
-                            .map(|lane| f32::from_le_bytes([lane[0], lane[1], lane[2], lane[3]]))
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|lane| f32::from_le_bytes(*lane))
                             .collect()
                     };
                     let (card_lanes, exact_lanes) = (lanes(card), lanes(exact));

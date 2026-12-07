@@ -559,6 +559,7 @@ dependencies = [
  "parser",
  "source_files",
  "standard_library",
+ "syntax_tree",
  "type_checking",
 ]
 

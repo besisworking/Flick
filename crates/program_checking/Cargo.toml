@@ -7,6 +7,7 @@ edition.workspace = true
 source_files = { path = "../source_files" }
 diagnostics = { path = "../diagnostics" }
 parser = { path = "../parser" }
+syntax_tree = { path = "../syntax_tree" }
 name_resolution = { path = "../name_resolution" }
 type_checking = { path = "../type_checking" }
 effect_checking = { path = "../effect_checking" }

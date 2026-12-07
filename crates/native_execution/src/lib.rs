@@ -1286,7 +1286,9 @@ fn read_task_entries(entries: *const u64, count: usize) -> Vec<(usize, usize)> {
     // подряд лежат `count` записей по два слова; место живо, пока идёт этот вызов.
     let words = unsafe { std::slice::from_raw_parts(entries, count * 2) };
     words
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| (pair[0] as usize, pair[1] as usize))
         .collect()
 }

@@ -296,6 +296,31 @@ function activate(context) {
         return edit;
       },
     }),
+    vscode.languages.registerCodeActionsProvider("flick", {
+      async provideCodeActions(document, range) {
+        sendChange(document);
+        const actions = await server.request("textDocument/codeAction", {
+          textDocument: { uri: document.uri.toString() },
+          range: {
+            start: { line: range.start.line, character: range.start.character },
+            end: { line: range.end.line, character: range.end.character },
+          },
+          context: { diagnostics: [] },
+        });
+        // Быстрые исправления: те же готовые правки, что применяет `flick fix`.
+        return (actions || []).map((action) => {
+          const item = new vscode.CodeAction(action.title, vscode.CodeActionKind.QuickFix);
+          const edit = new vscode.WorkspaceEdit();
+          for (const [uri, edits] of Object.entries(action.edit.changes || {})) {
+            for (const change of edits) {
+              edit.replace(vscode.Uri.parse(uri), toRange(change.range), change.newText);
+            }
+          }
+          item.edit = edit;
+          return item;
+        });
+      },
+    }),
     vscode.languages.registerDocumentFormattingEditProvider("flick", {
       async provideDocumentFormattingEdits(document) {
         sendChange(document);
