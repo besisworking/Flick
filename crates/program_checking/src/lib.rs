@@ -11,6 +11,8 @@ use parser::ParsedFile;
 use source_files::{FileId, SourceFile};
 use type_checking::{TypedProgram, check_types};
 
+mod fixes;
+
 /// Проверенная программа: деревья файлов, имена, типы и сообщения каждого файла.
 pub struct CheckedProgram {
     pub parsed: Vec<ParsedFile>,
@@ -117,6 +119,7 @@ pub fn check_program(source_files: &[SourceFile]) -> CheckedProgram {
         file_diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
         diagnostics.push(file_diagnostics);
     }
+    fixes::attach_fixes(source_files, &parsed, &program, &typed, &mut diagnostics);
     CheckedProgram {
         parsed,
         program,

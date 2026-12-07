@@ -147,6 +147,7 @@ impl Server {
                             )]),
                         ),
                         ("renameProvider", Json::Boolean(true)),
+                        ("codeActionProvider", Json::Boolean(true)),
                         ("documentFormattingProvider", Json::Boolean(true)),
                         ("documentSymbolProvider", Json::Boolean(true)),
                         ("inlayHintProvider", Json::Boolean(true)),
@@ -224,6 +225,7 @@ impl Server {
                 .references(&params)
                 .unwrap_or(Json::Array(Vec::new())))),
             "textDocument/rename" => Some(self.rename(&params)),
+            "textDocument/codeAction" => Some(Ok(self.code_actions(&params))),
             "textDocument/documentSymbol" => Some(Ok(self
                 .document_symbols(&params)
                 .unwrap_or(Json::Array(Vec::new())))),
@@ -624,6 +626,95 @@ impl Server {
     }
 
     /// Новое имя во всех местах. Встроенные имена и имена библиотеки не меняются.
+    /// «Быстрые исправления»: готовые правки сообщений под выбранным местом —
+    /// те же, что применяет `flick fix` (стиль имён, `import`, эффекты, `;`…).
+    fn code_actions(&self, params: &Json) -> Json {
+        let empty = Json::Array(Vec::new());
+        let Some((analysis, file, _)) = self.current_file(params) else {
+            return empty;
+        };
+        let text = analysis.source_files[file.0].text();
+        let (Some(start_line), Some(start_character), Some(end_line), Some(end_character)) = (
+            params
+                .at(&["range", "start", "line"])
+                .and_then(Json::as_index),
+            params
+                .at(&["range", "start", "character"])
+                .and_then(Json::as_index),
+            params
+                .at(&["range", "end", "line"])
+                .and_then(Json::as_index),
+            params
+                .at(&["range", "end", "character"])
+                .and_then(Json::as_index),
+        ) else {
+            return empty;
+        };
+        let start = offset_of(text, start_line, start_character);
+        let end = offset_of(text, end_line, end_character);
+        let mut actions = Vec::new();
+        for diagnostic in &analysis.checked.diagnostics[file.0] {
+            if diagnostic.span.start > end || diagnostic.span.end < start {
+                continue;
+            }
+            for fix in &diagnostic.fixes {
+                let mut changes: Vec<(String, Vec<Json>)> = Vec::new();
+                let mut complete = true;
+                for edit in &fix.edits {
+                    let name = edit
+                        .file
+                        .as_deref()
+                        .unwrap_or(analysis.source_files[file.0].name());
+                    let Some(target) = analysis
+                        .source_files
+                        .iter()
+                        .position(|source_file| source_file.name() == name)
+                    else {
+                        complete = false;
+                        break;
+                    };
+                    let path = PathBuf::from(name);
+                    if !path.is_absolute() || path.starts_with(&self.library_folder) {
+                        complete = false;
+                        break;
+                    }
+                    let uri = uri_of_path(&path);
+                    let replacement = Json::object(vec![
+                        (
+                            "range",
+                            range_of(
+                                analysis.source_files[target].text(),
+                                edit.span.start,
+                                edit.span.end,
+                            ),
+                        ),
+                        ("newText", Json::text(edit.replacement.clone())),
+                    ]);
+                    match changes.iter_mut().find(|(existing, _)| *existing == uri) {
+                        Some((_, edits)) => edits.push(replacement),
+                        None => changes.push((uri, vec![replacement])),
+                    }
+                }
+                if !complete || changes.is_empty() {
+                    continue;
+                }
+                let fields: Vec<(&str, Json)> = changes
+                    .iter()
+                    .map(|(uri, edits)| (uri.as_str(), Json::Array(edits.clone())))
+                    .collect();
+                actions.push(Json::object(vec![
+                    ("title", Json::text(fix.description.clone())),
+                    ("kind", Json::text("quickfix")),
+                    (
+                        "edit",
+                        Json::object(vec![("changes", Json::object(fields))]),
+                    ),
+                ]));
+            }
+        }
+        Json::Array(actions)
+    }
+
     fn rename(&self, params: &Json) -> Result<Json, (i32, String)> {
         let invalid = |message: &str| (-32602, message.to_string());
         let new_name = params

@@ -1498,7 +1498,9 @@ fn device_has_extension(
     )?;
     let wanted = name.to_bytes();
     Ok(properties
-        .chunks_exact(vulkan::EXTENSION_PROPERTIES_SIZE)
+        .as_chunks::<{ vulkan::EXTENSION_PROPERTIES_SIZE }>()
+        .0
+        .iter()
         .take(count as usize)
         .any(|entry| {
             let end = entry[..256]

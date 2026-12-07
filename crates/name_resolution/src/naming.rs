@@ -1,8 +1,10 @@
 //! Правила именования (схема C из `syntax-v1.1.md`) и подсказки похожих имён.
 
+use crate::symbols::SymbolKind;
+
 /// Стиль, которому должно следовать имя.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NamingStyle {
+pub enum NamingStyle {
     /// Типы, функции, константы, варианты, параметры типа: `InputEvent`, `OpenFile`.
     PascalCase,
     /// Переменные, параметры, поля, регистры: `elapsedSeconds`.
@@ -12,7 +14,34 @@ pub(crate) enum NamingStyle {
 }
 
 impl NamingStyle {
-    pub(crate) fn description(self) -> &'static str {
+    /// Стиль имени объявленного символа. `None` — у имени нет правила стиля
+    /// (встроенные имена, `this`): готовые правки переименования для них не нужны.
+    pub fn for_symbol(kind: SymbolKind) -> Option<Self> {
+        match kind {
+            SymbolKind::Struct
+            | SymbolKind::Enum
+            | SymbolKind::EnumVariant { .. }
+            | SymbolKind::Method { .. }
+            | SymbolKind::TypeAlias
+            | SymbolKind::DistinctType
+            | SymbolKind::Registers
+            | SymbolKind::Constant
+            | SymbolKind::Function
+            | SymbolKind::Task
+            | SymbolKind::Test
+            | SymbolKind::Benchmark
+            | SymbolKind::TypeParameter
+            | SymbolKind::Contract => Some(Self::PascalCase),
+            SymbolKind::Parameter
+            | SymbolKind::Variable { .. }
+            | SymbolKind::LoopVariable
+            | SymbolKind::PatternBinding
+            | SymbolKind::Region => Some(Self::CamelCase),
+            SymbolKind::BuiltinType | SymbolKind::Receiver => None,
+        }
+    }
+
+    pub fn description(self) -> &'static str {
         match self {
             NamingStyle::PascalCase => "PascalCase",
             NamingStyle::CamelCase => "camelCase",
@@ -20,7 +49,7 @@ impl NamingStyle {
         }
     }
 
-    pub(crate) fn is_followed_by(self, name: &str) -> bool {
+    pub fn is_followed_by(self, name: &str) -> bool {
         let mut characters = name.chars();
         let Some(first) = characters.next() else {
             return false;
@@ -40,7 +69,7 @@ impl NamingStyle {
     }
 
     /// Имя, приведённое к стилю. `None`, если предложить нечего (например, имя `_`).
-    pub(crate) fn convert(self, name: &str) -> Option<String> {
+    pub fn convert(self, name: &str) -> Option<String> {
         let converted = match self {
             NamingStyle::PascalCase => to_pascal_case(name),
             NamingStyle::CamelCase => {

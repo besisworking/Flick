@@ -51,6 +51,9 @@ impl Severity {
 pub struct TextEdit {
     pub span: Span,
     pub replacement: String,
+    /// Другой файл программы, если правка не в файле сообщения: переименование общего
+    /// имени задевает все файлы, где оно написано. `None` — файл самого сообщения.
+    pub file: Option<String>,
 }
 
 /// Готовое исправление: что оно делает и какие замены текста нужны. Исправление
@@ -62,7 +65,7 @@ pub struct Fix {
 }
 
 impl Fix {
-    /// Исправление одной заменой.
+    /// Исправление одной заменой в файле сообщения.
     pub fn replace(
         description: impl Into<String>,
         span: Span,
@@ -73,7 +76,16 @@ impl Fix {
             edits: vec![TextEdit {
                 span,
                 replacement: replacement.into(),
+                file: None,
             }],
+        }
+    }
+
+    /// Исправление из готовых замен (возможно, в нескольких файлах).
+    pub fn new(description: impl Into<String>, edits: Vec<TextEdit>) -> Self {
+        Self {
+            description: description.into(),
+            edits,
         }
     }
 }
@@ -172,8 +184,12 @@ impl Diagnostic {
                     .edits
                     .iter()
                     .map(|edit| {
+                        // Файл пишется, только когда правка не в файле сообщения.
+                        let file = edit.file.as_deref().map_or_else(String::new, |name| {
+                            format!("\"file\":{},", json_text(name))
+                        });
                         format!(
-                            "{{\"start\":{},\"end\":{},\"replacement\":{}}}",
+                            "{{{file}\"start\":{},\"end\":{},\"replacement\":{}}}",
                             json_place(source_file, edit.span.start),
                             json_place(source_file, edit.span.end),
                             json_text(&edit.replacement)

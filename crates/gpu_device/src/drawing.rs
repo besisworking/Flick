@@ -116,8 +116,10 @@ impl GpuDevice {
             }
         };
         let largest = numbers
-            .chunks_exact(4)
-            .map(|number| u32::from_le_bytes([number[0], number[1], number[2], number[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|number| u32::from_le_bytes(*number))
             .fold(0, u32::max);
         Ok(count == 0 || largest < vertex_count)
     }
@@ -1203,8 +1205,8 @@ impl Run<'_> {
         if let (Some(depth), Some(buffer)) = (call.depth, depth_copy) {
             let mut bytes = vec![0u8; depth.len() * 4];
             self.read_buffer(buffer, &mut bytes)?;
-            for (value, chunk) in depth.iter_mut().zip(bytes.chunks_exact(4)) {
-                *value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for (value, chunk) in depth.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *value = f32::from_le_bytes(*chunk);
             }
         }
         let mut trap = [0u8; 4];

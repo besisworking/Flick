@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use diagnostics::{Code, Diagnostic, codes};
+use diagnostics::{Code, Diagnostic, Fix, codes};
 use name_resolution::{
     Location, ModuleId, ProgramFile, Resolution, ResolvedProgram, SymbolId, SymbolKind,
 };
@@ -84,11 +84,63 @@ impl<'a> EffectChecker<'a> {
     }
 
     fn error(&mut self, code: Code, span: Span, message: String, help: Option<String>) {
+        self.error_with_fix(code, span, message, help, None);
+    }
+
+    fn error_with_fix(
+        &mut self,
+        code: Code,
+        span: Span,
+        message: String,
+        help: Option<String>,
+        fix: Option<Fix>,
+    ) {
         let mut diagnostic = Diagnostic::error(code, message, span);
         if let Some(help) = help {
             diagnostic = diagnostic.with_help(help);
         }
+        if let Some(fix) = fix {
+            diagnostic = diagnostic.with_fix(fix);
+        }
         self.diagnostics[self.current_file.0].push(diagnostic);
+    }
+
+    /// Готовая правка «дописать эффект объявлению»: после последнего эффекта, а без
+    /// эффектов — перед словом `function`/`task` (оно стоит прямо перед типом результата).
+    /// Эффекты поднимаются по цепочке вызовов: каждый круг `flick fix` добавляет один.
+    fn effect_fix(&self, function_index: usize, kind: EffectKind, keyword: &str) -> Option<Fix> {
+        let entry = &self.functions[function_index];
+        let declaration = entry.declaration;
+        if declaration.effects.iter().any(|effect| effect.kind == kind) {
+            return None;
+        }
+        let description = format!("add `{keyword}` to `{}`", entry.display_name);
+        if let Some(last) = declaration.effects.last() {
+            return Some(Fix::replace(
+                description,
+                Span::new(last.span.end, last.span.end),
+                format!(" {keyword}"),
+            ));
+        }
+        let text = self.files[entry.file.0].source_file.text();
+        let before = text[..declaration.return_type.span.start].trim_end();
+        let keyword_start = ["function", "task"].iter().find_map(|word| {
+            let start = before.strip_suffix(word).map(str::len)?;
+            // Перед словом должна быть граница имени, а не часть другого слова.
+            if before[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_')
+            {
+                return None;
+            }
+            Some(start)
+        })?;
+        Some(Fix::replace(
+            description,
+            Span::new(keyword_start, keyword_start),
+            format!("{keyword} "),
+        ))
     }
 
     fn declared_symbol(&self, file: FileId, span: Span) -> Option<SymbolId> {
@@ -942,7 +994,8 @@ impl<'a> EffectChecker<'a> {
                 self.bounded_calls.push((caller_index, callee_index));
             }
         } else if callee.may_block && !caller.may_block {
-            self.error(
+            let fix = self.effect_fix(caller_index, EffectKind::MayBlock, "may_block");
+            self.error_with_fix(
                 codes::MISSING_EFFECT,
                 span,
                 format!("`{callee_name}` may block, so `{caller_name}` must be marked `may_block`"),
@@ -950,16 +1003,23 @@ impl<'a> EffectChecker<'a> {
                     "add `may_block` before `function`: waiting must be visible in the code"
                         .to_string(),
                 ),
+                fix,
             );
         }
 
         if callee.touches_hardware && !caller.touches_hardware {
-            self.error(codes::MISSING_EFFECT,
+            let fix = self.effect_fix(
+                caller_index,
+                EffectKind::TouchesHardware,
+                "touches_hardware",
+            );
+            self.error_with_fix(codes::MISSING_EFFECT,
                 span,
                 format!(
                     "`{callee_name}` touches hardware, so `{caller_name}` must be marked `touches_hardware`"
                 ),
                 Some("add `touches_hardware` before `function`".to_string()),
+                fix,
             );
         }
     }
@@ -980,11 +1040,13 @@ impl<'a> EffectChecker<'a> {
                 None,
             );
         } else if !effects.touches_hardware {
-            self.error(
+            let fix = self.effect_fix(index, EffectKind::TouchesHardware, "touches_hardware");
+            self.error_with_fix(
                 codes::MISSING_EFFECT,
                 span,
                 format!("`{name}` uses `hardware`, so it must be marked `touches_hardware`"),
                 Some("add `touches_hardware` before `function`".to_string()),
+                fix,
             );
         }
         let module = self.module_of_file(file);
