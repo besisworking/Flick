@@ -44,6 +44,10 @@ Usage:
                          message has a stable code, its place, help and ready fixes
   flick explain [<code>] explain a message code (from `error[code]`) with an example;
                          without a code: list all codes
+  flick card             print the language card: the whole language on examples,
+                         for a person or an AI writing Flick code
+  flick new <name>       create a program folder <name> with a first module and
+                         AGENTS.md (the language card and the commands to use)
   flick fix [--dry-run] <path>
                          apply the ready fixes of the messages (naming style, missing
                          or unused `import`, missing effects), up to 5 rounds;
@@ -135,6 +139,8 @@ fn main_on_a_large_stack() -> ExitCode {
         }
         [command] if command == "explain" => list_codes(),
         [command, code] if command == "explain" => explain_code(code),
+        [command] if command == "card" => print_card(),
+        [command, name] if command == "new" => create_program(name),
         [command, path] if command == "fix" => fix_files(path, false),
         [command, flag, path] if command == "fix" && flag == "--dry-run" => fix_files(path, true),
         [command, path] if command == "types" => run_on_program(path, &ProgramOutput::Types),
@@ -303,6 +309,100 @@ fn explain_code(name: &str) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Карточка языка: весь язык на примерах, встроенная в компилятор. Каждый её блок ```flick
+/// проверяет тест `tests/card_command.rs`, поэтому карточка не может устареть.
+const LANGUAGE_CARD: &str = include_str!("../../../docs/flick-card.md");
+
+/// `flick card`: печатает карточку языка.
+fn print_card() -> ExitCode {
+    print_to_standard_output(LANGUAGE_CARD).unwrap_or(ExitCode::SUCCESS)
+}
+
+/// `flick new <имя>`: создаёт папку программы с первым модулем и `AGENTS.md`
+/// (карточка языка и команды). Имя — путь модуля: строчные буквы, цифры, `_`, точки.
+fn create_program(name: &str) -> ExitCode {
+    let is_module_path = !name.is_empty()
+        && name.split('.').all(|part| {
+            part.starts_with(|character: char| character.is_ascii_lowercase())
+                && part.chars().all(|character| {
+                    character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+                })
+        });
+    if !is_module_path {
+        eprintln!(
+            "error: the program name `{name}` must be a module path: lowercase letters, \
+             digits and `_`, dots between parts (for example `game` or `my_game.tools`)"
+        );
+        return ExitCode::from(2);
+    }
+    let folder = Path::new(name);
+    if folder.exists() {
+        eprintln!("error: `{name}` already exists; choose another name for the program");
+        return ExitCode::from(2);
+    }
+    let main_source = format!(
+        "module {name}\n\
+         \n\
+         /// Точка входа программы: `flick run {name} {name}.Main`.\n\
+         public may_block function void Main()\n\
+         {{\n\
+         \x20   Console.PrintLine(\"Привет, Flick!\")\n\
+         \x20   Console.PrintLine($\"2 + 2 = {{Add(2, 2)}}\")\n\
+         }}\n\
+         \n\
+         /// Складывает два числа.\n\
+         public realtime function int32 Add(int32 first, int32 second)\n\
+         {{\n\
+         \x20   return first + second\n\
+         }}\n\
+         \n\
+         test AddingWorks\n\
+         {{\n\
+         \x20   Test.ExpectEqual(Add(2, 2), 4)\n\
+         }}\n"
+    );
+    let agents = format!(
+        "# {name} — программа на Flick\n\
+         \n\
+         Компилятор — команда `flick`. Команды выполняются из папки, где лежит папка `{name}`:\n\
+         \n\
+         - `flick check {name}` — проверить программу; `--json` — сообщения для программ и ИИ\n\
+         \x20 (код, место, подсказка, готовые правки).\n\
+         - `flick fix {name}` — применить готовые правки (стиль имён, `import`, эффекты).\n\
+         - `flick test {name}` — запустить проверки интерпретатором и машинным кодом.\n\
+         - `flick run {name} {name}.Main` — выполнить программу.\n\
+         - `flick format {name}` — привести код к единому виду.\n\
+         - `flick explain <код>` — объяснить код сообщения на примере.\n\
+         - `flick card` — карточка языка (она же ниже).\n\
+         \n\
+         Пиши код по карточке ниже. После каждой правки — `flick check`; ошибки исправляй\n\
+         по одной, начиная с первой. Перед сдачей — `flick test`.\n\
+         \n\
+         ---\n\
+         \n\
+         {LANGUAGE_CARD}"
+    );
+    let writes = [
+        (folder.join("main.flick"), main_source),
+        (folder.join("AGENTS.md"), agents),
+    ];
+    if let Err(error) = std::fs::create_dir(folder) {
+        eprintln!("error: cannot create the folder `{name}`: {error}");
+        return ExitCode::from(2);
+    }
+    for (path, text) in &writes {
+        if let Err(error) = std::fs::write(path, text) {
+            eprintln!("error: cannot write `{}`: {error}", path.display());
+            return ExitCode::from(2);
+        }
+    }
+    let report = format!(
+        "created {name}/main.flick and {name}/AGENTS.md\n\
+         next: flick check {name}, flick test {name}, flick run {name} {name}.Main\n"
+    );
+    print_to_standard_output(&report).unwrap_or(ExitCode::SUCCESS)
 }
 
 // ----- Команды для одного файла -----
