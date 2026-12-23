@@ -679,6 +679,16 @@ impl Checker<'_> {
                 self.walk_expression(walk, left, false);
                 self.walk_expression(walk, right, false);
             }
+            ExpressionKind::Conditional {
+                condition,
+                when_true,
+                when_false,
+            } => {
+                self.walk_expression(walk, condition, false);
+                // Ресурс может прийти из любой ветви: разбираются обе как возможные.
+                self.walk_expression(walk, when_true, false);
+                self.walk_expression(walk, when_false, false);
+            }
             ExpressionKind::Try(inner) => {
                 self.walk_expression(walk, inner, true);
                 // Путь ошибки уходит из функции: всё, чем она ещё владеет, освобождается.
@@ -1044,6 +1054,11 @@ fn contains_try(expression: &Expression) -> bool {
         ExpressionKind::Failure(inner) => contains_try(inner),
         ExpressionKind::Success(inner) => inner.as_deref().is_some_and(contains_try),
         ExpressionKind::Binary { left, right, .. } => contains_try(left) || contains_try(right),
+        ExpressionKind::Conditional {
+            condition,
+            when_true,
+            when_false,
+        } => contains_try(condition) || contains_try(when_true) || contains_try(when_false),
         ExpressionKind::Member { object, .. } => contains_try(object),
         ExpressionKind::Index { object, index } => contains_try(object) || contains_try(index),
         ExpressionKind::Call {

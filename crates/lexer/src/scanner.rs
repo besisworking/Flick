@@ -608,6 +608,7 @@ fn punctuation_kind(byte: u8, next: Option<u8>) -> Option<(TokenKind, usize)> {
         (b'|', _) => (TokenKind::BitwiseOr, 1),
         (b'^', _) => (TokenKind::BitwiseXor, 1),
         (b'~', _) => (TokenKind::BitwiseNot, 1),
+        (b'?', _) => (TokenKind::Question, 1),
         _ => return None,
     };
     Some(result)
@@ -1148,12 +1149,11 @@ mod tests {
     #[test]
     fn unexpected_ascii_characters() {
         assert_eq!(
-            error_messages("# $ @ ? ` ' \\"),
+            error_messages("# $ @ ` ' \\"),
             vec![
                 "unexpected character `#`",
                 "unexpected character `$`",
                 "unexpected character `@`",
-                "unexpected character `?`",
                 "unexpected character ```",
                 "unexpected character `\\'`",
                 "unexpected character `\\\\`",

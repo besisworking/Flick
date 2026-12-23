@@ -662,6 +662,15 @@ impl Walker<'_> {
                 self.expression(left);
                 self.expression(right);
             }
+            ExpressionKind::Conditional {
+                condition,
+                when_true,
+                when_false,
+            } => {
+                self.expression(condition);
+                self.expression(when_true);
+                self.expression(when_false);
+            }
             ExpressionKind::Parenthesized(inner)
             | ExpressionKind::Try(inner)
             | ExpressionKind::Failure(inner) => self.expression(inner),

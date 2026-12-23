@@ -1156,6 +1156,15 @@ fn mentions_in_arithmetic(expression: &Expression, names: &[String]) -> bool {
         ExpressionKind::Binary { left, right, .. } => {
             mentions_in_arithmetic(left, names) || mentions_in_arithmetic(right, names)
         }
+        ExpressionKind::Conditional {
+            condition,
+            when_true,
+            when_false,
+        } => {
+            mentions_in_arithmetic(condition, names)
+                || mentions_in_arithmetic(when_true, names)
+                || mentions_in_arithmetic(when_false, names)
+        }
         _ => false,
     }
 }
@@ -1200,6 +1209,15 @@ fn expression_uses_as_index(expression: &Expression, names: &[String]) -> bool {
         ExpressionKind::Unary { operand, .. } => expression_uses_as_index(operand, names),
         ExpressionKind::Binary { left, right, .. } => {
             expression_uses_as_index(left, names) || expression_uses_as_index(right, names)
+        }
+        ExpressionKind::Conditional {
+            condition,
+            when_true,
+            when_false,
+        } => {
+            expression_uses_as_index(condition, names)
+                || expression_uses_as_index(when_true, names)
+                || expression_uses_as_index(when_false, names)
         }
         ExpressionKind::Try(inner)
         | ExpressionKind::Parenthesized(inner)

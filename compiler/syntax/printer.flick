@@ -302,6 +302,22 @@ extend TreePrinter
                     this.Write(")")
                 }
             }
+            Conditional =>
+            {
+                if (!isTopLevel)
+                {
+                    this.Write("(")
+                }
+                this.WriteExpression(node.first, false)
+                this.Write(" ? ")
+                this.WriteExpression(node.second, false)
+                this.Write(" : ")
+                this.WriteExpression(node.third, false)
+                if (!isTopLevel)
+                {
+                    this.Write(")")
+                }
+            }
             Binary(operator) =>
             {
                 if (!isTopLevel)

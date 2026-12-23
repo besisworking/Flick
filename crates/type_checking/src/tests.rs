@@ -3959,6 +3959,24 @@ fn split_arguments_divide_arrays_between_task_pieces() {
 }
 
 #[test]
+fn conditional_expression_checks_condition_and_branch_types() {
+    let analysis = analyze(&[(
+        "main.flick",
+        "module game\n\nfunction int32 F(int32 notAFlag)\n{\n    return notAFlag ? 1 : 2\n}\n\nfunction int32 G(boolean flag)\n{\n    return flag ? 1 : true\n}\n",
+    )]);
+    let messages = analysis.messages();
+    assert_eq!(messages.len(), 2, "{:#?}", analysis.diagnostics);
+    assert!(
+        messages.iter().any(|message| message.contains("boolean")),
+        "условие не boolean: {messages:#?}"
+    );
+    assert!(
+        messages.iter().any(|message| message.contains("int32")),
+        "ветви разных типов: {messages:#?}"
+    );
+}
+
+#[test]
 fn compound_assignment_checks_operation_and_place() {
     let analysis = analyze(&[(
         "main.flick",

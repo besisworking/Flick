@@ -675,6 +675,15 @@ impl<'a> EffectChecker<'a> {
                 self.walk_expression(left, context);
                 self.walk_expression(right, context);
             }
+            ExpressionKind::Conditional {
+                condition,
+                when_true,
+                when_false,
+            } => {
+                self.walk_expression(condition, context);
+                self.walk_expression(when_true, context);
+                self.walk_expression(when_false, context);
+            }
             ExpressionKind::Try(inner) | ExpressionKind::Parenthesized(inner) => {
                 self.walk_expression(inner, context);
             }

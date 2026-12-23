@@ -526,8 +526,36 @@ fn compound_assignment_parts(tokens: &[Token]) -> Vec<bool> {
     parts
 }
 
+/// Двоеточия тернарника (`условие ? a : b`): перед ними нужен пробел, в отличие
+/// от именованного аргумента (`F(x: 1)`). Двоеточие тернарника — на той же глубине
+/// скобок, что и ближайший незакрытый `?`.
+fn conditional_colons(tokens: &[Token]) -> Vec<bool> {
+    let mut colons = vec![false; tokens.len()];
+    let mut depth = 0usize;
+    let mut questions: Vec<usize> = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::LeftParenthesis | TokenKind::LeftBracket => depth += 1,
+            TokenKind::RightParenthesis | TokenKind::RightBracket => {
+                depth = depth.saturating_sub(1);
+                while questions.last().is_some_and(|&at| at > depth) {
+                    questions.pop();
+                }
+            }
+            TokenKind::Question => questions.push(depth),
+            TokenKind::Colon if questions.last() == Some(&depth) => {
+                colons[index] = true;
+                questions.pop();
+            }
+            _ => {}
+        }
+    }
+    colons
+}
+
 fn render_line(text: &str, tokens: &[Token]) -> String {
     let compound = compound_assignment_parts(tokens);
+    let conditional_colon = conditional_colons(tokens);
     let mut rendered = String::new();
     for (index, token) in tokens.iter().enumerate() {
         if index > 0 {
@@ -536,6 +564,8 @@ fn render_line(text: &str, tokens: &[Token]) -> String {
             let space = if compound[index] {
                 // Пробел перед знаком составного присваивания, внутри знака — нет.
                 !compound[index - 1]
+            } else if conditional_colon[index] {
+                true
             } else {
                 needs_space(previous.kind, token.kind, had_space)
             };
@@ -579,6 +609,7 @@ fn needs_space(left: TokenKind, right: TokenKind, had_space: bool) -> bool {
                 | K::LogicalAnd
                 | K::LogicalOr
                 | K::BitwiseXor
+                | K::Question
         )
     };
     if spaced(left) || spaced(right) {
@@ -611,6 +642,30 @@ mod tests {
 
     fn format(lines: &[&str]) -> String {
         format_source("test.flick", &lines.join("\n")).expect("форматируется")
+    }
+
+    #[test]
+    fn conditional_expression_gets_spaces() {
+        assert_eq!(
+            format(&[
+                "module game",
+                "",
+                "function int32 F(boolean flag)",
+                "{",
+                "    return flag?1:2",
+                "}",
+            ]),
+            [
+                "module game",
+                "",
+                "function int32 F(boolean flag)",
+                "{",
+                "    return flag ? 1 : 2",
+                "}",
+                "",
+            ]
+            .join("\n")
+        );
     }
 
     #[test]

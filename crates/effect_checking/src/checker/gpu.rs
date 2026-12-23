@@ -506,6 +506,15 @@ impl EffectChecker<'_> {
                 self.gpu_expression(file, left, walk, name, found);
                 self.gpu_expression(file, right, walk, name, found);
             }
+            ExpressionKind::Conditional {
+                condition,
+                when_true,
+                when_false,
+            } => {
+                self.gpu_expression(file, condition, walk, name, found);
+                self.gpu_expression(file, when_true, walk, name, found);
+                self.gpu_expression(file, when_false, walk, name, found);
+            }
             ExpressionKind::Parenthesized(inner) | ExpressionKind::Try(inner) => {
                 self.gpu_expression(file, inner, walk, name, found);
             }

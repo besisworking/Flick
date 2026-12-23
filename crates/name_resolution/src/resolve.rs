@@ -457,6 +457,15 @@ impl Resolver<'_> {
                 self.resolve_expression(left);
                 self.resolve_expression(right);
             }
+            ExpressionKind::Conditional {
+                condition,
+                when_true,
+                when_false,
+            } => {
+                self.resolve_expression(condition);
+                self.resolve_expression(when_true);
+                self.resolve_expression(when_false);
+            }
             ExpressionKind::Try(inner) | ExpressionKind::Parenthesized(inner) => {
                 self.resolve_expression(inner);
             }

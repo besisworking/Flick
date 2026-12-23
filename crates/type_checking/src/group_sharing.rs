@@ -385,6 +385,15 @@ impl Checker<'_> {
             ExpressionKind::Binary { left, right, .. } => {
                 self.is_uniform(left, scope) && self.is_uniform(right, scope)
             }
+            ExpressionKind::Conditional {
+                condition,
+                when_true,
+                when_false,
+            } => {
+                self.is_uniform(condition, scope)
+                    && self.is_uniform(when_true, scope)
+                    && self.is_uniform(when_false, scope)
+            }
             ExpressionKind::Parenthesized(inner) => self.is_uniform(inner, scope),
             ExpressionKind::ValueLiteral { fields, .. } => fields
                 .iter()
@@ -436,6 +445,15 @@ impl Checker<'_> {
             ExpressionKind::Unary { operand, .. } => self.contains_share_in_expression(operand),
             ExpressionKind::Binary { left, right, .. } => {
                 self.contains_share_in_expression(left) || self.contains_share_in_expression(right)
+            }
+            ExpressionKind::Conditional {
+                condition,
+                when_true,
+                when_false,
+            } => {
+                self.contains_share_in_expression(condition)
+                    || self.contains_share_in_expression(when_true)
+                    || self.contains_share_in_expression(when_false)
             }
             ExpressionKind::Parenthesized(inner) | ExpressionKind::Try(inner) => {
                 self.contains_share_in_expression(inner)

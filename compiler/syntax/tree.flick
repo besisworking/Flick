@@ -259,6 +259,8 @@ public enum NodeKind
     Unary(UnaryOperator operator)
     /// `first` — левый, `second` — правый.
     Binary(BinaryOperator operator)
+    /// `условие ? a : b`: `first` — условие, `second` — ветвь «да», `third` — ветвь «нет».
+    Conditional
     /// `first` — выражение.
     Try
     /// `first` — выражение в скобках.
