@@ -1367,6 +1367,9 @@ impl Checker<'_> {
             return Type::Error;
         };
         match function_result {
+            None if self.current_is_check => {
+                // В `test`/`benchmark` `try` при ошибке проваливает проверку (ошибка печатается).
+            }
             None => {
                 let message = format!(
                     "`try` can only be used in a function that returns a `Result`; this one returns `{}`",
@@ -1376,21 +1379,48 @@ impl Checker<'_> {
                 return Type::Error;
             }
             Some((_, function_error)) if !function_error.is_compatible_with(&error) => {
-                let message = format!(
-                    "`try` passes on an error of type `{}`, but the function returns errors of type `{}`",
-                    self.describe(&error),
-                    self.describe(&function_error)
-                );
-                self.error(
-                    codes::INVALID_TRY,
-                    span,
-                    message,
-                    Some("convert the error explicitly with `match`".to_string()),
-                );
+                // Ошибка функции — перечисление с единственным вариантом из одного поля
+                // типа пришедшей ошибки: `try` оборачивает сам (`FileError` → `LoadError.File(…)`).
+                if let Some(variant) = self.try_wrapping_variant(&function_error, &error) {
+                    self.try_wrappings.insert(self.location(span), variant);
+                } else {
+                    let message = format!(
+                        "`try` passes on an error of type `{}`, but the function returns errors of type `{}`",
+                        self.describe(&error),
+                        self.describe(&function_error)
+                    );
+                    self.error(
+                        codes::INVALID_TRY,
+                        span,
+                        message,
+                        Some("convert the error explicitly with `match`".to_string()),
+                    );
+                }
             }
             Some(_) => {}
         }
         value
+    }
+
+    /// Единственный вариант ошибки функции с одним полем типа пришедшей ошибки —
+    /// `try` оборачивает пришедшую ошибку в этот вариант сам. Возвращает номер варианта.
+    fn try_wrapping_variant(&self, function_error: &Type, error: &Type) -> Option<usize> {
+        let Type::Named { symbol, arguments } = function_error else {
+            return None;
+        };
+        let variants = self.enum_variants.get(symbol)?;
+        let [variant] = variants.as_slice() else {
+            return None;
+        };
+        let [field] = variant.payload.as_slice() else {
+            return None;
+        };
+        let field_type = field.field_type.substitute(*symbol, arguments);
+        if field_type.is_compatible_with(error) {
+            Some(0)
+        } else {
+            None
+        }
     }
 
     /// `ok(value)`, `ok()` и `error(value)`: тип берётся из ожидаемого `Result`.

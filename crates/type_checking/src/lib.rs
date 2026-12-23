@@ -56,6 +56,9 @@ pub struct TypedProgram {
     /// Значения параметров типа в каждом вызове обобщённой функции, метода или варианта:
     /// `Max(1.5, 2.5)` → `T = float32`. Нужны для разворачивания обобщений в IR.
     pub call_type_arguments: BTreeMap<Location, Vec<(TypeParameter, Type)>>,
+    /// `try`, который сам оборачивает пришедшую ошибку в единственный вариант ошибки
+    /// функции: место `try` → номер варианта.
+    pub try_wrappings: BTreeMap<Location, usize>,
     /// Имена параметров типа — для показа типов людям.
     pub type_parameter_names: HashMap<TypeParameter, String>,
     /// Поля структур в порядке объявления.

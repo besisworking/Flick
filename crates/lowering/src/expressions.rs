@@ -997,21 +997,69 @@ impl Lowerer<'_> {
             },
             error_type,
         );
-        let return_type = state.return_type.clone();
-        let return_layout = self.enum_layout(&return_type, expression.span)?;
-        let return_error_index = self.result_variant(return_layout, "Error");
-        let returned = self.append(
-            state,
-            Operation::MakeVariant {
-                layout: return_layout,
-                variant: return_error_index,
-                payload: vec![error],
-            },
-            IrType::Enum(return_layout),
-        );
-        self.clean_on_exit(state, expression.span)?;
-        self.release_regions(state, 0);
-        state.builder.terminate(Terminator::Return(Some(returned)));
+        if state.is_check {
+            // В `test`/`benchmark` `try` при ошибке печатает место и проваливает проверку.
+            let source_file = self.files[state.file.0].source_file;
+            let position = source_file.locate(expression.span.start);
+            let message = format!(
+                "{}:{}: `try` failed with an error",
+                source_file.name(),
+                position.line
+            );
+            let text = self.constant(state, Constant::Text(message), IrType::Text);
+            self.append(
+                state,
+                Operation::Print {
+                    value: Some(text),
+                    fraction_digits: None,
+                    newline: true,
+                },
+                IrType::Unit,
+            );
+            state.builder.terminate(Terminator::Trap(
+                intermediate_representation::TrapCode::ExpectationFailed,
+            ));
+        } else {
+            let return_type = state.return_type.clone();
+            let return_layout = self.enum_layout(&return_type, expression.span)?;
+            let return_error_index = self.result_variant(return_layout, "Error");
+            // `try` сам оборачивает пришедшую ошибку в единственный вариант ошибки функции.
+            let location = name_resolution::Location {
+                file: state.file,
+                span: expression.span,
+            };
+            let error = if let Some(&variant) = self.typed.try_wrappings.get(&location) {
+                let error_type = self.module.enums[return_layout.0].variants[return_error_index]
+                    .payload[0]
+                    .clone();
+                let IrType::Enum(error_layout) = error_type else {
+                    return unsupported(expression.span, "the function's error is not an enum");
+                };
+                self.append(
+                    state,
+                    Operation::MakeVariant {
+                        layout: error_layout,
+                        variant,
+                        payload: vec![error],
+                    },
+                    IrType::Enum(error_layout),
+                )
+            } else {
+                error
+            };
+            let returned = self.append(
+                state,
+                Operation::MakeVariant {
+                    layout: return_layout,
+                    variant: return_error_index,
+                    payload: vec![error],
+                },
+                IrType::Enum(return_layout),
+            );
+            self.clean_on_exit(state, expression.span)?;
+            self.release_regions(state, 0);
+            state.builder.terminate(Terminator::Return(Some(returned)));
+        }
 
         state.builder.switch_to(ok_block);
         let value_type = self.expression_ir_type(state, expression)?;

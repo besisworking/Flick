@@ -207,10 +207,15 @@ pub(crate) struct Checker<'a> {
     pub(crate) call_targets: BTreeMap<Location, SymbolId>,
     pub(crate) field_targets: BTreeMap<Location, (SymbolId, String)>,
     pub(crate) call_type_arguments: BTreeMap<Location, Vec<(TypeParameter, Type)>>,
+    /// `try`, который сам оборачивает пришедшую ошибку в единственный вариант ошибки
+    /// функции (`FileError` → `LoadError.File(…)`): место `try` → номер варианта.
+    pub(crate) try_wrappings: BTreeMap<Location, usize>,
     diagnostics: Vec<Vec<Diagnostic>>,
     pub(crate) current_file: FileId,
     /// Тип результата функции, тело которой сейчас проверяется.
     pub(crate) current_return_type: Type,
+    /// Проверяется ли тело `test`/`benchmark`: в них `try` при ошибке проваливает проверку.
+    pub(crate) current_is_check: bool,
     /// Регистры каждого блока `registers`.
     pub(crate) registers: HashMap<SymbolId, Vec<RegisterInfo>>,
     /// Сколько блоков `hardware` окружают проверяемый код.
@@ -287,9 +292,11 @@ impl<'a> Checker<'a> {
             call_targets: BTreeMap::new(),
             field_targets: BTreeMap::new(),
             call_type_arguments: BTreeMap::new(),
+            try_wrappings: BTreeMap::new(),
             diagnostics: files.iter().map(|_| Vec::new()).collect(),
             current_file: FileId(0),
             current_return_type: Type::void(),
+            current_is_check: false,
             registers: HashMap::new(),
             hardware_depth: 0,
             lent_regions: Vec::new(),
@@ -691,6 +698,7 @@ impl<'a> Checker<'a> {
             call_targets: self.call_targets,
             field_targets: self.field_targets,
             call_type_arguments: self.call_type_arguments,
+            try_wrappings: self.try_wrappings,
             type_parameter_names: self.type_parameter_names,
             struct_fields: self.struct_fields,
             enum_variants: self.enum_variants,
