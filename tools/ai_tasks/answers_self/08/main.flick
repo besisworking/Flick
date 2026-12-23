@@ -1,0 +1,11 @@
+module answer
+
+public function int32 Sum(Array<int32> values)
+{
+    mutable int32 total = 0
+    for (let value in values)
+    {
+        total = total + value
+    }
+    return total
+}

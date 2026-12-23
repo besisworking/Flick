@@ -1,0 +1,14 @@
+module answer
+
+public function int32 CountEqual(Array<int32> values, int32 target)
+{
+    mutable int32 found = 0
+    for (let value in values)
+    {
+        if (value == target)
+        {
+            found = found + 1
+        }
+    }
+    return found
+}

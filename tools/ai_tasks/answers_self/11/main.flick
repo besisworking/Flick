@@ -1,0 +1,16 @@
+module answer
+
+public enum Shape
+{
+    Circle(float32 radius)
+    Rectangle(float32 width, float32 height)
+}
+
+public function float32 Area(Shape shape)
+{
+    return match (shape)
+    {
+        Circle(radius) => 3.14159 * radius * radius
+        Rectangle(width, height) => width * height
+    }
+}

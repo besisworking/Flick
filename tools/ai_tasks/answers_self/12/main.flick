@@ -1,0 +1,11 @@
+module answer
+
+public function Option<int32> ParseDoubled(Text text)
+{
+    let found = int32.Parse(text)
+    return match (found)
+    {
+        Some(value) => Option.Some(value * 2)
+        None => Option.None
+    }
+}

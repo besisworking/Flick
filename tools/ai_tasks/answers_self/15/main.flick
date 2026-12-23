@@ -1,0 +1,31 @@
+module answer
+
+public function boolean IsPalindrome(Text text)
+{
+    mutable boolean palindrome = true
+    region frame capacity 4096
+    {
+        var codes = match (frame.NewArray<uint32>(text.byteCount, 0))
+        {
+            Ok(created) => created
+            Error(_) => return false
+        }
+        mutable index count = 0
+        for (let character in text.Characters())
+        {
+            codes[count] = character
+            count = count + 1
+        }
+        mutable index left = 0
+        while (left < count / 2)
+        {
+            if (codes[left] != codes[count - 1 - left])
+            {
+                palindrome = false
+                break
+            }
+            left = left + 1
+        }
+    }
+    return palindrome
+}

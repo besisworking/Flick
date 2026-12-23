@@ -1,0 +1,14 @@
+module answer
+
+public function int32 Sign(int32 value)
+{
+    if (value < 0)
+    {
+        return -1
+    }
+    if (value == 0)
+    {
+        return 0
+    }
+    return 1
+}

@@ -1,0 +1,22 @@
+module answer
+
+import standard.collections.RingQueue
+
+public function Result<int32, MemoryError> QueueSum(shared Region frame, Array<int32> values)
+{
+    var queue = try RingQueue.Create(frame, values.count + 1, 0)
+    for (let value in values)
+    {
+        let pushed = queue.Push(value)
+        if (!pushed)
+        {
+            return error(MemoryError.RegionFull)
+        }
+    }
+    mutable int32 total = 0
+    while (!queue.IsEmpty())
+    {
+        total = total + queue.Pop().Or(0)
+    }
+    return ok(total)
+}

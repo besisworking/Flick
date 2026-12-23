@@ -1,0 +1,14 @@
+module answer
+
+public function int64 Fibonacci(int32 number)
+{
+    mutable int64 previous = 0
+    mutable int64 current = 1
+    for (let _ in 0..number)
+    {
+        let next = previous + current
+        previous = current
+        current = next
+    }
+    return previous
+}

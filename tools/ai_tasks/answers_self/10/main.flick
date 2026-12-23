@@ -1,0 +1,12 @@
+module answer
+
+public struct Point
+{
+    public float32 x
+    public float32 y
+}
+
+public function float32 LengthSquared(Point point)
+{
+    return point.x * point.x + point.y * point.y
+}

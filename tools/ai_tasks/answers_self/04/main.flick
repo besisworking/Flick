@@ -1,0 +1,11 @@
+module answer
+
+public function int32 SumTo(int32 limit)
+{
+    mutable int32 total = 0
+    for (let number in 1..limit + 1)
+    {
+        total = total + number
+    }
+    return total
+}

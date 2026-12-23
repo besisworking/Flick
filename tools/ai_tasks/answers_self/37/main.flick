@@ -1,0 +1,21 @@
+module answer
+
+task void Fill(exclusive Array<int32> values, int32 filler)
+{
+    for (exclusive int32 value in values)
+    {
+        value = filler
+    }
+}
+
+public function Result<int32, MemoryError> ParallelFill(shared Region frame, index count)
+{
+    var first = try frame.NewArray(count, 0)
+    var second = try frame.NewArray(count, 0)
+    parallel
+    {
+        Fill(first, 1)
+        Fill(second, 2)
+    }
+    return ok(first[0] + second[0])
+}

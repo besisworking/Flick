@@ -1,0 +1,15 @@
+module answer
+
+public function int32 MaxOfThree(int32 first, int32 second, int32 third)
+{
+    mutable int32 best = first
+    if (second > best)
+    {
+        best = second
+    }
+    if (third > best)
+    {
+        best = third
+    }
+    return best
+}

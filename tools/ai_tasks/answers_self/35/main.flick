@@ -1,0 +1,29 @@
+module answer
+
+public contract Measurable
+{
+    function float32 Area(this)
+}
+
+public struct Square
+{
+    public float32 side
+}
+
+extend Square fulfills Measurable
+{
+    public function float32 Area(this)
+    {
+        return this.side * this.side
+    }
+}
+
+public function float32 TotalArea<Measurable T>(Array<T> shapes)
+{
+    mutable float32 total = 0.0
+    for (let shape in shapes)
+    {
+        total = total + shape.Area()
+    }
+    return total
+}

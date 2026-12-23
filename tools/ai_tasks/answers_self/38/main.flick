@@ -1,0 +1,17 @@
+module answer
+
+task void AddOne(exclusive Array<int32> part)
+{
+    for (exclusive int32 value in part)
+    {
+        value = value + 1
+    }
+}
+
+public function void IncrementAll(exclusive Array<int32> values)
+{
+    parallel
+    {
+        AddOne(split values)
+    }
+}

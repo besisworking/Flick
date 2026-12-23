@@ -1,0 +1,20 @@
+module answer
+
+public function int32 CollatzSteps(int64 start)
+{
+    mutable int64 value = start
+    mutable int32 steps = 0
+    while (value != 1)
+    {
+        if (value % 2 == 0)
+        {
+            value = value / 2
+        }
+        else
+        {
+            value = 3 * value + 1
+        }
+        steps = steps + 1
+    }
+    return steps
+}

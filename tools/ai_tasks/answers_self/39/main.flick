@@ -1,0 +1,20 @@
+module answer
+
+task void Count(shared Atomic<int64> counter, int64 times)
+{
+    for (let _ in 0..times)
+    {
+        counter.AddWrapping(1)
+    }
+}
+
+public function Result<int64, MemoryError> CountParallel(shared Region frame, int64 times)
+{
+    let counter = try frame.NewAtomic(int64.From(0))
+    parallel
+    {
+        Count(counter, times)
+        Count(counter, times)
+    }
+    return ok(counter.Load())
+}

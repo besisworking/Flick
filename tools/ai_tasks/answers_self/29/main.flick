@@ -1,0 +1,8 @@
+module answer
+
+import standard.collections.Sort
+
+public function void SortAscending(exclusive Array<int32> values)
+{
+    Sort(values)
+}

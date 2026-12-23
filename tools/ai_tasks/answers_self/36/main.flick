@@ -1,0 +1,6 @@
+module answer
+
+public function int32 ApplyTwice(int32 value, function int32(int32) transform)
+{
+    return transform(transform(value))
+}

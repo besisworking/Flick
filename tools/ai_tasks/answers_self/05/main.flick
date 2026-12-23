@@ -1,0 +1,11 @@
+module answer
+
+public function int64 Factorial(int64 value)
+{
+    mutable int64 result = 1
+    for (let factor in 2..value + 1)
+    {
+        result = result * factor
+    }
+    return result
+}

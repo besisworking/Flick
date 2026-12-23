@@ -1,0 +1,21 @@
+module answer
+
+import standard.collections.HashMap
+
+public function Result<HashMap<Text, int32>, MemoryError> WordCounts(
+    shared Region frame,
+    Array<Text> words
+)
+{
+    var counts = try HashMap.Create(frame, words.count + 1, "", 0)
+    for (let word in words)
+    {
+        let current = counts.Get(word).Or(0)
+        let inserted = counts.Insert(word, current + 1)
+        if (!inserted)
+        {
+            return error(MemoryError.RegionFull)
+        }
+    }
+    return ok(counts)
+}
