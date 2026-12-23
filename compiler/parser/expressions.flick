@@ -36,6 +36,14 @@ realtime function Option<BinaryOperatorToken> OperatorOf(BinaryOperator operator
     return Option.Some(BinaryOperatorToken{operator: operator, level: level, tokenCount: 1})
 }
 
+/// Составное присваивание в начале оставшихся токенов: операция и число токенов
+/// вместе с `=` (`+=` — два, `>>=` — `>` и `>=` или `>`, `>`, `=`).
+struct CompoundAssignment
+{
+    BinaryOperator operator
+    index tokenCount
+}
+
 extend Parser
 {
     function Result<index, ParseAbort> ParseExpression(exclusive this)
@@ -45,8 +53,65 @@ extend Parser
 
     // ----- Бинарные операции -----
 
+    /// Составное присваивание (`x += y`) — команда, не часть выражения: разбор
+    /// выражения останавливается перед таким знаком. Как `peek_compound_assignment` в Rust.
+    function Option<CompoundAssignment> PeekCompoundAssignment(this)
+    {
+        let token = this.Current()
+        mutable BinaryOperator operator = BinaryOperator.Add
+        match (token.kind)
+        {
+            Plus => { operator = BinaryOperator.Add }
+            Minus => { operator = BinaryOperator.Subtract }
+            Asterisk => { operator = BinaryOperator.Multiply }
+            Slash => { operator = BinaryOperator.Divide }
+            Percent => { operator = BinaryOperator.Remainder }
+            BitwiseAnd => { operator = BinaryOperator.BitwiseAnd }
+            BitwiseOr => { operator = BinaryOperator.BitwiseOr }
+            BitwiseXor => { operator = BinaryOperator.BitwiseXor }
+            ShiftLeft => { operator = BinaryOperator.ShiftLeft }
+            GreaterThan =>
+            {
+                // `>>=`: лексер выдаёт `>` и `>=` вплотную (или `>`, `>`, `=`).
+                let second = this.Nth(1)
+                if (second.start != token.end)
+                {
+                    return Option.None
+                }
+                if (second.kind == TokenKind.GreaterThanOrEqualTo)
+                {
+                    return Option.Some(CompoundAssignment{
+                        operator: BinaryOperator.ShiftRight,
+                        tokenCount: 2
+                    })
+                }
+                let third = this.Nth(2)
+                if (second.kind == TokenKind.GreaterThan &&
+                    third.kind == TokenKind.Assign && third.start == second.end)
+                {
+                    return Option.Some(CompoundAssignment{
+                        operator: BinaryOperator.ShiftRight,
+                        tokenCount: 3
+                    })
+                }
+                return Option.None
+            }
+            _ => return Option.None
+        }
+        let next = this.Nth(1)
+        if (next.kind == TokenKind.Assign && next.start == token.end)
+        {
+            return Option.Some(CompoundAssignment{operator: operator, tokenCount: 2})
+        }
+        return Option.None
+    }
+
     function Option<BinaryOperatorToken> PeekBinaryOperator(this)
     {
+        if (this.PeekCompoundAssignment().IsSome())
+        {
+            return Option.None
+        }
         let token = this.Current()
         return match (token.kind)
         {

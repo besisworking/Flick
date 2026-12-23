@@ -173,7 +173,8 @@ impl Parser<'_> {
 
     pub(crate) fn parse_expression_or_assignment(&mut self) -> ParseResult<StatementKind> {
         let expression = self.parse_expression()?;
-        if !self.at(TokenKind::Assign) {
+        let compound = self.peek_compound_assignment();
+        if compound.is_none() && !self.at(TokenKind::Assign) {
             return Ok(StatementKind::Expression(expression));
         }
 
@@ -189,11 +190,23 @@ impl Parser<'_> {
             );
         }
 
-        self.advance(); // `=`
+        let operator = match compound {
+            Some((operator, token_count)) => {
+                for _ in 0..token_count {
+                    self.advance(); // знак операции и `=`
+                }
+                Some(operator)
+            }
+            None => {
+                self.advance(); // `=`
+                None
+            }
+        };
         self.skip_line_breaks();
         let value = self.parse_expression()?;
         Ok(StatementKind::Assignment {
             target: expression,
+            operator,
             value,
         })
     }

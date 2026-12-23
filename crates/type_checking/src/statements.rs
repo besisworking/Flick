@@ -277,10 +277,26 @@ impl Checker<'_> {
                 };
                 self.remember_local(&declaration.name, variable_type, access);
             }
-            StatementKind::Assignment { target, value } => {
+            StatementKind::Assignment {
+                target,
+                operator,
+                value,
+            } => {
                 let target_type = self.check_expression(target, None);
                 self.require_changeable(target, None);
-                self.check_expression_against(value, &target_type);
+                match operator {
+                    None => {
+                        self.check_expression_against(value, &target_type);
+                    }
+                    Some(operator) => {
+                        self.check_compound_assignment(
+                            *operator,
+                            &target_type,
+                            value,
+                            statement.span,
+                        );
+                    }
+                }
             }
             StatementKind::Expression(expression) => self.check_discarded_expression(expression),
             StatementKind::If(if_statement) => self.check_if(if_statement),

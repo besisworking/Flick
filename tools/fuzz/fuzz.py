@@ -1490,7 +1490,7 @@ MODES = {
 def check(arguments, seed):
     text = Generator(seed).program()
     path = os.path.join(arguments.out, f"case{seed}.flick")
-    with open(path, "w") as file:
+    with open(path, "w", encoding="utf-8") as file:
         file.write(text)
     answers = {name: run(arguments.flick, mode, path, arguments.timeout) for name, mode in MODES.items()}
     values = list(answers.values())
@@ -1499,7 +1499,7 @@ def check(arguments, seed):
     if not is_bad:
         os.remove(path)
         return None
-    with open(os.path.join(arguments.out, f"case{seed}.txt"), "w") as file:
+    with open(os.path.join(arguments.out, f"case{seed}.txt"), "w", encoding="utf-8") as file:
         for name, answer in answers.items():
             file.write(f"===== {name}\n{answer}\n")
     kind = "differs" if not is_same else values[0].split("\n")[0]

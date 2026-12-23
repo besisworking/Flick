@@ -465,6 +465,9 @@ pub enum StatementKind {
     VariableDeclaration(VariableDeclaration),
     Assignment {
         target: Expression,
+        /// Составное присваивание (`x += y`): операция над старым значением места
+        /// и правой частью. Место вычисляется один раз. `None` — обычное `x = y`.
+        operator: Option<BinaryOperator>,
         value: Expression,
     },
     Expression(Expression),

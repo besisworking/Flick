@@ -239,9 +239,23 @@ impl EffectChecker<'_> {
             StatementKind::VariableDeclaration(declaration) => {
                 self.gpu_expression(file, &declaration.initializer, walk, name, found);
             }
-            StatementKind::Assignment { target, value } => {
+            StatementKind::Assignment {
+                target,
+                operator,
+                value,
+            } => {
                 self.gpu_expression(file, target, walk, name, found);
                 self.gpu_expression(file, value, walk, name, found);
+                // Составное присваивание с методом-знаком — вызов метода.
+                if operator.is_some() {
+                    let location = Location {
+                        file,
+                        span: statement.span,
+                    };
+                    if let Some(&method) = self.typed.call_targets.get(&location) {
+                        self.gpu_call_target(method, statement.span, walk, name, found);
+                    }
+                }
             }
             StatementKind::Expression(expression) => {
                 self.gpu_expression(file, expression, walk, name, found);

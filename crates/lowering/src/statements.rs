@@ -5,6 +5,7 @@ use intermediate_representation::{
     Operation, Terminator, TrapCode, ValueId,
 };
 use name_resolution::SymbolKind;
+use source_files::Span;
 use syntax_tree::{
     BinaryOperator as SourceBinaryOperator, Block, ElseBranch, Expression, ExpressionKind,
     ForStatement, IfStatement, PassingMode, Statement, StatementKind, WhileStatement,
@@ -92,10 +93,34 @@ impl Lowerer<'_> {
                 };
                 state.locals.insert(symbol, local);
             }
-            StatementKind::Assignment { target, value } => {
+            StatementKind::Assignment {
+                target,
+                operator,
+                value,
+            } => {
                 // `particles[i] = value` у `Columns<T>`: каждое поле — в свой столбец.
                 if let Some((columns, index)) = self.columns_element_access(state, target)? {
-                    let value = self.lower_expression(state, value)?;
+                    let value = match operator {
+                        None => self.lower_expression(state, value)?,
+                        Some(operator) => {
+                            let IrType::Struct(element) = self.expression_ir_type(state, target)?
+                            else {
+                                return unsupported(
+                                    statement.span,
+                                    "an element of `Columns` that is not a struct",
+                                );
+                            };
+                            let old = self.gather_columns_element(state, columns, index, element);
+                            self.lower_compound_value(
+                                state,
+                                *operator,
+                                old,
+                                value,
+                                target,
+                                statement.span,
+                            )?
+                        }
+                    };
                     self.scatter_columns_element(state, columns, index, value);
                     return Ok(());
                 }
@@ -105,7 +130,6 @@ impl Lowerer<'_> {
                     let object_type = self.expression_type(state, object);
                     if let Some(lane) = self.vector_lane(&object_type, &member.text) {
                         let pointer = self.lower_place(state, object)?;
-                        let value = self.lower_expression(state, value)?;
                         let vector_type = state
                             .builder
                             .value_type(pointer)
@@ -115,6 +139,23 @@ impl Lowerer<'_> {
                         let vector = state
                             .builder
                             .append(Operation::Load { pointer }, vector_type.clone());
+                        let value = match operator {
+                            None => self.lower_expression(state, value)?,
+                            Some(operator) => {
+                                let lane_type = self.expression_ir_type(state, target)?;
+                                let old = state
+                                    .builder
+                                    .append(Operation::VectorLane { vector, lane }, lane_type);
+                                self.lower_compound_value(
+                                    state,
+                                    *operator,
+                                    old,
+                                    value,
+                                    target,
+                                    statement.span,
+                                )?
+                            }
+                        };
                         let replaced = state.builder.append(
                             Operation::ReplaceVectorLane {
                                 vector,
@@ -134,7 +175,23 @@ impl Lowerer<'_> {
                     }
                 }
                 let pointer = self.lower_place(state, target)?;
-                let value = self.lower_expression(state, value)?;
+                let value = match operator {
+                    None => self.lower_expression(state, value)?,
+                    Some(operator) => {
+                        // Место вычислено один раз: старое значение читается из него же.
+                        let target_type = self.expression_type(state, target);
+                        let ir_type = self.lower_type(&target_type, target.span)?;
+                        let old = state.builder.append(Operation::Load { pointer }, ir_type);
+                        self.lower_compound_value(
+                            state,
+                            *operator,
+                            old,
+                            value,
+                            target,
+                            statement.span,
+                        )?
+                    }
+                };
                 if self.is_overwrite_cleaned(state, statement.span) {
                     // Старый ресурс места освобождается до записи нового.
                     let target_type = self.expression_type(state, target);
@@ -344,6 +401,62 @@ impl Lowerer<'_> {
     }
 
     /// Кладёт значение в новое место памяти: так живут изменяемые переменные.
+    /// Новое значение составного присваивания: операция над старым значением места
+    /// (уже прочитанным — место вычислено один раз) и правой частью. У математического
+    /// типа — вызов его метода-знака, иначе — проверяемая операция, как у `x = x op y`.
+    fn lower_compound_value(
+        &mut self,
+        state: &mut FunctionState,
+        operator: SourceBinaryOperator,
+        old: ValueId,
+        right: &Expression,
+        target: &Expression,
+        span: Span,
+    ) -> LoweringResult<ValueId> {
+        let location = name_resolution::Location {
+            file: state.file,
+            span,
+        };
+        if let Some(&method) = self.typed.call_targets.get(&location) {
+            let right = self.lower_expression(state, right)?;
+            let function = self.request_function(method, &crate::lowerer::Substitution::new());
+            let value_type = self.expression_ir_type(state, target)?;
+            return Ok(self.append(
+                state,
+                Operation::Call {
+                    function,
+                    arguments: vec![old, right],
+                },
+                value_type,
+            ));
+        }
+        let right = self.lower_expression(state, right)?;
+        let operator = match operator {
+            SourceBinaryOperator::Add => BinaryOperator::Add,
+            SourceBinaryOperator::Subtract => BinaryOperator::Subtract,
+            SourceBinaryOperator::Multiply => BinaryOperator::Multiply,
+            SourceBinaryOperator::Divide => BinaryOperator::Divide,
+            SourceBinaryOperator::Remainder => BinaryOperator::Remainder,
+            SourceBinaryOperator::BitwiseAnd => BinaryOperator::BitwiseAnd,
+            SourceBinaryOperator::BitwiseOr => BinaryOperator::BitwiseOr,
+            SourceBinaryOperator::BitwiseXor => BinaryOperator::BitwiseXor,
+            SourceBinaryOperator::ShiftLeft => BinaryOperator::ShiftLeft,
+            SourceBinaryOperator::ShiftRight => BinaryOperator::ShiftRight,
+            _ => return unsupported(span, "this compound assignment"),
+        };
+        let value_type = state.builder.value_type(old).clone();
+        Ok(self.append(
+            state,
+            Operation::Binary {
+                operator,
+                mode: ArithmeticMode::Checked,
+                left: old,
+                right,
+            },
+            value_type,
+        ))
+    }
+
     pub(crate) fn store_in_new_slot(
         &mut self,
         state: &mut FunctionState,

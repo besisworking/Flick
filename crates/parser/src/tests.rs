@@ -1343,3 +1343,24 @@ fn match_takes_several_values_and_sets_of_patterns() {
     assert!(printed.contains("(Ok(map), Some(_)) => 1"), "{printed}");
     assert!(printed.contains("(_, None) => 2"), "{printed}");
 }
+
+#[test]
+fn compound_assignment_is_a_statement() {
+    assert_eq!(
+        statements("x += 1\ny >>= 2\nz <<= 3\nvalues[i] *= 2\nposition.x += 0.5\nflags &= mask"),
+        lines(&[
+            "x += 1",
+            "y >>= 2",
+            "z <<= 3",
+            "values[i] *= 2",
+            "position.x += 0.5",
+            "flags &= mask",
+        ])
+    );
+    assert_eq!(
+        statement_errors("1 += 2"),
+        vec!["cannot assign to this expression".to_string()]
+    );
+    // Знак с пробелом перед `=` — не составное присваивание, а ошибка выражения.
+    assert!(!statement_errors("x + = 1").is_empty());
+}

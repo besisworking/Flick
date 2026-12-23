@@ -440,7 +440,7 @@ impl Checker<'_> {
                     );
                 }
             }
-            StatementKind::Assignment { target, value } => {
+            StatementKind::Assignment { target, value, .. } => {
                 self.walk_expression(walk, value, true);
                 let target_type = self.type_at(target);
                 let needs_cleanup = target_type

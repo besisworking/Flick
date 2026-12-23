@@ -483,8 +483,16 @@ impl Printer {
                 };
                 self.expression_lines(&format!("{head} = "), &declaration.initializer);
             }
-            StatementKind::Assignment { target, value } => {
-                self.expression_lines(&format!("{} = ", render_expression(target)), value);
+            StatementKind::Assignment {
+                target,
+                operator,
+                value,
+            } => {
+                let sign = match operator {
+                    Some(operator) => format!("{}=", operator.symbol()),
+                    None => "=".to_string(),
+                };
+                self.expression_lines(&format!("{} {sign} ", render_expression(target)), value);
             }
             StatementKind::Expression(expression) => self.expression_lines("", expression),
             StatementKind::If(if_statement) => self.if_statement(if_statement, "if"),

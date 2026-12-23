@@ -712,7 +712,7 @@ impl<'a> FunctionChecker<'a> {
                     self.add_origins(symbol, &origins);
                 }
             }
-            StatementKind::Assignment { target, value } => {
+            StatementKind::Assignment { target, value, .. } => {
                 let origins = self.origins_of(value, regions);
                 self.reject_region_copy(value);
                 self.check_assignment(target, &origins, value.span);

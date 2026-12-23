@@ -1,0 +1,26 @@
+module compound
+
+/// Составное присваивание (синтаксис 1.2): `x op= y` — как `x = x op y`,
+/// но место вычисляется один раз. Проверка переполнения остаётся.
+public function int32 Tally(int32 start)
+{
+    var total = start
+    total += 5
+    total -= 3
+    total *= 2
+    total /= 4
+    total %= 7
+    var bits = start
+    bits &= 12
+    bits |= 1
+    bits ^= 3
+    bits <<= 2
+    bits >>= 1
+    return total * 1000 + bits
+}
+
+test TallyMatchesPlainAssignment
+{
+    Test.ExpectEqual(Tally(10), 6020)
+    Test.ExpectEqual(Tally(0), 1004)
+}

@@ -4,6 +4,7 @@ import compiler.lexer.Keyword
 import compiler.lexer.Token
 import compiler.lexer.TokenKind
 import compiler.syntax.AssemblyOperandKind
+import compiler.syntax.BinaryOperator
 import compiler.syntax.Blank
 import compiler.syntax.NodeKind
 import compiler.syntax.NoNode
@@ -206,7 +207,8 @@ extend Parser
     {
         let expression = try this.ParseExpression()
         let target = this.nodes[expression]
-        if (!this.At(TokenKind.Assign))
+        let compound = this.PeekCompoundAssignment()
+        if (compound.IsNone() && !this.At(TokenKind.Assign))
         {
             var statement = Blank(NodeKind.ExpressionStatement, target.start, target.end)
             statement.first = expression
@@ -227,10 +229,22 @@ extend Parser
                 )
             }
         }
-        this.Skip()
+        mutable Option<BinaryOperator> operator = Option.None
+        match (compound)
+        {
+            Some(found) =>
+            {
+                for (let _ in 0..found.tokenCount)
+                {
+                    this.Skip()
+                }
+                operator = Option.Some(found.operator)
+            }
+            None => { this.Skip() }
+        }
         this.SkipLineBreaks()
         let value = try this.ParseExpression()
-        var assignment = Blank(NodeKind.Assignment, target.start, this.PreviousEnd())
+        var assignment = Blank(NodeKind.Assignment(operator), target.start, this.PreviousEnd())
         assignment.first = expression
         assignment.second = value
         return ok(this.Push(assignment))

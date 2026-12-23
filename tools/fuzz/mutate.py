@@ -124,12 +124,12 @@ def check(arguments, files, seed):
         plain = run(arguments.flick, MODES["plain"], path, arguments.timeout)
         own = run(arguments.flick, MODES["own"], path, arguments.timeout)
         if plain != own and "TIMEOUT" not in (plain, own):
-            with open(path + ".txt", "w") as file:
+            with open(path + ".txt", "w", encoding="utf-8") as file:
                 file.write(f"===== plain\n{plain}\n===== own\n{own}\n")
             return f"seed {seed}: differs"
     if "panicked" in errors or "internal compiler error" in errors or done.returncode < 0:
         line = next((line for line in errors.splitlines() if "panicked" in line or "internal" in line), "")
-        with open(path + ".txt", "w") as file:
+        with open(path + ".txt", "w", encoding="utf-8") as file:
             file.write(errors[-4000:])
         return f"seed {seed}: {' '.join(command[1:-1])}: {line[:160]} (code {done.returncode})"
     os.remove(path)

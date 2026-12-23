@@ -43,7 +43,54 @@ impl Parser<'_> {
 
     // ----- Бинарные операции -----
 
+    /// Составное присваивание в начале оставшихся токенов: знак операции и вплотную
+    /// за ним `=` (`+=`, `<<=`; `>>=` — три токена `>`, `>`, `=`). Возвращает операцию
+    /// и число токенов вместе с `=`. Это команда, не часть выражения, поэтому разбор
+    /// выражения останавливается перед таким знаком.
+    pub(crate) fn peek_compound_assignment(&self) -> Option<(BinaryOperator, usize)> {
+        let token = self.current();
+        let operator = match token.kind {
+            TokenKind::Plus => BinaryOperator::Add,
+            TokenKind::Minus => BinaryOperator::Subtract,
+            TokenKind::Asterisk => BinaryOperator::Multiply,
+            TokenKind::Slash => BinaryOperator::Divide,
+            TokenKind::Percent => BinaryOperator::Remainder,
+            TokenKind::BitwiseAnd => BinaryOperator::BitwiseAnd,
+            TokenKind::BitwiseOr => BinaryOperator::BitwiseOr,
+            TokenKind::BitwiseXor => BinaryOperator::BitwiseXor,
+            TokenKind::ShiftLeft => BinaryOperator::ShiftLeft,
+            TokenKind::GreaterThan => {
+                // `>>=`: лексер выдаёт `>` и `>=` вплотную (или `>`, `>`, `=`).
+                // Одиночный `>` со `=` рядом — не операция.
+                let second = self.nth(1);
+                if second.span.start != token.span.end {
+                    return None;
+                }
+                if second.kind == TokenKind::GreaterThanOrEqualTo {
+                    return Some((BinaryOperator::ShiftRight, 2));
+                }
+                let third = self.nth(2);
+                if second.kind == TokenKind::GreaterThan
+                    && third.kind == TokenKind::Assign
+                    && third.span.start == second.span.end
+                {
+                    return Some((BinaryOperator::ShiftRight, 3));
+                }
+                return None;
+            }
+            _ => return None,
+        };
+        let next = self.nth(1);
+        if next.kind == TokenKind::Assign && next.span.start == token.span.end {
+            return Some((operator, 2));
+        }
+        None
+    }
+
     fn peek_binary_operator(&self) -> Option<BinaryOperatorToken> {
+        if self.peek_compound_assignment().is_some() {
+            return None;
+        }
         let token = self.current();
         let (operator, level) = match token.kind {
             TokenKind::Asterisk => (BinaryOperator::Multiply, LEVEL_MULTIPLICATIVE),

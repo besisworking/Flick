@@ -568,7 +568,7 @@ impl Walker<'_> {
     fn statement(&mut self, statement: &Statement) {
         match &statement.kind {
             StatementKind::VariableDeclaration(variable) => self.expression(&variable.initializer),
-            StatementKind::Assignment { target, value } => {
+            StatementKind::Assignment { target, value, .. } => {
                 self.expression(target);
                 self.expression(value);
             }
