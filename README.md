@@ -92,7 +92,14 @@ cargo run --bin flick -- memory examples/table      # сколько памят�
 cargo run --release --bin flick -- run --time examples/program engine.math.SumOfSquares 100000
 cargo run --bin flick -- test examples/gpu
 cargo run --bin flick -- gpu examples/gpu gallery.spv
+cargo run --bin flick -- card
+cargo run --bin flick -- new my_game
 ```
+
+`flick card` печатает карточку языка (`docs/flick-card.md`, ≤ 10 тыс. токенов): весь язык
+на примерах — для человека и для ИИ, который пишет код на Flick; каждый её блок кода
+компилируется тестом. `flick new <имя>` создаёт папку программы с первым модулем и файлом
+`AGENTS.md` (карточка и команды) — с него начинает работу ИИ-агент.
 
 Команда `flick tokens <файл>` печатает токены файла (отладка лексера). Если в файле есть ошибки,
 они выводятся с указанием места и подсказкой, а код возврата будет 1.
