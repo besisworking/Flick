@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use diagnostics::{Diagnostic, codes};
 use intermediate_representation::{
-    EnumId, EnumLayout, Function, FunctionBuilder, FunctionId, IntegerType, IrType, Module,
-    StructId, StructLayout, Terminator, ValueId, VariantLayout,
+    Comparison, Constant, EnumId, EnumLayout, Function, FunctionBuilder, FunctionId, IntegerType,
+    IrType, Module, Operation, StructId, StructLayout, Terminator, ValueId, VariantLayout,
 };
 use name_resolution::{Location, ProgramFile, Resolution, ResolvedProgram, SymbolId, SymbolKind};
 use source_files::{FileId, Span};
@@ -259,7 +259,92 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// `Main`, возвращающий `Result`: компилятор добавляет «вахтёра» — функцию с тем же
+    /// именем `Main` и теми же параметрами, которая зовёт исходную (переименованную) внутри,
+    /// открывает `Result` и отдаёт наружу код завершения: `Ok` → 0, `Error` → печать и 1.
+    /// Так наружу идёт простое число (ABI внешних возвратов), а коробка открывается внутри.
+    fn wrap_result_entry(&mut self) {
+        let int32 = IrType::Integer(IntegerType {
+            bits: 32,
+            is_signed: true,
+        });
+        let mut targets = Vec::new();
+        for (index, function) in self.module.functions.iter().enumerate() {
+            if function.name.rsplit('.').next() != Some("Main") {
+                continue;
+            }
+            let IrType::Enum(layout) = function.return_type else {
+                continue;
+            };
+            let variants = &self.module.enums[layout.0].variants;
+            let ok = variants.iter().position(|variant| variant.name == "Ok");
+            let error = variants.iter().position(|variant| variant.name == "Error");
+            if let (Some(ok), Some(error)) = (ok, error) {
+                targets.push((index, layout, ok, error));
+            }
+        }
+        for (index, layout, _ok, error_index) in targets {
+            let wrapper_name = self.module.functions[index].name.clone();
+            let parameter_types: Vec<IrType> = self.module.functions[index]
+                .parameters
+                .iter()
+                .map(|parameter| self.module.functions[index].value_type(*parameter).clone())
+                .collect();
+            self.module.functions[index].name = format!("{wrapper_name}__inner");
+            let inner = FunctionId(index);
+
+            let mut builder = FunctionBuilder::new(wrapper_name, parameter_types, int32.clone());
+            let arguments: Vec<ValueId> = builder.parameters().to_vec();
+            let result = builder.append(
+                Operation::Call {
+                    function: inner,
+                    arguments,
+                },
+                IrType::Enum(layout),
+            );
+            let tag = builder.append(
+                Operation::VariantTag { value: result },
+                IrType::Integer(IntegerType::TAG),
+            );
+            let error_tag = builder.append(
+                Operation::Constant(Constant::Integer(error_index as i128)),
+                IrType::Integer(IntegerType::TAG),
+            );
+            let is_error = builder.append(
+                Operation::Compare {
+                    comparison: Comparison::Equal,
+                    left: tag,
+                    right: error_tag,
+                },
+                IrType::Boolean,
+            );
+            let error_block = builder.create_block();
+            let ok_block = builder.create_block();
+            builder.branch(is_error, error_block, ok_block, ok_block);
+            builder.switch_to(ok_block);
+            let zero = builder.append(Operation::Constant(Constant::Integer(0)), int32.clone());
+            builder.terminate(Terminator::Return(Some(zero)));
+            builder.switch_to(error_block);
+            let message = builder.append(
+                Operation::Constant(Constant::Text("Main returned an error".to_string())),
+                IrType::Text,
+            );
+            builder.append(
+                Operation::Print {
+                    value: Some(message),
+                    fraction_digits: None,
+                    newline: true,
+                },
+                IrType::Unit,
+            );
+            let one = builder.append(Operation::Constant(Constant::Integer(1)), int32.clone());
+            builder.terminate(Terminator::Return(Some(one)));
+            self.module.functions.push(builder.finish());
+        }
+    }
+
     pub(crate) fn finish(mut self) -> crate::LoweredProgram {
+        self.wrap_result_entry();
         for file_diagnostics in &mut self.diagnostics {
             file_diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
         }
