@@ -312,7 +312,7 @@ impl Resolver<'_> {
                     true,
                 );
             }
-            StatementKind::Assignment { target, value } => {
+            StatementKind::Assignment { target, value, .. } => {
                 self.resolve_expression(target);
                 self.resolve_expression(value);
             }

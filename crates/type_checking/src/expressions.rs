@@ -1112,6 +1112,66 @@ impl Checker<'_> {
         }
     }
 
+    /// Составное присваивание `x op= y`: правила операции те же, что у `x = x op y`,
+    /// результат обязан подходить типу места. Тип места уже проверен вызывающим.
+    pub(crate) fn check_compound_assignment(
+        &mut self,
+        operator: BinaryOperator,
+        target_type: &Type,
+        value: &Expression,
+        span: Span,
+    ) {
+        use BinaryOperator as Operator;
+        let symbol = operator.symbol();
+        if matches!(operator, Operator::ShiftLeft | Operator::ShiftRight) {
+            // Величина сдвига — любое целое; литерал берёт тип места.
+            let right_type = if is_untyped_literal(value) {
+                self.check_expression(value, Some(target_type))
+            } else {
+                self.check_expression(value, None)
+            };
+            for (operand_type, operand_span) in [(target_type, span), (&right_type, value.span)] {
+                if !operand_type.is_error() && !self.is_integer(operand_type) {
+                    self.report_operator_not_supported(symbol, operand_type, operand_span);
+                    return;
+                }
+            }
+            return;
+        }
+        let overloaded = match operator {
+            Operator::Add => Some(syntax_tree::OverloadedOperator::Add),
+            Operator::Subtract => Some(syntax_tree::OverloadedOperator::Subtract),
+            Operator::Multiply => Some(syntax_tree::OverloadedOperator::Multiply),
+            Operator::Divide => Some(syntax_tree::OverloadedOperator::Divide),
+            _ => None,
+        };
+        // `m *= other` у математического типа — вызов его метода-знака, как `m = m * other`.
+        if let Some(overloaded) = overloaded
+            && let Some(methods) = self.operator_candidates(target_type, overloaded, false)
+        {
+            let result = self.operator_call(&methods, target_type, symbol, value, span);
+            if !result.is_error() && !result.is_compatible_with(target_type) {
+                self.report_type_mismatch(span, target_type, &result);
+            }
+            return;
+        }
+        let right_type = self.check_expression(value, Some(target_type));
+        let Some(operand_type) = self.common_operand_type(symbol, target_type, &right_type, span)
+        else {
+            return;
+        };
+        let is_supported = match operator {
+            Operator::BitwiseAnd | Operator::BitwiseOr | Operator::BitwiseXor => {
+                self.is_integer(&operand_type)
+            }
+            Operator::Remainder => self.supports_arithmetic(&operand_type, true),
+            _ => self.supports_arithmetic(&operand_type, false),
+        };
+        if !operand_type.is_error() && !is_supported {
+            self.report_operator_not_supported(symbol, &operand_type, span);
+        }
+    }
+
     /// Методы-знаки типа значения (`None`, если их нет).
     pub(crate) fn operator_candidates(
         &self,

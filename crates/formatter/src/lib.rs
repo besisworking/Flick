@@ -478,13 +478,68 @@ fn is_comment(kind: TokenKind) -> bool {
     matches!(kind, TokenKind::Comment | TokenKind::DocumentationComment)
 }
 
+/// Токены знаков составного присваивания (`+=`, `>>=`): знак операции и вплотную
+/// следующий `=` (у `>>=` — `>` и `>=` или `>`, `>`, `=`). Внутри знака пробелов нет,
+/// перед знаком — один пробел.
+fn compound_assignment_parts(tokens: &[Token]) -> Vec<bool> {
+    use TokenKind as K;
+    let mut parts = vec![false; tokens.len()];
+    let adjacent =
+        |first: usize, second: usize| tokens[first].span.end == tokens[second].span.start;
+    for index in 0..tokens.len() {
+        let is_sign = matches!(
+            tokens[index].kind,
+            K::Plus
+                | K::Minus
+                | K::Asterisk
+                | K::Slash
+                | K::Percent
+                | K::BitwiseAnd
+                | K::BitwiseOr
+                | K::BitwiseXor
+                | K::ShiftLeft
+        );
+        if is_sign
+            && index + 1 < tokens.len()
+            && tokens[index + 1].kind == K::Assign
+            && adjacent(index, index + 1)
+        {
+            parts[index] = true;
+            parts[index + 1] = true;
+        }
+        if tokens[index].kind == K::GreaterThan && index + 1 < tokens.len() {
+            if tokens[index + 1].kind == K::GreaterThanOrEqualTo && adjacent(index, index + 1) {
+                parts[index] = true;
+                parts[index + 1] = true;
+            } else if tokens[index + 1].kind == K::GreaterThan
+                && index + 2 < tokens.len()
+                && tokens[index + 2].kind == K::Assign
+                && adjacent(index, index + 1)
+                && adjacent(index + 1, index + 2)
+            {
+                parts[index] = true;
+                parts[index + 1] = true;
+                parts[index + 2] = true;
+            }
+        }
+    }
+    parts
+}
+
 fn render_line(text: &str, tokens: &[Token]) -> String {
+    let compound = compound_assignment_parts(tokens);
     let mut rendered = String::new();
     for (index, token) in tokens.iter().enumerate() {
         if index > 0 {
             let previous = tokens[index - 1];
             let had_space = previous.span.end < token.span.start;
-            if needs_space(previous.kind, token.kind, had_space) {
+            let space = if compound[index] {
+                // Пробел перед знаком составного присваивания, внутри знака — нет.
+                !compound[index - 1]
+            } else {
+                needs_space(previous.kind, token.kind, had_space)
+            };
+            if space {
                 rendered.push(' ');
             }
         }
@@ -556,6 +611,38 @@ mod tests {
 
     fn format(lines: &[&str]) -> String {
         format_source("test.flick", &lines.join("\n")).expect("форматируется")
+    }
+
+    #[test]
+    fn compound_assignment_signs_stay_whole() {
+        assert_eq!(
+            format(&[
+                "module game",
+                "",
+                "function void F()",
+                "{",
+                "    var x=1",
+                "    x+=2",
+                "    x   <<=  3",
+                "    x>>=1",
+                "    x &= 12",
+                "}",
+            ]),
+            [
+                "module game",
+                "",
+                "function void F()",
+                "{",
+                "    var x = 1",
+                "    x += 2",
+                "    x <<= 3",
+                "    x >>= 1",
+                "    x &= 12",
+                "}",
+                "",
+            ]
+            .join("\n")
+        );
     }
 
     #[test]

@@ -21,11 +21,11 @@ def main():
     parser.add_argument("first")
     parser.add_argument("second")
     arguments = parser.parse_args()
-    lines = open(arguments.path).read().split("\n")
+    lines = open(arguments.path, encoding="utf-8").read().split("\n")
     trial = arguments.path + ".trial.flick"
 
     def differs(candidate):
-        with open(trial, "w") as file:
+        with open(trial, "w", encoding="utf-8") as file:
             file.write("\n".join(candidate))
         first = run(arguments.flick, MODES[arguments.first], trial, 20)
         if first.startswith(("COMPILE", "TIMEOUT")):
@@ -95,7 +95,7 @@ def main():
 
     os.remove(trial)
     out = arguments.path + ".small.flick"
-    with open(out, "w") as file:
+    with open(out, "w", encoding="utf-8") as file:
         file.write("\n".join(lines))
     print(out)
 

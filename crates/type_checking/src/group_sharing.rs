@@ -507,7 +507,7 @@ pub(crate) fn statement_blocks(statement: &Statement) -> Vec<&Block> {
 pub(crate) fn statement_expressions(statement: &Statement) -> Vec<&Expression> {
     match &statement.kind {
         StatementKind::VariableDeclaration(variable) => vec![&variable.initializer],
-        StatementKind::Assignment { target, value } => vec![target, value],
+        StatementKind::Assignment { target, value, .. } => vec![target, value],
         StatementKind::Expression(expression) => vec![expression],
         StatementKind::If(if_statement) => {
             let mut expressions = Vec::new();

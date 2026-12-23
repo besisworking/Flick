@@ -3957,3 +3957,25 @@ fn split_arguments_divide_arrays_between_task_pieces() {
         ]
     );
 }
+
+#[test]
+fn compound_assignment_checks_operation_and_place() {
+    let analysis = analyze(&[(
+        "main.flick",
+        "module game\n\nfunction void F()\n{\n    let fixed = 1\n    fixed += 2\n    var number = 1\n    number += int64.From(2)\n    var flag = true\n    flag += 1\n}\n",
+    )]);
+    let messages = analysis.messages();
+    assert_eq!(messages.len(), 3, "{:#?}", analysis.diagnostics);
+    assert!(
+        messages.iter().any(|message| message.contains("fixed")),
+        "неизменяемое место: {messages:#?}"
+    );
+    assert!(
+        messages.iter().any(|message| message.contains("int64")),
+        "тип правой части: {messages:#?}"
+    );
+    assert!(
+        messages.iter().any(|message| message.contains("`+`")),
+        "операция над boolean: {messages:#?}"
+    );
+}

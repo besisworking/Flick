@@ -211,8 +211,9 @@ public enum NodeKind
     Block
     /// `first` — тип или нет, `second` — имя, `third` — значение.
     VariableDeclaration(boolean isMutable)
-    /// `first` — куда, `second` — что.
-    Assignment
+    /// `first` — куда, `second` — что; `operator` — операция составного присваивания
+    /// (`x += y`) или `None` у обычного `x = y`.
+    Assignment(Option<BinaryOperator> operator)
     /// `first` — выражение.
     ExpressionStatement
     /// `first` — условие, `second` — блок, `third` — `else`: `If` или `Block`, или нет.

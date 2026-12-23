@@ -1133,10 +1133,19 @@ extend TreePrinter
                 this.Write(" = ")
                 this.WriteExpressionLines(node.third)
             }
-            Assignment =>
+            Assignment(operator) =>
             {
                 this.WriteExpression(node.first, false)
-                this.Write(" = ")
+                match (operator)
+                {
+                    Some(sign) =>
+                    {
+                        this.Write(" ")
+                        this.Write(BinaryOperatorSymbol(sign))
+                        this.Write("= ")
+                    }
+                    None => this.Write(" = ")
+                }
                 this.WriteExpressionLines(node.second)
             }
             ExpressionStatement => this.WriteExpressionLines(node.first)

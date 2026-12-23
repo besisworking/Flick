@@ -237,6 +237,116 @@ fn the_example_program() {
 }
 
 #[test]
+fn compound_assignment_matches_plain_arithmetic() {
+    let module = compile_one(&[
+        "function int32 Compound(int32 start, int32 step)",
+        "{",
+        "    var x = start",
+        "    x += step",
+        "    x -= 3",
+        "    x *= 2",
+        "    x /= 4",
+        "    x %= 7",
+        "    var bits = start",
+        "    bits &= step",
+        "    bits |= 1",
+        "    bits ^= 3",
+        "    bits <<= 2",
+        "    bits >>= 1",
+        "    return x * 1000 + bits",
+        "}",
+        "function index Slot(exclusive int32 calls)",
+        "{",
+        "    calls += 1",
+        "    return index.FromChecked(calls - 1).Or(0)",
+        "}",
+        "function int32 Once()",
+        "{",
+        "    mutable int32 answer = 0",
+        "    region frame capacity 1024",
+        "    {",
+        "        var values = match (frame.NewArray(3, 10))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1",
+        "        }",
+        "        mutable int32 calls = 0",
+        "        values[Slot(calls)] += 5",
+        "        answer = values[0] * 100 + calls",
+        "    }",
+        "    return answer",
+        "}",
+        "function float32 Lanes()",
+        "{",
+        "    var position = vector3_float32.Filled(1.0)",
+        "    position.x += 1.5",
+        "    position.y *= 3.0",
+        "    return position.x + position.y",
+        "}",
+        "struct Vec2",
+        "{",
+        "    float32 x",
+        "    float32 y",
+        "}",
+        "extend Vec2",
+        "{",
+        "    operator(+) function Vec2 Add(this, Vec2 other)",
+        "    {",
+        "        return Vec2{x: this.x + other.x, y: this.y + other.y}",
+        "    }",
+        "}",
+        "function float32 Overloaded()",
+        "{",
+        "    var total = Vec2{x: 1.0, y: 2.0}",
+        "    total += Vec2{x: 10.0, y: 20.0}",
+        "    return total.x + total.y",
+        "}",
+        "struct Body",
+        "{",
+        "    vector3_float32 position",
+        "    vector3_float32 velocity",
+        "}",
+        "function float32 ColumnsField()",
+        "{",
+        "    mutable float32 answer = 0.0",
+        "    region frame capacity 4096",
+        "    {",
+        "        let start = Body{position: vector3_float32.Filled(0.0), velocity: vector3_float32.Filled(1.0)}",
+        "        var bodies = match (frame.NewColumns(4, start))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1.0",
+        "        }",
+        "        bodies[0].position += bodies[0].velocity.Scaled(0.5)",
+        "        answer = bodies[0].position.x",
+        "    }",
+        "    return answer",
+        "}",
+    ]);
+    let small = integer_pairs(&[0, 1, 2, 3, 5, 7, -1, -5]);
+    assert!(assert_agreement(&module, "game.Compound", &small) > 30);
+    for function in [
+        "game.Once",
+        "game.Lanes",
+        "game.Overloaded",
+        "game.ColumnsField",
+    ] {
+        assert_eq!(
+            assert_agreement(&module, function, &[Vec::new()]),
+            1,
+            "{function}"
+        );
+    }
+    // Место вычисляется один раз: `Slot` позван однажды, изменён первый элемент.
+    let mut machine = Machine::new(&module);
+    let once = module.function_by_name("game.Once").expect("функция есть");
+    assert_eq!(
+        machine.call(once, Vec::new()).expect("без остановки"),
+        Value::Integer(1501)
+    );
+}
+
+#[test]
 fn checked_arithmetic_of_every_width() {
     let module = compile_one(&[
         "function int8 Add8(int8 first, int8 second) { return first + second }",

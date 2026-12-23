@@ -445,9 +445,17 @@ impl<'a> EffectChecker<'a> {
             StatementKind::VariableDeclaration(declaration) => {
                 self.walk_expression(&declaration.initializer, context);
             }
-            StatementKind::Assignment { target, value } => {
+            StatementKind::Assignment {
+                target,
+                operator,
+                value,
+            } => {
                 self.walk_expression(target, context);
                 self.walk_expression(value, context);
+                // Составное присваивание с методом-знаком (`m *= other`) — вызов метода.
+                if operator.is_some() {
+                    self.check_operator_call(statement.span, context);
+                }
             }
             StatementKind::Expression(expression) => self.walk_expression(expression, context),
             StatementKind::If(if_statement) => self.walk_if(if_statement, context),
