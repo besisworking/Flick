@@ -1,0 +1,15 @@
+module answer
+
+public function Option<int32> Maximum(Array<int32> values)
+{
+    if (values.count == 0)
+    {
+        return Option.None
+    }
+    mutable int32 best = values[0]
+    for (let value in values)
+    {
+        best = best.Maximum(value)
+    }
+    return Option.Some(best)
+}

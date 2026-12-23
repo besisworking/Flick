@@ -1,0 +1,11 @@
+module answer
+
+public function uint8 Checksum(Array<uint8> bytes)
+{
+    mutable uint8 total = 0
+    for (let byte in bytes)
+    {
+        total = total.AddWrapping(byte)
+    }
+    return total
+}

@@ -1,0 +1,374 @@
+{
+  "summary": {
+    "model": "self-cline",
+    "date": "2026-12-23",
+    "tasks": 40,
+    "first_try": 40,
+    "passed": 40,
+    "average_rounds": 0.0,
+    "output_tokens": null,
+    "first_error_codes": {}
+  },
+  "results": [
+    {
+      "id": 1,
+      "name": "Add",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 2,
+      "name": "MaxOfThree",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 3,
+      "name": "Sign",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 4,
+      "name": "SumTo",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 5,
+      "name": "Factorial",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 6,
+      "name": "CountEqual",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 7,
+      "name": "ReverseInPlace",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 8,
+      "name": "Sum",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 9,
+      "name": "MaximumOption",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 10,
+      "name": "LengthSquared",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 11,
+      "name": "ShapeArea",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 12,
+      "name": "ParseDoubled",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 13,
+      "name": "Divide",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 14,
+      "name": "CharacterCount",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 15,
+      "name": "IsPalindrome",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 16,
+      "name": "Fibonacci",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 17,
+      "name": "CollatzSteps",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 18,
+      "name": "OnesCount",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 19,
+      "name": "ChecksumWrapping",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 20,
+      "name": "Clamp",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 21,
+      "name": "AdvancePositions",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 22,
+      "name": "SquaresInRegion",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 23,
+      "name": "ScaledCopy",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 24,
+      "name": "ScoreText",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 25,
+      "name": "JoinWithSpace",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 26,
+      "name": "WeekdayName",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 27,
+      "name": "WordCounts",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 28,
+      "name": "QueueSum",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 29,
+      "name": "SortWithLibrary",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 30,
+      "name": "SortByHand",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 31,
+      "name": "BinarySearch",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 32,
+      "name": "LargestGeneric",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 33,
+      "name": "Counter",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 34,
+      "name": "MetersAdd",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 35,
+      "name": "TotalAreaContract",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 36,
+      "name": "ApplyTwice",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 37,
+      "name": "ParallelFill",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 38,
+      "name": "IncrementAllSplit",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 39,
+      "name": "CountParallel",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    },
+    {
+      "id": 40,
+      "name": "ColumnsTravelled",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": null,
+      "first_codes": []
+    }
+  ]
+}

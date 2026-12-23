@@ -1,0 +1,13 @@
+module answer
+
+public realtime function void Advance(
+    exclusive Array<vector3_float32> positions,
+    vector3_float32 velocity,
+    float32 seconds
+)
+{
+    for (exclusive vector3_float32 position in positions)
+    {
+        position = position + velocity.Scaled(seconds)
+    }
+}

@@ -1,0 +1,8 @@
+module answer
+
+public distinct type Meters = float32
+
+public function Meters AddMeters(Meters first, Meters second)
+{
+    return first + second
+}

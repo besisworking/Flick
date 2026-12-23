@@ -1,0 +1,24 @@
+module answer
+
+public function Option<index> FindIndex(Array<int32> values, int32 target)
+{
+    mutable index low = 0
+    mutable index high = values.count
+    while (low < high)
+    {
+        let middle = low + (high - low) / 2
+        if (values[middle] == target)
+        {
+            return Option.Some(middle)
+        }
+        if (values[middle] < target)
+        {
+            low = middle + 1
+        }
+        else
+        {
+            high = middle
+        }
+    }
+    return Option.None
+}

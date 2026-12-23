@@ -1,0 +1,6 @@
+module answer
+
+public function Result<Text, MemoryError> ScoreText(shared Region frame, int32 score)
+{
+    return frame.TextOf($"Счёт: {score}")
+}

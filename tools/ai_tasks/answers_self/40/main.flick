@@ -1,0 +1,22 @@
+module answer
+
+struct Body
+{
+    vector3_float32 position
+    vector3_float32 velocity
+}
+
+public function Result<float32, MemoryError> Travelled(
+    shared Region frame,
+    index count,
+    float32 seconds
+)
+{
+    let start = Body{position: vector3_float32.Filled(0.0), velocity: vector3_float32.Filled(1.0)}
+    var bodies = try frame.NewColumns(count, start)
+    for (let place in 0..bodies.count)
+    {
+        bodies[place].position = bodies[place].position + bodies[place].velocity.Scaled(seconds)
+    }
+    return ok(bodies[0].position.x)
+}

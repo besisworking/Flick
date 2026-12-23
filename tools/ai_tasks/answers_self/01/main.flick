@@ -1,0 +1,6 @@
+module answer
+
+public function int32 Add(int32 first, int32 second)
+{
+    return first + second
+}

@@ -1,0 +1,13 @@
+module answer
+
+public function Result<Array<int32>, MemoryError> Squares(shared Region frame, index count)
+{
+    var values = try frame.NewArray(count, 0)
+    mutable int32 number = 0
+    for (exclusive int32 value in values)
+    {
+        value = number * number
+        number = number + 1
+    }
+    return ok(values)
+}

@@ -1,0 +1,24 @@
+module answer
+
+public struct Counter
+{
+    int32 value
+}
+
+extend Counter
+{
+    public function Counter NewCounter()
+    {
+        return Counter{value: 0}
+    }
+
+    public function void Increment(exclusive this)
+    {
+        this.value = this.value + 1
+    }
+
+    public function int32 Value(this)
+    {
+        return this.value
+    }
+}

@@ -1,0 +1,11 @@
+module answer
+
+public function index CharacterCount(Text text)
+{
+    mutable index count = 0
+    for (let _ in text.Characters())
+    {
+        count = count + 1
+    }
+    return count
+}

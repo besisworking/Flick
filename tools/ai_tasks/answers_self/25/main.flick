@@ -1,0 +1,11 @@
+module answer
+
+public function Result<Text, MemoryError> JoinWithSpace(
+    shared Region frame,
+    Text first,
+    Text second
+)
+{
+    let withSpace = try frame.Concatenate(first, " ")
+    return frame.Concatenate(withSpace, second)
+}

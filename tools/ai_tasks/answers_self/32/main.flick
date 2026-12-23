@@ -1,0 +1,18 @@
+module answer
+
+public function Option<T> Largest<Comparable T>(Array<T> values)
+{
+    if (values.count == 0)
+    {
+        return Option.None
+    }
+    mutable T best = values[0]
+    for (let value in values)
+    {
+        if (value > best)
+        {
+            best = value
+        }
+    }
+    return Option.Some(best)
+}

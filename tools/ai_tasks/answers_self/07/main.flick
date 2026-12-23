@@ -1,0 +1,19 @@
+module answer
+
+public function void Reverse(exclusive Array<int32> values)
+{
+    if (values.count < 2)
+    {
+        return
+    }
+    mutable index left = 0
+    mutable index right = values.count - 1
+    while (left < right)
+    {
+        let saved = values[left]
+        values[left] = values[right]
+        values[right] = saved
+        left = left + 1
+        right = right - 1
+    }
+}

@@ -1,0 +1,15 @@
+module answer
+
+public enum DivideError
+{
+    Zero
+}
+
+public function Result<int32, DivideError> Divide(int32 dividend, int32 divisor)
+{
+    if (divisor == 0)
+    {
+        return error(DivideError.Zero)
+    }
+    return ok(dividend / divisor)
+}

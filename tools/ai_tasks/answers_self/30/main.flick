@@ -1,0 +1,18 @@
+module answer
+
+public function void SortByHand(exclusive Array<int32> values)
+{
+    mutable index place = 1
+    while (place < values.count)
+    {
+        let current = values[place]
+        mutable index hole = place
+        while (hole > 0 && values[hole - 1] > current)
+        {
+            values[hole] = values[hole - 1]
+            hole = hole - 1
+        }
+        values[hole] = current
+        place = place + 1
+    }
+}

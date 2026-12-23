@@ -1,0 +1,12 @@
+module answer
+
+constant Array<Text> Names = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+
+public function Option<Text> WeekdayName(index number)
+{
+    if (number >= Names.count)
+    {
+        return Option.None
+    }
+    return Option.Some(Names[number])
+}

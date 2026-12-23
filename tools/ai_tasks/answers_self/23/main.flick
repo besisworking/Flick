@@ -1,0 +1,15 @@
+module answer
+
+public function Result<Array<int32>, MemoryError> ScaledCopy(
+    shared Region frame,
+    Array<int32> values,
+    int32 factor
+)
+{
+    var copy = try frame.CopyOf(values)
+    for (exclusive int32 value in copy)
+    {
+        value = value * factor
+    }
+    return ok(copy)
+}
