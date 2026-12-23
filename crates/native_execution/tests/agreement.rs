@@ -237,6 +237,88 @@ fn the_example_program() {
 }
 
 #[test]
+fn pattern_in_condition_and_let_else_bind_names() {
+    let module = compile_one(&[
+        "function Option<int32> Find(boolean present, int32 value)",
+        "{",
+        "    return present ? Option.Some(value) : Option.None",
+        "}",
+        "function Option<int32> Next(int32 remaining)",
+        "{",
+        "    return remaining > 0 ? Option.Some(remaining) : Option.None",
+        "}",
+        "function int32 IfIs(boolean present)",
+        "{",
+        "    if (Find(present, 7) is Some(slot))",
+        "    {",
+        "        return slot * 10",
+        "    }",
+        "    return -1",
+        "}",
+        "function int32 IfIsElse(boolean present)",
+        "{",
+        "    if (Find(present, 7) is Some(slot))",
+        "    {",
+        "        return slot",
+        "    }",
+        "    else",
+        "    {",
+        "        return 99",
+        "    }",
+        "}",
+        "function int32 IfIsAnd(boolean present)",
+        "{",
+        "    if (Find(present, 7) is Some(slot) && slot > 5)",
+        "    {",
+        "        return slot",
+        "    }",
+        "    return 0",
+        "}",
+        "function int32 LetElse(boolean present)",
+        "{",
+        "    let Some(slot) = Find(present, 7) else { return -1 }",
+        "    return slot * 100",
+        "}",
+        "function int32 WhileIs()",
+        "{",
+        "    mutable int32 remaining = 3",
+        "    mutable int32 total = 0",
+        "    while (Next(remaining) is Some(step)) maximum_iterations 10",
+        "    {",
+        "        total += step",
+        "        remaining -= 1",
+        "    }",
+        "    return total",
+        "}",
+    ]);
+    for flag in [true, false] {
+        let input = [vec![Value::Boolean(flag)]];
+        for function in ["game.IfIs", "game.IfIsElse", "game.IfIsAnd", "game.LetElse"] {
+            assert_eq!(assert_agreement(&module, function, &input), 1, "{function}");
+        }
+    }
+    assert_eq!(assert_agreement(&module, "game.WhileIs", &[Vec::new()]), 1);
+    // Имена шаблона привязаны: let-else даёт удвоенное значение, иначе — запасное.
+    let mut machine = Machine::new(&module);
+    let let_else = module
+        .function_by_name("game.LetElse")
+        .expect("функция есть");
+    assert_eq!(
+        machine
+            .call(let_else, vec![Value::Boolean(true)])
+            .expect("без остановки"),
+        Value::Integer(700)
+    );
+    let mut machine = Machine::new(&module);
+    assert_eq!(
+        machine
+            .call(let_else, vec![Value::Boolean(false)])
+            .expect("без остановки"),
+        Value::Integer(-1)
+    );
+}
+
+#[test]
 fn conditional_expression_evaluates_only_the_chosen_branch() {
     let module = compile_one(&[
         "function int32 Pick(boolean flag, int32 whenTrue, int32 whenFalse)",

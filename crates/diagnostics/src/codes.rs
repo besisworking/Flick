@@ -190,4 +190,5 @@ diagnostic_codes! {
     // ----- Перевод в IR -----
     NOT_SUPPORTED_YET = "not-supported-yet",
     CONSTANT_EVALUATION = "constant-evaluation",
+    LET_ELSE_MUST_LEAVE = "let-else-must-leave",
 }

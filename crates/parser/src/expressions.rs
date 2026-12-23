@@ -710,7 +710,7 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_pattern(&mut self) -> ParseResult<Pattern> {
+    pub(crate) fn parse_pattern(&mut self) -> ParseResult<Pattern> {
         let token = self.current();
         match token.kind {
             TokenKind::Identifier => {
@@ -830,7 +830,11 @@ fn is_logical_and(expression: &Expression) -> bool {
     )
 }
 
-fn single_statement_block(kind: syntax_tree::StatementKind, start: usize, end: usize) -> Block {
+pub(crate) fn single_statement_block(
+    kind: syntax_tree::StatementKind,
+    start: usize,
+    end: usize,
+) -> Block {
     let span = Span::new(start, end);
     Block {
         statements: vec![Statement { kind, span }],

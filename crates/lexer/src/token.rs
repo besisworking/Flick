@@ -63,6 +63,7 @@ define_keywords! {
     // Управление
     If => "if",
     Else => "else",
+    Is => "is",
     For => "for",
     In => "in",
     While => "while",
