@@ -237,6 +237,74 @@ fn the_example_program() {
 }
 
 #[test]
+fn conditional_expression_evaluates_only_the_chosen_branch() {
+    let module = compile_one(&[
+        "function int32 Pick(boolean flag, int32 whenTrue, int32 whenFalse)",
+        "{",
+        "    return flag ? whenTrue : whenFalse",
+        "}",
+        "function int32 Counted(exclusive int32 calls)",
+        "{",
+        "    calls += 1",
+        "    return 7",
+        "}",
+        "function int32 ShortCircuit(boolean flag)",
+        "{",
+        "    mutable int32 calls = 0",
+        "    let value = flag ? 10 : Counted(calls)",
+        "    return value * 100 + calls",
+        "}",
+        "function int32 Nested(boolean first, boolean second)",
+        "{",
+        "    return first ? 1 : (second ? 2 : 3)",
+        "}",
+        "function float32 Typed(boolean flag)",
+        "{",
+        "    return flag ? 1 : 2.5",
+        "}",
+    ]);
+    let flags = [
+        vec![Value::Boolean(true), Value::Integer(5), Value::Integer(9)],
+        vec![Value::Boolean(false), Value::Integer(5), Value::Integer(9)],
+    ];
+    assert_eq!(assert_agreement(&module, "game.Pick", &flags), 2);
+    for flag in [true, false] {
+        assert_eq!(
+            assert_agreement(&module, "game.ShortCircuit", &[vec![Value::Boolean(flag)]]),
+            1
+        );
+        assert_eq!(
+            assert_agreement(&module, "game.Typed", &[vec![Value::Boolean(flag)]]),
+            1
+        );
+    }
+    let pairs = [
+        vec![Value::Boolean(true), Value::Boolean(true)],
+        vec![Value::Boolean(false), Value::Boolean(true)],
+        vec![Value::Boolean(false), Value::Boolean(false)],
+    ];
+    assert_eq!(assert_agreement(&module, "game.Nested", &pairs), 3);
+    // Невыбранная ветвь не вычисляется: счётчик вызовов не тронут.
+    let mut machine = Machine::new(&module);
+    let function = module
+        .function_by_name("game.ShortCircuit")
+        .expect("функция есть");
+    assert_eq!(
+        machine
+            .call(function, vec![Value::Boolean(true)])
+            .expect("без остановки"),
+        Value::Integer(1000)
+    );
+    let mut machine = Machine::new(&module);
+    assert_eq!(
+        machine
+            .call(function, vec![Value::Boolean(false)])
+            .expect("без остановки"),
+        Value::Integer(701)
+    );
+}
+
+#[test]
 fn compound_assignment_matches_plain_arithmetic() {
     let module = compile_one(&[
         "function int32 Compound(int32 start, int32 step)",

@@ -960,6 +960,17 @@ impl<'a> FunctionChecker<'a> {
                 self.origins_of(right, regions);
                 BTreeSet::new()
             }
+            ExpressionKind::Conditional {
+                condition,
+                when_true,
+                when_false,
+            } => {
+                self.origins_of(condition, regions);
+                // Значение может прийти из любой ветви: происхождение — объединение.
+                let mut origins = self.origins_of(when_true, regions);
+                origins.extend(self.origins_of(when_false, regions));
+                origins
+            }
             ExpressionKind::Try(inner) => {
                 let origins = self.origins_of(inner, regions);
                 // Ошибка уходит из функции результатом.

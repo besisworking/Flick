@@ -629,6 +629,13 @@ pub enum ExpressionKind {
         left: Box<Expression>,
         right: Box<Expression>,
     },
+    /// `условие ? a : b` (синтаксис 1.2): вычисляется только нужная ветвь.
+    /// Вложенное условное выражение — только в скобках.
+    Conditional {
+        condition: Box<Expression>,
+        when_true: Box<Expression>,
+        when_false: Box<Expression>,
+    },
     /// `try выражение`: ошибку выражения нужно вернуть из функции.
     Try(Box<Expression>),
     /// Выражение в круглых скобках. Узел сохранён, чтобы форматтер мог восстановить текст.

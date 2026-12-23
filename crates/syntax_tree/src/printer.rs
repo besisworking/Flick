@@ -106,6 +106,18 @@ pub fn render_expression(expression: &Expression) -> String {
         ExpressionKind::Unary { operator, operand } => {
             format!("({}{})", operator.symbol(), render_expression(operand))
         }
+        ExpressionKind::Conditional {
+            condition,
+            when_true,
+            when_false,
+        } => {
+            format!(
+                "({} ? {} : {})",
+                render_expression(condition),
+                render_expression(when_true),
+                render_expression(when_false)
+            )
+        }
         ExpressionKind::Binary {
             operator,
             left,
@@ -180,9 +192,10 @@ fn render_top_level(expression: &Expression) -> String {
 /// Бинарные и префиксные операции, а также `try` печатаются целиком в скобках.
 fn is_wrapped_in_parentheses(expression: &Expression) -> bool {
     match &expression.kind {
-        ExpressionKind::Binary { .. } | ExpressionKind::Unary { .. } | ExpressionKind::Try(_) => {
-            true
-        }
+        ExpressionKind::Binary { .. }
+        | ExpressionKind::Unary { .. }
+        | ExpressionKind::Try(_)
+        | ExpressionKind::Conditional { .. } => true,
         ExpressionKind::Parenthesized(inner) => is_wrapped_in_parentheses(inner),
         _ => false,
     }

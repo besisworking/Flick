@@ -81,6 +81,7 @@ public enum TokenKind
     Dot
     DotDot
     FatArrow
+    Question
     Plus
     Minus
     Asterisk
@@ -293,6 +294,7 @@ public realtime function Text KindName(TokenKind kind)
         Dot => "Dot"
         DotDot => "DotDot"
         FatArrow => "FatArrow"
+        Question => "Question"
         Plus => "Plus"
         Minus => "Minus"
         Asterisk => "Asterisk"

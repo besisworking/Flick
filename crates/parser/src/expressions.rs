@@ -38,7 +38,46 @@ struct BinaryOperatorToken {
 
 impl Parser<'_> {
     pub(crate) fn parse_expression(&mut self) -> ParseResult<Expression> {
-        self.parse_binary_expression(LEVEL_RANGE)
+        let condition = self.parse_binary_expression(LEVEL_RANGE)?;
+        if !self.at(TokenKind::Question) {
+            return Ok(condition);
+        }
+        self.parse_conditional_rest(condition)
+    }
+
+    /// `условие ? a : b`: ветви — выражения без тернарника верхнего уровня
+    /// (вложенный — только в скобках). Вычисляется только нужная ветвь.
+    fn parse_conditional_rest(&mut self, condition: Expression) -> ParseResult<Expression> {
+        let question = self.advance(); // `?`
+        self.skip_line_breaks();
+        let when_true = self.parse_binary_expression(LEVEL_RANGE)?;
+        self.skip_line_breaks();
+        self.expect(
+            TokenKind::Colon,
+            "`:` between the branches of `condition ? a : b`",
+        )?;
+        self.skip_line_breaks();
+        let when_false = self.parse_binary_expression(LEVEL_RANGE)?;
+        let span = condition.span.join(when_false.span);
+        let expression = Expression {
+            kind: ExpressionKind::Conditional {
+                condition: Box::new(condition),
+                when_true: Box::new(when_true),
+                when_false: Box::new(when_false),
+            },
+            span,
+        };
+        if self.at(TokenKind::Question) {
+            self.report_error(
+                codes::NEEDS_PARENTHESES,
+                question.span,
+                "a nested conditional expression needs parentheses",
+                Some("write `a ? b : (c ? d : e)`"),
+            );
+            // Разбираем остаток цепочки, чтобы не плодить ошибки за первой.
+            return self.parse_conditional_rest(expression);
+        }
+        Ok(expression)
     }
 
     // ----- Бинарные операции -----

@@ -207,6 +207,11 @@ impl Lowerer<'_> {
                 left,
                 right,
             } => self.lower_binary(state, *operator, left, right, expression),
+            ExpressionKind::Conditional {
+                condition,
+                when_true,
+                when_false,
+            } => self.lower_conditional(state, condition, when_true, when_false, expression),
             ExpressionKind::Try(inner) => self.lower_try(state, inner, expression),
             ExpressionKind::Parenthesized(inner) => self.lower_expression(state, inner),
             ExpressionKind::ValueLiteral { fields, .. } => {
@@ -885,6 +890,35 @@ impl Lowerer<'_> {
     }
 
     /// `&&` и `||` вычисляют правую часть, только если она нужна.
+    /// `условие ? a : b`: как `&&`/`||`, вычисляется только нужная ветвь,
+    /// значение приходит в общий блок параметром.
+    fn lower_conditional(
+        &mut self,
+        state: &mut FunctionState,
+        condition: &Expression,
+        when_true: &Expression,
+        when_false: &Expression,
+        expression: &Expression,
+    ) -> LoweringResult<ValueId> {
+        let condition_value = self.lower_expression(state, condition)?;
+        let value_type = self.expression_ir_type(state, expression)?;
+        let true_block = state.builder.create_block();
+        let false_block = state.builder.create_block();
+        let join = state.builder.create_block();
+        let result = state.builder.add_block_parameter(join, value_type);
+        state
+            .builder
+            .branch(condition_value, true_block, false_block, join);
+        state.builder.switch_to(true_block);
+        let true_value = self.lower_expression(state, when_true)?;
+        state.builder.jump(join, vec![true_value]);
+        state.builder.switch_to(false_block);
+        let false_value = self.lower_expression(state, when_false)?;
+        state.builder.jump(join, vec![false_value]);
+        state.builder.switch_to(join);
+        Ok(result)
+    }
+
     fn lower_logical(
         &mut self,
         state: &mut FunctionState,

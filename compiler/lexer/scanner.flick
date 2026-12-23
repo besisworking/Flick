@@ -835,6 +835,10 @@ extend Scanner
         {
             found = Option.Some(TokenKind.Percent)
         }
+        else if (byte == 0x3F)
+        {
+            found = Option.Some(TokenKind.Question)
+        }
         else if (byte == 0x3D && next == 0x3D)
         {
             found = Option.Some(TokenKind.EqualTo)

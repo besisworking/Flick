@@ -48,7 +48,46 @@ extend Parser
 {
     function Result<index, ParseAbort> ParseExpression(exclusive this)
     {
-        return this.ParseBinaryExpression(LevelRange)
+        let condition = try this.ParseBinaryExpression(LevelRange)
+        if (!this.At(TokenKind.Question))
+        {
+            return ok(condition)
+        }
+        return this.ParseConditionalRest(condition)
+    }
+
+    /// `условие ? a : b`: ветви — выражения без тернарника верхнего уровня
+    /// (вложенный — только в скобках). Как `parse_conditional_rest` в Rust.
+    function Result<index, ParseAbort> ParseConditionalRest(exclusive this, index condition)
+    {
+        let question = this.Advance()
+        this.SkipLineBreaks()
+        let whenTrue = try this.ParseBinaryExpression(LevelRange)
+        this.SkipLineBreaks()
+        let _ = try this.Expect(TokenKind.Colon, "`:` between the branches of `condition ? a : b`")
+        this.SkipLineBreaks()
+        let whenFalse = try this.ParseBinaryExpression(LevelRange)
+        var conditional = Blank(
+            NodeKind.Conditional,
+            this.nodes[condition].start,
+            this.nodes[whenFalse].end
+        )
+        conditional.first = condition
+        conditional.second = whenTrue
+        conditional.third = whenFalse
+        let combined = this.Push(conditional)
+        if (this.At(TokenKind.Question))
+        {
+            this.Report("needs-parentheses",
+                question.start,
+                question.end,
+                "a nested conditional expression needs parentheses",
+                "write `a ? b : (c ? d : e)`"
+            )
+            // Разбираем остаток цепочки, чтобы не плодить ошибки за первой.
+            return this.ParseConditionalRest(combined)
+        }
+        return ok(combined)
     }
 
     // ----- Бинарные операции -----

@@ -1345,6 +1345,19 @@ fn match_takes_several_values_and_sets_of_patterns() {
 }
 
 #[test]
+fn conditional_expression_is_weaker_than_binary_operations() {
+    assert_eq!(expression("a + 1 > b ? x : y"), "(((a + 1) > b) ? x : y)");
+    assert_eq!(
+        expression("flag ? 1 : (other ? 2 : 3)"),
+        "(flag ? 1 : (other ? 2 : 3))"
+    );
+    assert_eq!(
+        expression_errors("a ? b : c ? d : e"),
+        vec!["a nested conditional expression needs parentheses".to_string()]
+    );
+}
+
+#[test]
 fn compound_assignment_is_a_statement() {
     assert_eq!(
         statements("x += 1\ny >>= 2\nz <<= 3\nvalues[i] *= 2\nposition.x += 0.5\nflags &= mask"),

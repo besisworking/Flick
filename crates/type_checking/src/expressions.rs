@@ -231,6 +231,11 @@ impl Checker<'_> {
                 left,
                 right,
             } => self.binary(*operator, left, right, expected, expression.span),
+            ExpressionKind::Conditional {
+                condition,
+                when_true,
+                when_false,
+            } => self.conditional(condition, when_true, when_false, expected),
             ExpressionKind::Try(inner) => self.try_expression(inner, expected, expression.span),
             ExpressionKind::Parenthesized(inner) => self.check_expression(inner, expected),
             ExpressionKind::ValueLiteral {
@@ -334,6 +339,15 @@ impl Checker<'_> {
             ExpressionKind::Unary { operand, .. } => self.is_known_at_compile_time(operand),
             ExpressionKind::Binary { left, right, .. } => {
                 self.is_known_at_compile_time(left) && self.is_known_at_compile_time(right)
+            }
+            ExpressionKind::Conditional {
+                condition,
+                when_true,
+                when_false,
+            } => {
+                self.is_known_at_compile_time(condition)
+                    && self.is_known_at_compile_time(when_true)
+                    && self.is_known_at_compile_time(when_false)
             }
             ExpressionKind::ValueLiteral { fields, .. } => fields
                 .iter()
@@ -1109,6 +1123,31 @@ impl Checker<'_> {
                 }
                 Type::Range(Box::new(bound))
             }
+        }
+    }
+
+    /// `условие ? a : b`: условие — `boolean`, ветви — один тип (ожидание идёт в обе).
+    fn conditional(
+        &mut self,
+        condition: &Expression,
+        when_true: &Expression,
+        when_false: &Expression,
+        expected: Option<&Type>,
+    ) -> Type {
+        self.check_expression_against(condition, &Type::boolean());
+        let true_type = self.check_expression(when_true, expected);
+        let hint = expected.or(Some(&true_type));
+        let false_type = self.check_expression(when_false, hint);
+        if true_type.is_error() || false_type.is_error() {
+            return Type::Error;
+        }
+        if true_type.is_compatible_with(&false_type) {
+            false_type
+        } else if false_type.is_compatible_with(&true_type) {
+            true_type
+        } else {
+            self.report_type_mismatch(when_false.span, &true_type, &false_type);
+            Type::Error
         }
     }
 

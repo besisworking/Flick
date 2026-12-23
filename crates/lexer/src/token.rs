@@ -133,6 +133,8 @@ pub enum TokenKind {
     Dot,
     DotDot,
     FatArrow,
+    /// `?` в условном выражении `условие ? a : b` (синтаксис 1.2).
+    Question,
 
     // Арифметика
     Plus,

@@ -1,0 +1,22 @@
+module choices
+
+/// Условное выражение (синтаксис 1.2): вычисляется только нужная ветвь.
+public function int32 Pick(boolean flag, int32 whenTrue, int32 whenFalse)
+{
+    return flag ? whenTrue : whenFalse
+}
+
+/// Вложенное условное выражение — только в скобках.
+public function int32 Classify(int32 value)
+{
+    return value < 0 ? -1 : (value == 0 ? 0 : 1)
+}
+
+test PickChoosesOneBranch
+{
+    Test.ExpectEqual(Pick(true, 5, 9), 5)
+    Test.ExpectEqual(Pick(false, 5, 9), 9)
+    Test.ExpectEqual(Classify(-4), -1)
+    Test.ExpectEqual(Classify(0), 0)
+    Test.ExpectEqual(Classify(7), 1)
+}
