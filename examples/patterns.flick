@@ -1,0 +1,50 @@
+module patterns
+
+/// Шаблон в условии (синтаксис 1.2): имена шаблона видны в теле.
+public function int32 FirstOr(boolean present, int32 fallback)
+{
+    if (Find(present) is Some(value))
+    {
+        return value
+    }
+    return fallback
+}
+
+/// Ранний выход: `let … else` обязан уйти, имена шаблона видны дальше.
+public function int32 DoubledOr(boolean present, int32 fallback)
+{
+    let Some(value) = Find(present) else { return fallback }
+    return value * 2
+}
+
+/// Шаблон в условии цикла: `while (… is …)` с пределом повторов.
+public function int32 SumDown()
+{
+    mutable int32 remaining = 3
+    mutable int32 total = 0
+    while (Next(remaining) is Some(step)) maximum_iterations 10
+    {
+        total += step
+        remaining -= 1
+    }
+    return total
+}
+
+function Option<int32> Find(boolean present)
+{
+    return present ? Option.Some(21) : Option.None
+}
+
+function Option<int32> Next(int32 remaining)
+{
+    return remaining > 0 ? Option.Some(remaining) : Option.None
+}
+
+test PatternsBindNames
+{
+    Test.ExpectEqual(FirstOr(true, 0), 21)
+    Test.ExpectEqual(FirstOr(false, 7), 7)
+    Test.ExpectEqual(DoubledOr(true, 0), 42)
+    Test.ExpectEqual(DoubledOr(false, 9), 9)
+    Test.ExpectEqual(SumDown(), 6)
+}

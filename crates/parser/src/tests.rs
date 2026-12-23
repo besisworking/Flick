@@ -1345,6 +1345,26 @@ fn match_takes_several_values_and_sets_of_patterns() {
 }
 
 #[test]
+fn pattern_in_condition_desugars_to_match() {
+    // `if (… is …)` и `let … else` разбираются в `match` — весь механизм шаблонов общий.
+    let printed = statements("if (Find() is Some(value))\n{\n    return value\n}\nreturn 0");
+    assert!(printed.contains("match (Find())"), "{printed}");
+    assert!(printed.contains("Some(value) =>"), "{printed}");
+    let printed = statements("let Some(value) = Find() else { return 0 }\nreturn value");
+    assert!(printed.contains("match (Find())"), "{printed}");
+    assert!(printed.contains("Some(value) =>"), "{printed}");
+}
+
+#[test]
+fn let_else_requires_the_else_block_to_leave() {
+    let errors = statement_errors("let Some(value) = Find() else { value = 0 }\nreturn value");
+    assert!(
+        errors.iter().any(|message| message.contains("must leave")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn conditional_expression_is_weaker_than_binary_operations() {
     assert_eq!(expression("a + 1 > b ? x : y"), "(((a + 1) > b) ? x : y)");
     assert_eq!(

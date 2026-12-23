@@ -187,6 +187,12 @@ public may_block function void Main()
 - `if (условие) { ... }` / `else { ... }` / `else if (...)`. Выбор значения — условное
   выражение `условие ? a : b`: вычисляется только нужная ветвь, ветви одного типа;
   вложенное — только в скобках: `a ? b : (c ? d : e)`.
+- **Шаблон в условии:** `if (map.Find(key) is Some(slot)) { ... }` — тело идёт, только если
+  шаблон подошёл, имена шаблона (`slot`) видны в теле; можно продолжить через
+  `&&`: `if (found is Some(slot) && slot > 0)`. То же в `while (cursor.Next() is Some(item))`.
+- **Ранний выход:** `let Some(slot) = map.Find(key) else { return false }` — если шаблон
+  не подошёл, блок `else` обязан уйти (`return`, `break`, `continue`); иначе имена шаблона
+  видны до конца блока.
 - `for (let item in items)` — по массиву (копия элемента); `for (exclusive T item in items)` —
   сам элемент, можно менять; `for (let i in 0..count)` — диапазон, конец не включён;
   `for (let _ in 0..times)` — когда номер шага не нужен; `for (let entry in map.Entries())` —

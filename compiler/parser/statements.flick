@@ -12,6 +12,29 @@ import compiler.syntax.Passing
 
 // Блоки и команды — так же, как `crates/parser/src/statements.rs`.
 
+/// Условие `if`/`while`: значение и, если есть `is`, шаблон с остатком (`&& …`).
+struct ConditionBinding
+{
+    index value
+    index pattern
+    index rest
+}
+
+/// Разобранный `let … else`: шаблон, значение и блок `else`.
+struct LetElse
+{
+    index pattern
+    index value
+    index elseBlock
+}
+
+/// Команды блока и место закрывающей `}`.
+struct StatementTail
+{
+    index statements
+    index end
+}
+
 extend Parser
 {
     /// Блок в фигурных скобках. Открывающая скобка может стоять на следующей строке.
@@ -19,6 +42,16 @@ extend Parser
     {
         this.SkipLineBreaks()
         let open = try this.Expect(TokenKind.LeftBrace, "`{`")
+        let tail = try this.ParseStatementsUntilClose()
+        var block = Blank(NodeKind.Block, open.start, tail.end)
+        block.list = tail.statements
+        return ok(this.Push(block))
+    }
+
+    /// Команды до закрывающей `}` (она потребляется). `let … else` оборачивает остаток
+    /// блока в ветвь шаблона: имена шаблона видны до конца блока, `else` обязан уйти.
+    function Result<StatementTail, ParseAbort> ParseStatementsUntilClose(exclusive this)
+    {
         var statements = NodeList{first: NoNode, last: NoNode}
         mutable index end = 0
         loop
@@ -36,6 +69,34 @@ extend Parser
                 end = token.end
                 break
             }
+            match (this.SpeculateLetElse())
+            {
+                Some(letElse) =>
+                {
+                    let start = token.start
+                    if (!this.BlockAlwaysExits(letElse.elseBlock))
+                    {
+                        this.Report("let-else-must-leave",
+                            this.nodes[letElse.elseBlock].start,
+                            this.nodes[letElse.elseBlock].end,
+                            "the `else` block of `let … else` must leave",
+                            "end it with `return`, `break` or `continue`"
+                        )
+                    }
+                    let rest = try this.ParseStatementsUntilClose()
+                    var continuation = Blank(NodeKind.Block, start, rest.end)
+                    continuation.list = rest.statements
+                    let continuationNode = this.Push(continuation)
+                    let matched = this.MatchStatement(
+                        letElse.value, letElse.pattern, NoNode,
+                        continuationNode, letElse.elseBlock, start, rest.end
+                    )
+                    this.Append(statements, matched)
+                    end = rest.end
+                    break
+                }
+                None => {}
+            }
             let checkpoint = this.TakeCheckpoint()
             match (this.ParseStatement())
             {
@@ -43,9 +104,174 @@ extend Parser
                 Error(_) => this.RecoverFromStatementError(checkpoint)
             }
         }
-        var block = Blank(NodeKind.Block, open.start, end)
-        block.list = statements.first
-        return ok(this.Push(block))
+        return ok(StatementTail{statements: statements.first, end: end})
+    }
+
+    /// Пробный разбор `let Шаблон = значение else { … }`; откат, если это обычное `let`.
+    function Option<LetElse> SpeculateLetElse(exclusive this)
+    {
+        if (!this.AtKeyword(Keyword.Let))
+        {
+            return Option.None
+        }
+        let afterLet = this.Nth(1)
+        if (afterLet.kind != TokenKind.Identifier)
+        {
+            return Option.None
+        }
+        let first = this.TextOf(afterLet).Part(0, 1)
+        let looksLikePattern = (first >= "A" && first <= "Z") || first == "_"
+        if (!looksLikePattern)
+        {
+            return Option.None
+        }
+        let checkpoint = this.TakeCheckpoint()
+        this.Skip()
+        let pattern = match (this.ParsePattern())
+        {
+            Ok(found) => found
+            Error(_) =>
+            {
+                this.Restore(checkpoint)
+                return Option.None
+            }
+        }
+        if (!this.Eat(TokenKind.Assign))
+        {
+            this.Restore(checkpoint)
+            return Option.None
+        }
+        this.SkipLineBreaks()
+        let value = match (this.ParseExpression())
+        {
+            Ok(found) => found
+            Error(_) =>
+            {
+                this.Restore(checkpoint)
+                return Option.None
+            }
+        }
+        if (!this.EatKeyword(Keyword.Else))
+        {
+            this.Restore(checkpoint)
+            return Option.None
+        }
+        let elseBlock = match (this.ParseBlock())
+        {
+            Ok(found) => found
+            Error(_) =>
+            {
+                this.Restore(checkpoint)
+                return Option.None
+            }
+        }
+        return Option.Some(LetElse{pattern: pattern, value: value, elseBlock: elseBlock})
+    }
+
+    /// Команда-`match` из двух ветвей: `шаблон [if страж] => then`, `_ => else`.
+    function index MatchStatement(
+        exclusive this,
+        index value,
+        index pattern,
+        index guard,
+        index thenBlock,
+        index elseBlock,
+        index start,
+        index end
+    )
+    {
+        var scrutinees = NodeList{first: NoNode, last: NoNode}
+        this.Append(scrutinees, value)
+        var armOne = Blank(NodeKind.MatchArm, start, end)
+        armOne.first = pattern
+        armOne.second = guard
+        armOne.third = thenBlock
+        let armOneNode = this.Push(armOne)
+        let wildcardStart = this.nodes[pattern].start
+        let wildcardEnd = this.nodes[pattern].end
+        let wildcard = this.Push(Blank(NodeKind.Wildcard, wildcardStart, wildcardEnd))
+        var armTwo = Blank(NodeKind.MatchArm, start, end)
+        armTwo.first = wildcard
+        armTwo.second = NoNode
+        armTwo.third = elseBlock
+        let armTwoNode = this.Push(armTwo)
+        var arms = NodeList{first: NoNode, last: NoNode}
+        this.Append(arms, armOneNode)
+        this.Append(arms, armTwoNode)
+        var matched = Blank(NodeKind.Match, start, end)
+        matched.second = scrutinees.first
+        matched.list = arms.first
+        let matchNode = this.Push(matched)
+        var statement = Blank(NodeKind.ExpressionStatement, start, end)
+        statement.first = matchNode
+        return this.Push(statement)
+    }
+
+    /// Пустой блок (ветвь `_` без `else`).
+    function index EmptyBlock(exclusive this, index start, index end)
+    {
+        var block = Blank(NodeKind.Block, start, end)
+        block.list = NoNode
+        return this.Push(block)
+    }
+
+    /// Ветвь `else` как блок: нет `else` — пустой, `else if`/`match` — блок из одной команды.
+    function index ElseBranchBlock(exclusive this, index elseBranch, index start, index end)
+    {
+        if (elseBranch == NoNode)
+        {
+            return this.EmptyBlock(start, end)
+        }
+        match (this.nodes[elseBranch].kind)
+        {
+            Block => return elseBranch
+            _ => return this.SingleStatementBlock(elseBranch, start)
+        }
+    }
+
+    /// Блок обязан уйти (`return`, `break`, `continue`) на каждом пути — для `else` у `let … else`.
+    function boolean BlockAlwaysExits(this, index block)
+    {
+        mutable index last = NoNode
+        mutable index current = this.nodes[block].list
+        while (current != NoNode)
+        {
+            last = current
+            current = this.nodes[current].next
+        }
+        if (last == NoNode)
+        {
+            return false
+        }
+        return this.StatementAlwaysExits(last)
+    }
+
+    function boolean StatementAlwaysExits(this, index statement)
+    {
+        match (this.nodes[statement].kind)
+        {
+            Return => return true
+            Break => return true
+            Continue => return true
+            If =>
+            {
+                if (!this.BlockAlwaysExits(this.nodes[statement].second))
+                {
+                    return false
+                }
+                let elseBranch = this.nodes[statement].third
+                if (elseBranch == NoNode)
+                {
+                    return false
+                }
+                match (this.nodes[elseBranch].kind)
+                {
+                    Block => return this.BlockAlwaysExits(elseBranch)
+                    _ => return this.StatementAlwaysExits(elseBranch)
+                }
+            }
+            _ => return false
+        }
     }
 
     /// `return [значение]`, `break`, `continue` — без конца строки (так их пишут и веткой
@@ -252,24 +478,6 @@ extend Parser
 
     // ----- Условия и циклы -----
 
-    /// Условие в круглых скобках после ключевого слова: `if (...)`, `while (...)`.
-    /// `description` — что ожидалось (`` `(` after `if` ``).
-    function Result<index, ParseAbort> ParseParenthesizedCondition(
-        exclusive this,
-        Text description
-    )
-    {
-        if (!this.At(TokenKind.LeftParenthesis))
-        {
-            return error(this.ErrorExpected(description))
-        }
-        this.Skip()
-        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth + 1
-        let condition = this.ParseExpressionBeforeClose(TokenKind.RightParenthesis, "`)`")
-        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth - 1
-        return condition
-    }
-
     /// Выражение и закрывающий знак `closing` после него.
     function Result<index, ParseAbort> ParseExpressionBeforeClose(
         exclusive this,
@@ -282,10 +490,40 @@ extend Parser
         return ok(expression)
     }
 
+    /// Условие в скобках: обычное выражение или `значение is Шаблон [&& остаток]`.
+    function Result<ConditionBinding, ParseAbort> ParseConditionWithIs(
+        exclusive this,
+        Text description
+    )
+    {
+        if (!this.At(TokenKind.LeftParenthesis))
+        {
+            return error(this.ErrorExpected(description))
+        }
+        this.Skip()
+        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth + 1
+        let value = try this.ParseExpression()
+        mutable index pattern = NoNode
+        mutable index rest = NoNode
+        if (this.EatKeyword(Keyword.Is))
+        {
+            pattern = try this.ParsePattern()
+            if (this.Eat(TokenKind.LogicalAnd))
+            {
+                rest = try this.ParseExpression()
+            }
+        }
+        let _ = try this.Expect(TokenKind.RightParenthesis, "`)`")
+        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth - 1
+        return ok(ConditionBinding{value: value, pattern: pattern, rest: rest})
+    }
+
+    /// `if (…) { … } [else …]`. С `is` в условии разбирается в `match` (имена шаблона
+    /// видны в теле), иначе — обычный `if`.
     function Result<index, ParseAbort> ParseIfStatement(exclusive this)
     {
         let start = this.Advance().start
-        let condition = try this.ParseParenthesizedCondition("`(` after `if`")
+        let binding = try this.ParseConditionWithIs("`(` after `if`")
         let thenBlock = try this.ParseBlock()
         // `else` может стоять на следующей строке после `}`. Если его нет, чтение
         // возвращается назад, чтобы перевод строки завершил команду.
@@ -307,11 +545,20 @@ extend Parser
         {
             this.Restore(checkpoint)
         }
-        var statement = Blank(NodeKind.If, start, this.PreviousEnd())
-        statement.first = condition
-        statement.second = thenBlock
-        statement.third = elseBranch
-        return ok(this.Push(statement))
+        let end = this.PreviousEnd()
+        if (binding.pattern == NoNode)
+        {
+            var statement = Blank(NodeKind.If, start, end)
+            statement.first = binding.value
+            statement.second = thenBlock
+            statement.third = elseBranch
+            return ok(this.Push(statement))
+        }
+        // `if (value is Шаблон && остаток)`: остаток — страж ветви (`Шаблон if остаток =>`).
+        let elseBlock = this.ElseBranchBlock(elseBranch, start, end)
+        return ok(this.MatchStatement(
+            binding.value, binding.pattern, binding.rest, thenBlock, elseBlock, start, end
+        ))
     }
 
     function Result<index, ParseAbort> ParseForStatement(exclusive this)
@@ -378,20 +625,38 @@ extend Parser
         return ok(this.Push(statement))
     }
 
+    /// `while (…) [maximum_iterations N] { … }`. С `is` в условии разбирается в
+    /// `while (true) … { match (value) { Шаблон [if остаток] => тело  _ => break } }`.
     function Result<index, ParseAbort> ParseWhileStatement(exclusive this)
     {
         let start = this.Advance().start
-        let condition = try this.ParseParenthesizedCondition("`(` after `while`")
+        let binding = try this.ParseConditionWithIs("`(` after `while`")
         mutable index limit = NoNode
         if (this.EatKeyword(Keyword.MaximumIterations))
         {
             limit = try this.ParseExpression()
         }
         let body = try this.ParseBlock()
-        var statement = Blank(NodeKind.While, start, this.PreviousEnd())
-        statement.first = condition
+        let end = this.PreviousEnd()
+        if (binding.pattern == NoNode)
+        {
+            var statement = Blank(NodeKind.While, start, end)
+            statement.first = binding.value
+            statement.second = limit
+            statement.third = body
+            return ok(this.Push(statement))
+        }
+        let breakStatement = this.Push(Blank(NodeKind.Break, start, end))
+        let breakBlock = this.SingleStatementBlock(breakStatement, start)
+        let matched = this.MatchStatement(
+            binding.value, binding.pattern, binding.rest, body, breakBlock, start, end
+        )
+        let loopBody = this.SingleStatementBlock(matched, start)
+        let always = this.Push(Blank(NodeKind.BooleanLiteral(true), start, end))
+        var statement = Blank(NodeKind.While, start, end)
+        statement.first = always
         statement.second = limit
-        statement.third = body
+        statement.third = loopBody
         return ok(this.Push(statement))
     }
 

@@ -5,20 +5,124 @@ use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
     AssemblyOperand, AssemblyOperandKind, AssemblyStatement, Block, ElseBranch, Expression,
-    ExpressionKind, ForStatement, IfStatement, LoopVariable, RegionStatement, Statement,
-    StatementKind, VariableDeclaration, WhileStatement,
+    ExpressionKind, ForStatement, IfStatement, LoopVariable, MatchArm, MatchArmBody,
+    MatchExpression, Pattern, PatternKind, RegionStatement, Statement, StatementKind,
+    VariableDeclaration, WhileStatement,
 };
 
+use crate::expressions::single_statement_block;
 use crate::parser::{Abort, ParseResult, Parser};
 use crate::types::passing_mode;
+
+/// Команда-`match` из двух ветвей: `шаблон => then`, `_ => else`. Так разбираются
+/// `if (… is …)`, `while (… is …)` и `let … else` — весь механизм шаблонов (имена, типы,
+/// lowering, память, эффекты) уже работает у `match`, новых узлов не нужно.
+fn match_statement(
+    value: Expression,
+    pattern: Pattern,
+    guard: Option<Expression>,
+    then_block: Block,
+    else_block: Block,
+    span: Span,
+) -> Statement {
+    let wildcard = Pattern {
+        kind: PatternKind::Wildcard,
+        span: pattern.span,
+    };
+    let arms = vec![
+        MatchArm {
+            pattern,
+            guard,
+            body: MatchArmBody::Block(then_block),
+            span,
+        },
+        MatchArm {
+            pattern: wildcard,
+            guard: None,
+            body: MatchArmBody::Block(else_block),
+            span,
+        },
+    ];
+    let matched = Expression {
+        kind: ExpressionKind::Match(MatchExpression {
+            scrutinees: vec![value],
+            arms,
+        }),
+        span,
+    };
+    Statement {
+        kind: StatementKind::Expression(matched),
+        span,
+    }
+}
+
+/// Условие `if`/`while`: значение и, если есть `is`, шаблон с остатком условия (`&& …`).
+struct Condition {
+    value: Expression,
+    binding: Option<(Pattern, Option<Expression>)>,
+}
+
+/// Пустой блок (ветвь `_` без `else`).
+fn empty_block(span: Span) -> Block {
+    Block {
+        statements: Vec::new(),
+        span,
+    }
+}
+
+/// Ветвь `else` как блок: нет `else` — пустой, `else if` — блок из одного `if`.
+fn else_branch_block(else_branch: Option<ElseBranch>, span: Span) -> Block {
+    match else_branch {
+        None => empty_block(span),
+        Some(ElseBranch::Block(block)) => block,
+        Some(ElseBranch::If(if_statement)) => {
+            single_statement_block(StatementKind::If(*if_statement), span.start, span.end)
+        }
+    }
+}
+
+/// Блок обязан уйти (`return`, `break`, `continue`) на каждом пути — для `else` у `let … else`.
+/// Достаточно последней команды-выхода или `if`, где обе ветви уходят.
+fn block_always_exits(block: &Block) -> bool {
+    block
+        .statements
+        .last()
+        .is_some_and(|statement| statement_always_exits(&statement.kind))
+}
+
+fn statement_always_exits(kind: &StatementKind) -> bool {
+    match kind {
+        StatementKind::Return(_) | StatementKind::Break | StatementKind::Continue => true,
+        StatementKind::If(if_statement) => {
+            block_always_exits(&if_statement.then_block)
+                && match &if_statement.else_branch {
+                    Some(ElseBranch::Block(block)) => block_always_exits(block),
+                    Some(ElseBranch::If(inner)) => {
+                        statement_always_exits(&StatementKind::If((**inner).clone()))
+                    }
+                    None => false,
+                }
+        }
+        _ => false,
+    }
+}
 
 impl Parser<'_> {
     /// Блок в фигурных скобках. Открывающая скобка может стоять на следующей строке.
     pub(crate) fn parse_block(&mut self) -> ParseResult<Block> {
         self.skip_line_breaks();
         let open = self.expect(TokenKind::LeftBrace, "`{`")?;
-        let mut statements = Vec::new();
+        let (statements, end) = self.parse_statements_until_close()?;
+        Ok(Block {
+            statements,
+            span: Span::new(open.span.start, end),
+        })
+    }
 
+    /// Команды до закрывающей `}` (она потребляется). `let … else` оборачивает остаток
+    /// блока в ветвь шаблона: имена шаблона видны до конца блока, а `else` обязан уйти.
+    fn parse_statements_until_close(&mut self) -> ParseResult<(Vec<Statement>, usize)> {
+        let mut statements = Vec::new();
         let end = loop {
             self.skip_line_breaks();
             let token = self.current();
@@ -31,16 +135,70 @@ impl Parser<'_> {
                 _ => {}
             }
 
+            if let Some((pattern, value, else_block)) = self.speculate_let_else() {
+                let start = token.span.start;
+                if !block_always_exits(&else_block) {
+                    self.report_error(
+                        codes::LET_ELSE_MUST_LEAVE,
+                        else_block.span,
+                        "the `else` block of `let … else` must leave",
+                        Some("end it with `return`, `break` or `continue`"),
+                    );
+                }
+                let (rest, rest_end) = self.parse_statements_until_close()?;
+                let span = Span::new(start, rest_end);
+                let continuation = Block {
+                    statements: rest,
+                    span,
+                };
+                statements.push(match_statement(
+                    value,
+                    pattern,
+                    None,
+                    continuation,
+                    else_block,
+                    span,
+                ));
+                break rest_end;
+            }
+
             let checkpoint = self.checkpoint();
             match self.parse_statement() {
                 Ok(statement) => statements.push(statement),
                 Err(Abort) => self.recover_from_statement_error(checkpoint),
             }
         };
+        Ok((statements, end))
+    }
 
-        Ok(Block {
-            statements,
-            span: Span::new(open.span.start, end),
+    /// Пробный разбор `let Шаблон = значение else { … }`. Откатывается, если это обычное
+    /// `let` (без `else`) — его разбирает `parse_statement`.
+    fn speculate_let_else(&mut self) -> Option<(Pattern, Expression, Block)> {
+        if !self.at_keyword(Keyword::Let) {
+            return None;
+        }
+        // Обычное `let имя = …` (строчное имя) не пробуем — чтобы не разбирать его дважды.
+        let after_let = self.nth(1);
+        let looks_like_pattern = after_let.kind == TokenKind::Identifier
+            && self
+                .text_of(after_let)
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_uppercase() || first == '_');
+        if !looks_like_pattern {
+            return None;
+        }
+        self.speculate(|parser| {
+            parser.advance(); // `let`
+            let pattern = parser.parse_pattern()?;
+            parser.expect(TokenKind::Assign, "`=`")?;
+            parser.skip_line_breaks();
+            let value = parser.parse_expression()?;
+            if parser.eat_keyword(Keyword::Else).is_none() {
+                return Ok(None);
+            }
+            let else_block = parser.parse_block()?;
+            Ok(Some((pattern, value, else_block)))
         })
     }
 
@@ -82,11 +240,9 @@ impl Parser<'_> {
                 let declared_type = self.parse_type()?;
                 self.parse_variable_declaration(true, Some(declared_type))?
             }
-            TokenKind::Keyword(Keyword::If) => StatementKind::If(self.parse_if_statement()?),
+            TokenKind::Keyword(Keyword::If) => self.parse_if_statement()?,
             TokenKind::Keyword(Keyword::For) => StatementKind::For(self.parse_for_statement()?),
-            TokenKind::Keyword(Keyword::While) => {
-                StatementKind::While(self.parse_while_statement()?)
-            }
+            TokenKind::Keyword(Keyword::While) => self.parse_while_statement()?,
             TokenKind::Keyword(Keyword::Loop) => {
                 self.advance();
                 StatementKind::Loop(self.parse_block()?)
@@ -213,25 +369,36 @@ impl Parser<'_> {
 
     // ----- Условия и циклы -----
 
-    /// Условие в круглых скобках после ключевого слова: `if (...)`, `while (...)`.
-    fn parse_parenthesized_condition(
-        &mut self,
-        keyword: &str,
-    ) -> ParseResult<syntax_tree::Expression> {
+    /// Условие в скобках: обычное выражение или `значение is Шаблон [&& остаток]`.
+    /// Возвращает значение и, если есть `is`, шаблон с остатком условия.
+    fn parse_condition_with_is(&mut self, keyword: &str) -> ParseResult<Condition> {
         if !self.at(TokenKind::LeftParenthesis) {
             return Err(self.error_expected(&format!("`(` after `{keyword}`")));
         }
         self.advance();
         self.with_newlines_ignored(|parser| {
-            let condition = parser.parse_expression()?;
+            let value = parser.parse_expression()?;
+            let binding = if parser.eat_keyword(Keyword::Is).is_some() {
+                let pattern = parser.parse_pattern()?;
+                let rest = if parser.eat(TokenKind::LogicalAnd).is_some() {
+                    Some(parser.parse_expression()?)
+                } else {
+                    None
+                };
+                Some((pattern, rest))
+            } else {
+                None
+            };
             parser.expect(TokenKind::RightParenthesis, "`)`")?;
-            Ok(condition)
+            Ok(Condition { value, binding })
         })
     }
 
-    fn parse_if_statement(&mut self) -> ParseResult<IfStatement> {
-        self.advance(); // `if`
-        let condition = self.parse_parenthesized_condition("if")?;
+    /// `if (…) { … } [else …]`. С `is` в условии разбирается в `match` (имена шаблона
+    /// видны в теле), иначе — обычный `if`.
+    fn parse_if_statement(&mut self) -> ParseResult<StatementKind> {
+        let if_token = self.advance(); // `if`
+        let condition = self.parse_condition_with_is("if")?;
         let then_block = self.parse_block()?;
 
         // `else` может стоять на следующей строке после `}`. Если его нет,
@@ -240,7 +407,7 @@ impl Parser<'_> {
         self.skip_line_breaks();
         let else_branch = if self.eat_keyword(Keyword::Else).is_some() {
             if self.at_keyword(Keyword::If) {
-                Some(ElseBranch::If(Box::new(self.parse_if_statement()?)))
+                Some(self.parse_else_if()?)
             } else {
                 Some(ElseBranch::Block(self.parse_block()?))
             }
@@ -248,12 +415,31 @@ impl Parser<'_> {
             self.restore(checkpoint);
             None
         };
+        let span = Span::new(if_token.span.start, self.previous_end());
 
-        Ok(IfStatement {
-            condition,
-            then_block,
-            else_branch,
-        })
+        let Some((pattern, rest)) = condition.binding else {
+            return Ok(StatementKind::If(IfStatement {
+                condition: condition.value,
+                then_block,
+                else_branch,
+            }));
+        };
+        // `if (value is Шаблон && остаток)`: остаток — страж ветви (`Шаблон if остаток =>`).
+        let else_block = else_branch_block(else_branch, span);
+        Ok(match_statement(condition.value, pattern, rest, then_block, else_block, span).kind)
+    }
+
+    /// `else if …`: обычный `if` остаётся ветвью `If`, `if` с `is` (уже `match`) — блоком.
+    fn parse_else_if(&mut self) -> ParseResult<ElseBranch> {
+        let start = self.current().span.start;
+        match self.parse_if_statement()? {
+            StatementKind::If(if_statement) => Ok(ElseBranch::If(Box::new(if_statement))),
+            other => Ok(ElseBranch::Block(single_statement_block(
+                other,
+                start,
+                self.previous_end(),
+            ))),
+        }
     }
 
     fn parse_for_statement(&mut self) -> ParseResult<ForStatement> {
@@ -422,19 +608,38 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_while_statement(&mut self) -> ParseResult<WhileStatement> {
-        self.advance(); // `while`
-        let condition = self.parse_parenthesized_condition("while")?;
+    /// `while (…) [maximum_iterations N] { … }`. С `is` в условии разбирается в
+    /// `while (true) … { match (value) { Шаблон => тело  _ => break } }` — предел сохраняется.
+    fn parse_while_statement(&mut self) -> ParseResult<StatementKind> {
+        let while_token = self.advance(); // `while`
+        let condition = self.parse_condition_with_is("while")?;
         let maximum_iterations = if self.eat_keyword(Keyword::MaximumIterations).is_some() {
             Some(self.parse_expression()?)
         } else {
             None
         };
         let body = self.parse_block()?;
-        Ok(WhileStatement {
-            condition,
+        let span = Span::new(while_token.span.start, self.previous_end());
+
+        let Some((pattern, rest)) = condition.binding else {
+            return Ok(StatementKind::While(WhileStatement {
+                condition: condition.value,
+                maximum_iterations,
+                body,
+            }));
+        };
+        // Остаток условия (`&& …`) — страж ветви шаблона.
+        let break_block = single_statement_block(StatementKind::Break, span.start, span.end);
+        let matched = match_statement(condition.value, pattern, rest, body, break_block, span);
+        let loop_body = single_statement_block(matched.kind, span.start, span.end);
+        let always = Expression {
+            kind: ExpressionKind::BooleanLiteral(true),
+            span,
+        };
+        Ok(StatementKind::While(WhileStatement {
+            condition: always,
             maximum_iterations,
-            body,
-        })
+            body: loop_body,
+        }))
     }
 }

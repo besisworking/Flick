@@ -27,6 +27,7 @@ public enum Keyword
     InterruptHandler
     If
     Else
+    Is
     For
     In
     While
@@ -179,6 +180,7 @@ public realtime function Option<Keyword> KeywordOf(Text word)
         "interrupt_handler" => Option.Some(Keyword.InterruptHandler)
         "if" => Option.Some(Keyword.If)
         "else" => Option.Some(Keyword.Else)
+        "is" => Option.Some(Keyword.Is)
         "for" => Option.Some(Keyword.For)
         "in" => Option.Some(Keyword.In)
         "while" => Option.Some(Keyword.While)
@@ -239,6 +241,7 @@ public realtime function Text KeywordName(Keyword keyword)
         InterruptHandler => "InterruptHandler"
         If => "If"
         Else => "Else"
+        Is => "Is"
         For => "For"
         In => "In"
         While => "While"

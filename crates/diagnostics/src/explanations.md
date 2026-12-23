@@ -3568,3 +3568,41 @@ function int32 Use()
     return Large
 }
 ```
+
+## let-else-must-leave
+
+The `else` block of `let … else` must leave the block on every path: `return`, `break` or
+`continue`. The names of the pattern are only bound when the pattern matches, so when it
+does not, the `else` block must not fall through to the code that uses them.
+
+```flick
+module example
+
+function Option<int32> Find(boolean flag)
+{
+    return flag ? Option.Some(1) : Option.None
+}
+
+function int32 First(boolean flag)
+{
+    let Some(value) = Find(flag) else { }
+    return value
+}
+```
+
+Make the `else` block leave:
+
+```flick
+module example
+
+function Option<int32> Find(boolean flag)
+{
+    return flag ? Option.Some(1) : Option.None
+}
+
+function int32 First(boolean flag)
+{
+    let Some(value) = Find(flag) else { return 0 }
+    return value
+}
+```
