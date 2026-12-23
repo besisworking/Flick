@@ -13,27 +13,33 @@ use source_files::SourceFile;
 use syntax_tree::{Item, ItemKind};
 
 /// Объявление в справочнике.
-struct Entry {
-    name: String,
-    kind: &'static str,
-    signature: String,
-    documentation: String,
-    members: Vec<Member>,
+pub(crate) struct Entry {
+    pub name: String,
+    pub kind: &'static str,
+    pub signature: String,
+    pub documentation: String,
+    pub members: Vec<Member>,
+    /// Файл и строка объявления — для `flick describe` и `flick search`.
+    pub file: String,
+    pub line: usize,
 }
 
 /// Поле, вариант или метод объявления.
-struct Member {
-    signature: String,
-    documentation: String,
+pub(crate) struct Member {
+    pub name: String,
+    pub signature: String,
+    pub documentation: String,
+    pub file: String,
+    pub line: usize,
 }
 
-/// Страница справочника по модулям `modules` (остальные файлы — библиотека — не входят).
-pub fn render_documentation(
+/// Объявления названных модулей по тексту программы (общее у `flick doc`, `flick describe`
+/// и `flick search`): модуль → объявления, отсортированные по имени.
+pub(crate) fn collect_entries(
     source_files: &[SourceFile],
     parsed: &[ParsedFile],
     modules: &HashSet<String>,
-    title: &str,
-) -> String {
+) -> BTreeMap<String, Vec<Entry>> {
     // Модуль → объявления (модуль может быть в нескольких файлах).
     let mut by_module: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
     for (source_file, parsed_file) in source_files.iter().zip(parsed) {
@@ -43,20 +49,37 @@ pub fn render_documentation(
         if !modules.contains(module) {
             continue;
         }
-        let text = source_file.text();
         let entries = by_module.entry(module.to_string()).or_default();
         for item in &parsed_file.tree.items {
-            add_item(text, item, entries);
+            add_item(source_file, item, entries);
         }
     }
     for entries in by_module.values_mut() {
         entries.sort_by(|first, second| first.name.cmp(&second.name));
     }
     by_module.retain(|_, entries| !entries.is_empty());
+    by_module
+}
+
+/// Страница справочника по модулям `modules` (остальные файлы — библиотека — не входят).
+pub fn render_documentation(
+    source_files: &[SourceFile],
+    parsed: &[ParsedFile],
+    modules: &HashSet<String>,
+    title: &str,
+) -> String {
+    let by_module = collect_entries(source_files, parsed, modules);
     render_page(&by_module, title)
 }
 
-fn add_item(text: &str, item: &Item, entries: &mut Vec<Entry>) {
+fn add_item(source_file: &SourceFile, item: &Item, entries: &mut Vec<Entry>) {
+    let text = source_file.text();
+    let place = |offset: usize| {
+        (
+            source_file.name().to_string(),
+            source_file.locate(offset).line,
+        )
+    };
     let documentation = item
         .documentation
         .map(|span| documentation_text(&text[span.start..span.end]))
@@ -71,13 +94,21 @@ fn add_item(text: &str, item: &Item, entries: &mut Vec<Entry>) {
                 .iter()
                 .filter(|method| method.is_public)
                 .filter_map(|method| match &method.kind {
-                    ItemKind::Function(function) => Some(Member {
-                        signature: normalize(&text[method.span.start..function.body.span.start]),
-                        documentation: method
-                            .documentation
-                            .map(|span| documentation_text(&text[span.start..span.end]))
-                            .unwrap_or_default(),
-                    }),
+                    ItemKind::Function(function) => {
+                        let (file, line) = place(method.span.start);
+                        Some(Member {
+                            name: function.name.text.clone(),
+                            signature: normalize(
+                                &text[method.span.start..function.body.span.start],
+                            ),
+                            documentation: method
+                                .documentation
+                                .map(|span| documentation_text(&text[span.start..span.end]))
+                                .unwrap_or_default(),
+                            file,
+                            line,
+                        })
+                    }
                     _ => None,
                 })
                 .collect();
@@ -96,12 +127,15 @@ fn add_item(text: &str, item: &Item, entries: &mut Vec<Entry>) {
             {
                 previous.members.extend(methods);
             } else {
+                let (file, line) = place(item.span.start);
                 entries.push(Entry {
                     name: type_name,
                     kind: "extend",
                     signature: normalize(header(item_text)),
                     documentation,
                     members: methods,
+                    file,
+                    line,
                 });
             }
             return;
@@ -118,9 +152,15 @@ fn add_item(text: &str, item: &Item, entries: &mut Vec<Entry>) {
                 .fields
                 .iter()
                 .filter(|field| field.is_public)
-                .map(|field| Member {
-                    signature: normalize(&text[field.span.start..field.span.end]),
-                    documentation: documentation_above(text, field.span.start),
+                .map(|field| {
+                    let (file, line) = place(field.span.start);
+                    Member {
+                        name: field.name.text.clone(),
+                        signature: normalize(&text[field.span.start..field.span.end]),
+                        documentation: documentation_above(text, field.span.start),
+                        file,
+                        line,
+                    }
                 })
                 .collect(),
         ),
@@ -131,9 +171,15 @@ fn add_item(text: &str, item: &Item, entries: &mut Vec<Entry>) {
             declaration
                 .variants
                 .iter()
-                .map(|variant| Member {
-                    signature: normalize(&text[variant.span.start..variant.span.end]),
-                    documentation: documentation_above(text, variant.span.start),
+                .map(|variant| {
+                    let (file, line) = place(variant.span.start);
+                    Member {
+                        name: variant.name.text.clone(),
+                        signature: normalize(&text[variant.span.start..variant.span.end]),
+                        documentation: documentation_above(text, variant.span.start),
+                        file,
+                        line,
+                    }
                 })
                 .collect(),
         ),
@@ -171,11 +217,17 @@ fn add_item(text: &str, item: &Item, entries: &mut Vec<Entry>) {
             contract
                 .methods
                 .iter()
-                .map(|method| Member {
-                    signature: normalize(
-                        text[method.name.span.start..].lines().next().unwrap_or(""),
-                    ),
-                    documentation: documentation_above(text, method.name.span.start),
+                .map(|method| {
+                    let (file, line) = place(method.name.span.start);
+                    Member {
+                        name: method.name.text.clone(),
+                        signature: normalize(
+                            text[method.name.span.start..].lines().next().unwrap_or(""),
+                        ),
+                        documentation: documentation_above(text, method.name.span.start),
+                        file,
+                        line,
+                    }
                 })
                 .collect(),
         ),
@@ -195,12 +247,15 @@ fn add_item(text: &str, item: &Item, entries: &mut Vec<Entry>) {
     {
         members.extend(entries.remove(position).members);
     }
+    let (file, line) = place(item.span.start);
     entries.push(Entry {
         name,
         kind,
         signature,
         documentation,
         members,
+        file,
+        line,
     });
 }
 

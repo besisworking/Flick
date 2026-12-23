@@ -21,6 +21,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 mod documentation;
+mod reference;
 
 use diagnostics::{Diagnostic, Severity, TextEdit, has_errors};
 use intermediate_representation::{IrType, Module, render_module, verify_functions, verify_module};
@@ -44,6 +45,14 @@ Usage:
                          message has a stable code, its place, help and ready fixes
   flick explain [<code>] explain a message code (from `error[code]`) with an example;
                          without a code: list all codes
+  flick describe [--json] <path> <name>
+                         signature, `///` description and place of a declaration
+                         (program or standard library); name: `RingQueue`,
+                         `RingQueue.Push` or `standard.collections.RingQueue.Push`
+  flick search <path> <words...>
+                         find declarations by words in their names and `///` descriptions
+  flick eval <expression>
+                         evaluate an expression with the interpreter and print its value
   flick card             print the language card: the whole language on examples,
                          for a person or an AI writing Flick code
   flick new <name>       create a program folder <name> with a first module and
@@ -141,6 +150,27 @@ fn main_on_a_large_stack() -> ExitCode {
         [command, code] if command == "explain" => explain_code(code),
         [command] if command == "card" => print_card(),
         [command, name] if command == "new" => create_program(name),
+        [command, path, name] if command == "describe" => run_on_program(
+            path,
+            &ProgramOutput::Describe {
+                name: name.clone(),
+                as_json: false,
+            },
+        ),
+        [command, flag, path, name] if command == "describe" && flag == "--json" => run_on_program(
+            path,
+            &ProgramOutput::Describe {
+                name: name.clone(),
+                as_json: true,
+            },
+        ),
+        [command, path, words @ ..] if command == "search" && !words.is_empty() => run_on_program(
+            path,
+            &ProgramOutput::Search {
+                words: words.to_vec(),
+            },
+        ),
+        [command, expression] if command == "eval" => evaluate_expression(expression),
         [command, path] if command == "fix" => fix_files(path, false),
         [command, flag, path] if command == "fix" && flag == "--dry-run" => fix_files(path, true),
         [command, path] if command == "types" => run_on_program(path, &ProgramOutput::Types),
@@ -307,6 +337,55 @@ fn explain_code(name: &str) -> ExitCode {
         None => {
             eprintln!("error: there is no message code `{name}`; `flick explain` lists them all");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// `flick eval '<выражение>'`: выражение вычисляется интерпретатором (эталоном смысла),
+/// значение печатается так же, как его показал бы `Console.PrintLine`. Выражение
+/// оборачивается в маленькую программу, поэтому ошибки называют место внутри `<eval>`.
+fn evaluate_expression(expression: &str) -> ExitCode {
+    let text = format!(
+        "module eval\n\nmay_block function void Main()\n{{\n    Console.PrintLine({expression})\n}}\n"
+    );
+    let mut source_files = vec![SourceFile::new("<eval>", text)];
+    program_checking::add_standard_library(&mut source_files);
+    let checked = program_checking::check_program(&source_files);
+    let mut has_errors = false;
+    for (source_file, diagnostics) in source_files.iter().zip(&checked.diagnostics) {
+        for diagnostic in diagnostics {
+            eprintln!("\n{}", diagnostic.render(source_file));
+            has_errors |= matches!(diagnostic.severity, Severity::Error);
+        }
+    }
+    if has_errors {
+        return ExitCode::FAILURE;
+    }
+    let files = program_checking::program_files(&source_files, &checked.parsed);
+    let lowered = lower_program(&files, &checked.program, &checked.typed);
+    for (source_file, diagnostics) in source_files.iter().zip(&lowered.diagnostics) {
+        for diagnostic in diagnostics {
+            eprintln!("\n{}", diagnostic.render(source_file));
+            has_errors = true;
+        }
+    }
+    if has_errors {
+        return ExitCode::FAILURE;
+    }
+    let Some(function) = lowered.module.function_by_name("eval.Main") else {
+        eprintln!("error: the expression did not produce a function to run");
+        return ExitCode::FAILURE;
+    };
+    let mut machine = Machine::new(&lowered.module);
+    let outcome = machine.call(function, Vec::new());
+    if let Some(exit_code) = print_to_standard_output(machine.output()) {
+        return exit_code;
+    }
+    match outcome {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(trap) => {
+            eprintln!("the expression stopped: {trap}{}", place(&machine));
+            ExitCode::from(TRAP_EXIT_CODE as u8)
         }
     }
 }
@@ -481,6 +560,15 @@ enum ProgramOutput {
     Documentation {
         output: String,
     },
+    /// Подпись, описание и место объявления (`flick describe`).
+    Describe {
+        name: String,
+        as_json: bool,
+    },
+    /// Поиск по именам и описаниям (`flick search`).
+    Search {
+        words: Vec<String>,
+    },
     /// Перевести в IR и посчитать память каждого региона (`flick memory`).
     Memory,
     /// Перевести в IR и выполнить функцию.
@@ -615,10 +703,37 @@ fn run_on_program(path: &str, output_kind: &ProgramOutput) -> ExitCode {
             }
         };
     }
+    if let ProgramOutput::Describe { name, as_json } = output_kind {
+        // Справка доступна и при ошибках в программе: она по тексту объявлений.
+        let (text, found) = reference::describe(&source_files, &checked.parsed, name, *as_json);
+        if let Some(exit_code) = print_to_standard_output(&text) {
+            return exit_code;
+        }
+        if !found {
+            eprintln!(
+                "error: no declaration named `{name}` in the program or the standard library"
+            );
+            return ExitCode::from(2);
+        }
+        return ExitCode::SUCCESS;
+    }
+    if let ProgramOutput::Search { words } = output_kind {
+        let (text, count) = reference::search(&source_files, &checked.parsed, words);
+        if let Some(exit_code) = print_to_standard_output(&text) {
+            return exit_code;
+        }
+        if count == 0 {
+            eprintln!("nothing found for `{}`", words.join(" "));
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     let output = match output_kind {
         ProgramOutput::DiagnosticsOnly
         | ProgramOutput::DiagnosticsJson
         | ProgramOutput::Documentation { .. }
+        | ProgramOutput::Describe { .. }
+        | ProgramOutput::Search { .. }
         | ProgramOutput::Ir { .. }
         | ProgramOutput::Gpu { .. }
         | ProgramOutput::Memory
