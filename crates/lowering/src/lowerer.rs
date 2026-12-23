@@ -58,6 +58,8 @@ pub(crate) struct FunctionState {
     pub(crate) regions: Vec<OpenRegion>,
     /// Тип результата функции (уже с подставленными параметрами типа).
     pub(crate) return_type: Type,
+    /// Тело `test`/`benchmark`: `try` при ошибке печатает место и проваливает проверку.
+    pub(crate) is_check: bool,
     /// `this` метода `cleanup`, тело которого строится: в конце освобождаются его части.
     pub(crate) cleanup_this: Option<SymbolId>,
     /// Части разбираемого значения под `_` в забирающем `match`: их освобождают после
@@ -96,6 +98,7 @@ impl FunctionState {
             loops: Vec::new(),
             regions: Vec::new(),
             return_type,
+            is_check: false,
             cleanup_this: None,
             wildcard_parts: None,
             group: None,
@@ -457,6 +460,7 @@ impl<'a> Lowerer<'a> {
                 loops: Vec::new(),
                 regions: Vec::new(),
                 return_type: constant_type.clone(),
+                is_check: false,
                 cleanup_this: None,
                 wildcard_parts: None,
                 group: None,
@@ -641,6 +645,10 @@ impl<'a> Lowerer<'a> {
             loops: Vec::new(),
             regions: Vec::new(),
             return_type,
+            is_check: matches!(
+                declaration.kind,
+                syntax_tree::FunctionKind::Test | syntax_tree::FunctionKind::Benchmark
+            ),
             cleanup_this: None,
             wildcard_parts: None,
             group: None,

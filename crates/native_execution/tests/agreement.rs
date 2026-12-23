@@ -237,6 +237,52 @@ fn the_example_program() {
 }
 
 #[test]
+fn try_wraps_the_error_into_the_functions_single_variant() {
+    let module = compile_one(&[
+        "enum FileError",
+        "{",
+        "    Missing",
+        "}",
+        "enum LoadError",
+        "{",
+        "    File(FileError)",
+        "}",
+        "function Result<int32, FileError> Read(boolean present)",
+        "{",
+        "    return present ? ok(5) : error(FileError.Missing)",
+        "}",
+        "function Result<int32, LoadError> Load(boolean present)",
+        "{",
+        "    let value = try Read(present)",
+        "    return ok(value * 2)",
+        "}",
+        "function int32 Check(boolean present)",
+        "{",
+        "    match (Load(present))",
+        "    {",
+        "        Ok(value) => return value",
+        "        Error(LoadError.File(_)) => return -1",
+        "    }",
+        "}",
+    ]);
+    for flag in [true, false] {
+        assert_eq!(
+            assert_agreement(&module, "game.Check", &[vec![Value::Boolean(flag)]]),
+            1
+        );
+    }
+    // Ошибка обёрнута именно в LoadError.File: вложенный шаблон совпал.
+    let mut machine = Machine::new(&module);
+    let check = module.function_by_name("game.Check").expect("функция есть");
+    assert_eq!(
+        machine
+            .call(check, vec![Value::Boolean(false)])
+            .expect("без остановки"),
+        Value::Integer(-1)
+    );
+}
+
+#[test]
 fn pattern_in_condition_and_let_else_bind_names() {
     let module = compile_one(&[
         "function Option<int32> Find(boolean present, int32 value)",

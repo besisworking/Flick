@@ -75,6 +75,10 @@ impl Checker<'_> {
             }
         }
         self.current_return_type = signature.return_type.clone();
+        self.current_is_check = matches!(
+            declaration.kind,
+            syntax_tree::FunctionKind::Test | syntax_tree::FunctionKind::Benchmark
+        );
         if declaration
             .effects
             .iter()
