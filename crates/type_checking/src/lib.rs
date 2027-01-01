@@ -59,6 +59,8 @@ pub struct TypedProgram {
     /// `try`, который сам оборачивает пришедшую ошибку в единственный вариант ошибки
     /// функции: место `try` → номер варианта.
     pub try_wrappings: BTreeMap<Location, usize>,
+    /// `frame.NewArray<T>(count)` без заполнителя: массив заполняется нулями типа `T`.
+    pub zero_filled_arrays: BTreeSet<Location>,
     /// Имена параметров типа — для показа типов людям.
     pub type_parameter_names: HashMap<TypeParameter, String>,
     /// Поля структур в порядке объявления.

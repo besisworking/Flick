@@ -1119,6 +1119,15 @@ impl Lowerer<'_> {
         {
             return self.lower_vector_literal(state, *primitive, fields, expression);
         }
+        // Типизированный литерал `uint8{200}`: одно значение, в IR это просто оно.
+        if let Type::Primitive(primitive) = &value_type
+            && !primitive.is_vector()
+        {
+            let Some(field) = fields.first() else {
+                return unsupported(expression.span, "an empty typed literal");
+            };
+            return self.lower_expression(state, &field.value);
+        }
         let Type::Named { symbol, .. } = &value_type else {
             return unsupported(expression.span, "this value literal");
         };
@@ -1134,13 +1143,25 @@ impl Lowerer<'_> {
         };
         let mut values: Vec<Option<ValueId>> = vec![None; declared.len()];
         // Значения вычисляются в порядке записи: так видно в тексте.
+        let field_index = |name: &str| {
+            declared
+                .iter()
+                .position(|info| info.name.as_deref() == Some(name))
+        };
         for (position, field) in fields.iter().enumerate() {
             let index = match &field.name {
-                Some(name) => declared
-                    .iter()
-                    .position(|info| info.name.as_deref() == Some(name.text.as_str()))
-                    .unwrap_or(position),
-                None => position,
+                Some(name) => field_index(&name.text).unwrap_or(position),
+                None => {
+                    // Сокращение `Point{x, y}`: проверка типов записала поле на месте значения.
+                    let location = name_resolution::Location {
+                        file: state.file,
+                        span: field.value.span,
+                    };
+                    match self.typed.field_targets.get(&location) {
+                        Some((_, name)) => field_index(name).unwrap_or(position),
+                        None => position,
+                    }
+                }
             };
             let lowered = self.lower_expression(state, &field.value)?;
             if index < values.len() {
@@ -2689,11 +2710,28 @@ impl Lowerer<'_> {
             type_checking::FieldInfo::new(Some("initial".to_string()), Type::Error),
         ];
         let ordered = order_arguments(arguments, &parameters);
-        let [Some(count), Some(initial)] = ordered.as_slice() else {
-            return unsupported(expression.span, "`NewArray` with missing values");
+        let Some(count) = ordered[0] else {
+            return unsupported(expression.span, "`NewArray` without a count");
         };
         let count = self.lower_expression(state, &count.value)?;
-        let initial = self.lower_expression(state, &initial.value)?;
+        let initial = if let Some(initial) = ordered[1] {
+            self.lower_expression(state, &initial.value)?
+        } else {
+            // `NewArray<T>(count)` без заполнителя: нули типа `T`.
+            let location = name_resolution::Location {
+                file: state.file,
+                span: expression.span,
+            };
+            if !self.typed.zero_filled_arrays.contains(&location) {
+                return unsupported(expression.span, "`NewArray` with missing values");
+            }
+            let ok = self.result_variant(result, "Ok");
+            let array_type = self.module.enums[result.0].variants[ok].payload[0].clone();
+            let IrType::Array(element) = array_type else {
+                return unsupported(expression.span, "`NewArray` without an array");
+            };
+            self.zero_value(state, &element, expression.span)?
+        };
         Ok(self.append(
             state,
             Operation::RegionAllocateArray {

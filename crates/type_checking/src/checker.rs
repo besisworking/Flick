@@ -194,6 +194,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) template_allowed_at: Option<Span>,
     /// Тексты со значениями в аргументах `Text` (`TypedProgram::temporary_texts`).
     pub(crate) temporary_texts: BTreeSet<Location>,
+    /// `frame.NewArray<T>(count)` без заполнителя: массив заполняется нулями типа `T`.
+    pub(crate) zero_filled_arrays: BTreeSet<Location>,
     pub(crate) library: LibraryTypes,
     /// Типы локальных имён: параметров, переменных, переменных циклов и шаблонов.
     pub(crate) local_types: HashMap<SymbolId, Type>,
@@ -273,6 +275,7 @@ impl<'a> Checker<'a> {
             type_parameter_contracts: HashMap::new(),
             template_allowed_at: None,
             temporary_texts: BTreeSet::new(),
+            zero_filled_arrays: BTreeSet::new(),
             library: LibraryTypes::default(),
             local_types: HashMap::new(),
             local_access: HashMap::new(),
@@ -699,6 +702,7 @@ impl<'a> Checker<'a> {
             field_targets: self.field_targets,
             call_type_arguments: self.call_type_arguments,
             try_wrappings: self.try_wrappings,
+            zero_filled_arrays: self.zero_filled_arrays,
             type_parameter_names: self.type_parameter_names,
             struct_fields: self.struct_fields,
             enum_variants: self.enum_variants,

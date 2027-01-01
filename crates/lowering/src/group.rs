@@ -925,8 +925,8 @@ impl Lowerer<'_> {
     }
 
     /// Нулевое значение типа: числа — 0, `boolean` — `false`, у перечисления — первый
-    /// вариант с нулями.
-    fn zero_value(
+    /// вариант с нулями. Используется и `NewArray<T>(count)` без заполнителя.
+    pub(crate) fn zero_value(
         &mut self,
         state: &mut FunctionState,
         value_type: &IrType,

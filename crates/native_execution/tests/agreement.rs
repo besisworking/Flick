@@ -237,6 +237,77 @@ fn the_example_program() {
 }
 
 #[test]
+fn typed_literals_shorthand_fields_and_zero_filled_arrays() {
+    let module = compile_one(&[
+        "struct Point",
+        "{",
+        "    float32 x",
+        "    float32 y",
+        "}",
+        "function float32 Typed()",
+        "{",
+        "    let b = uint8{200}",
+        "    let f = float64{1.5}",
+        "    return float32.From(b) + float32.FromNearest(f)",
+        "}",
+        "function float32 Shorthand(float32 x, float32 y)",
+        "{",
+        "    let p = Point{y, x}",
+        "    return p.x * 10.0 + p.y",
+        "}",
+        "function int32 ZeroNumbers()",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        var values = match (frame.NewArray<uint8>(3))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1",
+        "        }",
+        "        return int32.From(values[0]) + int32.From(values[2])",
+        "    }",
+        "}",
+        "function boolean ZeroBools()",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        var flags = match (frame.NewArray<boolean>(2))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return true",
+        "        }",
+        "        return flags[0]",
+        "    }",
+        "}",
+    ]);
+    assert_eq!(assert_agreement(&module, "game.Typed", &[Vec::new()]), 1);
+    assert_eq!(
+        assert_agreement(&module, "game.ZeroNumbers", &[Vec::new()]),
+        1
+    );
+    assert_eq!(
+        assert_agreement(&module, "game.ZeroBools", &[Vec::new()]),
+        1
+    );
+    let pairs = [
+        vec![Value::Float(3.0), Value::Float(4.0)],
+        vec![Value::Float(0.0), Value::Float(9.0)],
+    ];
+    assert_eq!(assert_agreement(&module, "game.Shorthand", &pairs), 2);
+    // Сокращение — по имени: `Point{y, x}` кладёт x в поле x, y в поле y.
+    let mut machine = Machine::new(&module);
+    let shorthand = module
+        .function_by_name("game.Shorthand")
+        .expect("функция есть");
+    assert_eq!(
+        machine
+            .call(shorthand, vec![Value::Float(3.0), Value::Float(4.0)])
+            .expect("без остановки"),
+        Value::Float(34.0)
+    );
+}
+
+#[test]
 fn try_wraps_the_error_into_the_functions_single_variant() {
     let module = compile_one(&[
         "enum FileError",

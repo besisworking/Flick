@@ -1588,6 +1588,7 @@ impl Checker<'_> {
                 Some(format!("call a function of `{type_name}` that creates it, or make its fields `public`")),
             );
         }
+        let mut scalar_primitive = None;
         let field_list: Vec<FieldInfo> =
             if let Some(fields) = self.struct_fields.get(&target_symbol) {
                 fields.clone()
@@ -1604,6 +1605,15 @@ impl Checker<'_> {
                         )
                     })
                     .collect()
+            } else if let Some(primitive) =
+                self.primitive_of_symbol(target_symbol).filter(|primitive| {
+                    primitive.is_integer()
+                        || matches!(primitive, Primitive::Float32 | Primitive::Float64)
+                })
+            {
+                // Типизированный литерал `uint8{200}`, `float64{1.5}` — как у `distinct`.
+                scalar_primitive = Some(primitive);
+                vec![FieldInfo::new(None, Type::Primitive(primitive))]
             } else {
                 let help = self
                     .enum_variants
@@ -1619,6 +1629,36 @@ impl Checker<'_> {
                 return Type::Error;
             };
         let is_distinct = self.distinct_bases.contains_key(&target_symbol);
+
+        // Сокращение полей `Point{x, y}`: голое имя, совпадающее с именем поля, — `x: x`.
+        // У типов с одним полем позиционная запись остаётся (`Meters{value}`).
+        let shorthand: Vec<Argument>;
+        let fields: &[Argument] = if !is_distinct
+            && field_list.len() > 1
+            && fields.iter().any(|field| field.name.is_none())
+        {
+            shorthand = fields
+                .iter()
+                .map(|field| {
+                    if field.name.is_none()
+                        && let ExpressionKind::Name(name) = &field.value.kind
+                        && field_list
+                            .iter()
+                            .any(|info| info.name.as_deref() == Some(name.text.as_str()))
+                    {
+                        return Argument {
+                            name: Some(name.clone()),
+                            value: field.value.clone(),
+                            is_split: field.is_split,
+                        };
+                    }
+                    field.clone()
+                })
+                .collect();
+            &shorthand
+        } else {
+            fields
+        };
 
         let all_positional = fields.iter().all(|field| field.name.is_none());
         let mut assigned: Vec<Option<&Argument>> = vec![None; field_list.len()];
@@ -1760,6 +1800,9 @@ impl Checker<'_> {
                 })
                 .collect();
             self.check_contracts(&values, span, type_name);
+        }
+        if let Some(primitive) = scalar_primitive {
+            return Type::Primitive(primitive);
         }
         Type::Named {
             symbol: target_symbol,
