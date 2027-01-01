@@ -84,6 +84,20 @@ fn upgrade_rewrites_self_assignment_to_compound() {
 }
 
 #[test]
+fn upgrade_rewrites_boolean_match_to_conditional() {
+    let main = "module game\n\npublic function int32 Pick(boolean flag, int32 a, int32 b)\n{\n    return match (flag)\n    {\n        true => a\n        false => b\n    }\n}\n";
+    let folder = program_folder("upgrade-match", &[("main.flick", main)]);
+    let (_, errors, status) = run_flick(&folder, &["fix", "--upgrade"]);
+    assert_eq!(status, 0, "{errors}");
+    let text = std::fs::read_to_string(folder.join("main.flick")).unwrap();
+    let (_, errors, check_status) = run_flick(&folder, &["check"]);
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(text.contains("flag ? a : b"), "{text}");
+    assert!(!text.contains("match"), "{text}");
+    assert_eq!(check_status, 0, "после кодмода проверка проходит: {errors}");
+}
+
+#[test]
 fn upgrade_leaves_side_effecting_places_alone() {
     // `values[Next()] = values[Next()] + 1`: место с вызовом — составное присваивание
     // вычислило бы его один раз вместо двух, поэтому кодмод его не трогает.

@@ -2144,7 +2144,7 @@ fn fix_files(path: &str, dry_run: bool, upgrade: bool) -> ExitCode {
                 }
                 let place = source_files[target].locate(edit.span.start);
                 report.push_str(&format!(
-                    "{}:{}: upgrade to compound assignment\n",
+                    "{}:{}: upgrade to canonical syntax\n",
                     names[target], place.line
                 ));
                 chosen[target].push(edit);
