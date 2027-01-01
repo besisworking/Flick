@@ -1,6 +1,7 @@
 module compiler.parser
 
 import compiler.lexer.Keyword
+import compiler.lexer.Severity
 import compiler.lexer.Token
 import compiler.lexer.TokenKind
 import compiler.syntax.AssemblyOperandKind
@@ -432,6 +433,11 @@ extend Parser
     function Result<index, ParseAbort> ParseExpressionOrAssignment(exclusive this)
     {
         let expression = try this.ParseExpression()
+        // `x++` / `x--` привычного ввода — команда `x += 1` / `x -= 1` с предупреждением.
+        if (this.At(TokenKind.PlusPlus) || this.At(TokenKind.MinusMinus))
+        {
+            return this.ParseIncrement(expression)
+        }
         let target = this.nodes[expression]
         let compound = this.PeekCompoundAssignment()
         if (compound.IsNone() && !this.At(TokenKind.Assign))
@@ -474,6 +480,52 @@ extend Parser
         assignment.first = expression
         assignment.second = value
         return ok(this.Push(assignment))
+    }
+
+    /// `x++` / `x--`: узел `Increment` (печатается как `x += 1`), предупреждение с правкой.
+    function Result<index, ParseAbort> ParseIncrement(exclusive this, index expression)
+    {
+        let target = this.nodes[expression]
+        let sign = this.Advance()
+        mutable BinaryOperator operator = BinaryOperator.Add
+        mutable Text signText = "+"
+        if (sign.kind == TokenKind.MinusMinus)
+        {
+            operator = BinaryOperator.Subtract
+            signText = "-"
+        }
+        let start = target.start
+        let end = sign.end
+        match (target.kind)
+        {
+            Name => {}
+            Member => {}
+            Index => {}
+            _ => this.Report("cannot-assign",
+                start,
+                target.end,
+                "cannot assign to this expression",
+                "only a variable, a field or an element can be assigned to"
+            )
+        }
+        let textStart = this.messageText.ByteCount()
+        let _ = this.messageText.Append("Flick uses `")
+        let _ = this.messageText.Append(this.source.Part(target.start, target.end))
+        let _ = this.messageText.Append(" ")
+        let _ = this.messageText.Append(signText)
+        let _ = this.messageText.Append("= 1`, not `")
+        let _ = this.messageText.Append(this.source.Part(start, end))
+        let _ = this.messageText.Append("`")
+        this.AddMessage("c-style-increment",
+            Severity.Warning,
+            start,
+            end,
+            textStart,
+            "write it as a compound assignment"
+        )
+        var increment = Blank(NodeKind.Increment(operator), start, end)
+        increment.first = expression
+        return ok(this.Push(increment))
     }
 
     // ----- Условия и циклы -----

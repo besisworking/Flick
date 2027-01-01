@@ -191,4 +191,5 @@ diagnostic_codes! {
     NOT_SUPPORTED_YET = "not-supported-yet",
     CONSTANT_EVALUATION = "constant-evaluation",
     LET_ELSE_MUST_LEAVE = "let-else-must-leave",
+    C_STYLE_INCREMENT = "c-style-increment",
 }

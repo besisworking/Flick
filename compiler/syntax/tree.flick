@@ -214,6 +214,8 @@ public enum NodeKind
     /// `first` — куда, `second` — что; `operator` — операция составного присваивания
     /// (`x += y`) или `None` у обычного `x = y`.
     Assignment(Option<BinaryOperator> operator)
+    /// `x++` / `x--` привычного ввода: `first` — куда; печатается как `x += 1` / `x -= 1`.
+    Increment(BinaryOperator operator)
     /// `first` — выражение.
     ExpressionStatement
     /// `first` — условие, `second` — блок, `third` — `else`: `If` или `Block`, или нет.

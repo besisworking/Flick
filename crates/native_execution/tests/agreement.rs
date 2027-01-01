@@ -21,11 +21,13 @@ fn compile(files: &[(&str, &str)]) -> Module {
         .collect();
     let parsed: Vec<parser::ParsedFile> = source_files.iter().map(parser::parse).collect();
     for file in &parsed {
-        assert!(
-            file.diagnostics.is_empty(),
-            "syntax errors: {:?}",
-            file.diagnostics
-        );
+        // Предупреждения разбора (привычный ввод) не мешают сверке — только ошибки.
+        let syntax_errors: Vec<_> = file
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == diagnostics::Severity::Error)
+            .collect();
+        assert!(syntax_errors.is_empty(), "syntax errors: {syntax_errors:?}");
     }
     let program_files: Vec<ProgramFile> = source_files
         .iter()
@@ -234,6 +236,35 @@ fn the_example_program() {
         &integers(&[-5, 0, 1, 2, 10, 1000, 100_000]),
     );
     assert_eq!(compared, 7);
+}
+
+#[test]
+fn c_style_increment_desugars_to_compound_assignment() {
+    let module = compile_one(&[
+        "function int32 Inc()",
+        "{",
+        "    var x = 5",
+        "    x++",
+        "    x--",
+        "    x++",
+        "    return x",
+        "}",
+        "function int32 Dec(int32 start)",
+        "{",
+        "    var x = start",
+        "    x--",
+        "    x--",
+        "    return x",
+        "}",
+    ]);
+    assert_eq!(assert_agreement(&module, "game.Inc", &[Vec::new()]), 1);
+    assert!(assert_agreement(&module, "game.Dec", &integers(&[0, 5, 100, -7])) > 2);
+    let mut machine = Machine::new(&module);
+    let inc = module.function_by_name("game.Inc").expect("функция есть");
+    assert_eq!(
+        machine.call(inc, Vec::new()).expect("без остановки"),
+        Value::Integer(6)
+    );
 }
 
 #[test]

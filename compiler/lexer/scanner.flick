@@ -848,9 +848,19 @@ extend Scanner
         {
             found = Option.Some(TokenKind.Dot)
         }
+        else if (byte == 0x2B && next == 0x2B)
+        {
+            found = Option.Some(TokenKind.PlusPlus)
+            length = 2
+        }
         else if (byte == 0x2B)
         {
             found = Option.Some(TokenKind.Plus)
+        }
+        else if (byte == 0x2D && next == 0x2D)
+        {
+            found = Option.Some(TokenKind.MinusMinus)
+            length = 2
         }
         else if (byte == 0x2D)
         {
