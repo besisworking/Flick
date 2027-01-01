@@ -687,6 +687,11 @@ extend TreePrinter
                     this.WriteType(fieldNode.first)
                     this.Write(" ")
                     this.WriteNodeText(fieldNode.second)
+                    if (fieldNode.third != NoNode)
+                    {
+                        this.Write(" = ")
+                        this.WriteExpression(fieldNode.third, false)
+                    }
                     this.EndLine()
                     field = fieldNode.next
                 }

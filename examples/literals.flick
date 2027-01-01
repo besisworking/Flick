@@ -35,9 +35,25 @@ public function int32 Zeroed()
     }
 }
 
+/// Значения полей по умолчанию (синтаксис 1.2): константа в объявлении структуры;
+/// такое поле можно не писать в литерале.
+public struct Body
+{
+    public float32 x
+    public float32 mass = 1.0
+    public int32 hits = 0
+}
+
+public function float32 Defaults()
+{
+    let b = Body{x: 5.0}
+    return b.x + b.mass + float32.FromNearest(b.hits)
+}
+
 test LiteralsWork
 {
     Test.ExpectEqual(Typed(), 201.5)
     Test.ExpectEqual(Sum(3.0, 4.0), 7.0)
     Test.ExpectEqual(Zeroed(), 0)
+    Test.ExpectEqual(Defaults(), 6.0)
 }

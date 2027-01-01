@@ -162,6 +162,9 @@ pub struct FieldDeclaration {
     pub is_public: bool,
     pub type_reference: TypeReference,
     pub name: Name,
+    /// `float32 mass = 1.0` (синтаксис 1.2): значение по умолчанию — константа;
+    /// такое поле можно не писать в литерале значения.
+    pub default: Option<Expression>,
     pub span: Span,
 }
 

@@ -379,7 +379,7 @@ fn value_literals_name_every_field() {
     assert_eq!(
         analysis.messages_with_help(),
         vec![
-            "error: missing field `z` in `Vector3` (help: Flick has no default values: every field is written)",
+            "error: missing field `z` in `Vector3` (help: write every field, or give a field a default: `float32 mass = 1.0`)",
             "error: `Vector3` has no field `w`",
             "error: field `x` is given twice",
             "error: values without field names are only for types with one field \

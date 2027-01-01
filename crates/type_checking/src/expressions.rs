@@ -1742,6 +1742,13 @@ impl Checker<'_> {
         let mut missing = Vec::new();
         for (info, field) in field_list.iter().zip(&assigned) {
             let Some(field) = field else {
+                // Поле со значением по умолчанию можно не писать.
+                if info.name.as_ref().is_some_and(|name| {
+                    self.field_defaults
+                        .contains_key(&(target_symbol, name.clone()))
+                }) {
+                    continue;
+                }
                 missing.push(info.name.clone().unwrap_or_else(|| "value".to_string()));
                 continue;
             };
@@ -1772,7 +1779,10 @@ impl Checker<'_> {
                 codes::INVALID_VALUE_LITERAL,
                 span,
                 message,
-                Some("Flick has no default values: every field is written".to_string()),
+                Some(
+                    "write every field, or give a field a default: `float32 mass = 1.0`"
+                        .to_string(),
+                ),
             );
         }
 

@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use diagnostics::Diagnostic;
 use name_resolution::{Location, ProgramFile, ResolvedProgram, SymbolId};
+use source_files::FileId;
 
 pub use checker::{FieldInfo, Signature, VariantInfo};
 pub use group_sharing::GroupPlan;
@@ -65,6 +66,8 @@ pub struct TypedProgram {
     pub type_parameter_names: HashMap<TypeParameter, String>,
     /// Поля структур в порядке объявления.
     pub struct_fields: HashMap<SymbolId, Vec<FieldInfo>>,
+    /// Значения полей по умолчанию: (структура, поле) → файл и выражение-константа.
+    pub field_defaults: HashMap<(SymbolId, String), (FileId, syntax_tree::Expression)>,
     /// Варианты перечислений (включая встроенный `Option`) в порядке объявления.
     pub enum_variants: HashMap<SymbolId, Vec<VariantInfo>>,
     /// Сигнатуры функций, задач и методов из `extend`.
