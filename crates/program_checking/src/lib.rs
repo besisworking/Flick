@@ -12,6 +12,9 @@ use source_files::{FileId, SourceFile};
 use type_checking::{TypedProgram, check_types};
 
 mod fixes;
+mod upgrade;
+
+pub use upgrade::canonical_upgrades;
 
 /// Проверенная программа: деревья файлов, имена, типы и сообщения каждого файла.
 pub struct CheckedProgram {

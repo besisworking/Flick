@@ -57,10 +57,12 @@ Usage:
                          for a person or an AI writing Flick code
   flick new <name>       create a program folder <name> with a first module and
                          AGENTS.md (the language card and the commands to use)
-  flick fix [--dry-run] <path>
+  flick fix [--dry-run] [--upgrade] <path>
                          apply the ready fixes of the messages (naming style, missing
                          or unused `import`, missing effects), up to 5 rounds;
-                         --dry-run only prints what would change
+                         --dry-run only prints what would change;
+                         --upgrade also brings code to the canonical style (`x = x + y`
+                         becomes `x += y`)
   flick names <path>     print what every name in the program refers to
   flick types <path>     print the type of every expression in the program
   flick build [-o <file>] <path>
@@ -171,8 +173,18 @@ fn main_on_a_large_stack() -> ExitCode {
             },
         ),
         [command, expression] if command == "eval" => evaluate_expression(expression),
-        [command, path] if command == "fix" => fix_files(path, false),
-        [command, flag, path] if command == "fix" && flag == "--dry-run" => fix_files(path, true),
+        [command, path] if command == "fix" => fix_files(path, false, false),
+        [command, flag, path] if command == "fix" && flag == "--dry-run" => {
+            fix_files(path, true, false)
+        }
+        [command, flag, path] if command == "fix" && flag == "--upgrade" => {
+            fix_files(path, false, true)
+        }
+        [command, flag, flag2, path]
+            if command == "fix" && flag == "--upgrade" && flag2 == "--dry-run" =>
+        {
+            fix_files(path, true, true)
+        }
         [command, path] if command == "types" => run_on_program(path, &ProgramOutput::Types),
         [command, path, output] if command == "gpu" => run_on_program(
             path,
@@ -2035,7 +2047,7 @@ fn edits_conflict(first: &TextEdit, second: &TextEdit) -> bool {
 /// `flick fix [--dry-run]`: применяет готовые правки сообщений по кругу (до 5 кругов).
 /// Каждый круг программа проверяется заново: эффекты поднимаются по цепочке вызовов,
 /// а одни правки открывают следующие. Конфликтующие замены ждут следующего круга.
-fn fix_files(path: &str, dry_run: bool) -> ExitCode {
+fn fix_files(path: &str, dry_run: bool, upgrade: bool) -> ExitCode {
     let file_paths = match collect_source_paths(Path::new(path)) {
         Ok(file_paths) => file_paths,
         Err(error) => {
@@ -2116,6 +2128,27 @@ fn fix_files(path: &str, dry_run: bool) -> ExitCode {
                     "{}:{}: {}\n",
                     names[file_index], place.line, fix.description
                 ));
+            }
+        }
+        // `--upgrade`: канонические кодмоды (`x = x + y` → `x += y`) поверх обычных правок.
+        if upgrade {
+            for (target, edit) in
+                program_checking::canonical_upgrades(&source_files, &checked.parsed)
+            {
+                if target >= names.len()
+                    || chosen[target]
+                        .iter()
+                        .any(|accepted| edits_conflict(accepted, &edit))
+                {
+                    continue;
+                }
+                let place = source_files[target].locate(edit.span.start);
+                report.push_str(&format!(
+                    "{}:{}: upgrade to compound assignment\n",
+                    names[target], place.line
+                ));
+                chosen[target].push(edit);
+                applied += 1;
             }
         }
         let mut changed_this_round = false;
