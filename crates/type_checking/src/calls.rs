@@ -913,6 +913,29 @@ impl Checker<'_> {
             .flatten()
     }
 
+    /// Можно ли заполнить значение нулями: числа, `boolean`, `index`, векторы и структуры
+    /// из них (и `distinct` над ними). Ресурсы, перечисления, текст, массивы — нельзя.
+    pub(crate) fn is_zeroable(&self, value_type: &Type) -> bool {
+        if self.is_resource(value_type) {
+            return false;
+        }
+        match value_type {
+            Type::Primitive(primitive) => !matches!(primitive, Primitive::Void),
+            Type::Named { symbol, arguments } => {
+                if let Some(base) = self.distinct_bases.get(symbol) {
+                    return self.is_zeroable(&base.substitute(*symbol, arguments));
+                }
+                if let Some(fields) = self.struct_fields.get(symbol) {
+                    return fields.iter().all(|field| {
+                        self.is_zeroable(&field.field_type.substitute(*symbol, arguments))
+                    });
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Сигнатура метода из `extend` или встроенного метода целых чисел.
     pub(crate) fn method_signature(&self, method: SymbolId, owner: SymbolId) -> Option<Signature> {
         if let Some(signature) = self.functions.get(&method) {
@@ -3120,9 +3143,32 @@ impl Checker<'_> {
             }
         }
 
+        // `frame.NewArray<T>(count)` без заполнителя: нули типа `T`, если тип нулиемый.
+        let zero_fill_element = (callee_name.ends_with(".NewArray")
+            && explicit_type_arguments.len() == 1)
+            .then(|| self.lower_type(&explicit_type_arguments[0]));
         let mut missing: Vec<String> = Vec::new();
         for (parameter, argument) in parameters.iter().zip(&assigned) {
             let Some(argument) = argument else {
+                if parameter.name.as_deref() == Some("initial")
+                    && let Some(element) = &zero_fill_element
+                {
+                    if self.is_zeroable(element) {
+                        self.zero_filled_arrays.insert(self.location(span));
+                        continue;
+                    }
+                    let message = format!(
+                        "`NewArray` without a filler needs a type that can be zeroed, not `{}`",
+                        self.describe(element)
+                    );
+                    self.error(
+                        codes::INVALID_ARGUMENTS,
+                        span,
+                        message,
+                        Some("give a filler: `NewArray(count, initial)`".to_string()),
+                    );
+                    continue;
+                }
                 missing.push(
                     parameter
                         .name
