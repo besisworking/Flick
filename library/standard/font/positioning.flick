@@ -317,12 +317,12 @@ realtime function index ClassOf(Array<uint8> bytes, TableSpan table, index class
         {
             return 0
         }
-        return index.From(Read16(bytes, table, classes + 6 + index.From(glyph - start) * 2))
+        return Read16(bytes, table, classes + 6 + index.From(glyph - start) * 2)
     }
     if (format == 2)
     {
         mutable index low = 0
-        mutable index high = index.From(Read16(bytes, table, classes + 2))
+        mutable index high = Read16(bytes, table, classes + 2)
         while (low < high) maximum_iterations 40
         {
             let middle = (low + high) / 2
@@ -339,7 +339,7 @@ realtime function index ClassOf(Array<uint8> bytes, TableSpan table, index class
             }
             else
             {
-                return index.From(Read16(bytes, table, range + 4))
+                return Read16(bytes, table, range + 4)
             }
         }
     }

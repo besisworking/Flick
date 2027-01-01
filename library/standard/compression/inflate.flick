@@ -557,7 +557,7 @@ function void FillFast(
     next[0] = 0
     for (let length in 1..LengthSlots)
     {
-        mutable uint32 shorter = uint32.From(counts[length - 1])
+        mutable uint32 shorter = counts[length - 1]
         if (length == 1)
         {
             shorter = 0
@@ -585,7 +585,7 @@ function void FillFast(
             }
             let entry = uint16.FromWrapping(uint32.FromWrapping(symbol) | length << 9)
             let step = index.From(uint32.From(1) << length)
-            mutable index place = index.From(reversed)
+            mutable index place = reversed
             while (place < FastEntries)
             {
                 fast[place] = entry
@@ -623,7 +623,7 @@ function uint32 Decode(
         let count = int32.From(counts[length])
         if (code - count < first)
         {
-            return uint32.From(symbols[index.FromWrapping(position + code - first)])
+            return symbols[index.FromWrapping(position + code - first)]
         }
         position += count
         first = (first + count) * 2

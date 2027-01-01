@@ -144,8 +144,8 @@ function Result<PngLayout, ImageError> ReadPngChunks(Array<uint8> bytes)
             hasHeader = true
             layout.width = bytes.ReadBigEndian32(data)
             layout.height = bytes.ReadBigEndian32(data + 4)
-            layout.depth = uint32.From(bytes[data + 8])
-            layout.colorType = uint32.From(bytes[data + 9])
+            layout.depth = bytes[data + 8]
+            layout.colorType = bytes[data + 9]
             if (bytes[data + 10] != 0 || bytes[data + 11] != 0)
             {
                 return error(ImageError.Damaged)
@@ -334,7 +334,7 @@ function uint32 RawSample(
     }
     if (layout.depth == 8)
     {
-        return uint32.From(rows[start + column * channels + channel])
+        return rows[start + column * channels + channel]
     }
     // 1, 2 или 4 бита: точки слева направо, от старших битов байта.
     let depth = index.From(layout.depth)

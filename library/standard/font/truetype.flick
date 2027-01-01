@@ -297,8 +297,8 @@ extend Font
         mutable index end = 0
         if (this.longOffsets)
         {
-            start = index.From(Unsigned32(this.bytes, this.offsets + at * 4))
-            end = index.From(Unsigned32(this.bytes, this.offsets + at * 4 + 4))
+            start = Unsigned32(this.bytes, this.offsets + at * 4)
+            end = Unsigned32(this.bytes, this.offsets + at * 4 + 4)
         }
         else
         {
@@ -533,7 +533,7 @@ realtime function boolean Fits(Array<uint8> bytes, index start, index count)
 /// Числа файла: старший байт первым.
 realtime function uint32 Unsigned16(Array<uint8> bytes, index start)
 {
-    return uint32.From(bytes.ReadBigEndian16(start))
+    return bytes.ReadBigEndian16(start)
 }
 
 realtime function int32 Signed16(Array<uint8> bytes, index start)

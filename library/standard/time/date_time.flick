@@ -114,7 +114,7 @@ public realtime compile_time function Option<int64> UnixNanosecondsOf(
         return Option.None
     }
     let month = int64.From(moment.month)
-    mutable int64 year = int64.From(moment.year)
+    mutable int64 year = moment.year
     mutable int64 monthFromMarch = month - 3
     if (month <= 2)
     {

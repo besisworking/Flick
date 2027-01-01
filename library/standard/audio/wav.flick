@@ -108,7 +108,7 @@ function Result<WaveLayout, AudioError> ReadWaveLayout(Array<uint8> bytes)
             {
                 return error(AudioError.Damaged)
             }
-            mutable uint32 encoding = uint32.From(bytes.ReadLittleEndian16(start))
+            mutable uint32 encoding = bytes.ReadLittleEndian16(start)
             if (encoding == 0xFFFE)
             {
                 // Расширенный вид: настоящий — первые два байта подвида.
@@ -116,12 +116,12 @@ function Result<WaveLayout, AudioError> ReadWaveLayout(Array<uint8> bytes)
                 {
                     return error(AudioError.Damaged)
                 }
-                encoding = uint32.From(bytes.ReadLittleEndian16(start + 24))
+                encoding = bytes.ReadLittleEndian16(start + 24)
             }
             layout.encoding = uint16.FromWrapping(encoding)
-            layout.channels = uint32.From(bytes.ReadLittleEndian16(start + 2))
+            layout.channels = bytes.ReadLittleEndian16(start + 2)
             layout.sampleRate = bytes.ReadLittleEndian32(start + 4)
-            layout.bitsPerSample = uint32.From(bytes.ReadLittleEndian16(start + 14))
+            layout.bitsPerSample = bytes.ReadLittleEndian16(start + 14)
             hasFormat = true
         }
         else if (kind == 0x61746164)

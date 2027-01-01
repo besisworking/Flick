@@ -141,7 +141,7 @@ realtime function VorbisBits PacketBits(OggPackets packets, index packet)
     mutable index start = 0
     if (packet > 0)
     {
-        start = index.From(packets.ends[packet - 1])
+        start = packets.ends[packet - 1]
     }
     return VorbisBits{
         data: packets.data,
@@ -451,7 +451,7 @@ function Result<index, AudioError> MeasureVorbisSetup(exclusive VorbisBits bits)
             mutable uint64 lookupValues = uint64.From(entries) * uint64.From(dimensions)
             if (lookup == 1)
             {
-                lookupValues = uint64.From(LatticeValues(entries, dimensions))
+                lookupValues = LatticeValues(entries, dimensions)
             }
             let values = uint64.From(entries) * uint64.From(dimensions)
             if (lookupValues > MostCodebookValues || values > MostCodebookValues)
@@ -557,7 +557,7 @@ function Result<Codebook, AudioError> ReadCodebook(shared Region work, exclusive
         mutable uint64 lookupValues = uint64.From(entries) * uint64.From(dimensions)
         if (lookup == 1)
         {
-            lookupValues = uint64.From(LatticeValues(entries, dimensions))
+            lookupValues = LatticeValues(entries, dimensions)
         }
         let total = uint64.From(entries) * uint64.From(dimensions)
         if (lookupValues > MostCodebookValues || total > MostCodebookValues)

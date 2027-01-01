@@ -528,7 +528,7 @@ impl Primitive {
     }
 
     /// Помещается ли каждое значение типа `self` в тип `target` без потерь.
-    pub(crate) fn converts_losslessly_to(self, target: Primitive) -> bool {
+    pub fn converts_losslessly_to(self, target: Primitive) -> bool {
         if self == target {
             return true;
         }

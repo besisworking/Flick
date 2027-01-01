@@ -286,7 +286,7 @@ function Match FindMatch(Deflater deflater, index position, index chainLimit)
         return best
     }
     let limit = (input.count - position).Minimum(LongestMatch)
-    mutable index candidate = index.From(deflater.head[HashAt(input, position)])
+    mutable index candidate = deflater.head[HashAt(input, position)]
     mutable index steps = 0
     while (candidate != 0 && steps < chainLimit)
     {
@@ -342,7 +342,7 @@ function void AddLiteral(exclusive Deflater deflater, uint8 byte)
 {
     let token = deflater.tokenCount
     deflater.tokenLengths[token] = 0
-    deflater.tokenValues[token] = uint16.From(byte)
+    deflater.tokenValues[token] = byte
     deflater.tokenCount = token + 1
     let symbol = index.From(byte)
     deflater.literalFrequencies[symbol] += 1
@@ -372,9 +372,9 @@ function uint32 DistanceCode(index distance)
     let place = distance - 1
     if (place < 256)
     {
-        return uint32.From(DistanceCodeOf[place])
+        return DistanceCodeOf[place]
     }
-    return uint32.From(DistanceCodeOf[256 + (place >> 7)])
+    return DistanceCodeOf[256 + (place >> 7)]
 }
 
 /// Номер строки `LengthBase` для длины повтора 3…258 (по `length - 3`).
@@ -799,7 +799,7 @@ function void BuildLengths(
     for (let symbol in 0..symbols)
     {
         lengths[symbol] = 0
-        weights[symbol] = uint64.From(frequencies[symbol])
+        weights[symbol] = frequencies[symbol]
         parents[symbol] = 0
         alive[symbol] = 0
         if (frequencies[symbol] > 0)
@@ -846,7 +846,7 @@ function void BuildLengths(
             mutable uint32 depth = 0
             while (node != root)
             {
-                node = index.From(parents[node])
+                node = parents[node]
                 depth += 1
             }
             lengths[symbol] = uint8.FromWrapping(depth.Minimum(limit))
@@ -938,7 +938,7 @@ function void BuildCodes(
     for (let slot in 1..nextCode.count)
     {
         code = (code + shorter) << 1
-        shorter = uint32.From(nextCode[slot])
+        shorter = nextCode[slot]
         nextCode[slot] = uint16.FromWrapping(code)
     }
     for (let symbol in 0..lengths.count)
