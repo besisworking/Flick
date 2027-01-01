@@ -57,7 +57,24 @@ impl Lowerer<'_> {
         state.builder.position = Some(source_position(state.file, expression.span.start));
         let result = self.lower_expression_here(state, expression);
         state.builder.position = outer;
-        result
+        let value = result?;
+        // Неявное расширение без потерь: узкое значение идёт в широкий тип.
+        let location = name_resolution::Location {
+            file: state.file,
+            span: expression.span,
+        };
+        if let Some(&target) = self.typed.widening_conversions.get(&location) {
+            let target_type = self.lower_type(&Type::Primitive(target), expression.span)?;
+            return Ok(self.append(
+                state,
+                Operation::Convert {
+                    value,
+                    mode: ConversionMode::Exact,
+                },
+                target_type,
+            ));
+        }
+        Ok(value)
     }
 
     fn lower_expression_here(

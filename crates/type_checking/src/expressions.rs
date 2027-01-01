@@ -46,10 +46,26 @@ impl Checker<'_> {
         expected: &Type,
     ) -> Type {
         let actual = self.check_expression(expression, Some(expected));
-        if !actual.is_compatible_with(expected) {
+        if !actual.is_compatible_with(expected)
+            && !self.note_widening(expression.span, &actual, expected)
+        {
             self.report_type_mismatch(expression.span, expected, &actual);
         }
         actual
+    }
+
+    /// Неявное расширение без потерь: узкий примитив идёт в широкий примитив. Записывает
+    /// целевой тип на месте выражения (lowering вставит `Convert Exact`). Не для `distinct`
+    /// и не для вывода параметров типа — только конкретные примитивы.
+    pub(crate) fn note_widening(&mut self, span: Span, actual: &Type, expected: &Type) -> bool {
+        if let (Type::Primitive(from), Type::Primitive(to)) = (actual, expected)
+            && from != to
+            && from.converts_losslessly_to(*to)
+        {
+            self.widening_conversions.insert(self.location(span), *to);
+            return true;
+        }
+        false
     }
 
     fn check_expression_kind(&mut self, expression: &Expression, expected: Option<&Type>) -> Type {
@@ -1064,9 +1080,14 @@ impl Checker<'_> {
                     let right_type = self.check_expression(right, Some(&left_type));
                     (left_type, right_type)
                 };
-                let Some(operand_type) =
-                    self.common_operand_type(symbol, &left_type, &right_type, span)
-                else {
+                let Some(operand_type) = self.common_operand_type(
+                    symbol,
+                    &left_type,
+                    &right_type,
+                    Some(left.span),
+                    Some(right.span),
+                    span,
+                ) else {
                     return Type::Error;
                 };
                 let is_supported = match operator {
@@ -1084,9 +1105,14 @@ impl Checker<'_> {
             }
             Operator::Equal | Operator::NotEqual => {
                 let (left_type, right_type) = self.check_operands(left, right, None);
-                if let Some(operand_type) =
-                    self.common_operand_type(symbol, &left_type, &right_type, span)
-                    && !self.supports_equality(&operand_type)
+                if let Some(operand_type) = self.common_operand_type(
+                    symbol,
+                    &left_type,
+                    &right_type,
+                    Some(left.span),
+                    Some(right.span),
+                    span,
+                ) && !self.supports_equality(&operand_type)
                 {
                     self.report_operator_not_supported(symbol, &operand_type, span);
                 }
@@ -1097,9 +1123,14 @@ impl Checker<'_> {
             | Operator::Greater
             | Operator::GreaterOrEqual => {
                 let (left_type, right_type) = self.check_operands(left, right, None);
-                if let Some(operand_type) =
-                    self.common_operand_type(symbol, &left_type, &right_type, span)
-                    && !operand_type.is_error()
+                if let Some(operand_type) = self.common_operand_type(
+                    symbol,
+                    &left_type,
+                    &right_type,
+                    Some(left.span),
+                    Some(right.span),
+                    span,
+                ) && !operand_type.is_error()
                     && !self.supports_ordering(&operand_type)
                 {
                     self.report_operator_not_supported(symbol, &operand_type, span);
@@ -1113,8 +1144,14 @@ impl Checker<'_> {
                     _ => None,
                 };
                 let (left_type, right_type) = self.check_operands(left, right, bound_hint.as_ref());
-                let Some(bound) = self.common_operand_type(symbol, &left_type, &right_type, span)
-                else {
+                let Some(bound) = self.common_operand_type(
+                    symbol,
+                    &left_type,
+                    &right_type,
+                    Some(left.span),
+                    Some(right.span),
+                    span,
+                ) else {
                     return Type::Error;
                 };
                 if !bound.is_error() && !self.is_integer(&bound) {
@@ -1195,10 +1232,21 @@ impl Checker<'_> {
             return;
         }
         let right_type = self.check_expression(value, Some(target_type));
-        let Some(operand_type) = self.common_operand_type(symbol, target_type, &right_type, span)
-        else {
+        let Some(operand_type) = self.common_operand_type(
+            symbol,
+            target_type,
+            &right_type,
+            None,
+            Some(value.span),
+            span,
+        ) else {
             return;
         };
+        // Результат операции записывается обратно в место: он обязан подходить его типу.
+        if !operand_type.is_error() && !operand_type.is_compatible_with(target_type) {
+            self.report_type_mismatch(span, target_type, &operand_type);
+            return;
+        }
         let is_supported = match operator {
             Operator::BitwiseAnd | Operator::BitwiseOr | Operator::BitwiseXor => {
                 self.is_integer(&operand_type)
@@ -1299,6 +1347,8 @@ impl Checker<'_> {
         symbol: &str,
         left: &Type,
         right: &Type,
+        left_span: Option<Span>,
+        right_span: Option<Span>,
         span: Span,
     ) -> Option<Type> {
         if left.is_error() {
@@ -1306,6 +1356,21 @@ impl Checker<'_> {
         }
         if right.is_error() || left.is_compatible_with(right) {
             return Some(left.clone());
+        }
+        // Расширение без потерь: узкий операнд расширяется до широкого.
+        if let (Type::Primitive(from), Type::Primitive(to)) = (left, right) {
+            if from.converts_losslessly_to(*to) {
+                if let Some(at) = left_span {
+                    self.widening_conversions.insert(self.location(at), *to);
+                }
+                return Some(right.clone());
+            }
+            if to.converts_losslessly_to(*from) {
+                if let Some(at) = right_span {
+                    self.widening_conversions.insert(self.location(at), *from);
+                }
+                return Some(left.clone());
+            }
         }
         let message = format!(
             "`{symbol}` needs both sides of the same type, found `{}` and `{}`",
@@ -1316,7 +1381,10 @@ impl Checker<'_> {
             codes::OPERAND_TYPES_DIFFER,
             span,
             message,
-            Some("Flick has no implicit conversions; convert one side explicitly".to_string()),
+            Some(
+                "no lossless common type; convert one side explicitly with `From`/`FromChecked`"
+                    .to_string(),
+            ),
         );
         None
     }

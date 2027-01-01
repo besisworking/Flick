@@ -3195,7 +3195,10 @@ impl Checker<'_> {
                 let expected_type = inference
                     .apply_known(&parameter.field_type)
                     .unwrap_or_else(|| parameter.field_type.clone());
-                self.report_type_mismatch(argument.value.span, &expected_type, &actual);
+                // Расширение без потерь — только в конкретный тип, не в параметр типа.
+                if !self.note_widening(argument.value.span, &actual, &expected_type) {
+                    self.report_type_mismatch(argument.value.span, &expected_type, &actual);
+                }
             }
             if parameter.passing == Some(PassingMode::Exclusive) {
                 let parameter_name = parameter.name.as_deref().unwrap_or("value");

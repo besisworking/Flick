@@ -199,6 +199,9 @@ pub(crate) struct Checker<'a> {
     pub(crate) temporary_texts: BTreeSet<Location>,
     /// `frame.NewArray<T>(count)` без заполнителя: массив заполняется нулями типа `T`.
     pub(crate) zero_filled_arrays: BTreeSet<Location>,
+    /// Неявное расширение без потерь (синтаксис 1.2): место выражения → целевой примитив.
+    /// Lowering вставляет `Convert Exact` там, где узкое значение идёт в широкий тип.
+    pub(crate) widening_conversions: BTreeMap<Location, Primitive>,
     pub(crate) library: LibraryTypes,
     /// Типы локальных имён: параметров, переменных, переменных циклов и шаблонов.
     pub(crate) local_types: HashMap<SymbolId, Type>,
@@ -280,6 +283,7 @@ impl<'a> Checker<'a> {
             template_allowed_at: None,
             temporary_texts: BTreeSet::new(),
             zero_filled_arrays: BTreeSet::new(),
+            widening_conversions: BTreeMap::new(),
             library: LibraryTypes::default(),
             local_types: HashMap::new(),
             local_access: HashMap::new(),
@@ -707,6 +711,7 @@ impl<'a> Checker<'a> {
             call_type_arguments: self.call_type_arguments,
             try_wrappings: self.try_wrappings,
             zero_filled_arrays: self.zero_filled_arrays,
+            widening_conversions: self.widening_conversions,
             type_parameter_names: self.type_parameter_names,
             struct_fields: self.struct_fields,
             field_defaults: self.field_defaults,
@@ -763,8 +768,10 @@ impl<'a> Checker<'a> {
             self.describe(expected),
             self.describe(actual)
         );
-        let help = (self.is_numeric(expected) && self.is_numeric(actual))
-            .then(|| "Flick has no implicit conversions between number types".to_string());
+        let help = (self.is_numeric(expected) && self.is_numeric(actual)).then(|| {
+            "only lossless widening is implicit; convert explicitly with `From`/`FromChecked`"
+                .to_string()
+        });
         self.error(codes::TYPE_MISMATCH, span, message, help);
     }
 

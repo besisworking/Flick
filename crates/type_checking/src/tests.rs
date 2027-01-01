@@ -212,7 +212,7 @@ fn literal_values_must_fit_their_type() {
             "error: `-129` does not fit in `int8` (help: `int8` holds values from -128 to 127)",
             "error: `16777217` cannot be stored exactly in `float32` \
              (help: write it as a fraction, for example `16777216.0`)",
-            "error: expected `int32`, found `float32` (help: Flick has no implicit conversions between number types)",
+            "error: expected `int32`, found `float32` (help: only lossless widening is implicit; convert explicitly with `From`/`FromChecked`)",
             "error: `99999999999999999999999999999999999999999` is too large for any integer type",
             "error: `3.403e38` is too large for `float32`",
         ]
@@ -232,23 +232,34 @@ fn a_literal_adapts_to_the_other_operand() {
 // ----- Операции -----
 
 #[test]
-fn there_are_no_implicit_conversions() {
+fn lossless_widening_is_implicit() {
+    let analysis = analyze_statements(
+        "int32 small, int64 large, float32 ratio, uint32 mask",
+        &[
+            "let sum = small + large",
+            "int64 widened = small",
+            "float64 precise = ratio",
+            "int64 fromUnsigned = mask",
+            "let compared = small < large",
+        ],
+    );
+    analysis.assert_clean();
+    analysis.assert_type("small + large", "int64");
+}
+
+#[test]
+fn lossy_conversions_need_explicit_from() {
     assert_eq!(
         analyze_statements(
-            "int32 small, int64 large, float32 ratio",
-            &[
-                "let sum = small + large",
-                "float32 scaled = small",
-                "let mixed = ratio * small",
-            ]
+            "int32 small, float32 ratio",
+            &["float32 scaled = small", "let mixed = ratio * small"]
         )
         .messages_with_help(),
         vec![
-            "error: `+` needs both sides of the same type, found `int32` and `int64` \
-             (help: Flick has no implicit conversions; convert one side explicitly)",
-            "error: expected `float32`, found `int32` (help: Flick has no implicit conversions between number types)",
+            "error: expected `float32`, found `int32` \
+             (help: only lossless widening is implicit; convert explicitly with `From`/`FromChecked`)",
             "error: `*` needs both sides of the same type, found `float32` and `int32` \
-             (help: Flick has no implicit conversions; convert one side explicitly)",
+             (help: no lossless common type; convert one side explicitly with `From`/`FromChecked`)",
         ]
     );
 }
