@@ -437,12 +437,12 @@ extend TreePrinter
                 bytes[position + 1] == byte)
             {
                 this.Write(written.Part(start, position + 1))
-                position = position + 2
+                position += 2
                 start = position
             }
             else
             {
-                position = position + 1
+                position += 1
             }
         }
         this.Write(written.Part(start, bytes.count))
@@ -471,17 +471,17 @@ extend TreePrinter
                 }
                 if (position + 1 < bytes.count && bytes[position + 1] == byte)
                 {
-                    position = position + 2
+                    position += 2
                 }
                 else
                 {
-                    position = position + 1
+                    position += 1
                 }
                 start = position
             }
             else
             {
-                position = position + 1
+                position += 1
             }
         }
         this.Write(written.Part(start, bytes.count))

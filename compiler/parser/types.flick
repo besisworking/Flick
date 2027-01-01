@@ -156,7 +156,7 @@ extend Parser
             let contractName = try this.ExpectIdentifier()
             beforeLast = contracts.last
             this.Append(contracts, contractName)
-            contractCount = contractCount + 1
+            contractCount += 1
         }
         let start = this.nodes[first].start
         if (this.At(TokenKind.Identifier))

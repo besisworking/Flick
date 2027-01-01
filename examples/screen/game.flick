@@ -40,7 +40,7 @@ kernel(8, 8) function void Paint(
     var color = vector4_float32{x: 0.02, y: 0.03 + 0.05 * height, z: 0.10 + 0.12 * height, w: 1.0}
     if (stripe < 0.08)
     {
-        color = color + vector4_float32{x: 0.01, y: 0.02, z: 0.04, w: 0.0}
+        color += vector4_float32{x: 0.01, y: 0.02, z: 0.04, w: 0.0}
     }
     let toTarget = (point - target).Length()
     if (toTarget > 9.0 && toTarget < 12.0)
@@ -118,19 +118,19 @@ function vector2_float32 KeyDirection()
     var direction = vector2_float32.Filled(0.0)
     if (Screen.IsKeyDown(Key.Left) || Screen.IsKeyDown(Key.A))
     {
-        direction.x = direction.x - 1.0
+        direction.x -= 1.0
     }
     if (Screen.IsKeyDown(Key.Right) || Screen.IsKeyDown(Key.D))
     {
-        direction.x = direction.x + 1.0
+        direction.x += 1.0
     }
     if (Screen.IsKeyDown(Key.Up) || Screen.IsKeyDown(Key.W))
     {
-        direction.y = direction.y - 1.0
+        direction.y -= 1.0
     }
     if (Screen.IsKeyDown(Key.Down) || Screen.IsKeyDown(Key.S))
     {
-        direction.y = direction.y + 1.0
+        direction.y += 1.0
     }
     return direction
 }
@@ -149,10 +149,10 @@ function Result<Sound, MemoryError> Boom(shared Region sounds)
     {
         let progress = float32.FromNearest(i) / float32.FromNearest(count)
         let frequency = 70.0 + 150.0 * (1.0 - progress) * (1.0 - progress)
-        phase = phase + 2.0 * Pi * frequency / float32.FromNearest(SampleRate)
+        phase += 2.0 * Pi * frequency / float32.FromNearest(SampleRate)
         if (phase > 2.0 * Pi)
         {
-            phase = phase - 2.0 * Pi
+            phase -= 2.0 * Pi
         }
         samples[i] = Sine(phase) * Exponential(-6.0 * progress)
     }
@@ -366,7 +366,7 @@ may_block function uint64 Play(
         var keys = Gamepad.StickLeft(0)
         if (controls)
         {
-            keys = keys + KeyDirection()
+            keys += KeyDirection()
         }
         if (keys.Dot(keys) > 0.0)
         {
@@ -374,7 +374,7 @@ may_block function uint64 Play(
         }
         // Пружина к цели с затуханием — не зависит от частоты кадров.
         let pull = (target - ball).Scaled(30.0) - velocity.Scaled(9.0)
-        velocity = velocity + pull.Scaled(elapsed)
+        velocity += pull.Scaled(elapsed)
         if ((controls && Screen.WasKeyPressed(Key.Space)) ||
             Gamepad.WasButtonPressed(0, GamepadButton.A))
         {
@@ -384,7 +384,7 @@ may_block function uint64 Play(
             let pan = ball.x / float32.FromNearest(Width) * 2.0 - 1.0
             let _ = mixer.Play(boom, volume: 0.8, pan: pan, speed: 1.0, looping: false)
         }
-        ball = ball + velocity.Scaled(elapsed)
+        ball += velocity.Scaled(elapsed)
         rumble = (rumble - elapsed).Maximum(0.0)
         if (rumble > 0.0)
         {
@@ -428,8 +428,8 @@ may_block function uint64 Play(
         {
             break
         }
-        frames = frames + 1
-        framesThisSecond = framesThisSecond + 1
+        frames += 1
+        framesThisSecond += 1
         if (now - secondStarted >= 1000000000)
         {
             Console.Print("кадров за секунду: ")

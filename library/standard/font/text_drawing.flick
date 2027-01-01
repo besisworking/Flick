@@ -296,7 +296,7 @@ extend TextSlot
             let limit = bytes.count.Minimum(this.shownCount)
             while (same < limit && bytes[same] == this.shownBytes[same]) maximum_iterations limit
             {
-                same = same + 1
+                same += 1
             }
             if (same == bytes.count && same == this.shownCount)
             {
@@ -306,18 +306,18 @@ extend TextSlot
             // До границы символа UTF-8 (байт продолжения — `10xxxxxx`).
             while (same > 0 && same < bytes.count && (bytes[same] & 0xC0) == 0x80) maximum_iterations 3
             {
-                same = same - 1
+                same -= 1
             }
             for (let at in 0..same)
             {
                 let byte = bytes[at]
                 if (byte == 10)
                 {
-                    newlines = newlines + 1
+                    newlines += 1
                 }
                 else if ((byte & 0xC0) != 0x80)
                 {
-                    kept = kept + 1
+                    kept += 1
                     newlines = 0
                 }
             }

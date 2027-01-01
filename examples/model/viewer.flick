@@ -111,7 +111,7 @@ fragment function vector4_float32 Shade(Lit pixel, shared GpuTexture picture, ve
     var color = pixel.color
     if (pixel.textured > 0.5)
     {
-        color = color * picture.Sample(pixel.surface)
+        color *= picture.Sample(pixel.surface)
     }
     return vector4_float32{
         x: color.x * brightness,
@@ -561,19 +561,19 @@ may_block function boolean Step(exclusive View view)
     }
     let seconds = float32.FromNearest(now - view.previous) / 1_000_000_000.0
     view.previous = now
-    view.time = view.time + seconds
+    view.time += seconds
     if (Screen.IsKeyDown(Key.MouseLeft))
     {
-        view.yaw = view.yaw + Screen.MouseMovementX() * 0.006
+        view.yaw += Screen.MouseMovementX() * 0.006
         view.pitch = (view.pitch + Screen.MouseMovementY() * 0.006).Maximum(-PiHalf + 0.05).Minimum(PiHalf - 0.05)
         view.lastTouch = now
     }
     else if (now - view.lastTouch > 2_000_000_000)
     {
-        view.yaw = view.yaw + seconds * 0.4
+        view.yaw += seconds * 0.4
     }
     view.distance = (view.distance * (1.0 - Screen.MouseWheel() * 0.1)).Maximum(1.3).Minimum(20.0)
-    view.frames = view.frames + 1
+    view.frames += 1
     if (now - view.secondStart >= 1_000_000_000)
     {
         Console.Print("кадров за секунду: ")

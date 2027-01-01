@@ -223,7 +223,7 @@ function void CompressAll(exclusive Deflater deflater)
             {
                 let byte = deflater.input[position]
                 AddLiteral(deflater, byte)
-                position = position + 1
+                position += 1
                 ahead = later
                 isAheadFound = true
                 if (deflater.tokenCount == BlockTokens)
@@ -240,13 +240,13 @@ function void CompressAll(exclusive Deflater deflater)
             {
                 InsertPosition(deflater, covered)
             }
-            position = position + found.length
+            position += found.length
         }
         else
         {
             let byte = deflater.input[position]
             AddLiteral(deflater, byte)
-            position = position + 1
+            position += 1
         }
         if (deflater.tokenCount == BlockTokens)
         {
@@ -307,15 +307,15 @@ function Match FindMatch(Deflater deflater, index position, index chainLimit)
                     input.ReadLittleEndian64(position + length)
                 if (difference != 0)
                 {
-                    length = length + index.From(difference.TrailingZerosCount() / 8)
+                    length += index.From(difference.TrailingZerosCount() / 8)
                     break
                 }
-                length = length + 8
+                length += 8
             }
             // Хвост короче 8 байтов (после найденного различия цикл сразу кончается).
             while (length < limit && input[start + length] == input[position + length])
             {
-                length = length + 1
+                length += 1
             }
             if (length > best.length)
             {
@@ -333,7 +333,7 @@ function Match FindMatch(Deflater deflater, index position, index chainLimit)
             break
         }
         candidate = next
-        steps = steps + 1
+        steps += 1
     }
     return best
 }
@@ -345,7 +345,7 @@ function void AddLiteral(exclusive Deflater deflater, uint8 byte)
     deflater.tokenValues[token] = uint16.From(byte)
     deflater.tokenCount = token + 1
     let symbol = index.From(byte)
-    deflater.literalFrequencies[symbol] = deflater.literalFrequencies[symbol] + 1
+    deflater.literalFrequencies[symbol] += 1
 }
 
 function void AddMatch(exclusive Deflater deflater, Match found)
@@ -355,9 +355,9 @@ function void AddMatch(exclusive Deflater deflater, Match found)
     deflater.tokenValues[token] = uint16.FromWrapping(found.distance)
     deflater.tokenCount = token + 1
     let symbol = index.From(LengthSymbol(found.length))
-    deflater.literalFrequencies[symbol] = deflater.literalFrequencies[symbol] + 1
+    deflater.literalFrequencies[symbol] += 1
     let code = index.From(DistanceCode(found.distance))
-    deflater.distanceFrequencies[code] = deflater.distanceFrequencies[code] + 1
+    deflater.distanceFrequencies[code] += 1
 }
 
 /// Символ 257…285 длины повтора (3…258).
@@ -462,7 +462,7 @@ function void FlushBlock(exclusive Deflater deflater, index blockEnd, boolean is
     while (orderCount > 4 &&
         deflater.codeLengthLengths[index.From(CodeLengthOrder[orderCount - 1])] == 0)
     {
-        orderCount = orderCount - 1
+        orderCount -= 1
     }
 
     // Размеры в битах.
@@ -474,27 +474,22 @@ function void FlushBlock(exclusive Deflater deflater, index blockEnd, boolean is
         Cost(deflater.codeLengthFrequencies, deflater.codeLengthLengths)
     for (let run in 0..runCount)
     {
-        dynamicBits = dynamicBits + uint64.From(RunExtraBits(deflater.runSymbols[run]))
+        dynamicBits += uint64.From(RunExtraBits(deflater.runSymbols[run]))
     }
     mutable uint64 fixedBits = 3 + extraBits
     for (let symbol in 0..UsedLiteralSymbols)
     {
-        fixedBits = fixedBits +
-            uint64.From(deflater.literalFrequencies[symbol]) *
+        fixedBits += uint64.From(deflater.literalFrequencies[symbol]) *
             uint64.From(FixedLiteralLength(symbol))
     }
     for (let code in 0..DistanceSymbols)
     {
-        fixedBits = fixedBits + uint64.From(deflater.distanceFrequencies[code]) * 5
+        fixedBits += uint64.From(deflater.distanceFrequencies[code]) * 5
     }
     let rawBytes = blockEnd - deflater.blockStart
     let storedBits = uint64.From(rawBytes) * 8 + uint64.From(rawBytes / 65535 + 1) * 42
 
-    let finalBit = match (isFinal)
-    {
-        true => uint32.From(1)
-        false => uint32.From(0)
-    }
+    let finalBit = isFinal ? uint32.From(1) : uint32.From(0)
     if (storedBits <= dynamicBits && storedBits <= fixedBits)
     {
         WriteStored(deflater, blockEnd, isFinal)
@@ -556,7 +551,7 @@ function index UsedCount(Array<uint8> lengths, index minimum)
     mutable index count = lengths.count
     while (count > minimum && lengths[count - 1] == 0)
     {
-        count = count - 1
+        count -= 1
     }
     return count
 }
@@ -591,7 +586,7 @@ function index PrepareCodeLengths(
         mutable index run = 1
         while (place + run < total && deflater.codeLengthSequence[place + run] == length)
         {
-            run = run + 1
+            run += 1
         }
         mutable index remaining = run
         if (length == 0)
@@ -600,7 +595,7 @@ function index PrepareCodeLengths(
             {
                 let taken = remaining.Minimum(138)
                 runs = AddRun(deflater, runs, 18, taken - 11)
-                remaining = remaining - taken
+                remaining -= taken
             }
             if (remaining >= 3)
             {
@@ -611,20 +606,20 @@ function index PrepareCodeLengths(
         else
         {
             runs = AddRun(deflater, runs, length, 0)
-            remaining = remaining - 1
+            remaining -= 1
             while (remaining >= 3)
             {
                 let taken = remaining.Minimum(6)
                 runs = AddRun(deflater, runs, 16, taken - 3)
-                remaining = remaining - taken
+                remaining -= taken
             }
         }
         while (remaining > 0)
         {
             runs = AddRun(deflater, runs, length, 0)
-            remaining = remaining - 1
+            remaining -= 1
         }
-        place = place + run
+        place += run
     }
     return runs
 }
@@ -634,7 +629,7 @@ function index AddRun(exclusive Deflater deflater, index runs, uint8 symbol, ind
     deflater.runSymbols[runs] = symbol
     deflater.runExtras[runs] = uint8.FromWrapping(extra)
     let slot = index.From(symbol)
-    deflater.codeLengthFrequencies[slot] = deflater.codeLengthFrequencies[slot] + 1
+    deflater.codeLengthFrequencies[slot] += 1
     return runs + 1
 }
 
@@ -656,12 +651,11 @@ function uint64 ExtraBits(Array<uint32> literalFrequencies, Array<uint32> distan
     mutable uint64 total = 0
     for (let slot in 0..LengthExtra.count)
     {
-        total = total +
-            uint64.From(literalFrequencies[257 + slot]) * uint64.From(LengthExtra[slot])
+        total += uint64.From(literalFrequencies[257 + slot]) * uint64.From(LengthExtra[slot])
     }
     for (let code in 0..DistanceExtra.count)
     {
-        total = total + uint64.From(distanceFrequencies[code]) * uint64.From(DistanceExtra[code])
+        total += uint64.From(distanceFrequencies[code]) * uint64.From(DistanceExtra[code])
     }
     return total
 }
@@ -672,7 +666,7 @@ function uint64 Cost(Array<uint32> frequencies, Array<uint8> lengths)
     mutable uint64 total = 0
     for (let symbol in 0..frequencies.count)
     {
-        total = total + uint64.From(frequencies[symbol]) * uint64.From(lengths[symbol])
+        total += uint64.From(frequencies[symbol]) * uint64.From(lengths[symbol])
     }
     return total
 }
@@ -780,7 +774,7 @@ function void WriteStored(exclusive Deflater deflater, index blockEnd, boolean i
             let byte = uint32.From(deflater.input[place])
             deflater.writer.Put(byte, 8)
         }
-        start = start + size
+        start += size
         if (isLast)
         {
             return
@@ -811,7 +805,7 @@ function void BuildLengths(
         if (frequencies[symbol] > 0)
         {
             alive[symbol] = 1
-            used = used + 1
+            used += 1
         }
     }
     if (used < 2)
@@ -823,7 +817,7 @@ function void BuildLengths(
             if (marked < 2 && (frequencies[symbol] > 0 || marked + used < 2))
             {
                 lengths[symbol] = 1
-                marked = marked + 1
+                marked += 1
             }
         }
         return
@@ -840,7 +834,7 @@ function void BuildLengths(
         alive[nodeCount] = 1
         parents[first] = uint16.FromWrapping(nodeCount)
         parents[second] = uint16.FromWrapping(nodeCount)
-        nodeCount = nodeCount + 1
+        nodeCount += 1
     }
     let root = nodeCount - 1
     // Глубина листа — длина кода; длиннее предела — укорачивается до предела.
@@ -853,7 +847,7 @@ function void BuildLengths(
             while (node != root)
             {
                 node = index.From(parents[node])
-                depth = depth + 1
+                depth += 1
             }
             lengths[symbol] = uint8.FromWrapping(depth.Minimum(limit))
         }
@@ -886,22 +880,22 @@ function void LimitLengths(exclusive Array<uint8> lengths, uint32 limit)
     {
         if (length > 0)
         {
-            sum = sum + (uint64.From(1) << (limit - uint32.From(length)))
+            sum += (uint64.From(1) << (limit - uint32.From(length)))
         }
     }
     while (sum > target)
     {
         let symbol = LongestBelow(lengths, uint8.FromWrapping(limit))
         let length = uint32.From(lengths[symbol])
-        lengths[symbol] = lengths[symbol] + 1
-        sum = sum - (uint64.From(1) << (limit - length - 1))
+        lengths[symbol] += 1
+        sum -= (uint64.From(1) << (limit - length - 1))
     }
     while (sum < target)
     {
         let symbol = LongestBelow(lengths, uint8.FromWrapping(limit + 1))
         let length = uint32.From(lengths[symbol])
-        lengths[symbol] = lengths[symbol] - 1
-        sum = sum + (uint64.From(1) << (limit - length))
+        lengths[symbol] -= 1
+        sum += (uint64.From(1) << (limit - length))
     }
 }
 
@@ -937,7 +931,7 @@ function void BuildCodes(
     for (let length in lengths)
     {
         let slot = index.From(length)
-        nextCode[slot] = nextCode[slot] + 1
+        nextCode[slot] += 1
     }
     mutable uint32 code = 0
     mutable uint32 shorter = 0
@@ -955,7 +949,7 @@ function void BuildCodes(
         {
             let slot = index.From(length)
             let assigned = uint32.From(nextCode[slot])
-            nextCode[slot] = nextCode[slot] + 1
+            nextCode[slot] += 1
             mutable uint32 reversed = 0
             for (let bitNumber in 0..length)
             {

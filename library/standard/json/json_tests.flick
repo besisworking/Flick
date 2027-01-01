@@ -573,7 +573,7 @@ test DamagedDocumentsNeverStopTheProgram
                 {
                     Ok(document) =>
                     {
-                        accepted = accepted + 1
+                        accepted += 1
                         // Принятый документ читается целиком.
                         for (let node in 0..document.ValueCount())
                         {

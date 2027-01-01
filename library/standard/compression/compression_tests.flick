@@ -824,7 +824,7 @@ test DeflatedDataInflatesBack
                         if (place < words.count)
                         {
                             words[place] = vocabulary[(start + offset) % vocabulary.count]
-                            place = place + 1
+                            place += 1
                         }
                     }
                 }

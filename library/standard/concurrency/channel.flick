@@ -62,7 +62,7 @@ extend Channel<T>
         mutable index size = 1
         while (size < capacity) maximum_iterations 64
         {
-            size = size * 2
+            size *= 2
         }
         let slots = try frame.NewArray(size, filler)
         // Счётчики пишут разные ядра: каждый — в своей строке кэша (64 байта), иначе

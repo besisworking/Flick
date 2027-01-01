@@ -73,7 +73,7 @@ public realtime compile_time function DateTime DateTimeOf(
     if (monthFromMarch >= 10)
     {
         month = monthFromMarch - 9
-        year = year + 1
+        year += 1
     }
     // 1970-01-01 — четверг (номер 3 от понедельника).
     let weekdayNumber = days + 3 - FloorDivide(days + 3, 7) * 7
@@ -118,7 +118,7 @@ public realtime compile_time function Option<int64> UnixNanosecondsOf(
     mutable int64 monthFromMarch = month - 3
     if (month <= 2)
     {
-        year = year - 1
+        year -= 1
         monthFromMarch = month + 9
     }
     let era = FloorDivide(year, 400)
@@ -223,7 +223,7 @@ realtime function boolean AppendDigits(exclusive TextBuilder builder, uint64 val
     mutable uint64 limit = 1
     for (let _ in 1..width)
     {
-        limit = limit * 10
+        limit *= 10
         if (value < limit)
         {
             fits = builder.AppendCharacter(0x30) && fits

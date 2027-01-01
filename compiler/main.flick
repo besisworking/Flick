@@ -53,11 +53,7 @@ may_block function int32 ShowFile(Text path, boolean isParsing)
             Ok(text) =>
             {
                 let source = WithoutByteOrderMark(text)
-                let shown = match (isParsing)
-                {
-                    true => ShowTree(work, source)
-                    false => ShowTokens(work, source)
-                }
+                let shown = isParsing ? ShowTree(work, source) : ShowTokens(work, source)
                 return match (shown)
                 {
                     Ok(errorCount) => match (errorCount > 0)
@@ -106,7 +102,7 @@ may_block function index PrintMessages(Array<LexerMessage> messages, index messa
         {
             Error =>
             {
-                errorCount = errorCount + 1
+                errorCount += 1
                 Console.Print("error")
             }
             Warning => Console.Print("warning")
@@ -153,14 +149,14 @@ may_block function Result<void, MemoryError> PrintTokens(
             let byte = bytes[scanned]
             if (byte == 0x0A)
             {
-                lineNumber = lineNumber + 1
+                lineNumber += 1
                 column = 1
             }
             else if (byte < 0x80 || byte >= 0xC0)
             {
-                column = column + 1
+                column += 1
             }
-            scanned = scanned + 1
+            scanned += 1
         }
         line.Clear()
         AppendPadded(line, lineNumber, 4, true)
@@ -207,8 +203,8 @@ realtime function void AppendPadded(
     mutable index rest = value / 10
     while (rest > 0) maximum_iterations 20
     {
-        digits = digits + 1
-        rest = rest / 10
+        digits += 1
+        rest /= 10
     }
     if (atRight)
     {

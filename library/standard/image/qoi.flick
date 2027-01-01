@@ -69,7 +69,7 @@ public function Result<Image, ImageError> DecodeQoi(shared Region frame, shared 
             return error(ImageError.Damaged)
         }
         let first = bytes[position]
-        position = position + 1
+        position += 1
         let low = first & 63
         mutable index repeat = 1
         if (first == 254)
@@ -82,7 +82,7 @@ public function Result<Image, ImageError> DecodeQoi(shared Region frame, shared 
             red = bytes[position]
             green = bytes[position + 1]
             blue = bytes[position + 2]
-            position = position + 3
+            position += 3
         }
         else if (first == 255)
         {
@@ -95,7 +95,7 @@ public function Result<Image, ImageError> DecodeQoi(shared Region frame, shared 
             green = bytes[position + 1]
             blue = bytes[position + 2]
             alpha = bytes[position + 3]
-            position = position + 4
+            position += 4
         }
         else if (first >> 6 == 0)
         {
@@ -149,7 +149,7 @@ public function Result<Image, ImageError> DecodeQoi(shared Region frame, shared 
             pixels[offset + 1] = green
             pixels[offset + 2] = blue
             pixels[offset + 3] = alpha
-            pixel = pixel + 1
+            pixel += 1
         }
     }
     return ok(Image{width: width, height: height, pixels: pixels})

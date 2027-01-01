@@ -17,8 +17,8 @@ realtime function void AdvanceProjectiles(
 {
     for (exclusive Projectile projectile in projectiles)
     {
-        projectile.position = projectile.position + projectile.velocity * elapsedSeconds
-        projectile.remainingLifetimeSeconds = projectile.remainingLifetimeSeconds - elapsedSeconds
+        projectile.position += projectile.velocity * elapsedSeconds
+        projectile.remainingLifetimeSeconds -= elapsedSeconds
     }
 }
 
@@ -50,6 +50,6 @@ realtime function void DrainQueue(exclusive Queue<Projectile> queue)
     {
         let next = queue.Pop()
         mutable int32 spent = 0
-        spent = spent + 1
+        spent += 1
     }
 }

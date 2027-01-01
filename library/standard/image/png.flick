@@ -68,7 +68,7 @@ public function Result<Image, ImageError> DecodePng(shared Region frame, shared 
                 {
                     compressed[filled + offset] = bytes[position + 8 + offset]
                 }
-                filled = filled + length
+                filled += length
             }
             position = position + 12 + length
         }

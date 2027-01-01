@@ -82,7 +82,7 @@ extend Mixer
         mutable index count = 0
         for (let generation in this.generations)
         {
-            count = count + index.From(generation & 1)
+            count += index.From(generation & 1)
         }
         return count
     }
@@ -280,7 +280,7 @@ realtime function boolean MixVoice(exclusive Voice voice, exclusive Array<float3
             {
                 return false
             }
-            voice.position = voice.position % soundLength
+            voice.position %= soundLength
         }
         let frame = index.From(voice.position >> 32)
         let fraction = float32.FromNearest(voice.position & 0xFFFF_FFFF) / 4294967296.0
@@ -301,9 +301,9 @@ realtime function boolean MixVoice(exclusive Voice voice, exclusive Array<float3
             right = Between(samples[frame * 2 + 1], samples[next * 2 + 1], fraction)
         }
         let place = outputFrame * 2
-        output[place] = output[place] + left * voice.leftGain
-        output[place + 1] = output[place + 1] + right * voice.rightGain
-        voice.position = voice.position + voice.step
+        output[place] += left * voice.leftGain
+        output[place + 1] += right * voice.rightGain
+        voice.position += voice.step
     }
     return true
 }

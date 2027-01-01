@@ -32,7 +32,7 @@ kernel(8, 8) function void Escape(
             }
             else
             {
-                count = count + 1
+                count += 1
             }
         }
     }
@@ -49,7 +49,7 @@ may_block function Result<uint64, GpuError> Picture(uint32 size)
     mutable uint64 total = 0
     for (let i in 0..size * size)
     {
-        total = total + uint64.From(counts.Read(i))
+        total += uint64.From(counts.Read(i))
     }
     return ok(total)
 }

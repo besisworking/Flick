@@ -28,7 +28,7 @@ extend HashMap<K, V>
         mutable index slots = 2
         while (slots < capacity * 2) maximum_iterations 64
         {
-            slots = slots * 2
+            slots *= 2
         }
         let keys = try frame.NewArray(slots, keyFiller)
         let values = try frame.NewArray(slots, valueFiller)

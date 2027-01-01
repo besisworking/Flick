@@ -1,4 +1,5 @@
 module game.levels
+import game.input.InputEvent
 
 function Result<Level, LoadError> LoadLevel(exclusive Region levelRegion, Path path)
 {

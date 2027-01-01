@@ -120,20 +120,20 @@ public may_block function Result<ParsedFile, MemoryError> Parse(
                     start: token.start,
                     end: token.end
                 }
-                documentationCount = documentationCount + 1
+                documentationCount += 1
             }
             Newline =>
             {
                 if (tokenCount > 0 && tokens[tokenCount - 1].kind != TokenKind.Newline)
                 {
                     tokens[tokenCount] = token
-                    tokenCount = tokenCount + 1
+                    tokenCount += 1
                 }
             }
             _ =>
             {
                 tokens[tokenCount] = token
-                tokenCount = tokenCount + 1
+                tokenCount += 1
             }
         }
     }
@@ -341,15 +341,15 @@ extend Parser
             {
                 while (this.tokens[number].kind == TokenKind.Newline)
                 {
-                    number = number + 1
+                    number += 1
                 }
             }
             if (remaining == 0 || this.tokens[number].kind == TokenKind.EndOfFile)
             {
                 return number
             }
-            number = number + 1
-            remaining = remaining - 1
+            number += 1
+            remaining -= 1
         }
     }
 
@@ -801,17 +801,17 @@ extend Parser
                 }
                 LeftBrace =>
                 {
-                    nesting = nesting + 1
+                    nesting += 1
                     this.position = this.position + 1
                 }
                 LeftParenthesis =>
                 {
-                    nesting = nesting + 1
+                    nesting += 1
                     this.position = this.position + 1
                 }
                 LeftBracket =>
                 {
-                    nesting = nesting + 1
+                    nesting += 1
                     this.position = this.position + 1
                 }
                 RightBrace =>
@@ -820,14 +820,14 @@ extend Parser
                     {
                         return
                     }
-                    nesting = nesting - 1
+                    nesting -= 1
                     this.position = this.position + 1
                 }
                 RightParenthesis =>
                 {
                     if (nesting > 0)
                     {
-                        nesting = nesting - 1
+                        nesting -= 1
                     }
                     this.position = this.position + 1
                 }
@@ -835,7 +835,7 @@ extend Parser
                 {
                     if (nesting > 0)
                     {
-                        nesting = nesting - 1
+                        nesting -= 1
                     }
                     this.position = this.position + 1
                 }
@@ -880,7 +880,7 @@ extend Parser
                 }
                 LeftBrace =>
                 {
-                    nesting = nesting + 1
+                    nesting += 1
                     this.position = this.position + 1
                 }
                 RightBrace =>
@@ -889,7 +889,7 @@ extend Parser
                     {
                         return
                     }
-                    nesting = nesting - 1
+                    nesting -= 1
                     this.position = this.position + 1
                 }
                 _ => this.position = this.position + 1
@@ -919,14 +919,14 @@ extend Parser
                 }
                 LeftBrace =>
                 {
-                    nesting = nesting + 1
+                    nesting += 1
                     this.position = this.position + 1
                 }
                 RightBrace =>
                 {
                     if (nesting > 0)
                     {
-                        nesting = nesting - 1
+                        nesting -= 1
                     }
                     this.position = this.position + 1
                 }
@@ -991,7 +991,7 @@ extend Parser
             while (place > 0 && messages[place - 1].start > moved.start)
             {
                 messages[place] = messages[place - 1]
-                place = place - 1
+                place -= 1
             }
             messages[place] = moved
         }

@@ -418,7 +418,7 @@ may_block function boolean ReceiveExactly(
                             buffer[received + place] = part[place]
                         }
                     }
-                    received = received + taken
+                    received += taken
                     if (received >= count)
                     {
                         return received == count

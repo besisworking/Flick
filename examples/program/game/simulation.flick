@@ -23,7 +23,7 @@ public realtime task void AdvanceProjectiles(
     {
         let step = projectile.velocity.Scaled(elapsedSeconds)
         projectile.position = engine.math.Add(projectile.position, step)
-        projectile.remainingLifetimeSeconds = projectile.remainingLifetimeSeconds - elapsedSeconds
+        projectile.remainingLifetimeSeconds -= elapsedSeconds
     }
 }
 
@@ -61,7 +61,7 @@ public realtime task void ProcessInput(
     while (processed < events.count) maximum_iterations 256
     {
         game.input.ApplyEvent(state, events[processed])
-        processed = processed + 1
+        processed += 1
     }
 }
 
@@ -84,10 +84,10 @@ public function Result<float32, MemoryError> SimulateFrames(index frames, index 
             AdvanceProjectiles(projectiles, 0.016)
             for (let projectile in projectiles)
             {
-                travelled = travelled + projectile.position.x
+                travelled += projectile.position.x
             }
         }
-        remaining = remaining - 1
+        remaining -= 1
     }
     return ok(travelled)
 }

@@ -48,10 +48,10 @@ function Result<OggPackets, AudioError> ReadOggPackets(shared Region frame, Arra
             for (let segment in 0..segments)
             {
                 let lacing = bytes[position + 27 + segment]
-                totalBytes = totalBytes + index.From(lacing)
+                totalBytes += index.From(lacing)
                 if (lacing < 255)
                 {
-                    packetCount = packetCount + 1
+                    packetCount += 1
                 }
             }
             let granule = GranuleOf(bytes, position)
@@ -60,7 +60,7 @@ function Result<OggPackets, AudioError> ReadOggPackets(shared Region frame, Arra
                 lastGranule = granule
             }
         }
-        position = position + page
+        position += page
     }
     uint8 blank = 0
     var data = match (frame.NewArray(totalBytes, blank))
@@ -92,16 +92,16 @@ function Result<OggPackets, AudioError> ReadOggPackets(shared Region frame, Arra
                 {
                     data[filled + offset] = bytes[body + offset]
                 }
-                filled = filled + lacing
-                body = body + lacing
+                filled += lacing
+                body += lacing
                 if (lacing < 255)
                 {
                     ends[packet] = uint32.FromWrapping(filled)
-                    packet = packet + 1
+                    packet += 1
                 }
             }
         }
-        position = position + page
+        position += page
     }
     return ok(OggPackets{data: data, ends: ends, count: packetCount, lastGranule: lastGranule})
 }
@@ -131,7 +131,7 @@ function Result<index, AudioError> CheckOggPage(
     mutable index body = 0
     for (let segment in 0..segments)
     {
-        body = body + index.From(bytes[position + 27 + segment])
+        body += index.From(bytes[position + 27 + segment])
     }
     if (bytes.count - position - header < body)
     {
@@ -182,7 +182,7 @@ function Result<Array<uint32>, AudioError> OggCrcTable(shared Region frame)
             }
             else
             {
-                remainder = remainder << 1
+                remainder <<= 1
             }
         }
         table[entry] = remainder

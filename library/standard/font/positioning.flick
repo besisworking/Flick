@@ -47,7 +47,7 @@ realtime function Option<int32> PositioningKerning(
         let record = features + 2 + number * 6
         if (Read32(bytes, table, record) == KerningTable && kerningFeatures < MostKerningFeatures)
         {
-            kerningFeatures = kerningFeatures + 1
+            kerningFeatures += 1
             let feature = features + index.From(Read16(bytes, table, record + 4))
             // Возможности `kern` разных письменностей обычно ведут к тем же поискам: такую
             // пару первая уже не нашла — повторять незачем.
@@ -72,7 +72,7 @@ realtime function Option<int32> PositioningKerning(
                     let lookup = lookups +
                         index.From(Read16(bytes, table, lookups + 2 + lookupNumber * 2))
                     let subtables = index.From(Read16(bytes, table, lookup + 4)).Minimum(budget)
-                    budget = budget - subtables
+                    budget -= subtables
                     match (PairInLookup(bytes, table, lookup, subtables, left, right))
                     {
                         Some(value) =>
@@ -83,7 +83,7 @@ realtime function Option<int32> PositioningKerning(
                         None => {}
                     }
                 }
-                position = position + 1
+                position += 1
             }
             if (matched)
             {
@@ -143,7 +143,7 @@ realtime function Option<int32> PairInLookup(
         if (kind == ExtensionLookup)
         {
             kind = Read16(bytes, table, subtable + 2)
-            subtable = subtable + index.From(Read32(bytes, table, subtable + 4))
+            subtable += index.From(Read32(bytes, table, subtable + 4))
         }
         if (kind == PairLookup)
         {

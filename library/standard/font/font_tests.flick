@@ -5656,7 +5656,7 @@ may_block function boolean MatchesReference(
             let theirs = uint32.From(expected[place])
             let difference = mine.Maximum(theirs) - mine.Minimum(theirs)
             worst = worst.Maximum(difference)
-            total = total + uint64.From(difference)
+            total += uint64.From(difference)
         }
         if (worst > 12 || total > uint64.From(bitmap.coverage.count) * 2)
         {
@@ -5998,7 +5998,7 @@ test DamagedFontsNeverStopTheProgram
             {
                 Ok(font) =>
                 {
-                    parsed = parsed + 1
+                    parsed += 1
                     for (let glyph in 0..font.GlyphCount().Minimum(16))
                     {
                         region glyphs capacity 4096
@@ -6057,7 +6057,7 @@ test DamagedPositioningNeverStopsTheProgram
                     {
                         for (let right in 0..font.GlyphCount().Minimum(3))
                         {
-                            total = total + int64.From(font.Kerning(left, right))
+                            total += int64.From(font.Kerning(left, right))
                         }
                     }
                 }

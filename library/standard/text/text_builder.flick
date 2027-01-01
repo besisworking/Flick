@@ -66,7 +66,7 @@ extend TextBuilder
         mutable index start = this.count - 1
         while (start > 0 && (this.buffer[start] & 0xC0) == 0x80) maximum_iterations 3
         {
-            start = start - 1
+            start -= 1
         }
         this.count = start
         return true
@@ -178,8 +178,8 @@ extend TextBuilder
         mutable uint64 divisor = 1
         for (let _ in 0..digits)
         {
-            scale = scale * 10.0
-            divisor = divisor * 10
+            scale *= 10.0
+            divisor *= 10
         }
         let rounded = (float64.From(value) * scale).Round()
         // Не больше 18 цифр: так число точно помещается в `int64`.
@@ -204,13 +204,13 @@ extend TextBuilder
         mutable uint64 rest = integerPart / 10
         while (rest > 0) maximum_iterations 20
         {
-            integerDigits = integerDigits + 1
-            rest = rest / 10
+            integerDigits += 1
+            rest /= 10
         }
         mutable index width = integerDigits
         if (isNegative)
         {
-            width = width + 1
+            width += 1
         }
         if (digits > 0)
         {
@@ -232,9 +232,9 @@ extend TextBuilder
             mutable index position = this.count + 1 + index.From(digits)
             for (let _ in 0..digits)
             {
-                position = position - 1
+                position -= 1
                 this.buffer[position] = 48 + uint8.FromWrapping(fraction % 10)
-                fraction = fraction / 10
+                fraction /= 10
             }
             this.count = this.count + 1 + index.From(digits)
         }
@@ -248,13 +248,13 @@ extend TextBuilder
         mutable uint64 rest = magnitude / 10
         while (rest > 0) maximum_iterations 20
         {
-            digitCount = digitCount + 1
-            rest = rest / 10
+            digitCount += 1
+            rest /= 10
         }
         mutable index width = digitCount
         if (isNegative)
         {
-            width = width + 1
+            width += 1
         }
         if (width > this.buffer.count - this.count)
         {
@@ -268,9 +268,9 @@ extend TextBuilder
         mutable index position = this.count + width
         for (let _ in 0..digitCount)
         {
-            position = position - 1
+            position -= 1
             this.buffer[position] = 48 + uint8.FromWrapping(remaining % 10)
-            remaining = remaining / 10
+            remaining /= 10
         }
         this.count = this.count + width
         return true

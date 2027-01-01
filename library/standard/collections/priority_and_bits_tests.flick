@@ -30,7 +30,7 @@ test PriorityQueueGivesTheSmallestFirst
                             Test.Expect(entry.priority >= previous)
                             Test.ExpectEqual(entry.value, entry.priority * 2)
                             previous = entry.priority
-                            taken = taken + 1
+                            taken += 1
                         }
                         None => Test.Expect(false)
                     }

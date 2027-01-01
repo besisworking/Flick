@@ -251,7 +251,7 @@ extend VorbisStream
                 }
                 this.pendingStart = this.pendingStart + taken
                 this.pendingCount = this.pendingCount - taken
-                done = done + taken
+                done += taken
             }
             else
             {
@@ -295,7 +295,7 @@ extend VorbisStream
                 break
             }
             this.Rewind()
-            done = done + this.Read(output[done * channels..wanted * channels])
+            done += this.Read(output[done * channels..wanted * channels])
         }
         return done
     }
@@ -422,7 +422,7 @@ function Result<ImdctTables, AudioError> BuildImdct(shared Region work, index si
         for (let _ in 0..bitCount)
         {
             mirrored = (mirrored << 1) | (value & 1)
-            value = value >> 1
+            value >>= 1
         }
         reversed[point] = uint32.FromWrapping(mirrored)
     }
@@ -609,7 +609,7 @@ extend VorbisState
             for (let lane in 0..dimensions)
             {
                 let book = floor.subclassBooks[group * 8 + index.From(value & subclassMask)]
-                value = value >> subclassBits
+                value >>= subclassBits
                 mutable int32 height = 0
                 if (book >= 0)
                 {
@@ -621,7 +621,7 @@ extend VorbisState
                 }
                 this.floorY[base + offset + lane] = height
             }
-            offset = offset + dimensions
+            offset += dimensions
         }
         return !bits.exhausted
     }
@@ -739,15 +739,15 @@ extend VorbisState
         {
             if (x > x0)
             {
-                accumulated = accumulated + slopeError
+                accumulated += slopeError
                 if (accumulated >= dx)
                 {
-                    accumulated = accumulated - dx
-                    y = y + step
+                    accumulated -= dx
+                    y += step
                 }
                 else
                 {
-                    y = y + base
+                    y += base
                 }
             }
             if (x >= 0 && x < end)
@@ -755,7 +755,7 @@ extend VorbisState
                 let level = index.FromWrapping(y.Maximum(0).Minimum(255))
                 this.curve[index.FromWrapping(x)] = FloorDecibels[level]
             }
-            x = x + 1
+            x += 1
         }
     }
 
@@ -779,7 +779,7 @@ extend VorbisState
             {
                 if (mapping.mux[channel] == submap)
                 {
-                    count = count + 1
+                    count += 1
                     any = any || this.active[channel]
                 }
             }
@@ -802,7 +802,7 @@ extend VorbisState
                     {
                         this.spectra[channel * this.longHalf + place] = this.interleaved[place * count + slot]
                     }
-                    slot = slot + 1
+                    slot += 1
                 }
             }
             return
@@ -868,7 +868,7 @@ extend VorbisState
                                 this.classes[vector * this.longHalf + partition + place] = rest %
                                     classifications
                             }
-                            rest = rest / classifications
+                            rest /= classifications
                         }
                     }
                 }
@@ -907,8 +907,8 @@ extend VorbisState
                             return
                         }
                     }
-                    partition = partition + 1
-                    word = word + 1
+                    partition += 1
+                    word += 1
                 }
             }
         }
@@ -979,7 +979,7 @@ extend VorbisState
                 if (place < size)
                 {
                     this.AddResidue(start + place, book.values[values + lane], interleaved)
-                    place = place + 1
+                    place += 1
                 }
             }
         }
@@ -1007,11 +1007,7 @@ extend VorbisState
     /// раскладка по симметриям.
     realtime function void InverseMdct(exclusive this, index channel, boolean long)
     {
-        let tables = match (long)
-        {
-            true => this.longTables
-            false => this.shortTables
-        }
+        let tables = long ? this.longTables : this.shortTables
         let size = tables.size
         let half = size / 2
         let quarter = size / 4
@@ -1050,9 +1046,9 @@ extend VorbisState
                     this.real[first] = this.real[first] + real
                     this.imaginary[first] = this.imaginary[first] + imaginary
                 }
-                start = start + span
+                start += span
             }
-            span = span * 2
+            span *= 2
         }
         // Поворот после БПФ: DCT-IV.
         for (let point in 0..quarter)
@@ -1098,16 +1094,8 @@ extend VorbisState
         boolean nextLong
     )
     {
-        let leftLength = match (long && !previousLong)
-        {
-            true => setup.shortBlock / 2
-            false => size / 2
-        }
-        let rightLength = match (long && !nextLong)
-        {
-            true => setup.shortBlock / 2
-            false => size / 2
-        }
+        let leftLength = long && !previousLong ? setup.shortBlock / 2 : size / 2
+        let rightLength = long && !nextLong ? setup.shortBlock / 2 : size / 2
         let leftStart = size / 4 - leftLength / 2
         let rightStart = size * 3 / 4 - rightLength / 2
         let output = channel * 2 * this.longHalf

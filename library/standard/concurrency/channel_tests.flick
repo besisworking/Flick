@@ -44,7 +44,7 @@ realtime task void SendNumbers(exclusive ChannelSender<uint64> sender, uint64 co
     {
         if (sender.Send(next))
         {
-            next = next + 1
+            next += 1
         }
         else
         {
@@ -68,8 +68,8 @@ realtime task void SumNumbers(
         {
             Some(value) =>
             {
-                received = received + 1
-                sum = sum + value
+                received += 1
+                sum += value
                 if (value != received)
                 {
                     inOrder = false

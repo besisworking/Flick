@@ -31,7 +31,7 @@ realtime task void UpdateInput(exclusive ControllerState state, shared Array<Inp
             KeyPressed(keyCode) => RegisterKey(state, keyCode)
             MouseMoved(deltaX, deltaY) =>
             {
-                state.buttons = state.buttons | 0b1
+                state.buttons |= 0b1
                 RegisterMouse(state, deltaX, deltaY)
             }
             _ => Ignore()

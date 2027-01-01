@@ -27,7 +27,7 @@ may_block function int32 Main()
                 {
                     let price = speeds[place] * pricesPerSpeed[place]
                     units.AddRow($"{names[place]} | {speeds[place]:1} | {pricesPerSpeed[place]:2} | {price:0}")
-                    total = total + price
+                    total += price
                 }
                 units.AddLine()
                 units.AddRow($"Итого | {total:0}")

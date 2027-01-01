@@ -195,7 +195,7 @@ realtime function uint32 LittleEndian(Array<uint8> bytes, index start, index cou
     mutable uint32 value = 0
     for (let offset in 0..count)
     {
-        value = value | uint32.From(bytes[start + offset]) << (offset * 8)
+        value |= uint32.From(bytes[start + offset]) << (offset * 8)
     }
     return value
 }

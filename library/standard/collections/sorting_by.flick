@@ -18,13 +18,13 @@ public realtime function void SortBy<T>(
     mutable index start = count / 2
     while (start > 0) maximum_iterations count
     {
-        start = start - 1
+        start -= 1
         SiftDownBy(values, start, count, isBefore)
     }
     mutable index end = count
     while (end > 1) maximum_iterations count
     {
-        end = end - 1
+        end -= 1
         let largest = values[0]
         values[0] = values[end]
         values[end] = largest
@@ -48,7 +48,7 @@ realtime function void SiftDownBy<T>(
         mutable index child = hole * 2 + 1
         if (isBefore(values[child], values[child + 1]))
         {
-            child = child + 1
+            child += 1
         }
         values[hole] = values[child]
         hole = child
@@ -88,13 +88,13 @@ public realtime function void SortByKey<T>(
     mutable index start = count / 2
     while (start > 0) maximum_iterations count
     {
-        start = start - 1
+        start -= 1
         SiftDownByKey(values, start, count, key)
     }
     mutable index end = count
     while (end > 1) maximum_iterations count
     {
-        end = end - 1
+        end -= 1
         let largest = values[0]
         values[0] = values[end]
         values[end] = largest
@@ -118,7 +118,7 @@ realtime function void SiftDownByKey<T>(
         mutable index child = hole * 2 + 1
         if (key(values[child]) < key(values[child + 1]))
         {
-            child = child + 1
+            child += 1
         }
         values[hole] = values[child]
         hole = child
@@ -170,7 +170,7 @@ public realtime function void SortByStable<T>(
             while (place > first && isBefore(moving, values[place - 1])) maximum_iterations run
             {
                 values[place] = values[place - 1]
-                place = place - 1
+                place -= 1
             }
             values[place] = moving
         }
@@ -193,12 +193,12 @@ public realtime function void SortByStable<T>(
                 if (from < middle && (second >= right || !isBefore(values[second], values[from])))
                 {
                     scratch[place] = values[from]
-                    from = from + 1
+                    from += 1
                 }
                 else
                 {
                     scratch[place] = values[second]
-                    second = second + 1
+                    second += 1
                 }
             }
             for (let place in left..right)
@@ -207,6 +207,6 @@ public realtime function void SortByStable<T>(
             }
             left = right
         }
-        width = width * 2
+        width *= 2
     }
 }

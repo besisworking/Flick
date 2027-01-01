@@ -20,7 +20,7 @@ test FractionsStayInsideTheUnitInterval
     {
         let value = numbers.NextFloat32()
         Test.Expect(value >= 0.0 && value < 1.0)
-        total = total + value
+        total += value
     }
     // Среднее близко к 0.5.
     Test.Expect(total > 450.0 && total < 550.0)
@@ -37,11 +37,11 @@ test NumbersBelowALimitCoverEveryValue
         Test.Expect(value < 6)
         if (value == 0)
         {
-            zeros = zeros + 1
+            zeros += 1
         }
         if (value == 5)
         {
-            fives = fives + 1
+            fives += 1
         }
     }
     Test.Expect(zeros > 50 && zeros < 150)

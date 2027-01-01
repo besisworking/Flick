@@ -189,7 +189,7 @@ function Result<Array<uint8>, MemoryError> HexBytes(shared Region frame, Array<T
     mutable index total = 0
     for (let line in lines)
     {
-        total = total + line.byteCount / 2
+        total += line.byteCount / 2
     }
     uint8 zero = 0
     var bytes = try frame.NewArray(total, zero)
@@ -201,7 +201,7 @@ function Result<Array<uint8>, MemoryError> HexBytes(shared Region frame, Array<T
         for (let pair in 0..pairs)
         {
             bytes[filled] = HexDigit(digits[pair * 2]) * 16 + HexDigit(digits[pair * 2 + 1])
-            filled = filled + 1
+            filled += 1
         }
     }
     return ok(bytes)
@@ -236,7 +236,7 @@ function void FixOggChecksums(exclusive Array<uint8> bytes, Array<uint32> table)
         mutable index length = 27 + segments
         for (let segment in 0..segments)
         {
-            length = length + index.From(bytes[position + 27 + segment])
+            length += index.From(bytes[position + 27 + segment])
         }
         index checksumStart = 22
         index checksumEnd = 26
@@ -255,7 +255,7 @@ function void FixOggChecksums(exclusive Array<uint8> bytes, Array<uint32> table)
         {
             bytes[position + 22 + part] = uint8.FromWrapping(crc >> (uint32.FromWrapping(part) * 8))
         }
-        position = position + length
+        position += length
     }
 }
 
@@ -283,7 +283,7 @@ test VorbisDecodesLikeLibvorbis
                         for (let sample in sound.samples)
                         {
                             let wide = float64.From(sample)
-                            energy = energy + wide * wide
+                            energy += wide * wide
                         }
                         Test.Expect((energy - TinyVorbisEnergy).Absolute() < TinyVorbisEnergy * 0.000001)
                     }
@@ -318,7 +318,7 @@ test BrokenVorbisFilesAreRefused
                     Ok(copy) => copy
                     Error(_) => return
                 }
-                changed[bytes.count / 2] = changed[bytes.count / 2] ^ 0x10
+                changed[bytes.count / 2] ^= 0x10
                 Test.Expect(VorbisProblem(frame, changed) == Option.Some(AudioError.Damaged))
             }
             Error(_) => Test.Expect(false)
@@ -370,12 +370,12 @@ test DamagedVorbisDataNeverStopsTheProgram
                             // Подписи и длины страниц не трогаем: проверяется кодек, а не Ogg.
                             if (!IsOggPageHeader(changed, place))
                             {
-                                changed[place] = changed[place] ^ uint8.FromWrapping(seed >> 24)
+                                changed[place] ^= uint8.FromWrapping(seed >> 24)
                             }
                         }
                         FixOggChecksums(changed, table)
                         let _ = VorbisProblem(frame, changed)
-                        answered = answered + 1
+                        answered += 1
                     }
                 }
                 Test.ExpectEqual(answered, variants)
@@ -399,9 +399,9 @@ function boolean IsOggPageHeader(Array<uint8> bytes, index place)
         }
         for (let segment in 0..segments)
         {
-            length = length + index.From(bytes[position + 27 + segment])
+            length += index.From(bytes[position + 27 + segment])
         }
-        position = position + length
+        position += length
     }
     return false
 }
@@ -449,7 +449,7 @@ test VorbisStreamsInPieces
                                 {
                                     same = same && piece[place] == whole[position * 2 + place]
                                 }
-                                position = position + got
+                                position += got
                             }
                             Test.Expect(same)
                             Test.ExpectEqual(position, 2400)

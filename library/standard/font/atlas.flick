@@ -280,7 +280,7 @@ extend SlotTable
         mutable index size = 4
         while (size < capacity * 2) maximum_iterations 64
         {
-            size = size * 2
+            size *= 2
         }
         uint32 empty = 0
         let keys = try frame.NewArray(size, empty)

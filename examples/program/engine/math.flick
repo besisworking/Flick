@@ -70,7 +70,7 @@ public function int64 SumOfSquares(int64 limit)
     mutable int64 total = 0
     for (let number in 1..limit)
     {
-        total = total + number * number
+        total += number * number
     }
     return total
 }
