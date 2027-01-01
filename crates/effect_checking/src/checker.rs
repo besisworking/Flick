@@ -429,6 +429,14 @@ impl<'a> EffectChecker<'a> {
                 if let ItemKind::Constant(constant) = &item.kind {
                     self.walk_expression(&constant.value, Context::Constant(&constant.name.text));
                 }
+                // Значения полей по умолчанию — константы, как и `constant`.
+                if let ItemKind::Struct(declaration) = &item.kind {
+                    for field in &declaration.fields {
+                        if let Some(default) = &field.default {
+                            self.walk_expression(default, Context::Constant(&field.name.text));
+                        }
+                    }
+                }
             }
         }
     }

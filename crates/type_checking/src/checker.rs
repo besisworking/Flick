@@ -160,6 +160,9 @@ pub(crate) struct Checker<'a> {
     /// Объявление верхнего уровня по его символу и файл, в котором оно лежит.
     pub(crate) items: HashMap<SymbolId, (FileId, &'a Item)>,
     pub(crate) struct_fields: HashMap<SymbolId, Vec<FieldInfo>>,
+    /// Значения полей по умолчанию (`float32 mass = 1.0`): (структура, поле) → файл и
+    /// выражение-константа. Такое поле можно не писать в литерале значения.
+    pub(crate) field_defaults: HashMap<(SymbolId, String), (FileId, syntax_tree::Expression)>,
     /// Закрытые поля структур (без `public`): видны только модулю структуры.
     pub(crate) private_fields: HashSet<(SymbolId, String)>,
     /// Курсоры циклов `for`: место перебираемого выражения → метод `Next`.
@@ -256,6 +259,7 @@ impl<'a> Checker<'a> {
             program,
             items: HashMap::new(),
             struct_fields: HashMap::new(),
+            field_defaults: HashMap::new(),
             private_fields: HashSet::new(),
             resource_types: HashSet::new(),
             resource_contracts: HashSet::new(),
@@ -705,6 +709,7 @@ impl<'a> Checker<'a> {
             zero_filled_arrays: self.zero_filled_arrays,
             type_parameter_names: self.type_parameter_names,
             struct_fields: self.struct_fields,
+            field_defaults: self.field_defaults,
             enum_variants: self.enum_variants,
             functions: self.functions,
             distinct_bases: self.distinct_bases,

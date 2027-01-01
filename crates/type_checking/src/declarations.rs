@@ -1247,6 +1247,20 @@ impl<'a> Checker<'a> {
                         self.private_fields
                             .insert((symbol, field.name.text.clone()));
                     }
+                    if let Some(default) = &field.default {
+                        // Значение по умолчанию — константа типа поля, как `constant`.
+                        let field_type = self.lower_type(&field.type_reference);
+                        let saved_return = self.current_return_type.clone();
+                        self.current_return_type = Type::void();
+                        self.is_in_constant = true;
+                        self.check_expression_against(default, &field_type);
+                        self.is_in_constant = false;
+                        self.current_return_type = saved_return;
+                        self.field_defaults.insert(
+                            (symbol, field.name.text.clone()),
+                            (self.current_file, default.clone()),
+                        );
+                    }
                 }
             }
             ItemKind::Enum(declaration) => {

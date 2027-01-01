@@ -334,10 +334,15 @@ impl Printer {
                 self.indented(|printer| {
                     for field in &declaration.fields {
                         printer.line(&format!(
-                            "{}field {} {}",
+                            "{}field {} {}{}",
                             if field.is_public { "public " } else { "" },
                             render_type(&field.type_reference),
-                            field.name.text
+                            field.name.text,
+                            field
+                                .default
+                                .as_ref()
+                                .map(|default| format!(" = {}", render_expression(default)))
+                                .unwrap_or_default()
                         ));
                     }
                 });

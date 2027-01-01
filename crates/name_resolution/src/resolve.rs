@@ -61,6 +61,9 @@ impl Resolver<'_> {
                     self.resolve_type(&field.type_reference);
                     self.check_naming(&field.name, NamingStyle::CamelCase, "field name");
                     seen.check(self, &field.name);
+                    if let Some(default) = &field.default {
+                        self.resolve_expression(default);
+                    }
                 }
                 self.pop_scope();
             }

@@ -222,9 +222,17 @@ extend Parser
         let isPublic = this.EatKeyword(Keyword.Public)
         let fieldType = try this.ParseType()
         let name = try this.ExpectIdentifier()
+        // `float32 mass = 1.0`: значение по умолчанию — константа.
+        mutable index default = NoNode
+        if (this.Eat(TokenKind.Assign))
+        {
+            this.SkipLineBreaks()
+            default = try this.ParseExpression()
+        }
         var field = Blank(NodeKind.Field(isPublic), start, this.PreviousEnd())
         field.first = fieldType
         field.second = name
+        field.third = default
         return ok(this.Push(field))
     }
 

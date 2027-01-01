@@ -164,7 +164,7 @@ public enum NodeKind
     Import
     /// `first` — имя, `second` — параметры типа, `list` — поля `Field`.
     Struct(boolean isResource)
-    /// `first` — тип, `second` — имя.
+    /// `first` — тип, `second` — имя, `third` — значение по умолчанию или нет.
     Field(boolean isPublic)
     /// `first` — имя, `second` — параметры типа, `list` — варианты `Variant`.
     Enum(boolean isResource)

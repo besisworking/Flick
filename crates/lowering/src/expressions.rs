@@ -1168,6 +1168,20 @@ impl Lowerer<'_> {
                 values[index] = Some(lowered);
             }
         }
+        // Ненаписанные поля со значением по умолчанию: константа из файла структуры.
+        for (index, slot) in values.iter_mut().enumerate() {
+            if slot.is_none()
+                && let Some(name) = declared[index].name.clone()
+                && let Some((file, default)) =
+                    self.typed.field_defaults.get(&(*symbol, name)).cloned()
+            {
+                let saved_file = state.file;
+                state.file = file;
+                let value = self.lower_expression(state, &default)?;
+                state.file = saved_file;
+                *slot = Some(value);
+            }
+        }
         let Some(fields) = values.into_iter().collect::<Option<Vec<ValueId>>>() else {
             return unsupported(expression.span, "a value literal with missing fields");
         };

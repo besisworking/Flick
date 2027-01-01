@@ -237,6 +237,48 @@ fn the_example_program() {
 }
 
 #[test]
+fn fields_with_defaults_can_be_omitted_in_literals() {
+    let module = compile_one(&[
+        "struct Body",
+        "{",
+        "    float32 x",
+        "    float32 mass = 1.0",
+        "    int32 hits = 0",
+        "}",
+        "function float32 Defaults()",
+        "{",
+        "    let b = Body{x: 5.0}",
+        "    return b.x + b.mass + float32.FromNearest(b.hits)",
+        "}",
+        "function float32 Override()",
+        "{",
+        "    let b = Body{x: 5.0, mass: 2.5, hits: 3}",
+        "    return b.x + b.mass + float32.FromNearest(b.hits)",
+        "}",
+        "function float32 AllDefaults()",
+        "{",
+        "    let b = Body{x: 0.0}",
+        "    return b.mass",
+        "}",
+    ]);
+    for function in ["game.Defaults", "game.Override", "game.AllDefaults"] {
+        assert_eq!(
+            assert_agreement(&module, function, &[Vec::new()]),
+            1,
+            "{function}"
+        );
+    }
+    let mut machine = Machine::new(&module);
+    let defaults = module
+        .function_by_name("game.Defaults")
+        .expect("функция есть");
+    assert_eq!(
+        machine.call(defaults, Vec::new()).expect("без остановки"),
+        Value::Float(6.0)
+    );
+}
+
+#[test]
 fn typed_literals_shorthand_fields_and_zero_filled_arrays() {
     let module = compile_one(&[
         "struct Point",

@@ -144,10 +144,18 @@ impl Parser<'_> {
         let is_public = self.eat_keyword(Keyword::Public).is_some();
         let type_reference = self.parse_type()?;
         let name = self.expect_identifier()?;
+        // `float32 mass = 1.0`: значение по умолчанию — константа.
+        let default = if self.eat(TokenKind::Assign).is_some() {
+            self.skip_line_breaks();
+            Some(self.parse_expression()?)
+        } else {
+            None
+        };
         Ok(FieldDeclaration {
             is_public,
             type_reference,
             name,
+            default,
             span: Span::new(start, self.previous_end()),
         })
     }
