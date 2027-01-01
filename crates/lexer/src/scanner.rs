@@ -493,25 +493,24 @@ impl Scanner<'_> {
 
         if byte == b';' {
             self.position += 1;
-            self.reject(
-                codes::SEMICOLON,
-                start,
-                "Flick does not use semicolons",
-                Some("a statement ends at the end of the line; remove the `;`"),
-            );
-            // Убрать `;` можно без человека, только если дальше на строке ничего нет:
-            // `a = 1; b = 2` надо разнести по строкам, а не склеить.
+            let span = Span::new(start, self.position);
+            // Привычный `;` в конце строки принимается с предупреждением и готовой правкой;
+            // `a = 1; b = 2` надо разнести по строкам — это ошибка, её не исправить автоматически.
             let rest_of_line = self.text[self.position..].split('\n').next().unwrap_or("");
             let rest = rest_of_line.trim();
-            if (rest.is_empty() || rest.starts_with("//"))
-                && let Some(diagnostic) = self.diagnostics.last_mut()
-            {
-                diagnostic.fixes.push(Fix::replace(
-                    "remove the `;`",
-                    Span::new(start, self.position),
-                    "",
-                ));
+            let trailing = rest.is_empty() || rest.starts_with("//");
+            let mut diagnostic = if trailing {
+                Diagnostic::warning(codes::SEMICOLON, "Flick does not use semicolons", span)
+            } else {
+                Diagnostic::error(codes::SEMICOLON, "Flick does not use semicolons", span)
+            };
+            diagnostic =
+                diagnostic.with_help("a statement ends at the end of the line; remove the `;`");
+            if trailing {
+                diagnostic = diagnostic.with_fix(Fix::replace("remove the `;`", span, ""));
             }
+            self.diagnostics.push(diagnostic);
+            self.push_token(TokenKind::Invalid, start);
             return;
         }
 

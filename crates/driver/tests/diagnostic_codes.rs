@@ -213,17 +213,22 @@ fn check_json_reports_every_message_with_code_place_help_and_fixes() {
     assert_eq!(status, 1, "есть ошибки: {errors}");
     assert!(errors.is_empty(), "всё — на стандартный вывод: {errors}");
     let report = json::parse(&output).expect("вывод — JSON");
-    assert_eq!(number(&report, &["errors"]), 2);
-    assert_eq!(number(&report, &["warnings"]), 0);
+    assert_eq!(number(&report, &["errors"]), 1);
+    assert_eq!(number(&report, &["warnings"]), 2);
     assert!(number(&report, &["files"]) >= 1);
     let Some(Json::Array(diagnostics)) = report.get("diagnostics") else {
         panic!("список сообщений: {report:?}");
     };
-    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(diagnostics.len(), 3);
+    let by_code = |code: &str| {
+        diagnostics
+            .iter()
+            .find(|diagnostic| text(diagnostic, &["code"]) == code)
+            .unwrap_or_else(|| panic!("нет сообщения `{code}`: {report:?}"))
+    };
 
-    let semicolon = &diagnostics[0];
-    assert_eq!(text(semicolon, &["code"]), "semicolon");
-    assert_eq!(text(semicolon, &["severity"]), "error");
+    let semicolon = by_code("semicolon");
+    assert_eq!(text(semicolon, &["severity"]), "warning");
     assert!(text(semicolon, &["file"]).ends_with("main.flick"));
     assert_eq!(number(semicolon, &["start", "line"]), 5);
     assert_eq!(number(semicolon, &["start", "column"]), 17);
@@ -248,8 +253,7 @@ fn check_json_reports_every_message_with_code_place_help_and_fixes() {
     assert_eq!(number(&edits[0], &["end", "offset"]), offset + 1);
     assert_eq!(text(&edits[0], &["replacement"]), "");
 
-    let unknown = &diagnostics[1];
-    assert_eq!(text(unknown, &["code"]), "unknown-name");
+    let unknown = by_code("unknown-name");
     assert_eq!(number(unknown, &["start", "line"]), 6);
     assert_eq!(number(unknown, &["start", "column"]), 12);
     assert_eq!(

@@ -231,6 +231,26 @@ extend Scanner
         this.PushToken(TokenKind.Invalid, start)
     }
 
+    /// После `;` на строке ничего нет (или комментарий): такой `;` убирается автоматически.
+    function boolean SemicolonIsTrailing(this)
+    {
+        let bytes = this.source.Bytes()
+        mutable index at = this.position
+        while (at < bytes.count && (bytes[at] == 0x20 || bytes[at] == 0x09))
+        {
+            at = at + 1
+        }
+        if (at >= bytes.count || bytes[at] == 0x0A || bytes[at] == 0x0D)
+        {
+            return true
+        }
+        if (bytes[at] == 0x2F && at + 1 < bytes.count && bytes[at + 1] == 0x2F)
+        {
+            return true
+        }
+        return false
+    }
+
     may_block function Result<void, MemoryError> ScanAllTokens(exclusive this, shared Region frame)
     {
         while (this.position < this.source.byteCount)
@@ -768,11 +788,20 @@ extend Scanner
         if (byte == 0x3B)
         {
             this.position = this.position + 1
-            this.Reject("semicolon",
+            // Привычный `;` в конце строки — предупреждение; `a = 1; b = 2` — ошибка.
+            mutable Severity severity = Severity.Error
+            if (this.SemicolonIsTrailing())
+            {
+                severity = Severity.Warning
+            }
+            this.Report("semicolon",
+                severity,
                 start,
+                this.position,
                 "Flick does not use semicolons",
                 "a statement ends at the end of the line; remove the `;`"
             )
+            this.PushToken(TokenKind.Invalid, start)
             return ok()
         }
         let next = this.ByteAt(1)
