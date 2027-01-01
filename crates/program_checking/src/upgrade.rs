@@ -8,7 +8,7 @@ use parser::ParsedFile;
 use source_files::SourceFile;
 use syntax_tree::{
     BinaryOperator, Block, ElseBranch, Expression, ExpressionKind, ItemKind, MatchArmBody,
-    Statement, StatementKind,
+    MatchExpression, PatternKind, Statement, StatementKind,
 };
 
 /// Правки канонизации по файлам: `(номер файла, замена)`.
@@ -97,6 +97,7 @@ fn walk_expression(
 ) {
     match &expression.kind {
         ExpressionKind::Match(match_expression) => {
+            upgrade_match(source, index, expression, match_expression, edits);
             for arm in &match_expression.arms {
                 if let MatchArmBody::Block(block) = &arm.body {
                     walk_block(source, index, block, edits);
@@ -152,6 +153,59 @@ fn upgrade_assignment(
         index,
         TextEdit {
             span: statement.span,
+            replacement,
+            file: None,
+        },
+    ));
+}
+
+/// `match (b) { true => a  false => c }` → `b ? a : c`: один разбираемый `boolean`, две ветви
+/// без стражей с телами-выражениями (не вложенными тернарниками).
+fn upgrade_match(
+    source: &SourceFile,
+    index: usize,
+    expression: &Expression,
+    match_expression: &MatchExpression,
+    edits: &mut Vec<(usize, TextEdit)>,
+) {
+    if match_expression.scrutinees.len() != 1 || match_expression.arms.len() != 2 {
+        return;
+    }
+    let scrutinee = &match_expression.scrutinees[0];
+    let mut when_true = None;
+    let mut when_false = None;
+    for arm in &match_expression.arms {
+        if arm.guard.is_some() {
+            return;
+        }
+        let MatchArmBody::Expression(body) = &arm.body else {
+            return;
+        };
+        if matches!(body.kind, ExpressionKind::Conditional { .. }) {
+            return;
+        }
+        let PatternKind::Literal(literal) = &arm.pattern.kind else {
+            return;
+        };
+        match literal.kind {
+            ExpressionKind::BooleanLiteral(true) => when_true = Some(body),
+            ExpressionKind::BooleanLiteral(false) => when_false = Some(body),
+            _ => return,
+        }
+    }
+    let (Some(true_body), Some(false_body)) = (when_true, when_false) else {
+        return;
+    };
+    let replacement = format!(
+        "{} ? {} : {}",
+        source.slice(scrutinee.span),
+        source.slice(true_body.span),
+        source.slice(false_body.span)
+    );
+    edits.push((
+        index,
+        TextEdit {
+            span: expression.span,
             replacement,
             file: None,
         },
