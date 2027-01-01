@@ -1,11 +1,11 @@
 //! Разбор блоков и команд.
 
-use diagnostics::codes;
+use diagnostics::{Diagnostic, Fix, codes};
 use lexer::{Keyword, TokenKind};
 use source_files::Span;
 use syntax_tree::{
-    AssemblyOperand, AssemblyOperandKind, AssemblyStatement, Block, ElseBranch, Expression,
-    ExpressionKind, ForStatement, IfStatement, LoopVariable, MatchArm, MatchArmBody,
+    AssemblyOperand, AssemblyOperandKind, AssemblyStatement, BinaryOperator, Block, ElseBranch,
+    Expression, ExpressionKind, ForStatement, IfStatement, LoopVariable, MatchArm, MatchArmBody,
     MatchExpression, Pattern, PatternKind, RegionStatement, Statement, StatementKind,
     VariableDeclaration, WhileStatement,
 };
@@ -329,6 +329,10 @@ impl Parser<'_> {
 
     pub(crate) fn parse_expression_or_assignment(&mut self) -> ParseResult<StatementKind> {
         let expression = self.parse_expression()?;
+        // `x++` / `x--` привычного ввода — команда `x += 1` / `x -= 1` с предупреждением.
+        if self.at(TokenKind::PlusPlus) || self.at(TokenKind::MinusMinus) {
+            return self.parse_increment(expression);
+        }
         let compound = self.peek_compound_assignment();
         if compound.is_none() && !self.at(TokenKind::Assign) {
             return Ok(StatementKind::Expression(expression));
@@ -363,6 +367,53 @@ impl Parser<'_> {
         Ok(StatementKind::Assignment {
             target: expression,
             operator,
+            value,
+        })
+    }
+
+    /// `x++` / `x--`: разбирается в `x += 1` / `x -= 1`, предупреждение с готовой правкой.
+    fn parse_increment(&mut self, target: Expression) -> ParseResult<StatementKind> {
+        let sign = self.advance(); // `++` или `--`
+        let is_add = sign.kind == TokenKind::PlusPlus;
+        let operator = if is_add {
+            BinaryOperator::Add
+        } else {
+            BinaryOperator::Subtract
+        };
+        let span = target.span.join(sign.span);
+        if !matches!(
+            target.kind,
+            ExpressionKind::Name(_) | ExpressionKind::Member { .. } | ExpressionKind::Index { .. }
+        ) {
+            self.report_error(
+                codes::CANNOT_ASSIGN,
+                target.span,
+                "cannot assign to this expression",
+                Some("only a variable, a field or an element can be assigned to"),
+            );
+        }
+        let sign_text = if is_add { "+" } else { "-" };
+        let canonical = format!("{} {sign_text}= 1", self.span_text(target.span));
+        self.push_warning(
+            Diagnostic::warning(
+                codes::C_STYLE_INCREMENT,
+                format!("Flick uses `{canonical}`, not `{}`", self.span_text(span)),
+                span,
+            )
+            .with_help("write it as a compound assignment")
+            .with_fix(Fix::replace(
+                format!("write `{canonical}`"),
+                span,
+                canonical,
+            )),
+        );
+        let value = Expression {
+            kind: ExpressionKind::IntegerLiteral("1".to_string()),
+            span: sign.span,
+        };
+        Ok(StatementKind::Assignment {
+            target,
+            operator: Some(operator),
             value,
         })
     }

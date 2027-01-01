@@ -3606,3 +3606,32 @@ function int32 First(boolean flag)
     return value
 }
 ```
+
+## c-style-increment
+
+Flick does not use `x++` or `x--`. The familiar form is accepted as a statement and means
+`x += 1` or `x -= 1`; write it as a compound assignment.
+
+```flick
+module example
+
+function int32 Count()
+{
+    var total = 0
+    total++
+    return total
+}
+```
+
+Write a compound assignment:
+
+```flick
+module example
+
+function int32 Count()
+{
+    var total = 0
+    total += 1
+    return total
+}
+```

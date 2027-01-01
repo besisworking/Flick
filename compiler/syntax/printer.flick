@@ -1169,6 +1169,14 @@ extend TreePrinter
                 }
                 this.WriteExpressionLines(node.second)
             }
+            Increment(operator) =>
+            {
+                this.WriteExpression(node.first, false)
+                this.Write(" ")
+                this.Write(BinaryOperatorSymbol(operator))
+                this.Write("= 1")
+                this.EndLine()
+            }
             ExpressionStatement => this.WriteExpressionLines(node.first)
             For =>
             {

@@ -279,6 +279,16 @@ impl<'source> Parser<'source> {
         self.source_file.slice(token.span)
     }
 
+    /// Текст исходника в диапазоне — для готовых правок.
+    pub(crate) fn span_text(&self, span: Span) -> &str {
+        self.source_file.slice(span)
+    }
+
+    /// Записывает предупреждение (с подсказкой и правками) — для привычного ввода.
+    pub(crate) fn push_warning(&mut self, diagnostic: Diagnostic) {
+        self.diagnostics.push(diagnostic);
+    }
+
     pub(crate) fn documentation_before(&self, token_index: usize) -> Option<Span> {
         let mut spans = self
             .documentation

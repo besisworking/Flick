@@ -2590,3 +2590,13 @@ module m
 module m
 
 
+
+==== case ====
+module m
+
+function void F()
+{
+    var x = 0
+    x++
+    x--
+}

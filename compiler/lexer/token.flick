@@ -105,6 +105,8 @@ public enum TokenKind
     BitwiseXor
     BitwiseNot
     ShiftLeft
+    PlusPlus
+    MinusMinus
     /// `// ...` до конца строки, без перевода строки.
     Comment
     /// `/// ...`.
@@ -318,6 +320,8 @@ public realtime function Text KindName(TokenKind kind)
         BitwiseXor => "BitwiseXor"
         BitwiseNot => "BitwiseNot"
         ShiftLeft => "ShiftLeft"
+        PlusPlus => "PlusPlus"
+        MinusMinus => "MinusMinus"
         Comment => "Comment"
         DocumentationComment => "DocumentationComment"
         Newline => "Newline"
