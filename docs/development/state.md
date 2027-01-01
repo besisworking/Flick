@@ -1,7 +1,7 @@
 # Flick: состояние
 
-Читать в начале каждой сессии. Обновлено 01.01.2027: волна 1 закончена (1.3–1.5); волна 2: 2.1–2.8 готовы (2.8 полный: кодмоды `x+=y`, `match`→тернарник, лишний `T.From`; перевод всего кода, 665 тестов и 170 проверок проходят). Ветки: … → `2.8-match-ternary` → `2.8-convert-code` → `2.8-from-removal`.
-Файлы разработки — в репозитории, `docs/development/`: этот файл, **план `plan.md` (волна 2, следующий пакет — 2.9 документы + приёмка волны)**, история `history.md` (архив на 140 КБ: целиком не читать, нужное искать поиском) и указания автору `author-guide.md`. Копии плана, состояния и истории лежат в проекте claude.ai.
+Читать в начале каждой сессии. Обновлено 01.01.2027: волна 1 закончена (1.3–1.5); **волна 2 закончена** (2.1–2.9: синтаксис 1.2, кодмоды, перевод всего кода, документы; 665 тестов и 170 проверок проходят на переведённом коде). Ветки: … → `2.8-convert-code` → `2.8-from-removal` → `2.9-docs`.
+Файлы разработки — в репозитории, `docs/development/`: этот файл, **план `plan.md` (волна 3, следующий пакет — 3.1 проект `docs/lambdas-v1.md`)**, история `history.md` (архив на 140 КБ: целиком не читать, нужное искать поиском) и указания автору `author-guide.md`. Копии плана, состояния и истории лежат в проекте claude.ai.
 
 ## 1. Что это
 
@@ -51,7 +51,7 @@ Flick — язык для игр и для Clutch OS (своя операцио�
 
 Вокруг: `driver` (команда `flick`), `native_execution` (запуск машинного кода и среда выполнения), `executable_image` и `program_runtime` (`flick build`), `program_checking` (все проверки разом), `diagnostics`, `source_files`, `formatter`, `language_server`, `standard_library` (встроенное), `gpu_device` (Vulkan), `screen`, `audio_output`, `network`, `system_clock`, `runtime_interface`.
 
-Документы по темам (`docs/`): вид языка — `syntax-v1.1.md`, `grammar-v1.md`; типы и всё остальное о языке — `types-v1.md`; память — `memory-v1.md`; эффекты — `effects-v1.md`; параллельность — `concurrency-v1.md`; железо — `hardware-access-v1.md`; видеокарта — `gpu-v1.md`; IR и оптимизации — `ir-v1.md`; свой генератор — `codegen-v1.md`; библиотека — `standard-library-v1.md`; проверки и замеры — `testing-v1.md`; редактор — `editor-v1.md`; имена — `names-v1.md`. Быстрее всего язык виден по `README.md` и `library/standard/collections/`.
+Документы по темам (`docs/`): вид языка — `syntax-v1.2.md`, `grammar-v1.md`; типы и всё остальное о языке — `types-v1.md`; память — `memory-v1.md`; эффекты — `effects-v1.md`; параллельность — `concurrency-v1.md`; железо — `hardware-access-v1.md`; видеокарта — `gpu-v1.md`; IR и оптимизации — `ir-v1.md`; свой генератор — `codegen-v1.md`; библиотека — `standard-library-v1.md`; проверки и замеры — `testing-v1.md`; редактор — `editor-v1.md`; имена — `names-v1.md`. Быстрее всего язык виден по `README.md` и `library/standard/collections/`.
 
 ## 5. Правка языка — вся цепочка
 
