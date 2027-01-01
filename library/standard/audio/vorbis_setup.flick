@@ -37,8 +37,8 @@ extend VorbisBits
             let take = (count - filled).Minimum(8 - this.bit)
             let byte = uint32.From(this.data[this.position]) >> this.bit
             let mask = (one << take) - 1
-            value = value | ((byte & mask) << filled)
-            filled = filled + take
+            value |= ((byte & mask) << filled)
+            filled += take
             this.bit = this.bit + take
             if (this.bit == 8)
             {
@@ -426,8 +426,8 @@ function Result<index, AudioError> MeasureVorbisSetup(exclusive VorbisBits bits)
                 {
                     return error(AudioError.Damaged)
                 }
-                current = current + number
-                length = length + 1
+                current += number
+                length += 1
                 if (bits.exhausted)
                 {
                     return error(AudioError.Damaged)
@@ -532,8 +532,8 @@ function Result<Codebook, AudioError> ReadCodebook(shared Region work, exclusive
             {
                 lengths[index.From(entry)] = uint8.FromWrapping(length)
             }
-            current = current + number
-            length = length + 1
+            current += number
+            length += 1
             if (bits.exhausted)
             {
                 return error(AudioError.Damaged)
@@ -613,7 +613,7 @@ function Result<Array<int32>, AudioError> BuildCodeTree(shared Region work, Arra
     {
         if (length > 0)
         {
-            used = used + 1
+            used += 1
         }
     }
     var tree = try NewArrayIn(work, (used + 1) * 2, int32.From(0))
@@ -642,7 +642,7 @@ function Result<Array<int32>, AudioError> BuildCodeTree(shared Region work, Arra
             mutable uint32 level = length
             while (level > 0 && available[index.From(level)] == 0) maximum_iterations 40
             {
-                level = level - 1
+                level -= 1
             }
             if (level == 0)
             {
@@ -654,7 +654,7 @@ function Result<Array<int32>, AudioError> BuildCodeTree(shared Region work, Arra
             while (deeper > level) maximum_iterations 40
             {
                 available[index.From(deeper)] = code + (one << (32 - deeper))
-                deeper = deeper - 1
+                deeper -= 1
             }
         }
         // Путь по битам кода от старшего.
@@ -684,7 +684,7 @@ function Result<Array<int32>, AudioError> BuildCodeTree(shared Region work, Arra
                         return error(AudioError.Damaged)
                     }
                     tree[slot] = int32.FromWrapping(nodes)
-                    nodes = nodes + 1
+                    nodes += 1
                 }
                 node = index.FromWrapping(tree[slot])
             }
@@ -752,13 +752,13 @@ realtime function uint32 LatticeValues(uint32 entries, uint32 dimensions)
         mutable uint64 power = 1
         for (let _ in 0..dimensions)
         {
-            power = power * next
+            power *= next
             if (power > uint64.From(entries))
             {
                 return root
             }
         }
-        root = root + 1
+        root += 1
     }
     return root
 }
@@ -820,7 +820,7 @@ function Result<Floor1, AudioError> ReadFloor1(
                 return error(AudioError.Damaged)
             }
             xList[valueCount] = bits.Read(rangeBits)
-            valueCount = valueCount + 1
+            valueCount += 1
         }
     }
     if (bits.exhausted)
@@ -835,7 +835,7 @@ function Result<Floor1, AudioError> ReadFloor1(
         while (position > 0 && xList[index.From(order[position - 1])] > xList[place]) maximum_iterations 70
         {
             order[position] = order[position - 1]
-            position = position - 1
+            position -= 1
         }
         order[position] = uint32.FromWrapping(place)
     }

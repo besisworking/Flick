@@ -105,8 +105,8 @@ extend BitReader
         mutable uint32 bitCount = this.bitCount
         for (let at in this.position..this.position + room)
         {
-            pending = pending | uint64.From(input[at]) << bitCount
-            bitCount = bitCount + 8
+            pending |= uint64.From(input[at]) << bitCount
+            bitCount += 8
         }
         this.pending = pending
         this.bitCount = bitCount
@@ -247,8 +247,8 @@ public realtime function uint32 Adler32(Array<uint8> bytes)
             low = low.AddWrapping(uint32.From(byte))
             high = high.AddWrapping(low)
         }
-        low = low % 65521
-        high = high % 65521
+        low %= 65521
+        high %= 65521
         start = end
     }
     return high << 16 | low
@@ -532,7 +532,7 @@ function int32 Build(
         if (length != 0)
         {
             symbols[index.From(offsets[length])] = uint16.FromWrapping(symbol)
-            offsets[length] = offsets[length] + 1
+            offsets[length] += 1
         }
     }
     return left
@@ -574,7 +574,7 @@ function void FillFast(
         }
         let slot = index.From(length)
         let assigned = uint32.From(next[slot])
-        next[slot] = next[slot] + 1
+        next[slot] += 1
         if (length <= FastBits)
         {
             // Код задом наперёд.
@@ -589,7 +589,7 @@ function void FillFast(
             while (place < FastEntries)
             {
                 fast[place] = entry
-                place = place + step
+                place += step
             }
         }
     }
@@ -619,15 +619,15 @@ function uint32 Decode(
     mutable int32 position = 0
     for (let length in 1..LengthSlots)
     {
-        code = code | int32.FromWrapping(reader.Take(1))
+        code |= int32.FromWrapping(reader.Take(1))
         let count = int32.From(counts[length])
         if (code - count < first)
         {
             return uint32.From(symbols[index.FromWrapping(position + code - first)])
         }
-        position = position + count
+        position += count
         first = (first + count) * 2
-        code = code * 2
+        code *= 2
     }
     reader.failed = true
     return 0
@@ -680,7 +680,7 @@ function boolean ReadDynamicCodes(
         if (symbol < 16)
         {
             lengths[filled] = uint8.FromWrapping(symbol)
-            filled = filled + 1
+            filled += 1
         }
         else
         {
@@ -710,7 +710,7 @@ function boolean ReadDynamicCodes(
             for (let _ in 0..times)
             {
                 lengths[filled] = repeated
-                filled = filled + 1
+                filled += 1
             }
         }
     }

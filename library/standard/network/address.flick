@@ -141,7 +141,7 @@ extend NetworkAddress
             mutable index close = 1
             while (close < count && bytes[close] != 0x5D) maximum_iterations count
             {
-                close = close + 1
+                close += 1
             }
             if (close == count)
             {
@@ -176,7 +176,7 @@ extend NetworkAddress
         {
             if (bytes[place] == 0x3A)
             {
-                colons = colons + 1
+                colons += 1
                 lastColon = place
             }
         }
@@ -262,7 +262,7 @@ extend NetworkAddress
                 {
                     runStart = group
                 }
-                runLength = runLength + 1
+                runLength += 1
                 if (runLength > longestLength)
                 {
                     longestStart = runStart
@@ -286,7 +286,7 @@ extend NetworkAddress
             if (group == longestStart)
             {
                 fits = builder.Append("::") && fits
-                group = group + longestLength
+                group += longestLength
             }
             else
             {
@@ -295,7 +295,7 @@ extend NetworkAddress
                     fits = builder.AppendCharacter(0x3A) && fits
                 }
                 fits = AppendHex(builder, this.Group(group)) && fits
-                group = group + 1
+                group += 1
             }
         }
         return fits
@@ -394,14 +394,14 @@ realtime function Option<uint32> ParseVersion4(Array<uint8> bytes, index from, i
                 return Option.None
             }
             ip = ip << 8 | part
-            parts = parts + 1
+            parts += 1
             part = 0
             digits = 0
         }
         else if (byte >= 0x30 && byte <= 0x39 && digits < 3)
         {
             part = part * 10 + uint32.From(byte - 0x30)
-            digits = digits + 1
+            digits += 1
             if (part > 255)
             {
                 return Option.None
@@ -450,7 +450,7 @@ realtime function Option<Wide> ParseVersion6(Array<uint8> bytes, index from, ind
             {
                 dotted = true
             }
-            end = end + 1
+            end += 1
         }
         if (dotted)
         {
@@ -466,12 +466,12 @@ realtime function Option<Wide> ParseVersion6(Array<uint8> bytes, index from, ind
             if (compressed)
             {
                 tail = PushGroup(PushGroup(tail, ip >> 16), ip & 0xFFFF)
-                tailGroups = tailGroups + 2
+                tailGroups += 2
             }
             else
             {
                 head = PushGroup(PushGroup(head, ip >> 16), ip & 0xFFFF)
-                headGroups = headGroups + 2
+                headGroups += 2
             }
             place = to
         }
@@ -494,18 +494,18 @@ realtime function Option<Wide> ParseVersion6(Array<uint8> bytes, index from, ind
             if (compressed)
             {
                 tail = PushGroup(tail, group)
-                tailGroups = tailGroups + 1
+                tailGroups += 1
             }
             else
             {
                 head = PushGroup(head, group)
-                headGroups = headGroups + 1
+                headGroups += 1
             }
             place = end
             if (place < to)
             {
                 // `:` — дальше группа; `::` — серия нулей (одна на адрес).
-                place = place + 1
+                place += 1
                 if (place < to && bytes[place] == 0x3A)
                 {
                     if (compressed)
@@ -513,7 +513,7 @@ realtime function Option<Wide> ParseVersion6(Array<uint8> bytes, index from, ind
                         return Option.None
                     }
                     compressed = true
-                    place = place + 1
+                    place += 1
                 }
                 else if (place == to)
                 {

@@ -160,7 +160,7 @@ extend Font
             mutable float32 sum = 0.0
             for (let place in 0..count)
             {
-                sum = sum + area[place]
+                sum += area[place]
                 let amount = sum.Absolute().Minimum(1.0)
                 coverage[place] = uint8.FromChecked(amount * 255.0 + 0.5).Or(255)
             }
@@ -239,7 +239,7 @@ function Result<boolean, FontError> DrawCompositeGlyph(
         }
         let flags = Unsigned16(bytes, position)
         let part = Unsigned16(bytes, position + 2)
-        position = position + 4
+        position += 4
         mutable float32 offsetX = 0.0
         mutable float32 offsetY = 0.0
         if (flags & 1 != 0)
@@ -250,7 +250,7 @@ function Result<boolean, FontError> DrawCompositeGlyph(
             }
             offsetX = float32.FromNearest(Signed16(bytes, position))
             offsetY = float32.FromNearest(Signed16(bytes, position + 2))
-            position = position + 4
+            position += 4
         }
         else
         {
@@ -260,7 +260,7 @@ function Result<boolean, FontError> DrawCompositeGlyph(
             }
             offsetX = float32.FromNearest(Signed8(bytes, position))
             offsetY = float32.FromNearest(Signed8(bytes, position + 1))
-            position = position + 2
+            position += 2
         }
         // Привязка части по номерам точек (а не сдвигом) — редкость; не поддержана.
         if (flags & 2 == 0)
@@ -279,7 +279,7 @@ function Result<boolean, FontError> DrawCompositeGlyph(
             }
             a = Fixed2Dot14(bytes, position)
             d = a
-            position = position + 2
+            position += 2
         }
         else if (flags & 0x40 != 0)
         {
@@ -289,7 +289,7 @@ function Result<boolean, FontError> DrawCompositeGlyph(
             }
             a = Fixed2Dot14(bytes, position)
             d = Fixed2Dot14(bytes, position + 2)
-            position = position + 4
+            position += 4
         }
         else if (flags & 0x80 != 0)
         {
@@ -379,7 +379,7 @@ function Result<boolean, FontError> DrawSimpleGlyph(
                 return error(FontError.Damaged)
             }
             let flag = bytes[position]
-            position = position + 1
+            position += 1
             mutable index repeat = 1
             if (flag & 8 != 0)
             {
@@ -387,15 +387,15 @@ function Result<boolean, FontError> DrawSimpleGlyph(
                 {
                     return error(FontError.Damaged)
                 }
-                repeat = repeat + index.From(bytes[position])
-                position = position + 1
+                repeat += index.From(bytes[position])
+                position += 1
             }
             for (let _ in 0..repeat)
             {
                 if (filled < pointCount)
                 {
                     flags[filled] = flag
-                    filled = filled + 1
+                    filled += 1
                 }
             }
         }
@@ -420,7 +420,7 @@ function Result<boolean, FontError> DrawSimpleGlyph(
                         return error(FontError.Damaged)
                     }
                     let step = int32.From(bytes[position])
-                    position = position + 1
+                    position += 1
                     if (flag & sameBit != 0)
                     {
                         value = value.AddWrapping(step)
@@ -437,7 +437,7 @@ function Result<boolean, FontError> DrawSimpleGlyph(
                         return error(FontError.Damaged)
                     }
                     value = value.AddWrapping(Signed16(bytes, position))
-                    position = position + 2
+                    position += 2
                 }
                 let coordinate = float32.FromNearest(value)
                 if (axis == 0)
@@ -669,7 +669,7 @@ realtime function void DrawLine(
     mutable float32 x = topX
     if (topY < 0.0)
     {
-        x = x - topY * slope
+        x -= topY * slope
     }
     let firstRow = uint32.FromChecked(topY.Maximum(0.0).Floor()).Or(0)
     let endRow = uint32.FromChecked(bottomY.Minimum(bottom).Ceiling()).Or(0).Minimum(height)
@@ -692,7 +692,7 @@ realtime function void DrawLine(
             // Отрезок в строке не выходит из одной точки.
             let middle = 0.5 * (x + nextX) - lowFloor
             area[lineStart + lowColumn] = area[lineStart + lowColumn] + amount - amount * middle
-            area[lineStart + lowColumn + 1] = area[lineStart + lowColumn + 1] + amount * middle
+            area[lineStart + lowColumn + 1] += amount * middle
         }
         else
         {
@@ -701,27 +701,24 @@ realtime function void DrawLine(
             let lowArea = 0.5 * inverse * (1.0 - lowPart) * (1.0 - lowPart)
             let highPart = highX - highCeiling + 1.0
             let highArea = 0.5 * inverse * highPart * highPart
-            area[lineStart + lowColumn] = area[lineStart + lowColumn] + amount * lowArea
+            area[lineStart + lowColumn] += amount * lowArea
             if (highColumn == lowColumn + 2)
             {
-                area[lineStart + lowColumn + 1] = area[lineStart + lowColumn + 1] +
-                    amount * (1.0 - lowArea - highArea)
+                area[lineStart + lowColumn + 1] += amount * (1.0 - lowArea - highArea)
             }
             else
             {
                 let secondArea = inverse * (1.5 - lowPart)
-                area[lineStart + lowColumn + 1] = area[lineStart + lowColumn + 1] +
-                    amount * (secondArea - lowArea)
+                area[lineStart + lowColumn + 1] += amount * (secondArea - lowArea)
                 for (let column in lowColumn + 2..highColumn - 1)
                 {
-                    area[lineStart + column] = area[lineStart + column] + amount * inverse
+                    area[lineStart + column] += amount * inverse
                 }
                 let beforeLast = secondArea +
                     float32.FromNearest(highColumn - lowColumn - 3) * inverse
-                area[lineStart + highColumn - 1] = area[lineStart + highColumn - 1] +
-                    amount * (1.0 - beforeLast - highArea)
+                area[lineStart + highColumn - 1] += amount * (1.0 - beforeLast - highArea)
             }
-            area[lineStart + highColumn] = area[lineStart + highColumn] + amount * highArea
+            area[lineStart + highColumn] += amount * highArea
         }
         x = nextX
     }

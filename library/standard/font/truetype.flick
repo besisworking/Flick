@@ -368,7 +368,7 @@ function TableSpan FindKerningPairs(Array<uint8> bytes, TableSpan table)
         {
             return none
         }
-        position = position + length
+        position += length
     }
     return none
 }

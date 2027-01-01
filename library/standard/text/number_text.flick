@@ -116,7 +116,7 @@ extend TextBuilder
         {
             if (count > 1)
             {
-                width = width + 1
+                width += 1
             }
             // `e`, знак и цифры показателя.
             width = width + 2 + DigitCount(exponentSize)
@@ -135,7 +135,7 @@ extend TextBuilder
         }
         if (isNegative)
         {
-            width = width + 1
+            width += 1
         }
         if (width > this.buffer.count - this.count)
         {
@@ -193,7 +193,7 @@ extend TextBuilder
         mutable index position = this.count + count
         if (beforePoint < count)
         {
-            position = position + 1
+            position += 1
         }
         let end = position
         for (let step in 0..count)
@@ -201,12 +201,12 @@ extend TextBuilder
             let place = count - 1 - step
             if (beforePoint < count && place + 1 == beforePoint)
             {
-                position = position - 1
+                position -= 1
                 this.buffer[position] = 46
             }
-            position = position - 1
+            position -= 1
             this.buffer[position] = 48 + uint8.FromWrapping(remaining % 10)
-            remaining = remaining / 10
+            remaining /= 10
         }
         this.count = end
     }
@@ -219,8 +219,8 @@ realtime function index DigitCount(uint64 value)
     mutable uint64 rest = value / 10
     while (rest > 0) maximum_iterations 20
     {
-        count = count + 1
-        rest = rest / 10
+        count += 1
+        rest /= 10
     }
     return count
 }
@@ -320,7 +320,7 @@ function DecimalDigits ShortestDigits(uint64 mantissa, int32 exponent, boolean n
             if (tooLow)
             {
                 BigMultiplySmall(limbs, scale, 10)
-                power = power + 1
+                power += 1
             }
         }
         decimalExponent = power
@@ -334,7 +334,7 @@ function DecimalDigits ShortestDigits(uint64 mantissa, int32 exponent, boolean n
             while (BigCompare(limbs, value, scale) >= 0) maximum_iterations 10
             {
                 BigSubtract(limbs, value, scale)
-                digit = digit + 1
+                digit += 1
             }
             let belowOrder = BigCompare(limbs, value, below)
             let nearLow = belowOrder < 0 || (inclusive && belowOrder == 0)
@@ -349,13 +349,13 @@ function DecimalDigits ShortestDigits(uint64 mantissa, int32 exponent, boolean n
                 let middleOrder = BigCompare(limbs, sum, scale)
                 if (middleOrder > 0 || (middleOrder == 0 && digit % 2 == 1))
                 {
-                    digit = digit + 1
+                    digit += 1
                 }
                 finished = true
             }
             else if (nearHigh)
             {
-                digit = digit + 1
+                digit += 1
                 finished = true
             }
             else if (nearLow)
@@ -363,7 +363,7 @@ function DecimalDigits ShortestDigits(uint64 mantissa, int32 exponent, boolean n
                 finished = true
             }
             digits = digits * 10 + digit
-            count = count + 1
+            count += 1
         }
     }
     return DecimalDigits{digits: digits, count: count, exponent: decimalExponent}
@@ -393,7 +393,7 @@ realtime function void BigShiftLeft(index limbs, exclusive Array<uint32> target,
             shifted = target[source] << bitShift
             if (bitShift > 0 && source > 0)
             {
-                shifted = shifted | (target[source - 1] >> (32 - bitShift))
+                shifted |= (target[source - 1] >> (32 - bitShift))
             }
         }
         target[limb] = shifted
@@ -422,12 +422,12 @@ realtime function void BigMultiplyPowerOfTen(
     while (left >= 9) maximum_iterations 64
     {
         BigMultiplySmall(limbs, target, 1000000000)
-        left = left - 9
+        left -= 9
     }
     mutable uint32 factor = 1
     for (let _ in 0..left)
     {
-        factor = factor * 10
+        factor *= 10
     }
     BigMultiplySmall(limbs, target, factor)
 }

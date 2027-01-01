@@ -89,7 +89,7 @@ test TextIsDrawnFromTheAtlasOverTheFrame
                 }
                 if (coverage > 0)
                 {
-                    lit = lit + 1
+                    lit += 1
                 }
             }
         }

@@ -92,7 +92,7 @@ test FixedListAddsRemovesAndSwaps
                 mutable int32 total = 0
                 for (let value in list.Items())
                 {
-                    total = total + value
+                    total += value
                 }
                 Test.ExpectEqual(total, 10 + 13 + 12)
                 match (list.RemoveLast())
@@ -122,7 +122,7 @@ test FixedListItemsCanBeChangedInPlace
                 var items = list.Items()
                 for (exclusive int32 item in items)
                 {
-                    item = item * 10
+                    item *= 10
                 }
                 Test.ExpectEqual(list.At(0), 10)
                 Test.ExpectEqual(list.At(1), 20)
@@ -149,7 +149,7 @@ test SortingOrdersNumbersOfAnyCount
                     {
                         value = next % 13
                         next = next * 7 + 3
-                        next = next % 1000
+                        next %= 1000
                     }
                     Sort(values)
                     Test.Expect(IsSorted(values))
@@ -342,8 +342,8 @@ test CursorsGoOverQueuesAndTables
                 mutable int32 values = 0
                 for (let entry in squares.Entries())
                 {
-                    keys = keys + entry.key
-                    values = values + entry.value
+                    keys += entry.key
+                    values += entry.value
                 }
                 Test.ExpectEqual(keys, 10)
                 Test.ExpectEqual(values, 30)

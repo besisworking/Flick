@@ -379,7 +379,7 @@ extend Parser
                     }
                     else
                     {
-                        seenEffects = seenEffects | EffectBit(effect)
+                        seenEffects |= EffectBit(effect)
                         let node = Blank(NodeKind.Effect(effect), token.start, token.end)
                         this.Append(modifiers, this.Push(node))
                     }
@@ -449,7 +449,7 @@ extend Parser
                 _ => this.Append(parameters, element)
             }
             element = following
-            position = position + 1
+            position += 1
         }
         var declaration = Blank(
             NodeKind.Function(kind, false, isCleanup),
@@ -705,7 +705,7 @@ extend Parser
                 {
                     let sizeNode = Blank(NodeKind.KernelSize(value), node.start, node.end)
                     this.Append(groupSize, this.Push(sizeNode))
-                    dimensionCount = dimensionCount + 1
+                    dimensionCount += 1
                 }
                 None =>
                 {

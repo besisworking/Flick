@@ -44,7 +44,7 @@ extend SpatialGrid
         mutable index buckets = 16
         while (buckets < entryCapacity * 2) maximum_iterations 64
         {
-            buckets = buckets * 2
+            buckets *= 2
         }
         uint32 zero = 0
         let empty = Box{

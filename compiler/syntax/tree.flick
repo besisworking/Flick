@@ -335,7 +335,7 @@ extend SyntaxTree
         mutable index current = first
         while (current != NoNode)
         {
-            count = count + 1
+            count += 1
             current = this.nodes[current].next
         }
         return count

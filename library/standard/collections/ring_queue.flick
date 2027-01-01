@@ -61,7 +61,7 @@ extend RingQueue<T>
         mutable index position = this.head + this.count
         if (position >= this.slots.count)
         {
-            position = position - this.slots.count
+            position -= this.slots.count
         }
         this.slots[position] = value
         this.count = this.count + 1

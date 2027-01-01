@@ -16,8 +16,8 @@ public realtime task void AdvanceParticles(
 {
     for (exclusive Particle particle in particles)
     {
-        particle.position = particle.position + particle.velocity.Scaled(elapsedSeconds)
-        particle.remainingLifetimeSeconds = particle.remainingLifetimeSeconds - elapsedSeconds
+        particle.position += particle.velocity.Scaled(elapsedSeconds)
+        particle.remainingLifetimeSeconds -= elapsedSeconds
     }
 }
 
@@ -39,10 +39,10 @@ public function Result<float32, MemoryError> SimulateFrames(index frames, index 
             AdvanceParticles(particles, 0.016)
             for (let particle in particles)
             {
-                travelled = travelled + particle.position.x
+                travelled += particle.position.x
             }
         }
-        remaining = remaining - 1
+        remaining -= 1
     }
     return ok(travelled)
 }
@@ -64,7 +64,7 @@ public realtime task void SimulateGroup(exclusive Array<Particle> particles, ind
     while (step < steps) maximum_iterations 1000000
     {
         AdvanceParticles(particles, 0.001)
-        step = step + 1
+        step += 1
     }
 }
 

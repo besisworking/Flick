@@ -94,7 +94,7 @@ test UnixNanosecondsOfIsTheInverse
         mutable int64 moment = -scale * 1000
         for (let _ in 0..2000)
         {
-            moment = moment + scale
+            moment += scale
             for (let offset in [0, 10800, -18000, 50400])
             {
                 let local = DateTimeOf(moment, offset)

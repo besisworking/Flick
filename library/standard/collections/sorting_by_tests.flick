@@ -38,7 +38,7 @@ function boolean IsOrderedByDepth(Array<Particle> particles, index count)
     mutable uint64 orders = 0
     for (let i in 0..particles.count)
     {
-        orders = orders + uint64.From(particles[i].order)
+        orders += uint64.From(particles[i].order)
         if (i > 0 && particles[i].depth < particles[i - 1].depth)
         {
             return false

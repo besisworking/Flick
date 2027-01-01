@@ -150,8 +150,8 @@ extend ByteWriter
         mutable index width = 1
         while (remaining >= 0x80) maximum_iterations 9
         {
-            remaining = remaining >> 7
-            width = width + 1
+            remaining >>= 7
+            width += 1
         }
         if (!this.HasRoom(width))
         {
@@ -163,10 +163,10 @@ extend ByteWriter
             mutable uint8 byte = uint8.FromWrapping(remaining & 0x7F)
             if (place + 1 < width)
             {
-                byte = byte | 0x80
+                byte |= 0x80
             }
             this.buffer[this.count + place] = byte
-            remaining = remaining >> 7
+            remaining >>= 7
         }
         this.count = this.count + width
     }

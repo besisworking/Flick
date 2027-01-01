@@ -309,7 +309,7 @@ test DamagedModelsDoNotStopTheProgram
             {
                 Ok(model) =>
                 {
-                    accepted = accepted + 1
+                    accepted += 1
                     // Принятая модель читается целиком: номера — в пределах вершин.
                     for (let place in 0..model.Indices().count)
                     {

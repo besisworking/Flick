@@ -70,7 +70,7 @@ public realtime compile_time function float32 Logarithm(float32 value)
     mutable float32 extra = 0.0
     if (x < 0.0000000000000000000000000000000000000117549435)
     {
-        x = x * 8388608.0
+        x *= 8388608.0
         extra = -23.0
     }
     let bits = x.Bits()
@@ -79,8 +79,8 @@ public realtime compile_time function float32 Logarithm(float32 value)
     mutable float32 mantissa = float32.FromBits(bits & 0x007FFFFF | 0x3F800000)
     if (mantissa > 1.41421356)
     {
-        mantissa = mantissa / 2.0
-        exponent = exponent + 1.0
+        mantissa /= 2.0
+        exponent += 1.0
     }
     // ln m = 2·artanh(s), s = (m − 1)/(m + 1), |s| ≤ 0,172.
     let s = (mantissa - 1.0) / (mantissa + 1.0)

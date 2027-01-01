@@ -146,7 +146,7 @@ extend ByteReader
             {
                 return error(ByteReadError.Invalid)
             }
-            value = value | part << (place * 7)
+            value |= part << (place * 7)
             if (byte < 0x80)
             {
                 this.position = this.position + place + 1
@@ -223,7 +223,7 @@ extend ByteReader
         mutable uint64 value = 0
         for (let place in 0..width)
         {
-            value = value | uint64.From(this.bytes[this.position + place]) << (place * 8)
+            value |= uint64.From(this.bytes[this.position + place]) << (place * 8)
         }
         this.position = this.position + width
         return ok(value)

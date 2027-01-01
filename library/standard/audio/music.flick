@@ -215,8 +215,8 @@ extend MusicPlayer
                 }
             }
             let place = outputFrame * 2
-            output[place] = output[place] + left * this.leftGain
-            output[place + 1] = output[place + 1] + right * this.rightGain
+            output[place] += left * this.leftGain
+            output[place + 1] += right * this.rightGain
             this.position = this.position + this.step
         }
     }

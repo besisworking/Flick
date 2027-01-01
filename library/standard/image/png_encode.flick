@@ -75,7 +75,7 @@ function void FilterRow(
         {
             let value = Filtered(pixels, row, column, rowBytes, uint8.FromWrapping(filter))
             // Байт как число со знаком: маленькие разности — в обе стороны от нуля.
-            cost = cost + uint64.From(value.Minimum(uint8.FromWrapping(256 - int32.From(value))))
+            cost += uint64.From(value.Minimum(uint8.FromWrapping(256 - int32.From(value))))
         }
         if (filter == 0 || cost < bestCost)
         {

@@ -36,8 +36,8 @@ public realtime function void ApplyEvent(exclusive ControllerState state, InputE
         KeyPressed(key) => PressKey(state, key)
         MouseMoved(deltaX, deltaY) =>
         {
-            state.cursorX = state.cursorX + int64.From(deltaX)
-            state.cursorY = state.cursorY + int64.From(deltaY)
+            state.cursorX += int64.From(deltaX)
+            state.cursorY += int64.From(deltaY)
         }
         WindowLostFocus =>
         {

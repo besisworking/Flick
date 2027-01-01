@@ -149,7 +149,7 @@ extend JsonDocument
             for (let node in 0..count)
             {
                 nodes[node].firstSlot = running
-                running = running + nodes[node].count
+                running += nodes[node].count
             }
             var filled = match (filling.NewArray(count, none))
             {
@@ -161,7 +161,7 @@ extend JsonDocument
                 let parent = index.From(nodes[node].parent)
                 let slot = index.From(nodes[parent].firstSlot + filled[parent])
                 slots[slot] = uint32.FromWrapping(node)
-                filled[parent] = filled[parent] + 1
+                filled[parent] += 1
             }
         }
         return ok(JsonDocument{source: text, nodes: nodes, slots: slots})
@@ -392,16 +392,12 @@ function Result<index, JsonError> Scan(
                     {
                         return error(JsonError{problem: JsonProblem.TooDeep, position: position})
                     }
-                    let kind = match (byte == 123)
-                    {
-                        true => JsonKind.Object
-                        false => JsonKind.Array
-                    }
+                    let kind = byte == 123 ? JsonKind.Object : JsonKind.Array
                     AddNode(nodes, fill, count, kind, parent, start, start + 1, false, 0.0)
                     stack[depth * 2] = uint32.FromWrapping(count)
                     stack[depth * 2 + 1] = uint32.FromWrapping(start)
-                    depth = depth + 1
-                    count = count + 1
+                    depth += 1
+                    count += 1
                     position = SkipSpace(bytes, position + 1)
                     justOpened = true
                     expectKey = kind == JsonKind.Object
@@ -425,7 +421,7 @@ function Result<index, JsonError> Scan(
                         scanned.escaped,
                         0.0
                     )
-                    count = count + 1
+                    count += 1
                     position = SkipSpace(bytes, scanned.end)
                     if (expectKey)
                     {
@@ -462,7 +458,7 @@ function Result<index, JsonError> Scan(
                         number = float64.Parse(text.Part(start, end)).Or(0.0)
                     }
                     AddNode(nodes, fill, count, JsonKind.Number, parent, start, end, false, number)
-                    count = count + 1
+                    count += 1
                     position = end
                 }
                 else if (Matches(bytes, position, "true"))
@@ -530,7 +526,7 @@ function Result<index, JsonError> Scan(
             {
                 nodes[open].end = uint32.FromWrapping(position + 1)
             }
-            depth = depth - 1
+            depth -= 1
             position = SkipSpace(bytes, position + 1)
         }
         else
@@ -571,7 +567,7 @@ realtime function void AddNode(
     if (number > 0)
     {
         let owner = index.From(parent)
-        nodes[owner].count = nodes[owner].count + 1
+        nodes[owner].count += 1
     }
 }
 
@@ -616,7 +612,7 @@ realtime function Result<ScannedText, JsonError> ScanText(Array<uint8> bytes, in
                         position: position
                     })
                 }
-                position = position + 6
+                position += 6
                 if (code >= 0xD800 && code <= 0xDBFF)
                 {
                     if (!(position + 1 < bytes.count &&
@@ -637,7 +633,7 @@ realtime function Result<ScannedText, JsonError> ScanText(Array<uint8> bytes, in
                     {
                         return error(JsonError{problem: JsonProblem.BadEscape, position: position})
                     }
-                    position = position + 6
+                    position += 6
                 }
                 else if (code >= 0xDC00 && code <= 0xDFFF)
                 {
@@ -653,7 +649,7 @@ realtime function Result<ScannedText, JsonError> ScanText(Array<uint8> bytes, in
                 next == 114 ||
                 next == 116)
             {
-                position = position + 2
+                position += 2
             }
             else
             {
@@ -662,7 +658,7 @@ realtime function Result<ScannedText, JsonError> ScanText(Array<uint8> bytes, in
         }
         else
         {
-            position = position + 1
+            position += 1
         }
     }
     return error(JsonError{problem: JsonProblem.UnexpectedEnd, position: bytes.count})
@@ -675,7 +671,7 @@ realtime function Result<index, JsonError> ScanNumber(Array<uint8> bytes, index 
     mutable index position = start
     if (bytes[position] == 45)
     {
-        position = position + 1
+        position += 1
     }
     if (position >= bytes.count || !IsDigit(bytes[position]))
     {
@@ -683,7 +679,7 @@ realtime function Result<index, JsonError> ScanNumber(Array<uint8> bytes, index 
     }
     if (bytes[position] == 48)
     {
-        position = position + 1
+        position += 1
     }
     else
     {
@@ -700,10 +696,10 @@ realtime function Result<index, JsonError> ScanNumber(Array<uint8> bytes, index 
     }
     if (position < bytes.count && (bytes[position] == 101 || bytes[position] == 69))
     {
-        position = position + 1
+        position += 1
         if (position < bytes.count && (bytes[position] == 43 || bytes[position] == 45))
         {
-            position = position + 1
+            position += 1
         }
         let digits = position
         position = SkipDigits(bytes, digits)
@@ -725,7 +721,7 @@ realtime function index SkipDigits(Array<uint8> bytes, index start)
     mutable index position = start
     while (position < bytes.count && IsDigit(bytes[position])) maximum_iterations 4294967296
     {
-        position = position + 1
+        position += 1
     }
     return position
 }
@@ -746,7 +742,7 @@ realtime function index SkipSpace(Array<uint8> bytes, index start)
         {
             return position
         }
-        position = position + 1
+        position += 1
     }
     return position
 }
@@ -820,12 +816,12 @@ realtime function DecodedCharacter DecodeCharacter(Array<uint8> bytes, index pos
         if (byte >= 0xF0)
         {
             length = 4
-            code = code & 0x07
+            code &= 0x07
         }
         else if (byte >= 0xE0)
         {
             length = 3
-            code = code & 0x0F
+            code &= 0x0F
         }
         else if (byte >= 0xC0)
         {
@@ -919,13 +915,13 @@ realtime function index Unescape(
         if (bytes[position] != Backslash)
         {
             target[length] = bytes[position]
-            length = length + 1
-            position = position + 1
+            length += 1
+            position += 1
         }
         else
         {
             let character = DecodeCharacter(bytes, position)
-            length = length + PutUtf8(target, length, character.code)
+            length += PutUtf8(target, length, character.code)
             position = character.next
         }
     }
@@ -1009,14 +1005,14 @@ realtime function boolean TextEquals(JsonDocument document, uint32 key, Text nam
             }
             else
             {
-                rest = rest >> 6
+                rest >>= 6
             }
             if (uint32.From(wanted[place]) != expected)
             {
                 return false
             }
         }
-        compared = compared + length
+        compared += length
     }
     return compared == wanted.count
 }

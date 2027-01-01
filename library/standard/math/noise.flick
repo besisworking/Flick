@@ -87,9 +87,9 @@ public realtime compile_time function float32 NoiseFractal3(vector3_float32 poin
     mutable vector3_float32 scaled = point
     for (let _ in 0..octaves) maximum_iterations 32
     {
-        total = total + Noise3(scaled) * weight
-        weights = weights + weight
-        weight = weight * 0.5
+        total += Noise3(scaled) * weight
+        weights += weight
+        weight *= 0.5
         scaled = scaled.Scaled(2.0)
     }
     if (weights == 0.0)

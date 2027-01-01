@@ -71,7 +71,7 @@ extend Font
             if (character == LineFeed)
             {
                 x = 0.0
-                y = y + lineStep
+                y += lineStep
                 hasPrevious = false
             }
             else
@@ -79,7 +79,7 @@ extend Font
                 let glyph = this.GlyphOf(character)
                 if (hasPrevious)
                 {
-                    x = x + float32.FromNearest(this.Kerning(previous, glyph)) * scale
+                    x += float32.FromNearest(this.Kerning(previous, glyph)) * scale
                 }
                 if (placedCount < placed.count)
                 {
@@ -89,9 +89,9 @@ extend Font
                         x: x,
                         y: y
                     }
-                    placedCount = placedCount + 1
+                    placedCount += 1
                 }
-                x = x + float32.FromNearest(this.Advance(glyph)) * scale
+                x += float32.FromNearest(this.Advance(glyph)) * scale
                 previous = glyph
                 hasPrevious = true
             }
@@ -119,9 +119,9 @@ extend Font
                 let glyph = this.GlyphOf(character)
                 if (hasPrevious)
                 {
-                    x = x + float32.FromNearest(this.Kerning(previous, glyph)) * scale
+                    x += float32.FromNearest(this.Kerning(previous, glyph)) * scale
                 }
-                x = x + float32.FromNearest(this.Advance(glyph)) * scale
+                x += float32.FromNearest(this.Advance(glyph)) * scale
                 previous = glyph
                 hasPrevious = true
             }
@@ -183,7 +183,7 @@ extend GlyphAtlas
             if (character == LineFeed)
             {
                 x = 0.0
-                y = y + lineStep
+                y += lineStep
                 hasPrevious = false
             }
             else
@@ -198,7 +198,7 @@ extend GlyphAtlas
                         found.glyph,
                         found.slot
                     )
-                    x = x + float32.FromNearest(kerning) * scale
+                    x += float32.FromNearest(kerning) * scale
                 }
                 if (placedCount < placed.count)
                 {
@@ -208,9 +208,9 @@ extend GlyphAtlas
                         x: x,
                         y: y
                     }
-                    placedCount = placedCount + 1
+                    placedCount += 1
                 }
-                x = x + float32.FromNearest(found.advance) * scale
+                x += float32.FromNearest(found.advance) * scale
                 previous = found.glyph
                 previousSlot = found.slot
                 hasPrevious = true
@@ -248,9 +248,9 @@ extend GlyphAtlas
                         found.glyph,
                         found.slot
                     )
-                    x = x + float32.FromNearest(kerning) * scale
+                    x += float32.FromNearest(kerning) * scale
                 }
-                x = x + float32.FromNearest(found.advance) * scale
+                x += float32.FromNearest(found.advance) * scale
                 previous = found.glyph
                 previousSlot = found.slot
                 hasPrevious = true

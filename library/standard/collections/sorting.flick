@@ -14,14 +14,14 @@ public realtime function void Sort<Comparable T>(exclusive Array<T> values)
     mutable index start = count / 2
     while (start > 0) maximum_iterations count
     {
-        start = start - 1
+        start -= 1
         SiftDown(values, start, count)
     }
     // Наибольший — в конец, последний — наверх, и он опускается в пирамиду.
     mutable index end = count
     while (end > 1) maximum_iterations count
     {
-        end = end - 1
+        end -= 1
         let largest = values[0]
         values[0] = values[end]
         values[end] = largest
@@ -46,7 +46,7 @@ realtime function void SiftDown<Comparable T>(exclusive Array<T> values, index s
         mutable index child = hole * 2 + 1
         if (values[child] < values[child + 1])
         {
-            child = child + 1
+            child += 1
         }
         values[hole] = values[child]
         hole = child

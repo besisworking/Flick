@@ -514,7 +514,7 @@ function Result<void, ModelError> WalkScene(
         depth = 1
         while (depth > 0) maximum_iterations stackNodes.count * 2
         {
-            depth = depth - 1
+            depth -= 1
             let number = stackNodes[depth]
             let parent = stackMatrices[depth]
             let node = match (ItemOf(nodes, number))
@@ -523,7 +523,7 @@ function Result<void, ModelError> WalkScene(
                 None => return error(ModelError.Damaged)
             }
             // Узел — у одного родителя, без кругов: больше узлов, чем есть, не обойти.
-            visited = visited + 1
+            visited += 1
             if (visited > nodes.Count())
             {
                 return error(ModelError.Damaged)
@@ -563,7 +563,7 @@ function Result<void, ModelError> WalkScene(
                             None => -1
                         }
                         stackMatrices[depth] = world
-                        depth = depth + 1
+                        depth += 1
                     }
                 }
                 None => {}
@@ -613,7 +613,7 @@ function Result<Matrix4, ModelError> NodeMatrix(JsonValue node)
                 z: NumberAt(rotation, 2, 0.0),
                 w: NumberAt(rotation, 3, 1.0)
             }
-            result = result * Quaternion{parts: parts}.Normalized().ToMatrix()
+            result *= Quaternion{parts: parts}.Normalized().ToMatrix()
         }
         None => {}
     }
@@ -622,7 +622,7 @@ function Result<Matrix4, ModelError> NodeMatrix(JsonValue node)
         Some(scale) =>
         {
             let sizes = Vector3Of(scale, 1.0)
-            result = result * Matrix4.Scaling(sizes.x, sizes.y, sizes.z)
+            result *= Matrix4.Scaling(sizes.x, sizes.y, sizes.z)
         }
         None => {}
     }
@@ -726,7 +726,7 @@ function Result<void, ModelError> AddMesh(
         {
             return error(ModelError.Unsupported)
         }
-        building.partCount = building.partCount + 1
+        building.partCount += 1
         if (!building.fill)
         {
             continue
@@ -899,7 +899,7 @@ function Result<void, ModelError> AddMesh(
 realtime function void AddToNormal(exclusive Building building, index vertex, vector3_float32 face)
 {
     var changed = building.vertices[vertex]
-    changed.normal = changed.normal + face
+    changed.normal += face
     building.vertices[vertex] = changed
 }
 
@@ -1385,7 +1385,7 @@ function Result<Array<uint32>, ModelError> OrderNodes(shared Region frame, Array
         if (nodes[number].parent == -1)
         {
             order[filled] = uint32.FromWrapping(number)
-            filled = filled + 1
+            filled += 1
         }
     }
     // Дети каждого узла порядка — следом (дети ищутся перебором: узлов в моделях — сотни).
@@ -1398,10 +1398,10 @@ function Result<Array<uint32>, ModelError> OrderNodes(shared Region frame, Array
             if (nodes[number].parent == parent && filled < nodes.count)
             {
                 order[filled] = uint32.FromWrapping(number)
-                filled = filled + 1
+                filled += 1
             }
         }
-        next = next + 1
+        next += 1
     }
     if (filled != nodes.count)
     {
@@ -1538,7 +1538,7 @@ function Result<index, ModelError> CountChannels(JsonValue root)
     {
         match (list.Item(number))
         {
-            Some(animation) => total = total + CountOf(animation, "channels")
+            Some(animation) => total += CountOf(animation, "channels")
             None => return error(ModelError.Damaged)
         }
     }
@@ -1686,7 +1686,7 @@ function Result<Array<ModelAnimation>, ModelError> ReadAnimations(
                 times: times,
                 values: values
             }
-            filled = filled + 1
+            filled += 1
         }
         animations[number] = ModelAnimation{
             firstChannel: first,

@@ -41,7 +41,7 @@ public realtime function T Sum<Number T>(Array<T> values)
     mutable T total = 0
     for (let value in values)
     {
-        total = total + value
+        total += value
     }
     return total
 }

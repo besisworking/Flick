@@ -52,7 +52,7 @@ benchmark MoveRows
                 {
                     for (let i in 0..bodies.count)
                     {
-                        bodies[i].position = bodies[i].position + bodies[i].velocity.Scaled(0.016)
+                        bodies[i].position += bodies[i].velocity.Scaled(0.016)
                     }
                 }
                 Benchmark.Keep(bodies[BodyCount - 1].position.x)
@@ -75,7 +75,7 @@ benchmark MoveColumns
                 {
                     for (let i in 0..bodies.count)
                     {
-                        bodies[i].position = bodies[i].position + bodies[i].velocity.Scaled(0.016)
+                        bodies[i].position += bodies[i].velocity.Scaled(0.016)
                     }
                 }
                 Benchmark.Keep(bodies[BodyCount - 1].position.x)
@@ -93,7 +93,7 @@ function void Move(
 {
     for (let i in 0..positions.count)
     {
-        positions[i] = positions[i] + velocities[i].Scaled(0.016)
+        positions[i] += velocities[i].Scaled(0.016)
     }
 }
 

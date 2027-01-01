@@ -7,7 +7,7 @@ test SplitKeepsEmptyParts
     for (let part in Split("a,,bc,", ",")) maximum_iterations 10
     {
         Test.Expect(count < expected.count && part == expected[count])
-        count = count + 1
+        count += 1
     }
     Test.Expect(count == 4)
 }
@@ -22,14 +22,14 @@ test SplitByALongSeparator
         {
             Test.Expect(part == expected[0])
         }
-        count = count + 1
+        count += 1
     }
     Test.Expect(count == 3)
     mutable index whole = 0
     for (let part in Split("", ",")) maximum_iterations 10
     {
         Test.Expect(part == "")
-        whole = whole + 1
+        whole += 1
     }
     Test.Expect(whole == 1)
 }
@@ -41,13 +41,13 @@ test LinesDropCarriageReturnsAndTheLastNewline
     for (let line in Lines("first\r\n\nthird\n")) maximum_iterations 10
     {
         Test.Expect(count < expected.count && line == expected[count])
-        count = count + 1
+        count += 1
     }
     Test.Expect(count == 3)
     mutable index none = 0
     for (let _ in Lines("")) maximum_iterations 10
     {
-        none = none + 1
+        none += 1
     }
     Test.Expect(none == 0)
 }
@@ -59,7 +59,7 @@ test WordsSkipRunsOfSpaces
     for (let word in Words("  move \t 10\n-20  ")) maximum_iterations 10
     {
         Test.Expect(count < expected.count && word == expected[count])
-        count = count + 1
+        count += 1
     }
     Test.Expect(count == 3)
 }
@@ -109,7 +109,7 @@ test ASettingsFileIsReadLineByLine
                     None => Test.Expect(false)
                 }
             }
-            field = field + 1
+            field += 1
         }
     }
     Test.Expect(width == 1920 && height == 1080)

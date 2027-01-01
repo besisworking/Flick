@@ -29,7 +29,7 @@ function uint64 FoundMask(FixedList<uint32> found)
     mutable uint64 mask = 0
     for (let object in found.Items())
     {
-        mask = mask | uint64.From(1) << object
+        mask |= uint64.From(1) << object
     }
     return mask
 }
@@ -133,10 +133,10 @@ test SpatialGridAgreesWithCheckingEveryObject
                     {
                         if (placed[object].Overlaps(placed[probe]))
                         {
-                            expectedCount = expectedCount + 1
+                            expectedCount += 1
                             if (object < 64)
                             {
-                                expected = expected | uint64.From(1) << object
+                                expected |= uint64.From(1) << object
                             }
                         }
                     }

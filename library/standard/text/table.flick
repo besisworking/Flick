@@ -322,12 +322,12 @@ extend Table
         first = SkipSpaces(bytes, first, last)
         if (first < last && bytes[first] == this.separator)
         {
-            first = first + 1
+            first += 1
         }
         last = SkipSpacesBack(bytes, first, last)
         if (last > first && bytes[last - 1] == this.separator)
         {
-            last = last - 1
+            last -= 1
         }
         let start = this.byteCount
         mutable index written = start
@@ -348,11 +348,11 @@ extend Table
             for (let place in valueStart..valueEnd)
             {
                 this.bytes[written] = bytes[place]
-                written = written + 1
+                written += 1
             }
             this.bytes[written] = CellEnd
-            written = written + 1
-            cells = cells + 1
+            written += 1
+            cells += 1
             cellStart = position + 1
         }
         this.byteCount = written
@@ -440,7 +440,7 @@ extend Table
         mutable index rule = this.ruleCount
         while (rule > 0) maximum_iterations 64
         {
-            rule = rule - 1
+            rule -= 1
             if (this.ruleIsBackground[rule] == isBackground &&
                 this.ruleAreas[rule].Contains(row, column))
             {
@@ -740,7 +740,7 @@ extend Table
         mutable index width = (last - first) * this.ColumnGap()
         for (let column in first..last + 1)
         {
-            width = width + this.widths[column]
+            width += this.widths[column]
         }
         return width
     }
@@ -837,11 +837,11 @@ extend Table
         mutable index count = this.rowCount
         if (this.HasHeaderLine())
         {
-            count = count + 1
+            count += 1
         }
         if (this.style == TableStyle.Lines)
         {
-            count = count + 2
+            count += 2
         }
         return count
     }
@@ -896,7 +896,7 @@ extend Table
             }
             if (row > this.headerRowCount)
             {
-                row = row - 1
+                row -= 1
             }
         }
         if (this.rowIsLine[row])
@@ -926,7 +926,7 @@ extend Table
         mutable index row = before
         while (row > 0) maximum_iterations 1000000
         {
-            row = row - 1
+            row -= 1
             if (!this.rowIsLine[row])
             {
                 return row
@@ -972,11 +972,11 @@ extend Table
                 if (left)
                 {
                     let _ = this.line.Append(":")
-                    dashes = dashes - 1
+                    dashes -= 1
                 }
                 if (right)
                 {
-                    dashes = dashes - 1
+                    dashes -= 1
                 }
                 this.Repeat(0x2D, dashes)
                 if (right)
@@ -1224,7 +1224,7 @@ extend Table
         mutable index width = this.SpanWidth(first, last)
         if (this.style == TableStyle.Lines)
         {
-            width = width + 2
+            width += 2
         }
         this.Repeat(Space, width)
         this.EndColor(colored)
@@ -1238,7 +1238,7 @@ extend Table
         mutable index rule = this.alignmentCount
         while (rule > 0) maximum_iterations 32
         {
-            rule = rule - 1
+            rule -= 1
             let chosen = this.alignmentValues[rule]
             if (chosen != TableAlignment.Automatic &&
                 this.alignmentAreas[rule].Contains(number, first))
@@ -1297,7 +1297,7 @@ realtime function index ValueEnd(Array<uint8> bytes, index start, index end)
     mutable index position = start
     while (position < end && bytes[position] != CellEnd) maximum_iterations 1000000
     {
-        position = position + 1
+        position += 1
     }
     return position
 }
@@ -1318,7 +1318,7 @@ realtime function index SkipSpaces(Array<uint8> bytes, index start, index end)
     mutable index position = start
     while (position < end && (bytes[position] == 0x20 || bytes[position] == 0x09)) maximum_iterations 1000000
     {
-        position = position + 1
+        position += 1
     }
     return position
 }
@@ -1329,7 +1329,7 @@ realtime function index SkipSpacesBack(Array<uint8> bytes, index start, index en
     mutable index position = end
     while (position > start && (bytes[position - 1] == 0x20 || bytes[position - 1] == 0x09)) maximum_iterations 1000000
     {
-        position = position - 1
+        position -= 1
     }
     return position
 }
@@ -1342,7 +1342,7 @@ realtime function index CellCharacterCount(Array<uint8> bytes, index start, inde
     {
         if ((bytes[position] & 0xC0) != 0x80)
         {
-            count = count + 1
+            count += 1
         }
     }
     return count
@@ -1354,7 +1354,7 @@ realtime function boolean IsNumber(Array<uint8> bytes, index start, index end)
     mutable index position = start
     if (position < end && (bytes[position] == 0x2D || bytes[position] == 0x2B))
     {
-        position = position + 1
+        position += 1
     }
     mutable boolean hasDigit = false
     mutable boolean hasPoint = false

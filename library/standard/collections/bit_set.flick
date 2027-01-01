@@ -63,7 +63,7 @@ extend BitSet
         mutable index total = 0
         for (let word in this.words)
         {
-            total = total + index.From(word.OnesCount())
+            total += index.From(word.OnesCount())
         }
         return total
     }
@@ -166,7 +166,7 @@ extend BitSet
             {
                 return Option.Some(word * 64 + index.From(candidates.TrailingZerosCount()))
             }
-            word = word + 1
+            word += 1
             if (word == this.words.count)
             {
                 return Option.None
