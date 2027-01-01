@@ -68,6 +68,38 @@ fn a_program_with_ready_errors_passes_check_after_fix() {
 }
 
 #[test]
+fn upgrade_rewrites_self_assignment_to_compound() {
+    let main = "module game\n\npublic function int32 F(int32 y)\n{\n    var x = 5\n    x = x + y\n    x = x * 2\n    var total = 0\n    total = total + 1\n    return x + total\n}\n";
+    let folder = program_folder("upgrade", &[("main.flick", main)]);
+    let (output, errors, status) = run_flick(&folder, &["fix", "--upgrade"]);
+    assert_eq!(status, 0, "{output}\n{errors}");
+    let text = std::fs::read_to_string(folder.join("main.flick")).unwrap();
+    let (_, errors, check_status) = run_flick(&folder, &["check"]);
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(text.contains("x += y"), "{text}");
+    assert!(text.contains("x *= 2"), "{text}");
+    assert!(text.contains("total += 1"), "{text}");
+    assert!(!text.contains("x = x +"), "{text}");
+    assert_eq!(check_status, 0, "после кодмода проверка проходит: {errors}");
+}
+
+#[test]
+fn upgrade_leaves_side_effecting_places_alone() {
+    // `values[Next()] = values[Next()] + 1`: место с вызовом — составное присваивание
+    // вычислило бы его один раз вместо двух, поэтому кодмод его не трогает.
+    let main = "module game\n\nfunction index Next(exclusive int32 calls)\n{\n    calls += 1\n    return 0\n}\n\npublic function int32 F()\n{\n    region frame capacity 1024\n    {\n        var values = match (frame.NewArray(2, 0))\n        {\n            Ok(created) => created\n            Error(_) => return -1\n        }\n        mutable int32 calls = 0\n        values[Next(calls)] = values[Next(calls)] + 1\n        return values[0]\n    }\n}\n";
+    let folder = program_folder("upgrade-side", &[("main.flick", main)]);
+    let (_, errors, status) = run_flick(&folder, &["fix", "--upgrade"]);
+    assert_eq!(status, 0, "{errors}");
+    let text = std::fs::read_to_string(folder.join("main.flick")).unwrap();
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(
+        text.contains("values[Next(calls)] = values[Next(calls)] + 1"),
+        "{text}"
+    );
+}
+
+#[test]
 fn dry_run_reports_without_touching_files() {
     let main = "module game\n\nfunction int32 tick()\n{\n    return 1\n}\n";
     let folder = program_folder("dry-run", &[("main.flick", main)]);
