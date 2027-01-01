@@ -62,6 +62,8 @@ pub struct TypedProgram {
     pub try_wrappings: BTreeMap<Location, usize>,
     /// `frame.NewArray<T>(count)` без заполнителя: массив заполняется нулями типа `T`.
     pub zero_filled_arrays: BTreeSet<Location>,
+    /// Неявное расширение без потерь: место выражения → целевой примитив.
+    pub widening_conversions: BTreeMap<Location, Primitive>,
     /// Имена параметров типа — для показа типов людям.
     pub type_parameter_names: HashMap<TypeParameter, String>,
     /// Поля структур в порядке объявления.

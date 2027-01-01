@@ -237,6 +237,67 @@ fn the_example_program() {
 }
 
 #[test]
+fn lossless_widening_matches_explicit_conversion() {
+    let module = compile_one(&[
+        "function int64 Widen(int32 x)",
+        "{",
+        "    return x",
+        "}",
+        "function int64 Mixed(int32 a, int64 b)",
+        "{",
+        "    return a + b",
+        "}",
+        "function float64 ToFloat(float32 f)",
+        "{",
+        "    return f",
+        "}",
+        "function float64 IntToFloat(int16 n)",
+        "{",
+        "    return n",
+        "}",
+        "function int64 Unsigned(uint32 u)",
+        "{",
+        "    return u",
+        "}",
+        "function boolean Compare(int32 a, int64 b)",
+        "{",
+        "    return a < b",
+        "}",
+        "function int64 Assign(int32 x)",
+        "{",
+        "    var total = int64.From(0)",
+        "    total = x",
+        "    total += 5",
+        "    return total",
+        "}",
+    ]);
+    let inputs = integers(&[
+        0,
+        1,
+        -1,
+        7,
+        1000,
+        -1000,
+        i128::from(i32::MAX),
+        i128::from(i32::MIN),
+    ]);
+    assert!(assert_agreement(&module, "game.Widen", &inputs) > 5);
+    assert!(assert_agreement(&module, "game.Assign", &inputs) > 5);
+    let pairs = integer_pairs(&[0, 1, -1, 7, 1000, i128::from(i32::MAX)]);
+    assert!(assert_agreement(&module, "game.Mixed", &pairs) > 10);
+    assert!(assert_agreement(&module, "game.Compare", &pairs) > 10);
+    assert!(
+        assert_agreement(
+            &module,
+            "game.IntToFloat",
+            &integers(&[0, 1, -1, 9, 32767, -32768])
+        ) > 3
+    );
+    assert!(assert_agreement(&module, "game.Unsigned", &integers(&[0, 1, 4_000_000_000])) > 1);
+    assert!(assert_agreement(&module, "game.ToFloat", &floats(&[0.0, 1.5, -2.5])) > 1);
+}
+
+#[test]
 fn fields_with_defaults_can_be_omitted_in_literals() {
     let module = compile_one(&[
         "struct Body",

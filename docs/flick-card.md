@@ -55,9 +55,13 @@ public may_block function void Main()
   `int32 x = 5` — неизменяемая с явным типом; `mutable int32 x = 5` — изменяемая с явным типом.
 - Литерал принимает ожидаемый тип: `uint8 b = 200`, `float32 half = 0.5`. Без ожидания целое
   становится `int32`, дробное — `float32`. Выход за диапазон — ошибка: `uint8 x = 300`.
-- **Неявных преобразований нет**: `int32 + int64` — ошибка. Явные: `int64.From(x)` — без потерь
-  (проверяется при компиляции), `uint8.FromChecked(x)` → `Option<uint8>`, `uint8.FromWrapping(x)`
-  — младшие биты, `float32.FromNearest(x)` — ближайшее дробное. `int32.Parse(text)` → `Option<int32>`.
+- **Расширение без потерь — неявное:** `int32 + int64` само расширяет `int32` до `int64`;
+  целое → шире того же знака, беззнаковое → шире знаковое, `float32` → `float64`,
+  `int8/16`/`uint8/16` → `float32`, целые до 32 бит → `float64`. В аргументах, присваивании,
+  `return`, операндах арифметики/сравнения. Не для `distinct` и вывода параметров типа.
+  С потерей — явно: `int64.From(x)` (без потерь, проверяется), `uint8.FromChecked(x)` →
+  `Option<uint8>`, `uint8.FromWrapping(x)` — младшие биты, `float32.FromNearest(x)` — ближайшее
+  дробное. `int32.Parse(text)` → `Option<int32>`.
 - `+ - * / %` у целых проверяют переполнение (остановка). Заворачивание: `a.AddWrapping(b)`,
   `SubtractWrapping`, `MultiplyWrapping`; насыщение: `AddSaturating`; проверка: `AddChecked`
   → `Option`. Ещё: `Minimum`, `Maximum`, `Absolute`, `OnesCount`, `LeadingZerosCount`,
@@ -574,7 +578,7 @@ benchmark SquareMany
 | `x++`, `++x` | `x += 1` | инкремента-знака пока нет |
 | `a ? b : c ? d : e` | `a ? b : (c ? d : e)` | вложенное условное — только в скобках |
 | `if x > 0 { }` | `if (x > 0)` + блок с новой строки | условие в скобках, скобки блока с новой строки |
-| `int32 + int64` | `int64.From(a) + b` | неявных преобразований нет |
+| `int32 x = int64Value` (с потерей) | `int32.FromChecked(x).Or(0)` | неявно только расширение без потерь |
 | `snake_case` функция, `PascalCase` переменная | `DoWork`, `workCount` | стиль имён — ошибка компилятора |
 | `import game.math` | `import game.math.Double` | импорт подключает одно имя |
 | `let a = 1` … `a = 2` | `var a = 1` … `a = 2` | `let` неизменяема |

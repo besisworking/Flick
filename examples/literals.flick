@@ -50,10 +50,17 @@ public function float32 Defaults()
     return b.x + b.mass + float32.FromNearest(b.hits)
 }
 
+/// Расширение без потерь (синтаксис 1.2): узкое число само расширяется до широкого.
+public function int64 Widened(int32 small, int64 large)
+{
+    return small + large
+}
+
 test LiteralsWork
 {
     Test.ExpectEqual(Typed(), 201.5)
     Test.ExpectEqual(Sum(3.0, 4.0), 7.0)
     Test.ExpectEqual(Zeroed(), 0)
     Test.ExpectEqual(Defaults(), 6.0)
+    Test.ExpectEqual(Widened(3, 4), 7)
 }
