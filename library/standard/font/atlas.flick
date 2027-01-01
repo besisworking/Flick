@@ -299,7 +299,7 @@ extend SlotTable
             let found = this.keys[at]
             if (found == stored)
             {
-                return index.From(this.slots[at])
+                return this.slots[at]
             }
             if (found == 0)
             {

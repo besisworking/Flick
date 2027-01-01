@@ -236,7 +236,7 @@ extend JsonValue
         {
             return index.From(node.count / 2)
         }
-        return index.From(node.count)
+        return node.count
     }
 
     /// Элемент массива номер `position` (или значение пары объекта номер `position`).
@@ -320,7 +320,7 @@ extend JsonValue
     /// Номер байта значения в исходном тексте (для сообщений об ошибках данных).
     public realtime function index Position(this)
     {
-        return index.From(this.document.nodes[index.From(this.node)].start)
+        return this.document.nodes[index.From(this.node)].start
     }
 }
 
@@ -812,7 +812,7 @@ realtime function DecodedCharacter DecodeCharacter(Array<uint8> bytes, index pos
     {
         // Байт UTF-8: длина символа по первому байту.
         mutable index length = 1
-        mutable uint32 code = uint32.From(byte)
+        mutable uint32 code = byte
         if (byte >= 0xF0)
         {
             length = 4
@@ -846,7 +846,7 @@ realtime function DecodedCharacter DecodeCharacter(Array<uint8> bytes, index pos
         }
         return DecodedCharacter{code: high, next: position + 6}
     }
-    mutable uint32 code = uint32.From(next)
+    mutable uint32 code = next
     if (next == 98)
     {
         code = 8

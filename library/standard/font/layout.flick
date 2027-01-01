@@ -307,7 +307,7 @@ extend GlyphAtlas
             let kept = this.kerning[leftSlot * side + rightSlot]
             if (kept != KerningInFont)
             {
-                return int32.From(kept)
+                return kept
             }
         }
         return font.Kerning(left, right)

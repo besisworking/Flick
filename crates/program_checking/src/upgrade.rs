@@ -4,29 +4,32 @@
 //! смысл. Правки применяются только по `--upgrade`, новых предупреждений по умолчанию нет.
 
 use diagnostics::TextEdit;
+use name_resolution::Location;
 use parser::ParsedFile;
-use source_files::SourceFile;
+use source_files::{FileId, SourceFile};
 use syntax_tree::{
     BinaryOperator, Block, ElseBranch, Expression, ExpressionKind, ItemKind, MatchArmBody,
     MatchExpression, PatternKind, Statement, StatementKind,
 };
+use type_checking::{Type, TypedProgram};
 
 /// Правки канонизации по файлам: `(номер файла, замена)`.
 pub fn canonical_upgrades(
     source_files: &[SourceFile],
     parsed: &[ParsedFile],
+    typed: &TypedProgram,
 ) -> Vec<(usize, TextEdit)> {
     let mut edits = Vec::new();
     for (index, (source, file)) in source_files.iter().zip(parsed).enumerate() {
         for item in &file.tree.items {
             match &item.kind {
                 ItemKind::Function(function) => {
-                    walk_block(source, index, &function.body, &mut edits);
+                    walk_block(source, index, typed, &function.body, &mut edits);
                 }
                 ItemKind::Extend(extend) => {
                     for method in &extend.methods {
                         if let ItemKind::Function(function) = &method.kind {
-                            walk_block(source, index, &function.body, &mut edits);
+                            walk_block(source, index, typed, &function.body, &mut edits);
                         }
                     }
                 }
@@ -40,6 +43,7 @@ pub fn canonical_upgrades(
 fn walk_block(
     source: &SourceFile,
     index: usize,
+    typed: &TypedProgram,
     block: &Block,
     edits: &mut Vec<(usize, TextEdit)>,
 ) {
@@ -47,41 +51,60 @@ fn walk_block(
         upgrade_assignment(source, index, statement, edits);
         match &statement.kind {
             StatementKind::If(if_statement) => {
-                walk_block(source, index, &if_statement.then_block, edits);
+                walk_block(source, index, typed, &if_statement.then_block, edits);
                 match &if_statement.else_branch {
-                    Some(ElseBranch::Block(block)) => walk_block(source, index, block, edits),
+                    Some(ElseBranch::Block(block)) => {
+                        walk_block(source, index, typed, block, edits)
+                    }
                     Some(ElseBranch::If(inner)) => {
-                        walk_block(source, index, &inner.then_block, edits);
+                        walk_block(source, index, typed, &inner.then_block, edits);
                         if let Some(ElseBranch::Block(block)) = &inner.else_branch {
-                            walk_block(source, index, block, edits);
+                            walk_block(source, index, typed, block, edits);
                         }
                     }
                     None => {}
                 }
-                walk_expression(source, index, &if_statement.condition, edits);
+                walk_expression(source, index, typed, &if_statement.condition, edits);
             }
             StatementKind::For(for_statement) => {
-                walk_block(source, index, &for_statement.body, edits);
+                walk_block(source, index, typed, &for_statement.body, edits);
             }
             StatementKind::While(while_statement) => {
-                walk_block(source, index, &while_statement.body, edits);
-                walk_expression(source, index, &while_statement.condition, edits);
+                walk_block(source, index, typed, &while_statement.body, edits);
+                walk_expression(source, index, typed, &while_statement.condition, edits);
             }
             StatementKind::Loop(block)
             | StatementKind::Hardware(block)
-            | StatementKind::Parallel(block) => walk_block(source, index, block, edits),
-            StatementKind::Region(region) => walk_block(source, index, &region.body, edits),
+            | StatementKind::Parallel(block) => walk_block(source, index, typed, block, edits),
+            StatementKind::Region(region) => walk_block(source, index, typed, &region.body, edits),
             StatementKind::Expression(expression) => {
-                walk_expression(source, index, expression, edits);
+                walk_expression(source, index, typed, expression, edits);
+            }
+            StatementKind::Assignment {
+                operator: None,
+                value,
+                ..
+            } => {
+                // Тип места фиксирован его объявлением: лишний `T.From` справа не нужен.
+                // Только обычное присваивание: у составного (`+=`) правая часть пока не
+                // расширяется неявно, поэтому `T.From` там ещё нужен.
+                upgrade_from(source, index, typed, value, edits);
+                walk_expression(source, index, typed, value, edits);
             }
             StatementKind::Assignment { value, .. } => {
-                walk_expression(source, index, value, edits);
+                walk_expression(source, index, typed, value, edits);
             }
             StatementKind::VariableDeclaration(declaration) => {
-                walk_expression(source, index, &declaration.initializer, edits);
+                // Только с явным типом: без него `T.From` задаёт вывод типа переменной.
+                if declaration.declared_type.is_some() {
+                    upgrade_from(source, index, typed, &declaration.initializer, edits);
+                }
+                walk_expression(source, index, typed, &declaration.initializer, edits);
             }
             StatementKind::Return(Some(expression)) => {
-                walk_expression(source, index, expression, edits);
+                // Тип результата функции фиксирован подписью: лишний `T.From` не нужен.
+                upgrade_from(source, index, typed, expression, edits);
+                walk_expression(source, index, typed, expression, edits);
             }
             _ => {}
         }
@@ -92,6 +115,7 @@ fn walk_block(
 fn walk_expression(
     source: &SourceFile,
     index: usize,
+    typed: &TypedProgram,
     expression: &Expression,
     edits: &mut Vec<(usize, TextEdit)>,
 ) {
@@ -100,19 +124,90 @@ fn walk_expression(
             upgrade_match(source, index, expression, match_expression, edits);
             for arm in &match_expression.arms {
                 if let MatchArmBody::Block(block) = &arm.body {
-                    walk_block(source, index, block, edits);
+                    walk_block(source, index, typed, block, edits);
                 }
             }
         }
         ExpressionKind::Binary { left, right, .. } => {
-            walk_expression(source, index, left, edits);
-            walk_expression(source, index, right, edits);
+            walk_expression(source, index, typed, left, edits);
+            walk_expression(source, index, typed, right, edits);
         }
         ExpressionKind::Parenthesized(inner) | ExpressionKind::Try(inner) => {
-            walk_expression(source, index, inner, edits);
+            walk_expression(source, index, typed, inner, edits);
         }
         _ => {}
     }
+}
+
+/// Лишний `T.From(x)` в позиции с фиксированным типом (присваивание месту типа `T`, `return`
+/// функции типа `T`, объявление с явным типом `T`): после неявного расширения (2.6) не нужен.
+/// Удаляем, только если `x` расширяется до `T` без потерь и аргумент простой (без изменения
+/// приоритета). Позиции с выводом типа (`let y = T.From(x)`, обобщённый аргумент) не трогаем.
+fn upgrade_from(
+    source: &SourceFile,
+    index: usize,
+    typed: &TypedProgram,
+    expression: &Expression,
+    edits: &mut Vec<(usize, TextEdit)>,
+) {
+    let ExpressionKind::Call {
+        callee, arguments, ..
+    } = &expression.kind
+    else {
+        return;
+    };
+    let ExpressionKind::Member { member, .. } = &callee.kind else {
+        return;
+    };
+    if member.text != "From" || arguments.len() != 1 {
+        return;
+    }
+    let file = FileId(index);
+    let call_location = Location {
+        file,
+        span: expression.span,
+    };
+    let Some(Type::Primitive(target)) = typed.expression_types.get(&call_location) else {
+        return;
+    };
+    let argument = &arguments[0].value;
+    let argument_location = Location {
+        file,
+        span: argument.span,
+    };
+    let Some(Type::Primitive(source_primitive)) = typed.expression_types.get(&argument_location)
+    else {
+        return;
+    };
+    if !source_primitive.converts_losslessly_to(*target) || !is_simple_argument(argument) {
+        return;
+    }
+    edits.push((
+        index,
+        TextEdit {
+            span: expression.span,
+            replacement: source.slice(argument.span).to_string(),
+            file: None,
+        },
+    ));
+}
+
+/// Аргумент без риска изменить приоритет при подстановке вместо `T.From(...)`: имя, поле,
+/// элемент, вызов, литерал, скобки. Двоичные/условные/унарные выражения не трогаем.
+fn is_simple_argument(expression: &Expression) -> bool {
+    matches!(
+        expression.kind,
+        ExpressionKind::Name(_)
+            | ExpressionKind::This
+            | ExpressionKind::IntegerLiteral(_)
+            | ExpressionKind::FloatLiteral(_)
+            | ExpressionKind::BooleanLiteral(_)
+            | ExpressionKind::StringLiteral(_)
+            | ExpressionKind::Member { .. }
+            | ExpressionKind::Index { .. }
+            | ExpressionKind::Call { .. }
+            | ExpressionKind::Parenthesized(_)
+    )
 }
 
 fn upgrade_assignment(

@@ -150,11 +150,11 @@ extend SpatialGrid
                 for (let z in low.z..high.z + 1)
                 {
                     let bucket = this.BucketOf(x, y, z)
-                    mutable index next = index.From(this.bucketHeads[bucket])
+                    mutable index next = this.bucketHeads[bucket]
                     while (next != 0) maximum_iterations this.entryNext.count
                     {
                         let entry = next - 1
-                        next = index.From(this.entryNext[entry])
+                        next = this.entryNext[entry]
                         let object = this.entryObjects[entry]
                         let slot = index.From(object)
                         if (this.stamps[slot] != this.queryStamp &&

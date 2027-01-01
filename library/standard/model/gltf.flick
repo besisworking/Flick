@@ -1075,8 +1075,8 @@ realtime function uint32 ReadIndex(Array<uint8> binary, Accessor accessor, index
     let place = accessor.start + element * accessor.stride
     match (accessor.componentType)
     {
-        UnsignedByte => return uint32.From(binary[place])
-        UnsignedShort => return uint32.From(binary.ReadLittleEndian16(place))
+        UnsignedByte => return binary[place]
+        UnsignedShort => return binary.ReadLittleEndian16(place)
         _ => return binary.ReadLittleEndian32(place)
     }
 }

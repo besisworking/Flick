@@ -114,6 +114,26 @@ fn upgrade_leaves_side_effecting_places_alone() {
 }
 
 #[test]
+fn upgrade_removes_redundant_from_only_where_the_type_is_fixed() {
+    // `return uint64.From(value)` в функции с результатом `uint64` — лишний (расширение
+    // неявное); `let kept = uint64.From(value)` задаёт тип переменной — остаётся;
+    // `total += uint64.From(value)` — правая часть составного присваивания пока не расширяется
+    // неявно, поэтому `From` остаётся.
+    let main = "module game\n\npublic function uint64 Wider(uint32 value)\n{\n    return uint64.From(value)\n}\n\npublic function uint64 Inferred(uint32 value)\n{\n    let kept = uint64.From(value)\n    return kept\n}\n\npublic function uint64 Compound(uint32 value)\n{\n    mutable uint64 total = 0\n    total += uint64.From(value)\n    return total\n}\n";
+    let folder = program_folder("upgrade-from", &[("main.flick", main)]);
+    let (_, errors, status) = run_flick(&folder, &["fix", "--upgrade"]);
+    assert_eq!(status, 0, "{errors}");
+    let text = std::fs::read_to_string(folder.join("main.flick")).unwrap();
+    let (_, errors, check_status) = run_flick(&folder, &["check"]);
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(!text.contains("return uint64.From(value)"), "{text}");
+    assert!(text.contains("return value"), "{text}");
+    assert!(text.contains("let kept = uint64.From(value)"), "{text}");
+    assert!(text.contains("total += uint64.From(value)"), "{text}");
+    assert_eq!(check_status, 0, "после кодмода проверка проходит: {errors}");
+}
+
+#[test]
 fn dry_run_reports_without_touching_files() {
     let main = "module game\n\nfunction int32 tick()\n{\n    return 1\n}\n";
     let folder = program_folder("dry-run", &[("main.flick", main)]);

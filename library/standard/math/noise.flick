@@ -118,7 +118,7 @@ realtime compile_time function index LatticeOf(float32 floor)
 
 realtime compile_time function index NoiseHash(index value)
 {
-    return index.From(NoisePermutation[value & 255])
+    return NoisePermutation[value & 255]
 }
 
 /// Сглаживание `6t⁵ − 15t⁴ + 10t³`: шум плавный и во второй производной.

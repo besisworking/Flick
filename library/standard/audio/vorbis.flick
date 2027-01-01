@@ -417,7 +417,7 @@ function Result<ImdctTables, AudioError> BuildImdct(shared Region work, index si
     let bitCount = 63 - uint64.From(quarter).LeadingZerosCount()
     for (let point in 0..quarter)
     {
-        mutable uint64 value = uint64.From(point)
+        mutable uint64 value = point
         mutable uint64 mirrored = 0
         for (let _ in 0..bitCount)
         {
