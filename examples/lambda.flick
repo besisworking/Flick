@@ -3,8 +3,24 @@ module lambda
 import standard.collections.SortBy
 
 /// Лямбда (волна 3): короткая функция прямо в вызове, видит локальные переменные.
-/// Фронтенд (пакет 3.2): разбор, имена, типы; перевод в IR — продолжение 3.2.
+/// Пакет 3.2: разбор, имена, типы; лямбды без захвата и с захватом исполняются.
 public function void SortByDepth(exclusive Array<int32> values, int32 limit)
 {
     SortBy(values, (a, b) => a + b < limit)
+}
+
+/// Захватывающая лямбда: вызываемый разворачивается под неё, `limit` — скрытый параметр.
+realtime function int32 Apply(int32 x, realtime function int32(int32) f)
+{
+    return f(x)
+}
+
+/// Тело-блок лямбды: команды на отдельных строках, свои переменные и захват.
+public function int32 Near(int32 value)
+{
+    let limit = 7
+    return Apply(value, (a) => {
+        let step = a + limit
+        return step * 2
+    })
 }

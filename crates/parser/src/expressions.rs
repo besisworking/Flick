@@ -476,7 +476,9 @@ impl Parser<'_> {
         }
         self.skip_line_breaks();
         let body = if self.at(TokenKind::LeftBrace) {
-            syntax_tree::LambdaBody::Block(self.parse_block()?)
+            syntax_tree::LambdaBody::Block(
+                self.with_newlines_respected(|parser| parser.parse_block())?,
+            )
         } else {
             syntax_tree::LambdaBody::Expression(self.parse_expression()?)
         };

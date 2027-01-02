@@ -479,6 +479,127 @@ fn lambda_without_capture_runs_as_a_function_value() {
 }
 
 #[test]
+fn capturing_lambda_specializes_the_callee() {
+    let module = compile_one(&[
+        "realtime function int32 Apply(int32 x, realtime function int32(int32) f)",
+        "{",
+        "    return f(x)",
+        "}",
+        "realtime function int32 Twice(int32 x, realtime function int32(int32) f)",
+        "{",
+        "    return f(x) + f(x + 1)",
+        "}",
+        "realtime function T Pick<T>(T first, T second, realtime function boolean(T, T) before)",
+        "{",
+        "    return before(first, second) ? first : second",
+        "}",
+        "realtime function int32 Inner(int32 x, realtime function int32(int32) f)",
+        "{",
+        "    return f(x) + 1",
+        "}",
+        "realtime function int32 Outer(int32 x, realtime function int32(int32) f)",
+        "{",
+        "    return Inner(x, f) * 2",
+        "}",
+        "function int32 Forwarded()",
+        "{",
+        "    let bonus = 3",
+        "    return Outer(4, (a) => a + bonus)",
+        "}",
+        "function int32 Check()",
+        "{",
+        "    let limit = 10",
+        "    return Twice(5, (a) => a * limit)",
+        "}",
+        "function int32 BlockBody()",
+        "{",
+        "    let base = 3",
+        "    var scale = 2",
+        "    return Twice(4, (a) => {",
+        "        let step = a + base",
+        "        return step * scale",
+        "    })",
+        "}",
+        "function int32 Generic()",
+        "{",
+        "    let bias = 2",
+        "    return Pick(9, 4, (a, b) => a + bias < b)",
+        "}",
+        "function int32 FromParameter(int32 limit)",
+        "{",
+        "    return Apply(5, (a) => a + limit)",
+        "}",
+        "function int32 Snapshot()",
+        "{",
+        "    var limit = 1",
+        "    let first = Apply(5, (a) => a + limit)",
+        "    limit = 2",
+        "    let second = Apply(5, (a) => a + limit)",
+        "    return first * 100 + second",
+        "}",
+    ]);
+    // Захваченное читается на месте аргумента; параметр-функция зовётся прямо, сколько угодно раз.
+    assert_eq!(assert_agreement(&module, "game.Check", &[Vec::new()]), 1);
+    assert_eq!(
+        assert_agreement(&module, "game.BlockBody", &[Vec::new()]),
+        1
+    );
+    assert_eq!(assert_agreement(&module, "game.Generic", &[Vec::new()]), 1);
+    assert_eq!(
+        assert_agreement(
+            &module,
+            "game.FromParameter",
+            &[vec![Value::Integer(7)], vec![Value::Integer(-3)]]
+        ),
+        2
+    );
+    assert_eq!(assert_agreement(&module, "game.Snapshot", &[Vec::new()]), 1);
+    // Проброс: Outer передаёт свой параметр-функцию Inner — разворачиваются оба.
+    assert_eq!(
+        assert_agreement(&module, "game.Forwarded", &[Vec::new()]),
+        1
+    );
+    let mut machine = Machine::new(&module);
+    let check = module.function_by_name("game.Check").expect("функция есть");
+    assert_eq!(
+        machine.call(check, Vec::new()).expect("без остановки"),
+        Value::Integer(110)
+    );
+    let mut machine = Machine::new(&module);
+    let block = module
+        .function_by_name("game.BlockBody")
+        .expect("функция есть");
+    assert_eq!(
+        machine.call(block, Vec::new()).expect("без остановки"),
+        Value::Integer(30)
+    );
+    let mut machine = Machine::new(&module);
+    let generic = module
+        .function_by_name("game.Generic")
+        .expect("функция есть");
+    assert_eq!(
+        machine.call(generic, Vec::new()).expect("без остановки"),
+        Value::Integer(4)
+    );
+    let mut machine = Machine::new(&module);
+    let snapshot = module
+        .function_by_name("game.Snapshot")
+        .expect("функция есть");
+    assert_eq!(
+        machine.call(snapshot, Vec::new()).expect("без остановки"),
+        Value::Integer(607)
+    );
+    let mut machine = Machine::new(&module);
+    let forwarded = module
+        .function_by_name("game.Forwarded")
+        .expect("функция есть");
+    assert_eq!(
+        machine.call(forwarded, Vec::new()).expect("без остановки"),
+        Value::Integer(16)
+    );
+}
+
+#[test]
 fn try_wraps_the_error_into_the_functions_single_variant() {
     let module = compile_one(&[
         "enum FileError",

@@ -548,6 +548,10 @@ extend Parser
         mutable index body = NoNode
         if (this.At(TokenKind.LeftBrace))
         {
+            // Блок лямбды — обычный блок: переводы строк снова разделяют команды
+            // (внутри аргументов вызова они игнорируются).
+            let savedDepth = this.newlineInsensitiveDepth
+            this.newlineInsensitiveDepth = 0
             body = match (this.ParseBlock())
             {
                 Ok(found) => found
@@ -557,6 +561,7 @@ extend Parser
                     return Option.None
                 }
             }
+            this.newlineInsensitiveDepth = savedDepth
         }
         else
         {

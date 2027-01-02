@@ -77,6 +77,23 @@ pub(crate) struct FunctionState {
     /// Место временной памяти текстов в начале функции, если в её вызовах есть тексты со
     /// значениями: выход посреди аргументов (`return`, `try`) возвращает память к нему.
     pub(crate) temporary_mark: Option<ValueId>,
+    /// Специализация под захватывающую лямбду: параметр-функция заменён лямбдой; вызовы через
+    /// него — прямые вызовы поднятой лямбды с захваченными значениями (скрытые параметры).
+    pub(crate) lambda_call: Option<LambdaSpecialization>,
+}
+
+/// Специализация функции под захватывающую лямбду (пакет 3.2): вызовы через параметр-функцию
+/// прямые, передача параметра дальше разворачивает и того, кому передают.
+#[derive(Clone)]
+pub(crate) struct LambdaSpecialization {
+    /// Параметр-функция в объявлении этой функции, заменённый лямбдой.
+    pub(crate) parameter: SymbolId,
+    /// Поднятая лямбда (со скрытыми параметрами захвата).
+    pub(crate) function: FunctionId,
+    /// Захваченные переменные с конкретными типами (в контексте исходного вызывающего).
+    pub(crate) captures: Vec<(SymbolId, Type)>,
+    /// Значения захваченного в этой копии (её скрытые параметры).
+    pub(crate) values: Vec<ValueId>,
 }
 
 /// Скорости изменения входа пиксельного шейдера: значения той же структуры, что вход,
@@ -106,6 +123,7 @@ impl FunctionState {
             context_locals: HashSet::new(),
             gradients: None,
             temporary_mark: None,
+            lambda_call: None,
         }
     }
 }
@@ -114,7 +132,12 @@ struct PendingFunction {
     id: FunctionId,
     symbol: SymbolId,
     substitution: Substitution,
+    lambda: Option<LambdaBinding>,
 }
+
+/// Специализация под захватывающую лямбду: (параметр-функция, поднятая лямбда,
+/// захваты с конкретными типами в контексте вызывающего).
+pub(crate) type LambdaBinding = (SymbolId, FunctionId, Vec<(SymbolId, Type)>);
 
 pub(crate) struct Lowerer<'a> {
     pub(crate) files: &'a [ProgramFile<'a>],
@@ -124,6 +147,8 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) functions: HashMap<SymbolId, (FileId, &'a FunctionDeclaration)>,
     pub(crate) constants: HashMap<SymbolId, (FileId, &'a ConstantDeclaration)>,
     function_instances: HashMap<(SymbolId, Vec<Type>), FunctionId>,
+    /// Копии функций под захватывающие лямбды: (функция, аргументы типа, поднятая лямбда).
+    lambda_instances: HashMap<(SymbolId, Vec<Type>, FunctionId), FunctionId>,
     pending: Vec<PendingFunction>,
     struct_instances: HashMap<(SymbolId, Vec<Type>), StructId>,
     enum_instances: HashMap<(SymbolId, Vec<Type>), EnumId>,
@@ -208,6 +233,7 @@ impl<'a> Lowerer<'a> {
             functions: HashMap::new(),
             constants: HashMap::new(),
             function_instances: HashMap::new(),
+            lambda_instances: HashMap::new(),
             pending: Vec::new(),
             struct_instances: HashMap::new(),
             enum_instances: HashMap::new(),
@@ -553,6 +579,7 @@ impl<'a> Lowerer<'a> {
                 context_locals: HashSet::new(),
                 gradients: None,
                 temporary_mark: None,
+                lambda_call: None,
             };
             let value = self.lower_expression(&mut state, &declaration.value)?;
             let returned = (return_type != IrType::Unit).then_some(value);
@@ -613,8 +640,72 @@ impl<'a> Lowerer<'a> {
             id,
             symbol,
             substitution,
+            lambda: None,
         });
         id
+    }
+
+    /// Копия функции, специализированная под захватывающую лямбду: к обычным параметрам
+    /// добавляются захваченные переменные (скрытые параметры), а вызовы через параметр-функцию
+    /// `lambda_param` становятся прямыми вызовами поднятой лямбды `lambda_function`.
+    pub(crate) fn request_function_with_lambda(
+        &mut self,
+        symbol: SymbolId,
+        substitution: &Substitution,
+        lambda_param: SymbolId,
+        lambda_function: FunctionId,
+        captures: &[(SymbolId, Type)],
+    ) -> LoweringResult<FunctionId> {
+        let parameters = self
+            .typed
+            .functions
+            .get(&symbol)
+            .map(|signature| signature.inferred_parameters.clone())
+            .unwrap_or_default();
+        let arguments: Vec<Type> = parameters
+            .iter()
+            .map(|parameter| substitution.get(parameter).cloned().unwrap_or(Type::Error))
+            .collect();
+        let key = (symbol, arguments.clone(), lambda_function);
+        if let Some(&id) = self.lambda_instances.get(&key) {
+            return Ok(id);
+        }
+        let id = FunctionId(self.module.functions.len());
+        self.module.functions.push(Function {
+            name: format!(
+                "{}$lambda{}",
+                self.function_name(symbol, &arguments),
+                lambda_function.0
+            ),
+            parameters: Vec::new(),
+            return_type: IrType::Unit,
+            blocks: Vec::new(),
+            value_types: Vec::new(),
+            constructs: Vec::new(),
+        });
+        self.lambda_instances.insert(key, id);
+        let substitution: Substitution = parameters.into_iter().zip(arguments).collect();
+        self.pending.push(PendingFunction {
+            id,
+            symbol,
+            substitution,
+            lambda: Some((lambda_param, lambda_function, captures.to_vec())),
+        });
+        Ok(id)
+    }
+
+    /// Тип значения-функции по её настоящей сигнатуре: у поднятой лямбды есть скрытые
+    /// параметры захвата, поэтому тип берётся из функции, а не из типа параметра.
+    pub(crate) fn function_value_type(&self, function: FunctionId) -> IrType {
+        let target = &self.module.functions[function.0];
+        IrType::Function(Box::new(intermediate_representation::FunctionPointerType {
+            parameters: target
+                .parameters
+                .iter()
+                .map(|parameter| target.value_type(*parameter).clone())
+                .collect(),
+            return_type: target.return_type.clone(),
+        }))
     }
 
     /// `engine.math.Max<float32>`, `game.input.ControllerState.Press`.
@@ -675,6 +766,7 @@ impl<'a> Lowerer<'a> {
             &signature,
             pending.substitution,
             is_fragment,
+            pending.lambda,
         );
         match result {
             Ok(function) => self.module.functions[pending.id.0] = function,
@@ -688,15 +780,19 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Лямбда без захвата lowering'ится в отдельную функцию (параметры — из типа
-    /// параметра-функции), а в вызов передаётся её адрес как значение-функция. Захватывающие
-    /// лямбды требуют разворачивания вызывающего (продолжение пакета 3.2).
+    /// Лямбда lowering'ится в отдельную функцию: параметры — из типа параметра-функции,
+    /// захваченные переменные — скрытые параметры после явных (значениями, только чтение).
+    /// Без захвата в вызов передаётся её адрес как значение-функция; с захватом вызываемый
+    /// разворачивается под лямбду (`request_function_with_lambda`) и зовёт её прямо.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn lower_lambda_function(
         &mut self,
         file: FileId,
         parameters: &[syntax_tree::Name],
         body: &syntax_tree::LambdaBody,
         function: &type_checking::FunctionType,
+        captures: &[(SymbolId, Type)],
+        substitution: &Substitution,
         span: Span,
     ) -> LoweringResult<FunctionId> {
         let id = FunctionId(self.module.functions.len());
@@ -716,13 +812,20 @@ impl<'a> Lowerer<'a> {
                 self.lower_type(parameter_type, span)?,
             ));
         }
+        // Захваченные переменные — скрытые параметры после явных (только чтение).
+        let declared = parameter_types.len();
+        for (_, capture_type) in captures {
+            parameter_types.push(self.lower_type(capture_type, span)?);
+        }
         let ir_return_type = self.lower_type(&function.return_type, span)?;
         let builder = FunctionBuilder::new(name, parameter_types, ir_return_type);
-        let parameter_values: Vec<ValueId> = builder.parameters().to_vec();
+        let all_values: Vec<ValueId> = builder.parameters().to_vec();
+        let parameter_values = all_values[..declared].to_vec();
+        let capture_values = all_values[declared..].to_vec();
         let mut state = FunctionState {
             builder,
             file,
-            substitution: Substitution::new(),
+            substitution: substitution.clone(),
             locals: HashMap::new(),
             loops: Vec::new(),
             regions: Vec::new(),
@@ -735,6 +838,7 @@ impl<'a> Lowerer<'a> {
             context_locals: HashSet::new(),
             gradients: None,
             temporary_mark: None,
+            lambda_call: None,
         };
         for ((parameter_name, (passing, _)), value) in parameters
             .iter()
@@ -745,6 +849,9 @@ impl<'a> Lowerer<'a> {
                 let local = self.bind_parameter(&mut state, value, *passing);
                 state.locals.insert(symbol, local);
             }
+        }
+        for ((capture, _), value) in captures.iter().zip(capture_values) {
+            state.locals.insert(*capture, Local::Value(value));
         }
         match body {
             syntax_tree::LambdaBody::Expression(expression) => {
@@ -763,6 +870,7 @@ impl<'a> Lowerer<'a> {
         Ok(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_function_body(
         &mut self,
         name: &str,
@@ -771,6 +879,7 @@ impl<'a> Lowerer<'a> {
         signature: &type_checking::Signature,
         substitution: Substitution,
         is_fragment: bool,
+        lambda: Option<LambdaBinding>,
     ) -> LoweringResult<Function> {
         let span = declaration.name.span;
         let mut parameter_types = Vec::new();
@@ -792,11 +901,34 @@ impl<'a> Lowerer<'a> {
             parameter_types.push(input_type.clone());
             parameter_types.push(input_type);
         }
+        // Специализация под захватывающую лямбду: захваченные переменные — скрытые параметры.
+        let lambda_captures = lambda.as_ref().map(|(_, _, captures)| captures.clone());
+        if let Some(captures) = &lambda_captures {
+            for (_, capture_type) in captures {
+                parameter_types.push(self.lower_type(capture_type, span)?);
+            }
+        }
+        // Параметр-функция, заменённый лямбдой, имеет сигнатуру поднятой лямбды (со скрытыми
+        // параметрами захвата): на его место передаётся её адрес, вызовы через него прямые.
+        if let Some((param, lambda_function, _)) = &lambda {
+            let offset = usize::from(signature.receiver.is_some());
+            if let Some(position) = declaration
+                .parameters
+                .iter()
+                .position(|parameter| self.symbol_at(file, parameter.name.span) == Some(*param))
+            {
+                parameter_types[offset + position] = self.function_value_type(*lambda_function);
+            }
+        }
 
         let builder = FunctionBuilder::new(name.to_string(), parameter_types, ir_return_type);
-        let parameters: Vec<ValueId> = builder.parameters().to_vec();
-        let hidden = parameters[declared..].to_vec();
-        let parameters = parameters[..declared].to_vec();
+        let all_parameters: Vec<ValueId> = builder.parameters().to_vec();
+        let hidden = all_parameters[declared..].to_vec();
+        let parameters = all_parameters[..declared].to_vec();
+        let capture_values = lambda_captures
+            .as_ref()
+            .map(|captures| all_parameters[all_parameters.len() - captures.len()..].to_vec())
+            .unwrap_or_default();
         let mut state = FunctionState {
             builder,
             file,
@@ -816,7 +948,19 @@ impl<'a> Lowerer<'a> {
             context_locals: HashSet::new(),
             gradients: None,
             temporary_mark: None,
+            lambda_call: None,
         };
+        if let Some((param, lambda_function, captures)) = &lambda {
+            state.lambda_call = Some(LambdaSpecialization {
+                parameter: *param,
+                function: *lambda_function,
+                captures: captures.clone(),
+                values: capture_values.clone(),
+            });
+            for ((capture, _), value) in captures.iter().zip(capture_values.iter().copied()) {
+                state.locals.insert(*capture, Local::Value(value));
+            }
+        }
 
         let mut next_parameter = parameters.into_iter();
         if let (Some(receiver), Some((passing, _))) = (&declaration.receiver, &signature.receiver) {
@@ -842,7 +986,9 @@ impl<'a> Lowerer<'a> {
                 bound.push((symbol, info.passing, value));
             }
         }
-        if let ([across, down], Some(first)) = (hidden.as_slice(), declaration.parameters.first())
+        if is_fragment
+            && let ([across, down], Some(first)) =
+                (hidden.as_slice(), declaration.parameters.first())
             && let Some(input) = self.symbol_at(file, first.name.span)
         {
             state.gradients = Some(FragmentGradients {
