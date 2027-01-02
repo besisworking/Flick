@@ -1,0 +1,81 @@
+module standard.collections
+
+/// Первый элемент, подошедший под правило, или `None`. Правило — лямбда прямо в вызове:
+/// `Find(bodies, (body) => body.distance < limit)` — она видит локальные переменные
+/// вызывающего. Для списка: `Find(list.Items(), ...)`.
+public realtime function Option<T> Find<T>(
+    shared Array<T> values,
+    realtime function boolean(T) matches
+)
+{
+    for (let value in values)
+    {
+        if (matches(value))
+        {
+            return Option.Some(value)
+        }
+    }
+    return Option.None
+}
+
+/// Есть ли хотя бы один элемент под правило (пустой массив — `false`).
+public realtime function boolean Any<T>(
+    shared Array<T> values,
+    realtime function boolean(T) matches
+)
+{
+    for (let value in values)
+    {
+        if (matches(value))
+        {
+            return true
+        }
+    }
+    return false
+}
+
+/// Все ли элементы под правило (пустой массив — `true`).
+public realtime function boolean All<T>(
+    shared Array<T> values,
+    realtime function boolean(T) matches
+)
+{
+    for (let value in values)
+    {
+        if (!matches(value))
+        {
+            return false
+        }
+    }
+    return true
+}
+
+/// Сколько элементов подошло под правило.
+public realtime function index CountWhere<T>(
+    shared Array<T> values,
+    realtime function boolean(T) matches
+)
+{
+    var count = index{0}
+    for (let value in values)
+    {
+        if (matches(value))
+        {
+            count += 1
+        }
+    }
+    return count
+}
+
+/// Зовёт действие для каждого элемента; элемент передаётся `exclusive` — действие может
+/// его менять: `Each(particles, (p) => { p.age += 1 })`. Для чтения достаточно `for`.
+public realtime function void Each<T>(
+    exclusive Array<T> values,
+    realtime function void(exclusive T) action
+)
+{
+    for (exclusive T value in values)
+    {
+        action(value)
+    }
+}

@@ -1,0 +1,100 @@
+module standard.collections
+
+// Проверки запросов к массиву с лямбдами: `flick test library/standard`.
+
+test FindReturnsFirstMatchOrNone
+{
+    region frame capacity 4096
+    {
+        var values = try frame.NewArray(5, 0)
+        for (exclusive int32 value in values)
+        {
+            value = 10
+        }
+        values[2] = 3
+        values[4] = 3
+        let limit = 5
+        match (Find(values, (x) => x < limit))
+        {
+            Some(found) => Test.ExpectEqual(found, 3)
+            None => Test.Expect(false)
+        }
+        match (Find(values, (x) => x < 0))
+        {
+            Some(_) => Test.Expect(false)
+            None => Test.Expect(true)
+        }
+    }
+}
+
+test AnyAndAllLookAtEveryElement
+{
+    region frame capacity 4096
+    {
+        var values = try frame.NewArray(4, 0)
+        values[0] = 2
+        values[1] = 4
+        values[2] = 6
+        values[3] = 8
+        Test.Expect(Any(values, (x) => x == 6))
+        Test.Expect(!Any(values, (x) => x == 5))
+        Test.Expect(All(values, (x) => x % 2 == 0))
+        Test.Expect(!All(values, (x) => x > 2))
+        var empty = try frame.NewArray(0, 0)
+        Test.Expect(!Any(empty, (x) => x == x))
+        Test.Expect(All(empty, (x) => x != x))
+    }
+}
+
+test CountWhereCountsMatches
+{
+    region frame capacity 4096
+    {
+        var values = try frame.NewArray(6, 0)
+        for (let position in index{0}..index{6})
+        {
+            values[position] = int32.FromChecked(position).Or(0)
+        }
+        let border = 3
+        Test.ExpectEqual(CountWhere(values, (x) => x < border), 3)
+        Test.ExpectEqual(CountWhere(values, (x) => x >= border), 3)
+        Test.ExpectEqual(CountWhere(values, (x) => x != x), 0)
+    }
+}
+
+test EachChangesEveryElement
+{
+    region frame capacity 4096
+    {
+        var values = try frame.NewArray(4, 0)
+        values[0] = 1
+        values[1] = 2
+        values[2] = 3
+        values[3] = 4
+        let bonus = 10
+        Each(values, (x) => { x = x + bonus })
+        Test.ExpectEqual(values[0], 11)
+        Test.ExpectEqual(values[3], 14)
+        var total = 0
+        Each(values, (x) => { total += x })
+        Test.ExpectEqual(total, 50)
+    }
+}
+
+test QueriesWorkOnListItems
+{
+    region frame capacity 4096
+    {
+        var list = try List.Create(frame, 2, 0)
+        try list.Add(frame, 7)
+        try list.Add(frame, 2)
+        try list.Add(frame, 9)
+        let limit = 5
+        match (Find(list.Items(), (x) => x < limit))
+        {
+            Some(found) => Test.ExpectEqual(found, 2)
+            None => Test.Expect(false)
+        }
+        Test.ExpectEqual(CountWhere(list.Items(), (x) => x > limit), 2)
+    }
+}

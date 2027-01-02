@@ -808,6 +808,41 @@ fn region_grow_array_extends_the_last_allocation() {
 }
 
 #[test]
+fn capturing_lambda_with_exclusive_parameter_changes_elements() {
+    let module = compile_one(&[
+        "realtime function void Bump(exclusive Array<int32> values, realtime function void(exclusive int32) action)",
+        "{",
+        "    for (exclusive int32 value in values)",
+        "    {",
+        "        action(value)",
+        "    }",
+        "}",
+        "function int32 Check()",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        var values = match (frame.NewArray(3, 0))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1",
+        "        }",
+        "        let step = 5",
+        "        Bump(values, (x) => { x = x + step })",
+        "        return values[0] * 100 + values[1] * 10 + values[2]",
+        "    }",
+        "}",
+    ]);
+    // Параметр лямбды — exclusive: элемент меняется на месте, захват читается.
+    assert_eq!(assert_agreement(&module, "game.Check", &[Vec::new()]), 1);
+    let mut machine = Machine::new(&module);
+    let check = module.function_by_name("game.Check").expect("функция есть");
+    assert_eq!(
+        machine.call(check, Vec::new()).expect("без остановки"),
+        Value::Integer(555)
+    );
+}
+
+#[test]
 fn try_wraps_the_error_into_the_functions_single_variant() {
     let module = compile_one(&[
         "enum FileError",

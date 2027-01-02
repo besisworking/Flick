@@ -66,6 +66,10 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/collections/sorting_by.flick"),
     },
     LibraryFile {
+        name: "<standard>/collections/queries.flick",
+        text: include_str!("../../../library/standard/collections/queries.flick"),
+    },
+    LibraryFile {
         name: "<standard>/collections/priority_queue.flick",
         text: include_str!("../../../library/standard/collections/priority_queue.flick"),
     },
