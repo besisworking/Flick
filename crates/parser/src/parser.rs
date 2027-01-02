@@ -268,6 +268,19 @@ impl<'source> Parser<'source> {
         result
     }
 
+    /// Разбор блока лямбды внутри скобок вызова: переводы строк снова разделяют команды
+    /// (в аргументах они игнорируются, но блок лямбды — обычный блок со своими командами).
+    pub(crate) fn with_newlines_respected<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> ParseResult<T>,
+    ) -> ParseResult<T> {
+        let saved_depth = self.newline_insensitive_depth;
+        self.newline_insensitive_depth = 0;
+        let result = parse(self);
+        self.newline_insensitive_depth = saved_depth;
+        result
+    }
+
     pub(crate) fn name_from_token(&self, token: Token) -> Name {
         Name {
             text: self.source_file.slice(token.span).to_string(),

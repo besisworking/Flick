@@ -332,15 +332,6 @@ impl Checker<'_> {
                 );
             }
         }
-        let saved_return = self.current_return_type.clone();
-        self.current_return_type = function.return_type.clone();
-        match body {
-            syntax_tree::LambdaBody::Expression(expression) => {
-                self.check_expression_against(expression, &function.return_type);
-            }
-            syntax_tree::LambdaBody::Block(block) => self.check_block(block),
-        }
-        self.current_return_type = saved_return;
         // Захват: свободные имена тела — внешние локальные (не параметры лямбды).
         let parameter_symbols: std::collections::HashSet<SymbolId> = parameters
             .iter()
@@ -355,7 +346,39 @@ impl Checker<'_> {
                 self.collect_captures_block(block, &parameter_symbols, &mut captures);
             }
         }
-        self.lambda_captures.insert(self.location(span), captures);
+        self.lambda_captures
+            .insert(self.location(span), captures.clone());
+        // Захваченное передаётся значениями (скрытые параметры развёрнутой функции): на время
+        // тела лямбды оно только для чтения. Изменение захваченного — следующий шаг пакета 3.2.
+        let saved_access: Vec<_> = captures
+            .iter()
+            .map(|&symbol| (symbol, self.local_access.get(&symbol).copied()))
+            .collect();
+        for &symbol in &captures {
+            self.local_access.insert(
+                symbol,
+                crate::checker::Access::ReadOnly(crate::checker::ReadOnlyReason::CapturedByLambda),
+            );
+        }
+        let saved_return = self.current_return_type.clone();
+        self.current_return_type = function.return_type.clone();
+        match body {
+            syntax_tree::LambdaBody::Expression(expression) => {
+                self.check_expression_against(expression, &function.return_type);
+            }
+            syntax_tree::LambdaBody::Block(block) => self.check_block(block),
+        }
+        self.current_return_type = saved_return;
+        for (symbol, access) in saved_access {
+            match access {
+                Some(access) => {
+                    self.local_access.insert(symbol, access);
+                }
+                None => {
+                    self.local_access.remove(&symbol);
+                }
+            }
+        }
         expected.cloned().unwrap_or(Type::Error)
     }
 

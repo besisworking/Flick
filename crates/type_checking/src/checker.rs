@@ -69,6 +69,8 @@ pub(crate) enum ReadOnlyReason {
     LoopVariable,
     PatternVariable,
     Region,
+    /// Захваченная переменная лямбды: передаётся значением, на время тела только чтение.
+    CapturedByLambda,
 }
 
 impl ReadOnlyReason {
@@ -81,6 +83,7 @@ impl ReadOnlyReason {
             ReadOnlyReason::LoopVariable => "a loop variable",
             ReadOnlyReason::PatternVariable => "a pattern variable",
             ReadOnlyReason::Region => "a region",
+            ReadOnlyReason::CapturedByLambda => "captured by a lambda (read-only)",
         }
     }
 
@@ -97,6 +100,9 @@ impl ReadOnlyReason {
             }
             ReadOnlyReason::PatternVariable => "copy it into a `var` to change it",
             ReadOnlyReason::Region => "a region is changed only by allocating in it",
+            ReadOnlyReason::CapturedByLambda => {
+                "a lambda reads captured variables; change the variable outside the lambda"
+            }
         }
     }
 }

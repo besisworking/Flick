@@ -1,6 +1,6 @@
-//! Фронтенд лямбд (пакет 3.2, этап): `flick check` принимает лямбду аргументом
+//! Фронтенд и исполнение лямбд (пакет 3.2): `flick check` принимает лямбду аргументом
 //! параметра-функции и отклоняет её вне вызова; типы параметров — из типа параметра-функции.
-//! Перевод в IR (разворачивание) — продолжение пакета 3.2, пока понятная ошибка.
+//! Лямбды без захвата и с захватом исполняются; изменение захваченного пока запрещено.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -53,15 +53,59 @@ fn lambda_outside_a_call_is_rejected() {
 }
 
 #[test]
-fn capturing_lambda_lowering_is_a_clear_not_yet() {
-    // Лямбда без захвата уже исполняется; захватывающая требует разворачивания (продолжение).
-    let program = "module lam\n\nimport standard.collections.SortBy\n\npublic function void Near(exclusive Array<int32> values, int32 limit)\n{\n    SortBy(values, (a, b) => a + b < limit)\n}\n";
-    let folder = program_folder("lower", program);
-    let (_, errors, status) = run_flick(&folder, &["ir"]);
+fn capturing_lambda_lowers_and_runs() {
+    // Захватывающая лямбда: вызываемый разворачивается под неё, `limit` — скрытый параметр.
+    let program = "module lam\n\nrealtime function int32 Apply(int32 x, realtime function int32(int32) f)\n{\n    return f(x)\n}\n\npublic function int32 Check()\n{\n    let limit = 7\n    return Apply(5, (a) => a + limit)\n}\n";
+    let folder = program_folder("capture-run", program);
+    let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .args(["run"])
+        .arg(&folder)
+        .arg("lam.Check")
+        .output()
+        .expect("flick запускается");
     let _ = std::fs::remove_dir_all(&folder);
-    assert_ne!(status, 0);
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+    assert!(shown.contains("12"), "{shown}");
+}
+
+#[test]
+fn capturing_lambda_with_library_sort_runs() {
+    // Библиотечный SortBy передаёт свой параметр-функцию дальше (SiftDownBy) —
+    // специализация распространяется по цепочке, захват `bias` доезжает до сравнения.
+    let program = "module lam\n\nimport standard.collections.SortBy\n\npublic function int32 Check()\n{\n    region frame capacity 4096\n    {\n        var values = match (frame.NewArray<int32>(4))\n        {\n            Ok(created) => created\n            Error(_) => return -1\n        }\n        values[0] = 40\n        values[1] = 10\n        values[2] = 30\n        values[3] = 20\n        let bias = 5\n        SortBy(values, (a, b) => a + bias < b + bias)\n        return values[0] * 1000 + values[1] * 100 + values[2] * 10 + values[3]\n    }\n}\n";
+    let folder = program_folder("library-sort", program);
+    let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .args(["run"])
+        .arg(&folder)
+        .arg("lam.Check")
+        .output()
+        .expect("flick запускается");
+    let _ = std::fs::remove_dir_all(&folder);
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+    assert!(shown.contains("12340"), "{shown}");
+}
+
+#[test]
+fn changing_a_captured_variable_is_rejected() {
+    // Захват передаётся значением: изменение внутри лямбды не дошло бы до вызывающего,
+    // поэтому оно запрещено с понятным сообщением (изменение захваченного — следующий шаг).
+    let program = "module lam\n\nrealtime function int32 Apply(int32 x, realtime function int32(int32) f)\n{\n    return f(x)\n}\n\npublic function int32 Bad()\n{\n    var count = 0\n    let value = Apply(5, (a) => {\n        count += 1\n        return a\n    })\n    return value + count\n}\n";
+    let folder = program_folder("capture-write", program);
+    let (_, errors, status) = run_flick(&folder, &["check"]);
+    let _ = std::fs::remove_dir_all(&folder);
+    assert_eq!(status, 1);
     assert!(
-        errors.contains("capturing lambda lowering is not implemented yet"),
+        errors.contains("captured by a lambda (read-only)"),
         "{errors}"
     );
 }

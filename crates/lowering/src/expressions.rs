@@ -241,9 +241,12 @@ impl Lowerer<'_> {
                     .cloned()
                     .unwrap_or_default();
                 if !captures.is_empty() {
+                    // Захватывающая лямбда исполняется только аргументом обычного вызова:
+                    // там вызываемый разворачивается под неё (`lower_call_parts`). Сюда она
+                    // попадает через значение-функцию, `dynamic` или встроенный метод.
                     return unsupported(
                         expression.span,
-                        "capturing lambda lowering is not implemented yet (package 3.2 continues)",
+                        "a capturing lambda outside a plain function call is not supported yet",
                     );
                 }
                 let Type::Function(function) = self.expression_type(state, expression) else {
@@ -254,6 +257,8 @@ impl Lowerer<'_> {
                     parameters,
                     body,
                     &function,
+                    &[],
+                    &state.substitution,
                     expression.span,
                 )?;
                 let value_type = self.expression_ir_type(state, expression)?;
@@ -370,7 +375,20 @@ impl Lowerer<'_> {
             return unsupported(name.span, "an unresolved name");
         };
         match self.program.symbol(symbol).kind {
-            kind if kind.is_local() => self.read_local(state, symbol, name.span),
+            kind if kind.is_local() => {
+                // Параметр-функция, заменённый захватывающей лямбдой: её вызовы прямые,
+                // передача дальше разворачивает получателя (`lower_call_parts`); сохранить
+                // или вернуть её нельзя — захваты живут только в вызове.
+                if let Some(specialization) = &state.lambda_call
+                    && specialization.parameter == symbol
+                {
+                    return unsupported(
+                        name.span,
+                        "using a capturing lambda as a value is not supported yet (it lives only in the call)",
+                    );
+                }
+                self.read_local(state, symbol, name.span)
+            }
             SymbolKind::Constant => self.lower_constant(state, symbol, name.span),
             SymbolKind::EnumVariant { enumeration } => {
                 let enum_type = self.expression_type(state, expression);
@@ -1332,6 +1350,27 @@ impl Lowerer<'_> {
         if !self.typed.call_targets.contains_key(&location)
             && let Type::Function(function) = self.expression_type(state, callee)
         {
+            let mut lowered_arguments = Vec::new();
+            for (argument, (passing, _)) in arguments.iter().zip(&function.parameters) {
+                lowered_arguments.push(self.lower_argument(state, &argument.value, *passing)?);
+            }
+            // Специализация под захватывающую лямбду: вызов через параметр-функцию — прямой
+            // вызов поднятой лямбды с захваченными значениями (без косвенного вызова).
+            if let Some(specialization) = &state.lambda_call
+                && let Some(Resolution::Reference(symbol)) =
+                    self.resolution(state.file, callee.span)
+                && *symbol == specialization.parameter
+            {
+                lowered_arguments.extend(specialization.values.iter().copied());
+                return Ok(self.append(
+                    state,
+                    Operation::Call {
+                        function: specialization.function,
+                        arguments: lowered_arguments,
+                    },
+                    result_type,
+                ));
+            }
             let callee_value = match &callee.kind {
                 ExpressionKind::Member { object, member }
                     if self.resolution(state.file, member.span).is_none() =>
@@ -1340,10 +1379,6 @@ impl Lowerer<'_> {
                 }
                 _ => self.lower_expression(state, callee)?,
             };
-            let mut lowered_arguments = Vec::new();
-            for (argument, (passing, _)) in arguments.iter().zip(&function.parameters) {
-                lowered_arguments.push(self.lower_argument(state, &argument.value, *passing)?);
-            }
             return Ok(self.append(
                 state,
                 Operation::CallIndirect {
@@ -1481,7 +1516,128 @@ impl Lowerer<'_> {
         let Some(signature) = self.typed.functions.get(&target).cloned() else {
             return unsupported(expression.span, "a call of an unknown function");
         };
-        let function = self.request_function(target, &substitution);
+        let ordered = order_arguments(arguments, &signature.parameters);
+        // Захватывающая лямбда аргументом: вызываемый разворачивается под неё — своя копия
+        // функции, захваченные переменные передаются скрытыми параметрами, вызовы через
+        // параметр-функцию становятся прямыми вызовами поднятой лямбды.
+        let mut lambda_position = None;
+        let mut forwarded = false;
+        for (position, argument) in ordered.iter().enumerate() {
+            let Some(argument) = argument else { continue };
+            let is_capturing_lambda = match &argument.value.kind {
+                ExpressionKind::Lambda { .. } => self
+                    .typed
+                    .lambda_captures
+                    .get(&Location {
+                        file: state.file,
+                        span: argument.value.span,
+                    })
+                    .is_some_and(|captures| !captures.is_empty()),
+                // Передача своего параметра-функции дальше (`SortBy` → `SiftDownBy`):
+                // получатель разворачивается под ту же лямбду с теми же захватами.
+                ExpressionKind::Name(name) => {
+                    state.lambda_call.as_ref().is_some_and(|specialization| {
+                        self.symbol_at(state.file, name.span) == Some(specialization.parameter)
+                    })
+                }
+                _ => false,
+            };
+            if is_capturing_lambda {
+                if lambda_position.is_some() {
+                    return unsupported(
+                        argument.value.span,
+                        "two capturing lambdas in one call are not supported yet",
+                    );
+                }
+                lambda_position = Some(position);
+                forwarded = matches!(argument.value.kind, ExpressionKind::Name(_));
+            }
+        }
+        let mut specialization = None;
+        let function = if let Some(position) = lambda_position {
+            let argument = ordered[position].expect("позиция лямбды найдена среди аргументов");
+            if self.program.symbol(target).kind == SymbolKind::Task {
+                return unsupported(
+                    argument.value.span,
+                    "a capturing lambda as a task argument is not supported yet",
+                );
+            }
+            let (lambda_function, captures, forwarded_values) = if forwarded {
+                let current = state
+                    .lambda_call
+                    .as_ref()
+                    .expect("передаётся параметр текущей специализации");
+                (
+                    current.function,
+                    current.captures.clone(),
+                    Some(current.values.clone()),
+                )
+            } else {
+                let ExpressionKind::Lambda { parameters, body } = &argument.value.kind else {
+                    unreachable!("позиция лямбды указывает на лямбду");
+                };
+                let Type::Function(function_type) = self.expression_type(state, &argument.value)
+                else {
+                    return unsupported(argument.value.span, "a lambda without a function type");
+                };
+                let location = Location {
+                    file: state.file,
+                    span: argument.value.span,
+                };
+                let capture_symbols = self
+                    .typed
+                    .lambda_captures
+                    .get(&location)
+                    .cloned()
+                    .unwrap_or_default();
+                // Типы захваченного — в контексте этой копии вызывающего.
+                let captures: Vec<(SymbolId, Type)> = capture_symbols
+                    .iter()
+                    .map(|&symbol| {
+                        let capture_type = self
+                            .typed
+                            .local_types
+                            .get(&symbol)
+                            .cloned()
+                            .unwrap_or(Type::Error);
+                        (symbol, substitute(&capture_type, &state.substitution))
+                    })
+                    .collect();
+                let lambda_function = self.lower_lambda_function(
+                    state.file,
+                    parameters,
+                    body,
+                    &function_type,
+                    &captures,
+                    &state.substitution,
+                    argument.value.span,
+                )?;
+                (lambda_function, captures, None)
+            };
+            // Символ параметра-функции в объявлении вызываемого: вызовы через него в копии
+            // станут прямыми вызовами поднятой лямбды.
+            let Some(&(declaration_file, declaration)) = self.functions.get(&target) else {
+                return unsupported(expression.span, "a call of an unknown function");
+            };
+            let Some(parameter) = declaration.parameters.get(position) else {
+                return unsupported(argument.value.span, "a lambda for an unknown parameter");
+            };
+            let Some(parameter_symbol) = self.symbol_at(declaration_file, parameter.name.span)
+            else {
+                return unsupported(argument.value.span, "a lambda for an unknown parameter");
+            };
+            let function = self.request_function_with_lambda(
+                target,
+                &substitution,
+                parameter_symbol,
+                lambda_function,
+                &captures,
+            )?;
+            specialization = Some((lambda_function, captures, forwarded_values));
+            function
+        } else {
+            self.request_function(target, &substitution)
+        };
 
         let mut lowered_arguments = Vec::new();
         if let Some((passing, _)) = &signature.receiver {
@@ -1490,17 +1646,48 @@ impl Lowerer<'_> {
             };
             lowered_arguments.push(self.lower_argument(state, object, *passing)?);
         }
-        let ordered = order_arguments(arguments, &signature.parameters);
-        for (argument, parameter) in ordered.into_iter().zip(&signature.parameters) {
+        let mut capture_values = Vec::new();
+        for (position, (argument, parameter)) in
+            ordered.into_iter().zip(&signature.parameters).enumerate()
+        {
             let Some(argument) = argument else {
                 return unsupported(expression.span, "a call with a missing argument");
             };
+            if Some(position) == lambda_position
+                && let Some((lambda_function, captures, forwarded_values)) = &specialization
+            {
+                // Место параметра-функции занимает адрес поднятой лямбды (вызовы через
+                // параметр в копии прямые); захваченные значения читаются на месте аргумента
+                // (при пробросе это уже скрытые параметры текущей копии).
+                let value_type = self.function_value_type(*lambda_function);
+                lowered_arguments.push(self.append(
+                    state,
+                    Operation::FunctionAddress {
+                        function: *lambda_function,
+                    },
+                    value_type,
+                ));
+                match forwarded_values {
+                    Some(values) => capture_values.extend(values.iter().copied()),
+                    None => {
+                        for (capture, _) in captures {
+                            capture_values.push(self.read_local(
+                                state,
+                                *capture,
+                                argument.value.span,
+                            )?);
+                        }
+                    }
+                }
+                continue;
+            }
             lowered_arguments.push(self.lower_argument(
                 state,
                 &argument.value,
                 parameter.passing,
             )?);
         }
+        lowered_arguments.extend(capture_values);
         Ok((function, lowered_arguments))
     }
 
