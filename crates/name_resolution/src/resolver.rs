@@ -21,8 +21,8 @@ use crate::builtins::{
     LIBRARY_TYPES, MEMORY_ERROR_TYPE, MEMORY_ERROR_VARIANTS, NETWORK_METHODS, NUMERIC_TYPES,
     OPTION_METHODS, OPTION_TYPE, OPTION_VARIANTS, PORT_METHODS, PRIMITIVE_TYPES, PROCESSOR_METHODS,
     REGION_METHODS, RESULT_METHODS, SCREEN_ERROR_TYPE, SCREEN_ERROR_VARIANTS, SCREEN_METHODS,
-    TEST_METHODS, TEXT_ERROR_TYPE, TEXT_ERROR_VARIANTS, TEXT_METHODS, VECTOR_METHODS, VECTOR_TYPES,
-    WAIT_ERROR_TYPE, WAIT_ERROR_VARIANTS,
+    TEST_METHODS, TEXT_ERROR_TYPE, TEXT_ERROR_VARIANTS, TEXT_METHODS, TRACE_METHODS,
+    VECTOR_METHODS, VECTOR_TYPES, WAIT_ERROR_TYPE, WAIT_ERROR_VARIANTS,
 };
 use crate::naming::{NamingStyle, most_similar_name};
 use crate::symbols::{Module, ModuleId, Symbol, SymbolId, SymbolKind};
@@ -184,6 +184,7 @@ impl<'a> Resolver<'a> {
             (["Processor"].as_slice(), PROCESSOR_METHODS.as_slice()),
             (["Console"].as_slice(), CONSOLE_METHODS.as_slice()),
             (["Test"].as_slice(), TEST_METHODS.as_slice()),
+            (["Trace"].as_slice(), TRACE_METHODS.as_slice()),
             (["Atomic"].as_slice(), ATOMIC_METHODS.as_slice()),
             (["Hash"].as_slice(), HASH_METHODS.as_slice()),
             (["Text"].as_slice(), TEXT_METHODS.as_slice()),

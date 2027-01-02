@@ -8,5 +8,5 @@
 mod machine;
 mod value;
 
-pub use machine::{Machine, Trap};
+pub use machine::{Machine, TraceEvent, Trap};
 pub use value::{Address, Value};

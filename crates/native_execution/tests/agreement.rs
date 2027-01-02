@@ -8143,3 +8143,63 @@ fn loop_back_edges_keep_exit_values() {
         orbits.len()
     );
 }
+
+#[test]
+fn trace_marks_do_not_change_answers_on_any_executor() {
+    let module = compile_one(&[
+        "function int32 Check(int32 count)",
+        "{",
+        "    var total = 0",
+        "    for (let number in 1..count)",
+        "    {",
+        "        Trace.Hit()",
+        "        Trace.Value(\"number\", number)",
+        "        total += number",
+        "    }",
+        "    Trace.Value(\"total\", total)",
+        "    return total",
+        "}",
+    ]);
+    // Отметки не влияют на ответ: три исполнителя совпадают на обоих наборах.
+    let inputs = [vec![Value::Integer(5)], vec![Value::Integer(1)]];
+    assert_eq!(
+        assert_agreement(&module, "game.Check", &inputs),
+        inputs.len()
+    );
+    // С включённой записью интерпретатор пишет отметки, но ответ тот же.
+    let mut machine = Machine::new(&module);
+    machine.enable_trace(100);
+    let check = module.function_by_name("game.Check").expect("функция есть");
+    assert_eq!(
+        machine
+            .call(check, vec![Value::Integer(5)])
+            .expect("без остановки"),
+        Value::Integer(10)
+    );
+    let events = machine.trace_events();
+    assert_eq!(
+        events.iter().filter(|event| event.value.is_none()).count(),
+        4
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.label == "total" && event.value.as_deref() == Some("10")),
+        "итоговое значение записано: {events:?}"
+    );
+    // Предел отметок останавливает машину без ошибки программы.
+    let mut machine = Machine::new(&module);
+    machine.enable_trace(2);
+    assert!(matches!(
+        machine.call(check, vec![Value::Integer(5)]),
+        Err(interpreter::Trap::TraceLimitReached)
+    ));
+    assert_eq!(
+        machine
+            .trace_events()
+            .iter()
+            .filter(|event| event.value.is_none())
+            .count(),
+        2
+    );
+}

@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 mod documentation;
 mod reference;
+mod trace;
 
 use diagnostics::{Diagnostic, Severity, TextEdit, has_errors};
 use intermediate_representation::{IrType, Module, render_module, verify_functions, verify_module};
@@ -86,6 +87,14 @@ Usage:
                          --repeat N runs it N times and reports the best time,
                          --cranelift translates with Cranelift instead of our own
                          x86-64 code generator (the default on x86-64 with AVX2)
+  flick trace <path> --at file:line [--print \"a; b\"] [--when \"condition\"]
+              [--limit N] [--json] [function arguments | -- arguments]
+                         values at a point without changing the code: the interpreter
+                         runs the unoptimized program with marks before that line and
+                         shows the local variables (or the --print expressions, split
+                         by `;`) on each pass, only when --when holds, at most --limit
+                         passes (default 1); a loop header line points at its body;
+                         --json prints one JSON object for tools
   flick test [--interpreter] [--cranelift] <path> [name]
                          run every `test` of the program with the interpreter and as
                          machine code; the answers must agree
@@ -207,6 +216,16 @@ fn main_on_a_large_stack() -> ExitCode {
             Some((path, output)) => run_on_program(path, &output),
             None => {
                 eprintln!("{USAGE}");
+                ExitCode::from(2)
+            }
+        },
+        [command, rest @ ..] if command == "trace" => match trace::parse_trace_options(rest) {
+            Some((path, options)) => trace::trace_program(path, &options),
+            None => {
+                eprintln!(
+                    "usage: flick trace <path> --at file:line [--print \"a; b\"] \
+                     [--when \"condition\"] [--limit N] [--json] [function arguments | -- arguments]"
+                );
                 ExitCode::from(2)
             }
         },

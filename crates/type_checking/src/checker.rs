@@ -124,6 +124,8 @@ pub(crate) struct LibraryTypes {
     pub(crate) wait_error: Option<SymbolId>,
     pub(crate) console: Option<SymbolId>,
     pub(crate) test: Option<SymbolId>,
+    /// Отладочные отметки `Trace.Hit()` / `Trace.Value(label, value)` (`flick trace`).
+    pub(crate) trace: Option<SymbolId>,
     pub(crate) atomic: Option<SymbolId>,
     pub(crate) hash: Option<SymbolId>,
     pub(crate) text_characters: Option<SymbolId>,
@@ -576,6 +578,10 @@ impl<'a> Checker<'a> {
                 }
                 "Test" => {
                     self.library.test = Some(symbol_id);
+                    0
+                }
+                "Trace" => {
+                    self.library.trace = Some(symbol_id);
                     0
                 }
                 "WaitError" => {

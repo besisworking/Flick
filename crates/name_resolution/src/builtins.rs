@@ -27,8 +27,9 @@ pub(crate) const PRIMITIVE_TYPES: [&str; 16] = [
 ];
 
 /// Библиотечные типы, временно встроенные в компилятор.
-pub(crate) const LIBRARY_TYPES: [&str; 30] = [
+pub(crate) const LIBRARY_TYPES: [&str; 31] = [
     "Console",
+    "Trace",
     "Network",
     "Screen",
     "Gamepad",
@@ -456,6 +457,12 @@ pub(crate) const CONSOLE_METHODS: [&str; 3] = ["Print", "PrintLine", "PrintUtf8"
 /// Ожидания проверок (`test`): `Test.Expect(condition)`, `Test.ExpectEqual(actual, expected)`.
 /// Если ожидание не сбылось — сообщение с местом в тексте и остановка.
 pub(crate) const TEST_METHODS: [&str; 2] = ["Expect", "ExpectEqual"];
+
+/// Отладочные отметки (`flick trace`): `Trace.Hit()` — «исполнение дошло сюда»,
+/// `Trace.Value(label, value)` — значение с подписью. Интерпретатор записывает отметки
+/// (их читает `flick trace`), машинный код и видеокарта их игнорируют: на вывод программы
+/// они не влияют, поэтому все исполнители дают один и тот же ответ.
+pub(crate) const TRACE_METHODS: [&str; 2] = ["Hit", "Value"];
 
 /// Встроенное перечисление ошибок ожидания: `Processor.WaitUntil` не дождался условия.
 pub(crate) const WAIT_ERROR_TYPE: &str = "WaitError";

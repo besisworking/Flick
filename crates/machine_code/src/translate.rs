@@ -1285,6 +1285,9 @@ impl Translator<'_, '_> {
         let result_type = self.ir_type(result).clone();
         let value = match operation {
             Operation::Constant(constant) => self.translate_constant(constant, &result_type)?,
+            // Отладочная отметка (`flick trace`): её записывает только интерпретатор,
+            // машинный код исполняет программу без неё — вывод тот же.
+            Operation::Trace { .. } => None,
             // Заголовок региона: `[адрес памяти, занято, ёмкость]`.
             Operation::RegionMark { region } => {
                 let header = self.value(*region)?;

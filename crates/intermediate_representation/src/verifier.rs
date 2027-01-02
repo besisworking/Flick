@@ -1432,6 +1432,20 @@ impl FunctionVerifier<'_> {
                 }
                 self.expect_result(&result_type, &IrType::Unit);
             }
+            Operation::Trace { label, value } => {
+                if *self.value_type(*label) != IrType::Text {
+                    self.error(format!("the label of v{} must be a text", label.0));
+                }
+                if let Some(value) = value
+                    && matches!(
+                        self.value_type(*value),
+                        IrType::Function(_) | IrType::Region
+                    )
+                {
+                    self.error(format!("v{} has no literal form to show", value.0));
+                }
+                self.expect_result(&result_type, &IrType::Unit);
+            }
             Operation::Parallel { calls } => {
                 for call in calls {
                     let Some(callee) = self.module.functions.get(call.function.0) else {

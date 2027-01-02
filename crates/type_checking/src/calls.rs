@@ -517,6 +517,9 @@ impl Checker<'_> {
         if Some(owner) == self.library.test {
             return self.test_call(method_name, arguments, span);
         }
+        if Some(owner) == self.library.trace {
+            return self.trace_call(method_name, arguments, span);
+        }
         if Some(owner) == self.library.hash {
             return self.hash_call(arguments, span);
         }
@@ -2741,6 +2744,57 @@ impl Checker<'_> {
                     "one condition"
                 } else {
                     "two values: the actual one and the expected one"
+                };
+                self.error(
+                    codes::BUILTIN_CALL,
+                    span,
+                    format!("`{callee}` takes {expected}"),
+                    None,
+                );
+                self.check_loose_arguments(arguments);
+            }
+        }
+        Type::void()
+    }
+
+    /// `Trace.Hit()` и `Trace.Value(label, value)`: отладочные отметки (`flick trace`).
+    /// Интерпретатор их записывает, машинный код игнорирует; на вывод программы они
+    /// не влияют. Значение показывается видом литерала Flick, поэтому функции-значения,
+    /// `dynamic` и регион показать нельзя.
+    fn trace_call(&mut self, method_name: &str, arguments: &[Argument], span: Span) -> Type {
+        let callee = format!("Trace.{method_name}");
+        match (method_name, arguments) {
+            ("Hit", []) => {}
+            ("Value", [label, value]) => {
+                self.check_expression_against(&label.value, &self.text_type());
+                let value_type = self.check_expression(&value.value, None);
+                let is_region = matches!(&value_type,
+                    Type::Named { symbol, .. } if Some(*symbol) == self.library.region);
+                if matches!(
+                    value_type,
+                    Type::Function(_)
+                        | Type::Dynamic(_)
+                        | Type::Range(_)
+                        | Type::RegisterValue { .. }
+                ) || is_region
+                {
+                    let message = format!(
+                        "`{callee}` shows values as Flick literals, `{}` has no literal form",
+                        self.describe(&value_type)
+                    );
+                    self.error(
+                        codes::BUILTIN_CALL,
+                        value.value.span,
+                        message,
+                        Some("show its fields or elements one by one".to_string()),
+                    );
+                }
+            }
+            _ => {
+                let expected = if method_name == "Hit" {
+                    "no arguments"
+                } else {
+                    "two values: a text label and the value to show"
                 };
                 self.error(
                     codes::BUILTIN_CALL,
