@@ -129,16 +129,39 @@ fn changing_a_let_capture_is_rejected() {
 
 #[test]
 fn capture_conflict_with_another_argument_is_rejected() {
-    // Изменяемый захват — exclusive-аргумент: та же переменная не может идти в вызов ещё раз.
-    let program = "module lam\n\nrealtime function int32 Apply(int32 x, realtime function int32(int32) f)\n{\n    return f(x)\n}\n\npublic function int32 Bad()\n{\n    var count = 0\n    return Apply(count, (a) => {\n        count += 1\n        return a\n    })\n}\n";
+    // Изменяемый захват — exclusive-аргумент: те же данные нельзя передать в вызов ещё раз
+    // (правило C, проверка памяти захвата).
+    let program = "module lam\n\nrealtime function int32 First(exclusive Array<int32> values, realtime function int32(int32) f)\n{\n    return f(values[0])\n}\n\npublic function int32 Bad(exclusive Array<int32> values)\n{\n    return First(values, (a) => {\n        values[0] = a + 1\n        return a\n    })\n}\n";
     let folder = program_folder("capture-conflict", program);
     let (_, errors, status) = run_flick(&folder, &["check"]);
     let _ = std::fs::remove_dir_all(&folder);
     assert_eq!(status, 1);
     assert!(
-        errors.contains("is changed by the lambda and also passed to the same call"),
+        errors.contains("is passed as `exclusive` and also as another argument of the same call"),
         "{errors}"
     );
+}
+
+#[test]
+fn number_copy_alongside_mutating_capture_is_allowed() {
+    // Число, переданное по значению, — копия в регистре: изменение захвата его не задевает
+    // (правило C не касается копий чисел, как у обычных аргументов).
+    let program = "module lam\n\nrealtime function int32 Apply(int32 x, realtime function int32(int32) f)\n{\n    return f(x)\n}\n\npublic function int32 Check()\n{\n    var count = 5\n    let value = Apply(count, (a) => {\n        count += 1\n        return a + count\n    })\n    return value * 10 + count\n}\n";
+    let folder = program_folder("capture-copy", program);
+    let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .args(["run"])
+        .arg(&folder)
+        .arg("lam.Check")
+        .output()
+        .expect("flick запускается");
+    let _ = std::fs::remove_dir_all(&folder);
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+    assert!(shown.contains("116"), "{shown}");
 }
 
 #[test]
