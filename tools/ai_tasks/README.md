@@ -20,21 +20,22 @@ python tools/ai_tasks/run.py --reference
 # то же, только интерпретатором (быстрее)
 python tools/ai_tasks/run.py --reference --interpreter
 
-# прогон подопытной модели (нужны ANTHROPIC_API_KEY и явное «да» автора в этой сессии)
-python tools/ai_tasks/run.py --model claude-haiku-4-5-20251001
+# прогон подопытной модели (нужны AI_API_URL, AI_API_KEY и явное «да» автора в этой сессии;
+# API — любой OpenAI-совместимый, облачный или локальный)
+python tools/ai_tasks/run.py --model <имя модели>
 
 # ответы модели сессии из папки NN/*.flick (без API; круги — в NN/rounds.txt)
-python tools/ai_tasks/run.py --answers tools/ai_tasks/answers_self --model-name self-cline
+python tools/ai_tasks/run.py --answers tools/ai_tasks/answers_self --model-name self
 
 # одна задача / первые N
 python tools/ai_tasks/run.py --reference --only 27
 python tools/ai_tasks/run.py --model … --limit 5
 ```
 
-Базовая линия 23.12.2026 (`results/2026-12-23-self-cline.md`): подопытный — модель сессии
-(разрешено автором вместо Haiku: API Anthropic нет). Она уже знает язык, поэтому 40/40 —
+Базовая линия 23.12.2026 (`results/2026-12-23-self.md`): подопытный — модель сессии
+(разрешено автором: ключа внешнего API нет). Она уже знает язык, поэтому 40/40 —
 не показатель для целей плана (≥85%/≥70% относятся к свежей дешёвой модели); замер
-повторяется через `--model`, когда появится API.
+повторяется через `--model`, когда появится ключ.
 
 Компилятор берётся из `target/release/flick.exe` (собрать: `cargo build --release -p driver`),
 другой путь — `--flick <путь>`.

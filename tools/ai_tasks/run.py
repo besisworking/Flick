@@ -8,7 +8,8 @@
 # Подопытная модель получает только карточку языка и условие задачи, до двух кругов
 # исправления по `flick check --json`. Считаем: компилируется с первой попытки; проходит
 # проверки; круги; токены ответа; частоты кодов ошибок. Запуск подопытных — только
-# с явного «да» автора в той сессии (правило плана). Ключ — в переменной ANTHROPIC_API_KEY.
+# с явного «да» автора в той сессии (правило плана). API — любой OpenAI-совместимый
+# (облачный или локальный): адрес в AI_API_URL, ключ в AI_API_KEY.
 import argparse
 import collections
 import json
@@ -156,22 +157,23 @@ def answers_mode(tasks, flick, answers_folder, model_name):
 
 
 def ask_model(system, messages, model):
+    """Запрос к любому OpenAI-совместимому API (адрес — AI_API_URL, ключ — AI_API_KEY)."""
     payload = {"model": model, "max_tokens": 4096, "temperature": 0,
-               "system": system, "messages": messages}
+               "messages": [{"role": "system", "content": system}, *messages]}
     request = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages",
+        os.environ["AI_API_URL"],
         data=json.dumps(payload).encode("utf-8"),
         headers={"content-type": "application/json",
-                 "x-api-key": os.environ["ANTHROPIC_API_KEY"],
-                 "anthropic-version": "2023-06-01"},
+                 "authorization": "Bearer " + os.environ["AI_API_KEY"]},
     )
     with urllib.request.urlopen(request, timeout=300) as response:
         return json.load(response)
 
 
 def model_mode(tasks, flick, model):
-    if "ANTHROPIC_API_KEY" not in os.environ:
-        raise SystemExit("нет ключа: задайте ANTHROPIC_API_KEY")
+    if "AI_API_KEY" not in os.environ or "AI_API_URL" not in os.environ:
+        raise SystemExit("нет доступа к API: задайте AI_API_URL (OpenAI-совместимый "
+                         "адрес chat/completions) и AI_API_KEY")
     card = CARD_FILE.read_text(encoding="utf-8")
     instruction = (
         "\n\nОтветь только файлами программы в блоках ```flick. "
@@ -194,8 +196,8 @@ def model_mode(tasks, flick, model):
                 except Exception as error:  # сбой сети записываем и идём дальше
                     record["api_error"] = str(error)
                     break
-                record["output_tokens"] += answer.get("usage", {}).get("output_tokens", 0)
-                text = "".join(part.get("text", "") for part in answer.get("content", []))
+                record["output_tokens"] += answer.get("usage", {}).get("completion_tokens", 0)
+                text = answer["choices"][0]["message"]["content"] or ""
                 blocks = flick_blocks(text)
                 if not blocks:
                     record["no_code"] = True
@@ -265,9 +267,9 @@ def main():
     parser = argparse.ArgumentParser(description="замер «ИИ пишет на Flick»")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--reference", action="store_true", help="самопроверка образцовых решений")
-    mode.add_argument("--model", help="имя подопытной модели (Anthropic API)")
+    mode.add_argument("--model", help="имя подопытной модели (OpenAI-совместимый API)")
     mode.add_argument("--answers", help="папка готовых ответов NN/*.flick (подопытный — модель сессии)")
-    parser.add_argument("--model-name", default="self-cline",
+    parser.add_argument("--model-name", default="self",
                         help="имя подопытного для отчёта в режиме --answers")
     parser.add_argument("--flick", default=str(ROOT / "target" / "release" / "flick.exe"))
     parser.add_argument("--interpreter", action="store_true",
