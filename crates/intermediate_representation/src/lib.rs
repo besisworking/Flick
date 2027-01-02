@@ -1335,6 +1335,17 @@ pub enum Operation {
         array: ValueId,
         result: EnumId,
     },
+    /// `frame.GrowArray(array, count, filler)`: продлить массив на месте до `count` элементов,
+    /// если он — последнее выделение региона и места хватает; новые элементы — копии `filler`.
+    /// Иначе `Error(RegionFull)`: вызывающий выделяет новый блок и копирует сам.
+    /// Результат — `Result<Array<T>, MemoryError>` с раскладкой `result`.
+    RegionGrowArray {
+        region: ValueId,
+        array: ValueId,
+        count: ValueId,
+        initial: ValueId,
+        result: EnumId,
+    },
     /// Счётчик тактов процессора (`u64`): растёт с постоянной частотой, читается за
     /// несколько тактов. Каждое чтение — отдельное: оптимизатор их не склеивает.
     ReadTimestampCounter,
@@ -1742,6 +1753,18 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         Operation::RegionCopyArray { region, array, .. } => {
             visit(region);
             visit(array);
+        }
+        Operation::RegionGrowArray {
+            region,
+            array,
+            count,
+            initial,
+            ..
+        } => {
+            visit(region);
+            visit(array);
+            visit(count);
+            visit(initial);
         }
     }
 }

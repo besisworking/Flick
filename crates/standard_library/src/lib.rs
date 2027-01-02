@@ -46,6 +46,10 @@ pub const FILES: &[LibraryFile] = &[
         text: include_str!("../../../library/standard/collections/fixed_list.flick"),
     },
     LibraryFile {
+        name: "<standard>/collections/list.flick",
+        text: include_str!("../../../library/standard/collections/list.flick"),
+    },
+    LibraryFile {
         name: "<standard>/collections/hash_map.flick",
         text: include_str!("../../../library/standard/collections/hash_map.flick"),
     },

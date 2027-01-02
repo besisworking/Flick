@@ -130,6 +130,7 @@ pub(crate) fn is_pure(operation: &Operation) -> bool {
         | Operation::ArraySlice { .. }
         | Operation::ConstantArray { .. }
         | Operation::RegionCopyArray { .. }
+        | Operation::RegionGrowArray { .. }
         | Operation::AtomicLoad { .. }
         | Operation::AtomicStore { .. }
         | Operation::AtomicUpdate { .. }

@@ -681,6 +681,133 @@ fn mutating_captures_reach_the_caller() {
 }
 
 #[test]
+fn region_grow_array_extends_the_last_allocation() {
+    let module = compile_one(&[
+        "struct Pair",
+        "{",
+        "    int32 first",
+        "    int32 second",
+        "}",
+        "function int32 InPlace()",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        var values = match (frame.NewArray(2, 0))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1",
+        "        }",
+        "        values[0] = 4",
+        "        var grown = match (frame.GrowArray(values, 6, 0))",
+        "        {",
+        "            Ok(bigger) => bigger",
+        "            Error(_) => return -2",
+        "        }",
+        "        if (grown.count != 6)",
+        "        {",
+        "            return -3",
+        "        }",
+        "        grown[5] = 9",
+        "        return grown[0] * 10 + grown[5]",
+        "    }",
+        "}",
+        "function int32 NotLast()",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        var values = match (frame.NewArray(2, 0))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1",
+        "        }",
+        "        var tail = match (frame.NewArray(2, 0))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1",
+        "        }",
+        "        tail[0] = 1",
+        "        match (frame.GrowArray(values, 6, 0))",
+        "        {",
+        "            Ok(_) => return 1",
+        "            Error(MemoryError.RegionFull) => return 2",
+        "        }",
+        "    }",
+        "}",
+        "function int32 Full()",
+        "{",
+        "    region frame capacity 16",
+        "    {",
+        "        var values = match (frame.NewArray(2, 0))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1",
+        "        }",
+        "        match (frame.GrowArray(values, 6, 0))",
+        "        {",
+        "            Ok(_) => return 1",
+        "            Error(MemoryError.RegionFull) => return 2",
+        "        }",
+        "    }",
+        "}",
+        "function int32 Structs()",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        var values = match (frame.NewArray(1, Pair{first: 1, second: 2}))",
+        "        {",
+        "            Ok(created) => created",
+        "            Error(_) => return -1",
+        "        }",
+        "        var grown = match (frame.GrowArray(values, 3, Pair{first: 0, second: 0}))",
+        "        {",
+        "            Ok(bigger) => bigger",
+        "            Error(_) => return -2",
+        "        }",
+        "        grown[2].first = 5",
+        "        return grown[0].first * 10 + grown[2].first",
+        "    }",
+        "}",
+    ]);
+    // Рост на месте: данные те же, число новое; заполнитель заполнил новые места.
+    assert_eq!(assert_agreement(&module, "game.InPlace", &[Vec::new()]), 1);
+    // Не последнее выделение и нехватка места — понятный отказ, данные не тронуты.
+    assert_eq!(assert_agreement(&module, "game.NotLast", &[Vec::new()]), 1);
+    assert_eq!(assert_agreement(&module, "game.Full", &[Vec::new()]), 1);
+    // Структуры заполняются элемент за элементом (не `rep stos`).
+    assert_eq!(assert_agreement(&module, "game.Structs", &[Vec::new()]), 1);
+    let mut machine = Machine::new(&module);
+    let in_place = module
+        .function_by_name("game.InPlace")
+        .expect("функция есть");
+    assert_eq!(
+        machine.call(in_place, Vec::new()).expect("без остановки"),
+        Value::Integer(49)
+    );
+    let mut machine = Machine::new(&module);
+    let not_last = module
+        .function_by_name("game.NotLast")
+        .expect("функция есть");
+    assert_eq!(
+        machine.call(not_last, Vec::new()).expect("без остановки"),
+        Value::Integer(2)
+    );
+    let mut machine = Machine::new(&module);
+    let full = module.function_by_name("game.Full").expect("функция есть");
+    assert_eq!(
+        machine.call(full, Vec::new()).expect("без остановки"),
+        Value::Integer(2)
+    );
+    let mut machine = Machine::new(&module);
+    let structs = module
+        .function_by_name("game.Structs")
+        .expect("функция есть");
+    assert_eq!(
+        machine.call(structs, Vec::new()).expect("без остановки"),
+        Value::Integer(15)
+    );
+}
+
+#[test]
 fn try_wraps_the_error_into_the_functions_single_variant() {
     let module = compile_one(&[
         "enum FileError",

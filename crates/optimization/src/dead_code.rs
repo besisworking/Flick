@@ -243,6 +243,7 @@ pub(crate) fn is_removable(operation: &Operation, value_types: &[IrType]) -> boo
         Operation::ArrayElementAddress { .. }
         | Operation::ArraySlice { .. }
         | Operation::RegionCopyArray { .. }
+        | Operation::RegionGrowArray { .. }
         | Operation::AtomicLoad { .. }
         | Operation::AtomicStore { .. }
         | Operation::AtomicUpdate { .. }

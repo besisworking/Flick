@@ -155,6 +155,24 @@ impl FunctionGenerator<'_> {
                     *layout,
                 )?;
             }
+            Operation::RegionGrowArray {
+                region,
+                array,
+                count,
+                initial,
+                result: layout,
+            } => {
+                let element_type = self.function.value_type(*initial).clone();
+                self.grow_array(
+                    result,
+                    *region,
+                    *array,
+                    *count,
+                    *initial,
+                    &element_type,
+                    *layout,
+                )?;
+            }
             Operation::RegionPartition {
                 region,
                 capacity,
@@ -776,6 +794,183 @@ impl FunctionGenerator<'_> {
         self.assembler
             .store(Width::Quad, storage.offset(offset), Register::Rax);
         self.assembler.load(Width::Quad, Register::Rax, count);
+        self.assembler
+            .store(Width::Quad, storage.offset(offset + 8), Register::Rax);
+        self.assembler.jump(done);
+        self.assembler.bind(full);
+        self.write_region_full(storage, layout)?;
+        self.assembler.bind(done);
+        self.set_home_to_storage(result)
+    }
+
+    /// `frame.GrowArray(array, count, filler)`: продлить массив на месте, если он — последнее
+    /// выделение региона (конец массива совпадает с отметкой «занято») и места хватает.
+    /// Новые элементы — копии `filler`; иначе `Error(RegionFull)` — вызывающий сам выделяет
+    /// новый блок и копирует. Ручка результата: те же данные, новое число элементов.
+    #[allow(clippy::too_many_arguments)]
+    fn grow_array(
+        &mut self,
+        result: ValueId,
+        region: ValueId,
+        array: ValueId,
+        count: ValueId,
+        initial: ValueId,
+        element_type: &IrType,
+        layout: EnumId,
+    ) -> GenerationResult<()> {
+        let element = self.type_layout(element_type);
+        let (data, old_count, new_count, index) = (
+            self.scratch(0),
+            self.scratch(1),
+            self.scratch(2),
+            self.scratch(3),
+        );
+        let (full, fill_loop, filled, done) = (
+            self.assembler.new_label(),
+            self.assembler.new_label(),
+            self.assembler.new_label(),
+            self.assembler.new_label(),
+        );
+        // Ручка массива (адрес данных и число элементов) и новое число.
+        self.load(Register::Rsi, array)?;
+        self.assembler
+            .load(Width::Quad, Register::Rax, Memory::at(Register::Rsi, 0));
+        self.assembler.store(Width::Quad, data, Register::Rax);
+        self.assembler
+            .load(Width::Quad, Register::Rax, Memory::at(Register::Rsi, 8));
+        self.assembler.store(Width::Quad, old_count, Register::Rax);
+        self.load(Register::Rax, count)?;
+        self.assembler.store(Width::Quad, new_count, Register::Rax);
+        self.load(Register::Rdi, region)?;
+        // Рост только вперёд.
+        self.assembler.arithmetic_from(
+            ArithmeticOperation::Compare,
+            Width::Quad,
+            Register::Rax,
+            old_count,
+        );
+        self.assembler.jump_if(Condition::BelowOrEqual, full);
+        // Конец старого массива == адрес памяти + занято (последнее выделение региона).
+        self.assembler.load(Width::Quad, Register::Rax, old_count);
+        self.assembler
+            .move_immediate(Register::Rcx, element.size as i64);
+        self.assembler
+            .unary(UnaryOperation::MultiplyUnsigned, Width::Quad, Register::Rcx);
+        self.assembler.jump_if(Condition::Overflow, full);
+        self.assembler
+            .arithmetic_from(ArithmeticOperation::Add, Width::Quad, Register::Rax, data);
+        self.assembler.jump_if(Condition::Below, full);
+        self.assembler
+            .load(Width::Quad, Register::Rcx, Memory::at(Register::Rdi, 8));
+        self.assembler.arithmetic_from(
+            ArithmeticOperation::Add,
+            Width::Quad,
+            Register::Rcx,
+            Memory::at(Register::Rdi, 0),
+        );
+        self.assembler.arithmetic(
+            ArithmeticOperation::Compare,
+            Width::Quad,
+            Register::Rax,
+            Register::Rcx,
+        );
+        self.assembler.jump_if(Condition::NotEqual, full);
+        // Конец нового массива; переполнение при подсчёте тоже значит «не помещается».
+        self.assembler.load(Width::Quad, Register::Rax, new_count);
+        self.assembler
+            .move_immediate(Register::Rcx, element.size as i64);
+        self.assembler
+            .unary(UnaryOperation::MultiplyUnsigned, Width::Quad, Register::Rcx);
+        self.assembler.jump_if(Condition::Overflow, full);
+        self.assembler
+            .arithmetic_from(ArithmeticOperation::Add, Width::Quad, Register::Rax, data);
+        self.assembler.jump_if(Condition::Below, full);
+        // новый конец − адрес памяти <= ёмкость; продлить отметку «занято».
+        self.assembler
+            .move_register(Width::Quad, Register::Rcx, Register::Rax);
+        self.assembler.arithmetic_from(
+            ArithmeticOperation::Subtract,
+            Width::Quad,
+            Register::Rcx,
+            Memory::at(Register::Rdi, 0),
+        );
+        self.assembler.arithmetic_from(
+            ArithmeticOperation::Compare,
+            Width::Quad,
+            Register::Rcx,
+            Memory::at(Register::Rdi, 16),
+        );
+        self.assembler.jump_if(Condition::Above, full);
+        self.assembler
+            .store(Width::Quad, Memory::at(Register::Rdi, 8), Register::Rcx);
+        // Новые элементы заполняет одна команда `rep stos` (число, дробное, `boolean`).
+        if let Some(width) = self.classes[initial.0].memory_width()
+            && width.bytes() as u64 == element.size
+        {
+            self.write_to_memory(index, initial, element_type)?;
+            self.assembler.load(Width::Quad, Register::Rax, old_count);
+            self.assembler
+                .move_immediate(Register::Rcx, element.size as i64);
+            self.assembler
+                .unary(UnaryOperation::MultiplyUnsigned, Width::Quad, Register::Rcx);
+            self.assembler.arithmetic_from(
+                ArithmeticOperation::Add,
+                Width::Quad,
+                Register::Rax,
+                data,
+            );
+            self.assembler
+                .move_register(Width::Quad, Register::Rdi, Register::Rax);
+            self.assembler.load(Width::Quad, Register::Rcx, new_count);
+            self.assembler.arithmetic_from(
+                ArithmeticOperation::Subtract,
+                Width::Quad,
+                Register::Rcx,
+                old_count,
+            );
+            self.assembler.load(Width::Quad, Register::Rax, index);
+            self.assembler.emit_bytes(match width {
+                Width::Byte => &[0xF3, 0xAA],
+                Width::Word => &[0x66, 0xF3, 0xAB],
+                Width::Double => &[0xF3, 0xAB],
+                Width::Quad => &[0xF3, 0x48, 0xAB],
+            });
+            self.assembler.jump(filled);
+        }
+        // Заполнение элемент за элементом: со старого числа до нового.
+        self.assembler.load(Width::Quad, Register::Rax, old_count);
+        self.assembler.store(Width::Quad, index, Register::Rax);
+        self.assembler.bind(fill_loop);
+        self.assembler.load(Width::Quad, Register::Rax, index);
+        self.assembler.arithmetic_from(
+            ArithmeticOperation::Compare,
+            Width::Quad,
+            Register::Rax,
+            new_count,
+        );
+        self.assembler.jump_if(Condition::AboveOrEqual, filled);
+        self.multiply_by(Register::Rax, element.size);
+        self.assembler.load(Width::Quad, Register::Rdi, data);
+        self.assembler.arithmetic(
+            ArithmeticOperation::Add,
+            Width::Quad,
+            Register::Rdi,
+            Register::Rax,
+        );
+        self.write_to_memory(Memory::at(Register::Rdi, 0), initial, element_type)?;
+        self.assembler
+            .arithmetic_immediate(ArithmeticOperation::Add, Width::Quad, index, 1);
+        self.assembler.jump(fill_loop);
+        // `Ok(ручка)`: те же данные, новое число элементов.
+        self.assembler.bind(filled);
+        let storage = self.storage(result)?;
+        let ok = self.variant_number(layout, "Ok")?;
+        let offset = self.layout.enums[layout.0].variant_field_offsets[ok][0] as i32;
+        self.write_tag(storage, layout, ok);
+        self.assembler.load(Width::Quad, Register::Rax, data);
+        self.assembler
+            .store(Width::Quad, storage.offset(offset), Register::Rax);
+        self.assembler.load(Width::Quad, Register::Rax, new_count);
         self.assembler
             .store(Width::Quad, storage.offset(offset + 8), Register::Rax);
         self.assembler.jump(done);

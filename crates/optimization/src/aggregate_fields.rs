@@ -153,6 +153,7 @@ fn may_write_memory(operation: &Operation) -> bool {
             | Operation::PortWrite { .. }
             | Operation::Assembly { .. }
             | Operation::RegionCopyArray { .. }
+            | Operation::RegionGrowArray { .. }
             | Operation::AtomicStore { .. }
             | Operation::AtomicUpdate { .. }
             | Operation::AtomicCompareExchange { .. }

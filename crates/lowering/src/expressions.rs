@@ -2198,6 +2198,9 @@ impl Lowerer<'_> {
         if name == "NewArray" {
             return self.lower_new_array(state, callee, arguments, expression, result_type);
         }
+        if name == "GrowArray" {
+            return self.lower_grow_array(state, callee, arguments, expression, result_type);
+        }
         if let Some((width, big_endian, is_write)) = type_checking::byte_method(&name)
             && let SymbolKind::Method { owner } = self.program.symbol(method).kind
             && self.program.symbol(owner).location.is_none()
@@ -2956,6 +2959,52 @@ impl Lowerer<'_> {
         state.builder.jump(join, vec![fallback]);
         state.builder.switch_to(join);
         Ok(result)
+    }
+
+    /// `frame.GrowArray(array, count, filler)`: продлить массив на месте, если он — последнее
+    /// выделение региона и места хватает; иначе `Error(RegionFull)` (вызывающий сам выделяет
+    /// новый блок и копирует). Новые элементы — копии `filler`.
+    fn lower_grow_array(
+        &mut self,
+        state: &mut FunctionState,
+        callee: &Expression,
+        arguments: &[Argument],
+        expression: &Expression,
+        result_type: IrType,
+    ) -> LoweringResult<ValueId> {
+        let ExpressionKind::Member { object, .. } = &callee.kind else {
+            return unsupported(callee.span, "`GrowArray` without a region");
+        };
+        let IrType::Enum(result) = result_type else {
+            return unsupported(expression.span, "`GrowArray` without a `Result`");
+        };
+        let region = self.lower_expression(state, object)?;
+        let parameters = [
+            type_checking::FieldInfo::new(Some("array".to_string()), Type::Error),
+            type_checking::FieldInfo::new(Some("count".to_string()), Type::Error),
+            type_checking::FieldInfo::new(Some("filler".to_string()), Type::Error),
+        ];
+        let ordered = order_arguments(arguments, &parameters);
+        let (Some(array), Some(count), Some(filler)) = (ordered[0], ordered[1], ordered[2]) else {
+            return unsupported(
+                expression.span,
+                "`GrowArray` without an array, a count or a filler",
+            );
+        };
+        let array = self.lower_expression(state, &array.value)?;
+        let count = self.lower_expression(state, &count.value)?;
+        let initial = self.lower_expression(state, &filler.value)?;
+        Ok(self.append(
+            state,
+            Operation::RegionGrowArray {
+                region,
+                array,
+                count,
+                initial,
+                result,
+            },
+            IrType::Enum(result),
+        ))
     }
 
     /// `frame.NewArray(count, initial)`: массив в регионе.

@@ -271,6 +271,10 @@ pub struct Machine<'module> {
     /// Ключ — адрес и длина текста; сам текст держится здесь, поэтому адрес не достанется
     /// другому тексту.
     text_bytes: std::collections::HashMap<(usize, usize), (Rc<str>, Value)>,
+    /// Где лежат массивы, выделенные в регионах: ячейка хранения → (заголовок региона,
+    /// конец занятого, размер элемента). `GrowArray` продлевает на месте только последнее
+    /// выделение региона — как машинный код сравнивает конец массива с отметкой «занято».
+    region_array_places: std::collections::HashMap<usize, (Address, i128, i128)>,
 }
 
 impl Drop for Machine<'_> {
@@ -311,6 +315,7 @@ impl<'module> Machine<'module> {
             callers: Vec::new(),
             started: std::time::Instant::now(),
             text_bytes: std::collections::HashMap::new(),
+            region_array_places: std::collections::HashMap::new(),
         }
     }
 
@@ -988,6 +993,74 @@ impl<'module> Machine<'module> {
                 let elements = self.array_elements(&get(values, *array)?)?.to_vec();
                 self.allocate_in_region(&region, elements, &element_type, *result)
             }
+            Operation::RegionGrowArray {
+                region,
+                array,
+                count,
+                initial,
+                result,
+            } => {
+                let region = get(values, *region)?;
+                let Value::Integer(count) = get(values, *count)? else {
+                    return Err(Trap::MalformedProgram(
+                        "the count is not a number".to_string(),
+                    ));
+                };
+                let Value::Array {
+                    storage,
+                    start,
+                    count: old_count,
+                } = get(values, *array)?
+                else {
+                    return Err(Trap::MalformedProgram("not an array".to_string()));
+                };
+                let element_type = function.value_type(*initial).clone();
+                let initial = get(values, *initial)?;
+                let (address, used, capacity) = self.region_counters(&region)?;
+                let element = self.layout.layout_of(&element_type);
+                let size = i128::from(element.size);
+                let Some((place_region, place_end, place_size)) =
+                    self.region_array_places.get(&storage.cell).cloned()
+                else {
+                    return self.region_full(*result);
+                };
+                // Только целый массив (не срез), последнее выделение региона, рост вперёд.
+                let old_count = old_count as i128;
+                if start != 0
+                    || place_region != address
+                    || place_end != used
+                    || place_size != size
+                    || count <= old_count
+                {
+                    return self.region_full(*result);
+                }
+                let offset = place_end - old_count * size;
+                let Some(new_end) = count
+                    .checked_mul(size)
+                    .and_then(|bytes| bytes.checked_add(offset))
+                else {
+                    return self.region_full(*result);
+                };
+                if new_end > capacity {
+                    return self.region_full(*result);
+                }
+                *self.at_mut(&address)? =
+                    Value::Struct(vec![Value::Integer(new_end), Value::Integer(capacity)]);
+                let added = usize::try_from(count - old_count).unwrap_or(0);
+                if let Some(Value::Elements(elements)) = self.memory.get_mut(storage.cell) {
+                    elements.extend(vec![initial; added]);
+                }
+                self.region_array_places
+                    .insert(storage.cell, (address, new_end, size));
+                Ok(Value::Variant {
+                    tag: self.variant_index(*result, "Ok")?,
+                    payload: vec![Value::Array {
+                        storage,
+                        start: 0,
+                        count: count as usize,
+                    }],
+                })
+            }
             // Доказанное обращение интерпретатор всё равно проверяет: ошибка доказательства
             // была бы видна как остановка здесь и расхождение с машинным кодом.
             Operation::ArrayElementAddress { array, index }
@@ -1649,6 +1722,12 @@ impl<'module> Machine<'module> {
                 *self.at_mut(&address)? =
                     Value::Struct(vec![Value::Integer(end), Value::Integer(capacity)]);
                 let array = self.allocate_array(elements);
+                if let Value::Array { storage, .. } = &array {
+                    self.region_array_places.insert(
+                        storage.cell,
+                        (address.clone(), end, i128::from(element.size)),
+                    );
+                }
                 Ok(Value::Variant {
                     tag: self.variant_index(result, "Ok")?,
                     payload: vec![array],

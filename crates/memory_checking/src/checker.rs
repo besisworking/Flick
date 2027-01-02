@@ -1251,6 +1251,33 @@ impl<'a> FunctionChecker<'a> {
             }
             return result;
         }
+        // `frame.GrowArray(array, count, filler)`: те же данные, продлённые на месте (если
+        // массив — последнее выделение региона); результат указывает туда же, куда массив.
+        // Заполнитель копируется в новые элементы: его данные должны пережить регион массива.
+        if let Some(target) = target
+            && self.program.symbol(target).location.is_none()
+            && self.name_of(target) == "GrowArray"
+        {
+            if let Some(receiver) = receiver {
+                self.region_argument_origins(receiver);
+            }
+            let Some(array_argument) = arguments.first() else {
+                return BTreeSet::new();
+            };
+            let origins = self.origins_of(&array_argument.value, regions);
+            if let Some(count) = arguments.get(1) {
+                self.origins_of(&count.value, regions);
+            }
+            if let Some(filler) = arguments.get(2) {
+                let initial = self.origins_of(&filler.value, regions);
+                for origin in &initial {
+                    for allocation in &origins {
+                        self.require_stored(*origin, *allocation, filler.value.span, None);
+                    }
+                }
+            }
+            return origins;
+        }
         // `name.Bytes()`: те же байты, что у текста, — живут столько же, но только для
         // чтения. `name.Characters()`: тот же текст.
         if let Some(target) = target

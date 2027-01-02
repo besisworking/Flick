@@ -310,6 +310,24 @@ impl Counter<'_> {
             Operation::RegionCopyArray { .. } => {
                 RegionUsage::unknown(None, "the copy is as long as the array it copies")
             }
+            Operation::RegionGrowArray { count, initial, .. } => {
+                // Рост продлевает последнее выделение: считаем весь новый массив с запасом
+                // (старая часть уже посчитана на своём месте выделения).
+                let element = self.layout.layout_of(&function.value_types[initial.0]);
+                match constant_integer(function, *count, known)
+                    .and_then(|count| u64::try_from(count).ok())
+                {
+                    Some(count) => RegionUsage::AtMost(
+                        count
+                            .saturating_mul(element.size)
+                            .saturating_add(element.alignment.saturating_sub(1)),
+                    ),
+                    None => RegionUsage::unknown(
+                        None,
+                        "the number of elements is known only when the program runs",
+                    ),
+                }
+            }
             Operation::Call {
                 function: callee,
                 arguments,

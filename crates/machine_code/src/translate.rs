@@ -2055,6 +2055,28 @@ impl Translator<'_, '_> {
                     *result,
                 )?)
             }
+            Operation::RegionGrowArray {
+                region,
+                array,
+                count,
+                initial,
+                result,
+            } => {
+                let element_type = self.ir_type(*initial).clone();
+                let region = self.value(*region)?;
+                let (data, old_count) = self.array_parts_of(*array)?;
+                let count = self.value(*count)?;
+                let initial = self.value(*initial)?;
+                Some(self.grow_array_in_region(
+                    region,
+                    data,
+                    old_count,
+                    count,
+                    initial,
+                    &element_type,
+                    *result,
+                )?)
+            }
             Operation::ArraySlice { array, start, end } => {
                 let IrType::Array(element_type) = self.ir_type(*array).clone() else {
                     return Err("`array_slice` of a value that is not an array".to_string());
@@ -2372,6 +2394,131 @@ impl Translator<'_, '_> {
             .jump(fill_header, &[BlockArg::Value(next_index)]);
 
         // Ручка массива (адрес и число элементов) в варианте `Ok`.
+        self.builder.switch_to_block(done_block);
+        let array_type = IrType::Array(Box::new(element_type.clone()));
+        let handle = self.new_slot(&array_type);
+        self.builder.ins().store(memory_flags(), data, handle, 0);
+        self.builder.ins().store(memory_flags(), count, handle, 8);
+        let ok_index = self.variant_index(result, "Ok")?;
+        let ok_value = self.make_variant(result, ok_index, &[handle]);
+        self.builder
+            .ins()
+            .jump(join_block, &[BlockArg::Value(ok_value)]);
+
+        self.builder.switch_to_block(join_block);
+        Ok(result_value)
+    }
+
+    /// `frame.GrowArray(array, count, filler)`: продлить массив на месте, если он — последнее
+    /// выделение региона (конец массива == адрес памяти + занято) и места хватает; новые
+    /// элементы — копии `filler`. Иначе `Error(RegionFull)`. Те же правила, что у интерпретатора
+    /// и своего генератора.
+    #[allow(clippy::too_many_arguments)]
+    fn grow_array_in_region(
+        &mut self,
+        region: Value,
+        data: Value,
+        old_count: Value,
+        count: Value,
+        initial: Value,
+        element_type: &IrType,
+        result: EnumId,
+    ) -> TranslationResult<Value> {
+        let (element_size, _) = self.size_and_alignment(element_type);
+        let pointer = self.pointer;
+        let base = self.builder.ins().load(pointer, memory_flags(), region, 0);
+        let used = self
+            .builder
+            .ins()
+            .load(types::I64, memory_flags(), region, 8);
+        let capacity = self
+            .builder
+            .ins()
+            .load(types::I64, memory_flags(), region, 16);
+        let size = self.integer_constant(types::I64, i128::from(element_size));
+        // Конец старого массива должен совпасть с отметкой «занято» (последнее выделение).
+        let (old_bytes, old_overflow) = self.builder.ins().umul_overflow(old_count, size);
+        let (old_end, old_end_overflow) = self.builder.ins().uadd_overflow(data, old_bytes);
+        let region_end = self.builder.ins().iadd(base, used);
+        let is_last = self.builder.ins().icmp(IntCC::Equal, old_end, region_end);
+        // Конец нового массива и его место в регионе.
+        let (new_bytes, new_overflow) = self.builder.ins().umul_overflow(count, size);
+        let (new_end, new_end_overflow) = self.builder.ins().uadd_overflow(data, new_bytes);
+        let new_used = self.builder.ins().isub(new_end, base);
+        let too_big = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, new_used, capacity);
+        let growing = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, count, old_count);
+        let not_growing = self.builder.ins().icmp_imm_u(IntCC::Equal, growing, 0);
+        let not_last = self.builder.ins().icmp_imm_u(IntCC::Equal, is_last, 0);
+        let overflow = self.builder.ins().bor(old_overflow, old_end_overflow);
+        let overflow = self.builder.ins().bor(overflow, new_overflow);
+        let overflow = self.builder.ins().bor(overflow, new_end_overflow);
+        let is_full = self.builder.ins().bor(overflow, too_big);
+        let is_full = self.builder.ins().bor(is_full, not_last);
+        let is_full = self.builder.ins().bor(is_full, not_growing);
+
+        let full_block = self.builder.create_block();
+        let fits_block = self.builder.create_block();
+        let fill_header = self.builder.create_block();
+        let fill_body = self.builder.create_block();
+        let done_block = self.builder.create_block();
+        let join_block = self.builder.create_block();
+        let result_value = self.builder.append_block_param(join_block, pointer);
+        let fill_index = self.builder.append_block_param(fill_header, types::I64);
+        self.builder.set_cold_block(full_block);
+        self.builder
+            .ins()
+            .brif(is_full, full_block, &[], fits_block, &[]);
+
+        // Не продлить: `Error(MemoryError.RegionFull)`.
+        self.builder.switch_to_block(full_block);
+        let error_index = self.variant_index(result, "Error")?;
+        let IrType::Enum(memory_error) =
+            self.module.enums[result.0].variants[error_index].payload[0]
+        else {
+            return Err("`MemoryError` is missing".to_string());
+        };
+        let region_full_index = self.variant_index(memory_error, "RegionFull")?;
+        let region_full = self.make_variant(memory_error, region_full_index, &[]);
+        let error_value = self.make_variant(result, error_index, &[region_full]);
+        self.builder
+            .ins()
+            .jump(join_block, &[BlockArg::Value(error_value)]);
+
+        // Продлить: занять место и заполнить новые элементы копиями `filler`.
+        self.builder.switch_to_block(fits_block);
+        self.builder
+            .ins()
+            .store(memory_flags(), new_used, region, 8);
+        self.builder
+            .ins()
+            .jump(fill_header, &[BlockArg::Value(old_count)]);
+
+        self.builder.switch_to_block(fill_header);
+        let has_more = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, fill_index, count);
+        self.builder
+            .ins()
+            .brif(has_more, fill_body, &[], done_block, &[]);
+
+        self.builder.switch_to_block(fill_body);
+        let element_offset = self.builder.ins().imul(fill_index, size);
+        let element_address = self.builder.ins().iadd(data, element_offset);
+        self.store_value(element_address, 0, initial, element_type);
+        let one = self.integer_constant(types::I64, 1);
+        let next_index = self.builder.ins().iadd(fill_index, one);
+        self.builder
+            .ins()
+            .jump(fill_header, &[BlockArg::Value(next_index)]);
+
+        // `Ok(ручка)`: те же данные, новое число элементов.
         self.builder.switch_to_block(done_block);
         let array_type = IrType::Array(Box::new(element_type.clone()));
         let handle = self.new_slot(&array_type);

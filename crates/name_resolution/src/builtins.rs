@@ -93,7 +93,7 @@ pub(crate) const MEMORY_ERROR_TYPE: &str = "MemoryError";
 pub(crate) const MEMORY_ERROR_VARIANTS: [&str; 1] = ["RegionFull"];
 
 /// Методы региона: `frame.NewArray(count, initial)` — массив в регионе.
-pub(crate) const REGION_METHODS: [&str; 12] = [
+pub(crate) const REGION_METHODS: [&str; 13] = [
     "NewArray",
     "NewColumns",
     "ReadFile",
@@ -106,6 +106,7 @@ pub(crate) const REGION_METHODS: [&str; 12] = [
     "TextFromBytes",
     "CopyOf",
     "NewAtomic",
+    "GrowArray",
 ];
 
 /// Методы текста: `name.Bytes()` — байты UTF-8 только для чтения, `name.Characters()` —

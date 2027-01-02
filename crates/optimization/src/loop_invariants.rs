@@ -299,7 +299,8 @@ fn may_reach_video_card(operation: &Operation, types: TypeTable) -> bool {
         | Operation::RegionMark { .. }
         | Operation::RegionPartition { .. }
         | Operation::RegionAllocateArray { .. }
-        | Operation::RegionCopyArray { .. } => true,
+        | Operation::RegionCopyArray { .. }
+        | Operation::RegionGrowArray { .. } => true,
         _ => false,
     }
 }

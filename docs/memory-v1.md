@@ -31,6 +31,9 @@ public function Result<float32, MemoryError> SimulateFrames(index frames, index 
 - Вложенные блоки `region` образуют **дерево регионов** из модели памяти: внешний регион —
   родитель (`level`), внутренний — потомок (`frame`).
 - **`frame.NewArray(count, initial)`** — массив из `count` копий `initial` в регионе.
+- **`frame.GrowArray(array, count, filler)`** — продлить массив на месте до `count` элементов,
+  если он — последнее выделение региона и места хватает; новые элементы — копии `filler`.
+  Иначе `Error(RegionFull)`: вызывающий выделяет новый блок и копирует сам (так растёт `List<T>`).
 - **`frame.NewColumns(count, initial)`** — `Columns<T>`: те же `count` копий, но по столбцу
   на поле (`types-v1.md`, раздел 17); места — сумма столбцов, проверка «помещается» — разом.
   Результат `Result<Array<T>, MemoryError>`: если места нет — `Error(RegionFull)`
