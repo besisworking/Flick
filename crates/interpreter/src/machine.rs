@@ -356,7 +356,19 @@ impl<'module> Machine<'module> {
 
     /// Значение видом литерала Flick для отладочной отметки: составные — по раскладке
     /// модуля, элементы массива — из памяти. Текст — в кавычках, как литерал.
+    /// Показ ограничен по длине: одна отметка не должна занимать экран.
     fn trace_value_text(&self, value: &Value, value_type: &IrType) -> Result<String, Trap> {
+        const SHOWN_CHARACTERS: usize = 240;
+        let shown = self.trace_value_text_full(value, value_type)?;
+        if shown.chars().count() > SHOWN_CHARACTERS {
+            let cut: String = shown.chars().take(SHOWN_CHARACTERS).collect();
+            Ok(format!("{cut}…"))
+        } else {
+            Ok(shown)
+        }
+    }
+
+    fn trace_value_text_full(&self, value: &Value, value_type: &IrType) -> Result<String, Trap> {
         Ok(match (value, value_type) {
             (Value::Text(text), _) => format!("{text:?}"),
             (Value::Unit, _) => "()".to_string(),
