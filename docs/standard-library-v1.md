@@ -75,12 +75,17 @@ import standard.math.Clamp
 | Метод | Что делает |
 |---|---|
 | `HashMap.Create(frame, capacity, keyFiller, valueFiller)` | `Result<HashMap<K, V>, MemoryError>`: мест вдвое больше `capacity` (степень двойки) |
-| `map.Insert(key, value)` | `boolean`: положить или заменить; `false` — таблица полна |
+| `map.Insert(key, value)` | `boolean`: положить или заменить; `false` — таблица полна (без выделения памяти) |
+| `map.Add(frame, key, value)` | `Result<void, MemoryError>`: положить или заменить; когда места нет, таблица растёт вдвое |
 | `map.Get(key)` | `Option<V>` |
 | `map.Contains(key)`, `map.Remove(key)`, `map.Count()`, `map.Capacity()`, `map.Clear()` | |
 
 Открытая адресация с линейным поиском, заполнение не больше половины. Все методы, кроме
 `Create`, — `realtime`: поиск ограничен числом мест. Ключ — любой `Hashable` тип.
+
+Рост (`Add`): новый блок вдвое больше в регионе `frame`, все пары перекладываются — места
+считаются заново (старый блок остаётся занятым до конца региона). `Insert` остаётся строгим:
+без выделения памяти, `false` при заполнении — для кода, где память распределена заранее.
 
 Проход по всем парам — курсор `Entries()`: `for (let entry in scores.Entries())`, у пары
 поля `key` и `value`; порядок — по местам таблицы, не по порядку вставки.

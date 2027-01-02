@@ -1,9 +1,9 @@
 module standard.collections
 
-/// Хеш-таблица «ключ → значение» с постоянной ёмкостью: поиск, вставка и удаление — в
-/// среднем за постоянное время, без выделения памяти после создания. Места заняты не
-/// больше чем наполовину, поэтому цепочки поиска короткие. Ключ — любой `Hashable` тип:
-/// целые, `Text`, структуры из них.
+/// Хеш-таблица «ключ → значение»: поиск, вставка и удаление — в среднем за постоянное
+/// время. `Insert` не выделяет память (ёмкость постоянна); `Add(frame, ...)` растит таблицу
+/// вдвое, когда места нет. Места заняты не больше чем наполовину, поэтому цепочки поиска
+/// короткие. Ключ — любой `Hashable` тип: целые, `Text`, структуры из них.
 public struct HashMap<Hashable K, V>
 {
     Array<K> keys
@@ -118,6 +118,67 @@ extend HashMap<K, V>
             slot = (slot + 1) & mask
         }
         return false
+    }
+
+    /// Кладёт пару (или заменяет значение ключа); когда места нет, таблица растёт вдвое:
+    /// новый блок в регионе `frame`, все пары перекладываются (старый блок остаётся занятым
+    /// до конца региона). `MemoryError.RegionFull` — в регионе не хватило места.
+    public realtime function Result<void, MemoryError> Add(
+        exclusive this,
+        shared Region frame,
+        K key,
+        V value
+    )
+    {
+        if (this.count == this.Capacity())
+        {
+            try this.Grow(frame)
+        }
+        // Место есть всегда: занято не больше половины.
+        if (!this.Insert(key, value))
+        {
+            return error(MemoryError.RegionFull)
+        }
+        return ok()
+    }
+
+    /// Новый блок вдвое больше и перекладывание всех пар (места считаются заново).
+    realtime function Result<void, MemoryError> Grow(exclusive this, shared Region frame)
+    {
+        let oldKeys = this.keys
+        let oldValues = this.values
+        let oldStates = this.states
+        let slots = oldStates.count * 2
+        let keys = try frame.NewArray(slots, oldKeys[0])
+        let values = try frame.NewArray(slots, oldValues[0])
+        uint8 empty = 0
+        let states = try frame.NewArray(slots, empty)
+        this.keys = keys
+        this.values = values
+        this.states = states
+        this.count = 0
+        let mask = slots - 1
+        for (let slot in 0..oldStates.count)
+        {
+            if (oldStates[slot] == 1)
+            {
+                let key = oldKeys[slot]
+                mutable index place = index.FromWrapping(Hash.Of(key)) & mask
+                for (let _ in 0..slots)
+                {
+                    if (states[place] != 1)
+                    {
+                        this.keys[place] = key
+                        this.values[place] = oldValues[slot]
+                        this.states[place] = 1
+                        this.count += 1
+                        break
+                    }
+                    place = (place + 1) & mask
+                }
+            }
+        }
+        return ok()
     }
 
     /// Убирает ключ. `false` — его не было.
