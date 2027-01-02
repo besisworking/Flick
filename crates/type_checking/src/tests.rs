@@ -1934,19 +1934,20 @@ fn parallel_blocks_only_call_tasks() {
 }
 
 #[test]
-fn console_prints_simple_values() {
+fn console_prints_values_and_rejects_the_rest() {
     let analysis = analyze_one(&[
         "struct Point",
         "{",
         "    int32 x",
         "}",
         "",
-        "may_block function void Test(Point point, Text name)",
+        "may_block function void Test(shared Region frame, Point point, Text name)",
         "{",
         "    Console.PrintLine(name)",
         "    Console.Print(point.x)",
         "    Console.PrintLine()",
         "    Console.PrintLine(point)",
+        "    Console.PrintLine(frame)",
         "    Console.Print()",
         "    Console.PrintLine(1, 2)",
         "}",
@@ -1954,11 +1955,47 @@ fn console_prints_simple_values() {
     assert_eq!(
         analysis.messages(),
         vec![
-            "error: `Console.PrintLine` shows numbers, `boolean`, `Text` and vectors, found `Point`",
+            "error: `Console.PrintLine` shows numbers, `boolean`, `Text`, vectors, structs, enums and arrays, found `Region`",
             "error: `Console.Print` takes one value",
             "error: `Console.PrintLine` takes one value or none",
         ]
     );
+}
+
+#[test]
+fn console_prints_composite_values() {
+    // Структуры, перечисления, Option и массивы из печатаемых частей — печатаются
+    // видом литерала Flick (разложение при переводе).
+    let analysis = analyze_one(&[
+        "struct Point",
+        "{",
+        "    int32 x",
+        "    int32 y",
+        "}",
+        "",
+        "enum Shape",
+        "{",
+        "    Circle(float32)",
+        "    Rect(Point, Point)",
+        "    Empty",
+        "}",
+        "",
+        "may_block function void Test(shared Region frame, Point point, Shape shape)",
+        "{",
+        "    var values = match (frame.NewArray(3, 0))",
+        "    {",
+        "        Ok(created) => created",
+        "        Error(_) => return",
+        "    }",
+        "    Console.PrintLine(point)",
+        "    Console.PrintLine(shape)",
+        "    Console.PrintLine(values)",
+        "    Console.PrintLine(Option.Some(42))",
+        "    Option<int32> none = Option.None",
+        "    Console.PrintLine(none)",
+        "}",
+    ]);
+    assert_eq!(analysis.messages(), Vec::<String>::new());
 }
 
 #[test]

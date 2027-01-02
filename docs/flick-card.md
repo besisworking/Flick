@@ -383,6 +383,9 @@ public function Result<int32, ParseError> DoubleParsed(Text text)
   — новый текст в регионе. `$"Счёт: {score}"` — текст со значениями; пишется только туда,
   где идёт: в `Console.Print`/`PrintLine`, в `frame.TextOf` или в `Text`-параметр функции
   (временная память на время вызова). `{time:2}` — ровно две цифры после точки.
+- `Console.PrintLine(значение)` показывает любое значение видом литерала Flick:
+  `Point{x: 4, y: 5}`, `Option.Some(42)`, `[1, 2, 3]` — структуры, перечисления, массивы
+  из печатаемых частей; вложенный текст — в кавычках.
 
 ```flick
 module sample.regions

@@ -26,6 +26,7 @@ mod group;
 mod hardware;
 mod lowerer;
 mod patterns;
+mod print;
 mod registers;
 mod screen;
 mod split;

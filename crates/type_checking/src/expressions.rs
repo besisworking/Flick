@@ -87,7 +87,7 @@ impl Checker<'_> {
                         continue;
                     };
                     let value_type = self.check_expression(value, None);
-                    if !self.is_printable(&value_type) {
+                    if !self.is_text_value(&value_type) {
                         let message = format!(
                             "a text shows numbers, `boolean`, `Text` and vectors, found `{}`",
                             self.describe(&value_type)
