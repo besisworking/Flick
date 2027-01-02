@@ -96,16 +96,47 @@ fn capturing_lambda_with_library_sort_runs() {
 }
 
 #[test]
-fn changing_a_captured_variable_is_rejected() {
-    // Захват передаётся значением: изменение внутри лямбды не дошло бы до вызывающего,
-    // поэтому оно запрещено с понятным сообщением (изменение захваченного — следующий шаг).
-    let program = "module lam\n\nrealtime function int32 Apply(int32 x, realtime function int32(int32) f)\n{\n    return f(x)\n}\n\npublic function int32 Bad()\n{\n    var count = 0\n    let value = Apply(5, (a) => {\n        count += 1\n        return a\n    })\n    return value + count\n}\n";
+fn changing_a_captured_variable_reaches_the_caller() {
+    // Изменяемый захват передаётся указателем: изменение внутри лямбды видит вызывающий.
+    let program = "module lam\n\nrealtime function int32 Apply(int32 x, realtime function int32(int32) f)\n{\n    return f(x)\n}\n\npublic function int32 Check()\n{\n    var count = 0\n    let value = Apply(5, (a) => {\n        count += 1\n        return a\n    })\n    return count * 100 + value\n}\n";
     let folder = program_folder("capture-write", program);
+    let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .args(["run"])
+        .arg(&folder)
+        .arg("lam.Check")
+        .output()
+        .expect("flick запускается");
+    let _ = std::fs::remove_dir_all(&folder);
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+    assert!(shown.contains("105"), "{shown}");
+}
+
+#[test]
+fn changing_a_let_capture_is_rejected() {
+    // Неизменяемая переменная не может стать изменяемым захватом: ошибка с её причиной.
+    let program = "module lam\n\nrealtime function int32 Apply(int32 x, realtime function int32(int32) f)\n{\n    return f(x)\n}\n\npublic function int32 Bad()\n{\n    let count = 0\n    let value = Apply(5, (a) => {\n        count += 1\n        return a\n    })\n    return value + count\n}\n";
+    let folder = program_folder("capture-let", program);
+    let (_, errors, status) = run_flick(&folder, &["check"]);
+    let _ = std::fs::remove_dir_all(&folder);
+    assert_eq!(status, 1);
+    assert!(errors.contains("declared with `let`"), "{errors}");
+}
+
+#[test]
+fn capture_conflict_with_another_argument_is_rejected() {
+    // Изменяемый захват — exclusive-аргумент: та же переменная не может идти в вызов ещё раз.
+    let program = "module lam\n\nrealtime function int32 Apply(int32 x, realtime function int32(int32) f)\n{\n    return f(x)\n}\n\npublic function int32 Bad()\n{\n    var count = 0\n    return Apply(count, (a) => {\n        count += 1\n        return a\n    })\n}\n";
+    let folder = program_folder("capture-conflict", program);
     let (_, errors, status) = run_flick(&folder, &["check"]);
     let _ = std::fs::remove_dir_all(&folder);
     assert_eq!(status, 1);
     assert!(
-        errors.contains("captured by a lambda (read-only)"),
+        errors.contains("is changed by the lambda and also passed to the same call"),
         "{errors}"
     );
 }

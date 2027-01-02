@@ -69,8 +69,6 @@ pub(crate) enum ReadOnlyReason {
     LoopVariable,
     PatternVariable,
     Region,
-    /// Захваченная переменная лямбды: передаётся значением, на время тела только чтение.
-    CapturedByLambda,
 }
 
 impl ReadOnlyReason {
@@ -83,7 +81,6 @@ impl ReadOnlyReason {
             ReadOnlyReason::LoopVariable => "a loop variable",
             ReadOnlyReason::PatternVariable => "a pattern variable",
             ReadOnlyReason::Region => "a region",
-            ReadOnlyReason::CapturedByLambda => "captured by a lambda (read-only)",
         }
     }
 
@@ -100,9 +97,6 @@ impl ReadOnlyReason {
             }
             ReadOnlyReason::PatternVariable => "copy it into a `var` to change it",
             ReadOnlyReason::Region => "a region is changed only by allocating in it",
-            ReadOnlyReason::CapturedByLambda => {
-                "a lambda reads captured variables; change the variable outside the lambda"
-            }
         }
     }
 }
@@ -209,7 +203,11 @@ pub(crate) struct Checker<'a> {
     /// Lowering вставляет `Convert Exact` там, где узкое значение идёт в широкий тип.
     pub(crate) widening_conversions: BTreeMap<Location, Primitive>,
     /// Лямбда (место) → захваченные локальные символы.
-    pub(crate) lambda_captures: BTreeMap<Location, Vec<SymbolId>>,
+    pub(crate) lambda_captures: BTreeMap<Location, Vec<crate::CapturedVariable>>,
+    /// Активные тела лямбд: захваченные символы каждого тела → изменяется ли телом.
+    /// Изменение захваченного (`require_changeable`) делает захват `exclusive`; отметка
+    /// ставится во всех активных телах, которые захватывают эту переменную (вложенные лямбды).
+    pub(crate) lambda_capture_frames: Vec<HashMap<SymbolId, bool>>,
     pub(crate) library: LibraryTypes,
     /// Типы локальных имён: параметров, переменных, переменных циклов и шаблонов.
     pub(crate) local_types: HashMap<SymbolId, Type>,
@@ -293,6 +291,7 @@ impl<'a> Checker<'a> {
             zero_filled_arrays: BTreeSet::new(),
             widening_conversions: BTreeMap::new(),
             lambda_captures: BTreeMap::new(),
+            lambda_capture_frames: Vec::new(),
             library: LibraryTypes::default(),
             local_types: HashMap::new(),
             local_access: HashMap::new(),

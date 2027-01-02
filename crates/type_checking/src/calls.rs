@@ -3210,6 +3210,8 @@ impl Checker<'_> {
                 );
             }
         }
+        // Изменяемый захват лямбды не может идти в этот же вызов ещё и другим аргументом.
+        self.check_capture_conflicts(&assigned);
         if !missing.is_empty() && !reported_count {
             let message = if parameters.iter().all(|parameter| parameter.name.is_none()) {
                 format!(

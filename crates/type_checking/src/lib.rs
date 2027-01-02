@@ -39,6 +39,14 @@ pub use types::{Contract, FunctionEffects, FunctionType, Primitive, Type, TypePa
 
 pub use calls::{DrawKind, byte_method};
 
+/// Захваченная переменная лямбды: читаемая передаётся значением, изменяемая телом —
+/// указателем (`exclusive`), чтобы изменение дошло до вызывающего.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapturedVariable {
+    pub symbol: SymbolId,
+    pub is_mutated: bool,
+}
+
 /// Результат проверки типов.
 #[derive(Debug)]
 pub struct TypedProgram {
@@ -64,8 +72,9 @@ pub struct TypedProgram {
     pub zero_filled_arrays: BTreeSet<Location>,
     /// Неявное расширение без потерь: место выражения → целевой примитив.
     pub widening_conversions: BTreeMap<Location, Primitive>,
-    /// Лямбда (место) → захваченные локальные символы (свободные имена тела, не параметры).
-    pub lambda_captures: BTreeMap<Location, Vec<SymbolId>>,
+    /// Лямбда (место) → захваченные переменные (свободные имена тела, не параметры);
+    /// изменяемая телом передаётся указателем, читаемая — значением.
+    pub lambda_captures: BTreeMap<Location, Vec<CapturedVariable>>,
     /// Имена параметров типа — для показа типов людям.
     pub type_parameter_names: HashMap<TypeParameter, String>,
     /// Поля структур в порядке объявления.

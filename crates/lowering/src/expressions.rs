@@ -14,7 +14,8 @@ use syntax_tree::{
 use type_checking::{Primitive, Type};
 
 use crate::lowerer::{
-    FunctionState, Local, Lowerer, LoweringResult, Substitution, substitute, unsupported,
+    FunctionState, LambdaCapture, Local, Lowerer, LoweringResult, Substitution, substitute,
+    unsupported,
 };
 
 impl Lowerer<'_> {
@@ -1584,23 +1585,27 @@ impl Lowerer<'_> {
                     file: state.file,
                     span: argument.value.span,
                 };
-                let capture_symbols = self
+                let captured_variables = self
                     .typed
                     .lambda_captures
                     .get(&location)
                     .cloned()
                     .unwrap_or_default();
                 // Типы захваченного — в контексте этой копии вызывающего.
-                let captures: Vec<(SymbolId, Type)> = capture_symbols
+                let captures: Vec<LambdaCapture> = captured_variables
                     .iter()
-                    .map(|&symbol| {
+                    .map(|captured| {
                         let capture_type = self
                             .typed
                             .local_types
-                            .get(&symbol)
+                            .get(&captured.symbol)
                             .cloned()
                             .unwrap_or(Type::Error);
-                        (symbol, substitute(&capture_type, &state.substitution))
+                        LambdaCapture {
+                            symbol: captured.symbol,
+                            value_type: substitute(&capture_type, &state.substitution),
+                            is_mutated: captured.is_mutated,
+                        }
                     })
                     .collect();
                 let lambda_function = self.lower_lambda_function(
@@ -1670,12 +1675,22 @@ impl Lowerer<'_> {
                 match forwarded_values {
                     Some(values) => capture_values.extend(values.iter().copied()),
                     None => {
-                        for (capture, _) in captures {
-                            capture_values.push(self.read_local(
-                                state,
-                                *capture,
-                                argument.value.span,
-                            )?);
+                        for capture in captures {
+                            // Изменяемое — указателем на место вызывающего: изменение доедет.
+                            let value = if capture.is_mutated {
+                                match state.locals.get(&capture.symbol) {
+                                    Some(Local::Pointer(pointer)) => *pointer,
+                                    _ => {
+                                        return unsupported(
+                                            argument.value.span,
+                                            "a changed capture without a place in memory",
+                                        );
+                                    }
+                                }
+                            } else {
+                                self.read_local(state, capture.symbol, argument.value.span)?
+                            };
+                            capture_values.push(value);
                         }
                     }
                 }

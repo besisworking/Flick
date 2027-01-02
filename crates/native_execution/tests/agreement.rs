@@ -600,6 +600,87 @@ fn capturing_lambda_specializes_the_callee() {
 }
 
 #[test]
+fn mutating_captures_reach_the_caller() {
+    let module = compile_one(&[
+        "realtime function int32 Apply(int32 x, realtime function int32(int32) f)",
+        "{",
+        "    return f(x)",
+        "}",
+        "realtime function int32 Twice(int32 x, realtime function int32(int32) f)",
+        "{",
+        "    return f(x) + f(x + 1)",
+        "}",
+        "function int32 Counter()",
+        "{",
+        "    var count = 0",
+        "    let sum = Twice(5, (a) => {",
+        "        count += 1",
+        "        return a + count",
+        "    })",
+        "    return sum * 10 + count",
+        "}",
+        "function int32 BumpInner(exclusive int32 total)",
+        "{",
+        "    let done = Apply(1, (a) => {",
+        "        total += a",
+        "        return total",
+        "    })",
+        "    return done + total",
+        "}",
+        "function int32 Bump(int32 start)",
+        "{",
+        "    var total = start",
+        "    return BumpInner(total)",
+        "}",
+        "function int32 Nested()",
+        "{",
+        "    var count = 0",
+        "    let outer = Apply(10, (a) => {",
+        "        let inner = Apply(a, (b) => {",
+        "            count += 1",
+        "            return b + count",
+        "        })",
+        "        return inner + count",
+        "    })",
+        "    return outer * 10 + count",
+        "}",
+    ]);
+    // Счётчик меняется на каждом вызове лямбды и виден вызывающему после вызова.
+    assert_eq!(assert_agreement(&module, "game.Counter", &[Vec::new()]), 1);
+    // Захват exclusive-параметра вызывающего: указатель едет через две копии.
+    assert_eq!(
+        assert_agreement(&module, "game.Bump", &[vec![Value::Integer(10)]]),
+        1
+    );
+    // Вложенная лямбда меняет захват внешней: указатель проходит обе специализации.
+    assert_eq!(assert_agreement(&module, "game.Nested", &[Vec::new()]), 1);
+    let mut machine = Machine::new(&module);
+    let counter = module
+        .function_by_name("game.Counter")
+        .expect("функция есть");
+    assert_eq!(
+        machine.call(counter, Vec::new()).expect("без остановки"),
+        Value::Integer(142)
+    );
+    let mut machine = Machine::new(&module);
+    let bump = module.function_by_name("game.Bump").expect("функция есть");
+    assert_eq!(
+        machine
+            .call(bump, vec![Value::Integer(10)])
+            .expect("без остановки"),
+        Value::Integer(22)
+    );
+    let mut machine = Machine::new(&module);
+    let nested = module
+        .function_by_name("game.Nested")
+        .expect("функция есть");
+    assert_eq!(
+        machine.call(nested, Vec::new()).expect("без остановки"),
+        Value::Integer(121)
+    );
+}
+
+#[test]
 fn try_wraps_the_error_into_the_functions_single_variant() {
     let module = compile_one(&[
         "enum FileError",

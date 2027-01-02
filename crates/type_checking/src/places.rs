@@ -11,6 +11,7 @@ use syntax_tree::{Expression, ExpressionKind};
 use crate::checker::{Access, Checker};
 
 /// С чего начинается место в памяти.
+#[derive(PartialEq, Eq)]
 enum PlaceRoot {
     Local(SymbolId),
     Constant(SymbolId),
@@ -81,6 +82,14 @@ impl Checker<'_> {
         }
         match self.place_root(place) {
             PlaceRoot::Local(symbol) => {
+                // Изменение захваченного лямбдой делает захват `exclusive` (указателем):
+                // отметка во всех активных телах лямбд, которые захватывают эту переменную.
+                // Разрешено, если внешняя переменная изменяема; иначе — ошибка с её причиной.
+                for frame in &mut self.lambda_capture_frames {
+                    if let Some(is_mutated) = frame.get_mut(&symbol) {
+                        *is_mutated = true;
+                    }
+                }
                 let Some(Access::ReadOnly(reason)) = self.local_access.get(&symbol).copied() else {
                     return;
                 };
@@ -114,6 +123,44 @@ impl Checker<'_> {
                 );
             }
             PlaceRoot::Temporary | PlaceRoot::Unknown => {}
+        }
+    }
+
+    /// Изменяемый захват лямбды — `exclusive`-аргумент вызова: та же переменная не может
+    /// идти в этот вызов ещё и другим аргументом (писатель рядом с читателем или писателем).
+    /// Полный разбор псевдонимов захвата (поля, элементы, выражения) — проверка памяти захвата.
+    pub(crate) fn check_capture_conflicts(&mut self, assigned: &[Option<&syntax_tree::Argument>]) {
+        for (position, argument) in assigned.iter().enumerate() {
+            let Some(argument) = argument else { continue };
+            if !matches!(argument.value.kind, ExpressionKind::Lambda { .. }) {
+                continue;
+            }
+            let location = self.location(argument.value.span);
+            let Some(captures) = self.lambda_captures.get(&location).cloned() else {
+                continue;
+            };
+            for capture in captures.iter().filter(|capture| capture.is_mutated) {
+                for (other_position, other) in assigned.iter().enumerate() {
+                    if other_position == position {
+                        continue;
+                    }
+                    let Some(other) = other else { continue };
+                    if self.place_root(&other.value) == PlaceRoot::Local(capture.symbol) {
+                        let name = self.symbol_name(capture.symbol);
+                        self.error(
+                            codes::EXCLUSIVE_ALIAS,
+                            other.value.span,
+                            format!(
+                                "`{name}` is changed by the lambda and also passed to the same call"
+                            ),
+                            Some(
+                                "pass separate data, or change the variable after the call"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                }
+            }
         }
     }
 
