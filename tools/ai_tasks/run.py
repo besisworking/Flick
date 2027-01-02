@@ -166,7 +166,8 @@ def ask_model(system, messages, model):
         headers={"content-type": "application/json",
                  "authorization": "Bearer " + os.environ["AI_API_KEY"]},
     )
-    with urllib.request.urlopen(request, timeout=300) as response:
+    timeout = int(os.environ.get("AI_API_TIMEOUT", "600"))
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
 
 

@@ -595,6 +595,11 @@ benchmark SquareMany
 `standard.image`, `standard.font`, `standard.audio`, `standard.network`, `standard.json`,
 `standard.geometry`, `standard.processor`. Справочник: `flick doc library/standard api.html`.
 
+Коллекции создаются своим `Create` в регионе вызывающего, он возвращает `Result`:
+`RingQueue<int32> queue = try RingQueue.Create(frame, 16)`; у очереди `Push(x)` — `boolean`
+(место кончилось), `Pop()` — `Option<T>`. Так же `FixedList.Create`, `HashMap.Create`, `List.Create`;
+растущие методы берут регион: `try list.Add(frame, x)`, `try map.Add(frame, key, value)`.
+
 ## 11. Частые ошибки — и как правильно
 
 | Неверно | Верно | Почему |
@@ -613,6 +618,7 @@ benchmark SquareMany
 | `while (x > 0)` в `realtime` | `while (x > 0) maximum_iterations N` | предел обязателен |
 | вернуть массив из своего региона | параметр `shared Region frame`, выделять в нём | данные не переживают регион |
 | `a + b` у `Text` | `frame.Concatenate(a, b)` или `$"{a}{b}"` | текст не складывается знаком |
+| `frame.NewRingQueue(n)` | `try RingQueue.Create(frame, n)` | коллекцию создаёт её `Create`, не метод региона |
 | `[x, y]` при работе программы | `frame.NewArray(...)` | литералы массивов — только константы |
 | сохранить лямбду в переменную | функция-значение + данные параметром | лямбда живёт только в вызове |
 | `let count = count + 1` (то же имя) | другое имя | скрытие имён запрещено |
