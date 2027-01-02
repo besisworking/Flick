@@ -68,6 +68,54 @@ fn a_program_with_ready_errors_passes_check_after_fix() {
 }
 
 #[test]
+fn upgrade_inlines_a_single_use_function_value_as_a_lambda() {
+    let main = "module game\n\npublic function int32 Apply(function int32(int32) f, int32 x)\n{\n    return f(x)\n}\n\nfunction int32 Double(int32 value)\n{\n    return value * 2\n}\n\nfunction int32 Main()\n{\n    return Apply(Double, 21)\n}\n";
+    let folder = program_folder("upgrade-lambda", &[("main.flick", main)]);
+    let (_, errors, status) = run_flick(&folder, &["fix", "--upgrade"]);
+    assert_eq!(status, 0, "{errors}");
+    let text = std::fs::read_to_string(folder.join("main.flick")).unwrap();
+    let (_, errors, check_status) = run_flick(&folder, &["check"]);
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(
+        text.contains("Apply((value) => value * 2, 21)"),
+        "функция-значение стала лямбдой: {text}"
+    );
+    assert!(
+        !text.contains("function int32 Double"),
+        "объявление удалено: {text}"
+    );
+    assert_eq!(check_status, 0, "после кодмода проверка проходит: {errors}");
+}
+
+#[test]
+fn upgrade_keeps_a_function_that_is_also_called_directly() {
+    let main = "module game\n\npublic function int32 Apply(function int32(int32) f, int32 x)\n{\n    return f(x)\n}\n\nfunction int32 Double(int32 value)\n{\n    return value * 2\n}\n\nfunction int32 Main()\n{\n    return Apply(Double, 21) + Double(2)\n}\n";
+    let folder = program_folder("upgrade-lambda-mixed", &[("main.flick", main)]);
+    let (_, errors, status) = run_flick(&folder, &["fix", "--upgrade"]);
+    assert_eq!(status, 0, "{errors}");
+    let text = std::fs::read_to_string(folder.join("main.flick")).unwrap();
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(
+        text.contains("Apply(Double, 21)") && text.contains("function int32 Double"),
+        "функцию с прямыми вызовами не трогаем: {text}"
+    );
+}
+
+#[test]
+fn upgrade_keeps_a_function_whose_body_uses_more_than_parameters() {
+    let main = "module game\n\nconstant int32 Factor = 3\n\npublic function int32 Apply(function int32(int32) f, int32 x)\n{\n    return f(x)\n}\n\nfunction int32 Scale(int32 value)\n{\n    return value * Factor\n}\n\nfunction int32 Main()\n{\n    return Apply(Scale, 7)\n}\n";
+    let folder = program_folder("upgrade-lambda-capture", &[("main.flick", main)]);
+    let (_, errors, status) = run_flick(&folder, &["fix", "--upgrade"]);
+    assert_eq!(status, 0, "{errors}");
+    let text = std::fs::read_to_string(folder.join("main.flick")).unwrap();
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(
+        text.contains("Apply(Scale, 7)") && text.contains("function int32 Scale"),
+        "тело не над одними параметрами — не трогаем: {text}"
+    );
+}
+
+#[test]
 fn upgrade_rewrites_self_assignment_to_compound() {
     let main = "module game\n\npublic function int32 F(int32 y)\n{\n    var x = 5\n    x = x + y\n    x = x * 2\n    var total = 0\n    total = total + 1\n    return x + total\n}\n";
     let folder = program_folder("upgrade", &[("main.flick", main)]);

@@ -2132,9 +2132,12 @@ fn fix_files(path: &str, dry_run: bool, upgrade: bool) -> ExitCode {
         }
         // `--upgrade`: канонические кодмоды (`x = x + y` → `x += y`) поверх обычных правок.
         if upgrade {
-            for (target, edit) in
-                program_checking::canonical_upgrades(&source_files, &checked.parsed, &checked.typed)
-            {
+            for (target, edit) in program_checking::canonical_upgrades(
+                &source_files,
+                &checked.parsed,
+                &checked.program,
+                &checked.typed,
+            ) {
                 if target >= names.len()
                     || chosen[target]
                         .iter()

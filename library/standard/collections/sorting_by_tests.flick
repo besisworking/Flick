@@ -6,16 +6,6 @@ struct Particle
     uint32 order
 }
 
-realtime function boolean Closer(Particle first, Particle second)
-{
-    return first.depth < second.depth
-}
-
-realtime function float32 DepthOf(Particle particle)
-{
-    return particle.depth
-}
-
 /// Частицы с глубинами 0…24 вперемешку и повторами; `order` — исходное место.
 function Result<Array<Particle>, MemoryError> Particles(shared Region frame, index count)
 {
@@ -64,7 +54,7 @@ test StructuresSortByARuleAndByAKey
                 Ok(made) =>
                 {
                     var byRule = made
-                    SortBy(byRule, Closer)
+                    SortBy(byRule, (first, second) => first.depth < second.depth)
                     Test.Expect(IsOrderedByDepth(byRule, count))
                 }
                 Error(_) => Test.Expect(false)
@@ -74,7 +64,7 @@ test StructuresSortByARuleAndByAKey
                 Ok(made) =>
                 {
                     var byKey = made
-                    SortByKey(byKey, DepthOf)
+                    SortByKey(byKey, (particle) => particle.depth)
                     Test.Expect(IsOrderedByDepth(byKey, count))
                 }
                 Error(_) => Test.Expect(false)
@@ -100,7 +90,7 @@ test StableSortKeepsTheOrderOfEqualElements
                         Ok(space) => space
                         Error(_) => return
                     }
-                    SortByStable(particles, scratch, Closer)
+                    SortByStable(particles, scratch, (first, second) => first.depth < second.depth)
                     Test.Expect(IsOrderedByDepth(particles, count))
                     // Равные глубины — в исходном порядке.
                     for (let i in 1..particles.count)
