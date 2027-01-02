@@ -1498,6 +1498,14 @@ pub enum Operation {
         fraction_digits: Option<u8>,
         newline: bool,
     },
+    /// Отладочная отметка (`Trace.Hit()` / `Trace.Value(label, value)`, команда `flick trace`):
+    /// `value: None` — «исполнение дошло сюда», `Some` — значение с текстовой подписью.
+    /// Интерпретатор записывает отметки, машинный код и видеокарта их игнорируют:
+    /// на вывод программы они не влияют. Результат — `unit`.
+    Trace {
+        label: ValueId,
+        value: Option<ValueId>,
+    },
     /// Вызовы задач, которые не мешают друг другу (`parallel`): выполняются одновременно
     /// на разных ядрах, команда заканчивается, когда закончены все. Задачи ничего не
     /// возвращают; проверка памяти гарантирует, что ни одна не меняет данные другой.
@@ -1605,6 +1613,10 @@ pub fn visit_operands_mut(operation: &mut Operation, mut visit: impl FnMut(&mut 
         | Operation::MakeVector { lanes: values } => values.iter_mut().for_each(visit),
         Operation::VectorLane { vector, .. } => visit(vector),
         Operation::Print { value, .. } => value.iter_mut().for_each(visit),
+        Operation::Trace { label, value } => {
+            visit(label);
+            value.iter_mut().for_each(visit);
+        }
         Operation::TextByteCount { text }
         | Operation::TextHash { text }
         | Operation::TextBytes { text }

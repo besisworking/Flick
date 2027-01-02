@@ -239,8 +239,10 @@ pub(crate) fn is_removable(operation: &Operation, value_types: &[IrType]) -> boo
                 | BinaryOperator::ShiftRight => false,
             }
         }
-        // Выход за границы, запись и вызов — действия.
-        Operation::ArrayElementAddress { .. }
+        // Выход за границы, запись и вызов — действия. Отладочная отметка — тоже действие:
+        // её видит смотрящий (`flick trace`), выбрасывать нельзя.
+        Operation::Trace { .. }
+        | Operation::ArrayElementAddress { .. }
         | Operation::ArraySlice { .. }
         | Operation::RegionCopyArray { .. }
         | Operation::RegionGrowArray { .. }

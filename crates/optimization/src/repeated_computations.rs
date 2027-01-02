@@ -120,8 +120,10 @@ pub(crate) fn is_pure(operation: &Operation) -> bool {
         // границ с тем же номером не может остановить программу, если первая не остановила.
         | Operation::ArrayCount { .. }
         | Operation::ArrayElementAddress { .. } => true,
-        // Память, вызовы и новые места памяти — не только значения.
-        Operation::StackSlot { .. }
+        // Память, вызовы и новые места памяти — не только значения. Отметка `Trace`
+        // каждый раз новая: смотрящий считает проходы, объединять нельзя.
+        Operation::Trace { .. }
+        | Operation::StackSlot { .. }
         | Operation::Load { .. }
         | Operation::Store { .. }
         | Operation::Call { .. }

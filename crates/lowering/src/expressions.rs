@@ -2153,6 +2153,34 @@ impl Lowerer<'_> {
         Ok(())
     }
 
+    /// `Trace.Hit()` и `Trace.Value(label, value)`: отладочные отметки (`flick trace`).
+    /// Одна команда IR; интерпретатор записывает её, машинный код игнорирует.
+    fn lower_trace(
+        &mut self,
+        state: &mut FunctionState,
+        method_name: &str,
+        arguments: &[Argument],
+        expression: &Expression,
+    ) -> LoweringResult<ValueId> {
+        let (label, value) = match (method_name, arguments) {
+            ("Hit", []) => (
+                self.constant(state, Constant::Text(String::new()), IrType::Text),
+                None,
+            ),
+            ("Value", [label, value]) => (
+                self.lower_expression(state, &label.value)?,
+                Some(self.lower_expression(state, &value.value)?),
+            ),
+            _ => {
+                return unsupported(
+                    expression.span,
+                    format!("`Trace.{method_name}` with wrong values"),
+                );
+            }
+        };
+        Ok(self.append(state, Operation::Trace { label, value }, IrType::Unit))
+    }
+
     /// `int64.From(x)`, `int8.FromChecked(x)`, `count.AddWrapping(1)` и другие встроенные методы.
     fn lower_builtin_method(
         &mut self,
@@ -2170,6 +2198,12 @@ impl Lowerer<'_> {
         {
             self.lower_expectation(state, &name, arguments, expression)?;
             return Ok(self.constant(state, Constant::Unit, IrType::Unit));
+        }
+        if let SymbolKind::Method { owner } = self.program.symbol(method).kind
+            && self.program.symbol(owner).location.is_none()
+            && self.program.symbol(owner).name == "Trace"
+        {
+            return self.lower_trace(state, &name, arguments, expression);
         }
         if let SymbolKind::Method { owner } = self.program.symbol(method).kind
             && self.program.symbol(owner).location.is_none()

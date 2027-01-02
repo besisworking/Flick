@@ -1262,6 +1262,9 @@ impl<'a> FunctionGenerator<'a> {
                 fraction_digits,
                 newline,
             } => self.generate_print(*value, *fraction_digits, *newline),
+            // Отладочная отметка (`flick trace`): её записывает только интерпретатор,
+            // машинный код исполняет программу без неё — вывод тот же.
+            Operation::Trace { .. } => Ok(()),
             other => self.generate_value_operation(result, other),
         }
     }

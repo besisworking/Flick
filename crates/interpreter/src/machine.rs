@@ -67,6 +67,21 @@ pub enum Trap {
     /// Ассемблерная вставка: её команды выполняет только процессор (машинный код своего
     /// генератора), интерпретатор их не изображает.
     AssemblyNeedsMachineCode,
+    /// `flick trace --limit N`: набрано N отметок `Trace.Hit()` — машина остановлена
+    /// по просьбе смотрящего, это не ошибка программы.
+    TraceLimitReached,
+}
+
+/// Отладочная отметка (`Trace.Hit()` / `Trace.Value(label, value)`), записанная машиной
+/// с включённым `enable_trace`. Значение уже показано видом литерала Flick.
+#[derive(Debug, Clone)]
+pub struct TraceEvent {
+    /// Место отметки в тексте программы (`файл:строка:столбец`), если известно.
+    pub place: Option<String>,
+    /// Подпись значения; у отметки «дошло сюда» — пустая.
+    pub label: String,
+    /// Показанное значение; `None` — отметка «исполнение дошло сюда».
+    pub value: Option<String>,
 }
 
 impl fmt::Display for Trap {
@@ -126,6 +141,7 @@ impl fmt::Display for Trap {
             Trap::ExpectationFailed => write!(formatter, "an expectation of a test failed"),
             Trap::TooDeepRecursion => write!(formatter, "calls are nested too deeply"),
             Trap::MalformedProgram(message) => write!(formatter, "malformed IR: {message}"),
+            Trap::TraceLimitReached => write!(formatter, "the trace limit is reached"),
             Trap::AssemblyNeedsMachineCode => write!(
                 formatter,
                 "`assembly` runs only in machine code (`flick run` without `--interpreter`)"
@@ -275,6 +291,11 @@ pub struct Machine<'module> {
     /// конец занятого, размер элемента). `GrowArray` продлевает на месте только последнее
     /// выделение региона — как машинный код сравнивает конец массива с отметкой «занято».
     region_array_places: std::collections::HashMap<usize, (Address, i128, i128)>,
+    /// Запись отладочных отметок (`flick trace`): предел отметок «дошло сюда» и сами
+    /// отметки. Без `enable_trace` отметки ничего не делают — как в машинном коде.
+    trace: Option<(usize, Vec<TraceEvent>)>,
+    /// Сколько отметок «дошло сюда» уже записано.
+    trace_hits: usize,
 }
 
 impl Drop for Machine<'_> {
@@ -316,7 +337,99 @@ impl<'module> Machine<'module> {
             started: std::time::Instant::now(),
             text_bytes: std::collections::HashMap::new(),
             region_array_places: std::collections::HashMap::new(),
+            trace: None,
+            trace_hits: 0,
         }
+    }
+
+    /// Записывать отладочные отметки (`Trace.Hit()` / `Trace.Value`): не больше `limit`
+    /// отметок «дошло сюда», после — остановка `Trap::TraceLimitReached` (не ошибка).
+    pub fn enable_trace(&mut self, limit: usize) {
+        self.trace = Some((limit, Vec::new()));
+        self.trace_hits = 0;
+    }
+
+    /// Записанные отметки по порядку; пусто, если запись не включена.
+    pub fn trace_events(&self) -> &[TraceEvent] {
+        self.trace.as_ref().map_or(&[], |(_, events)| events)
+    }
+
+    /// Значение видом литерала Flick для отладочной отметки: составные — по раскладке
+    /// модуля, элементы массива — из памяти. Текст — в кавычках, как литерал.
+    fn trace_value_text(&self, value: &Value, value_type: &IrType) -> Result<String, Trap> {
+        Ok(match (value, value_type) {
+            (Value::Text(text), _) => format!("{text:?}"),
+            (Value::Unit, _) => "()".to_string(),
+            (Value::Struct(fields), IrType::Struct(struct_id)) => {
+                let layout = &self.module.structs[struct_id.0];
+                let parts = fields
+                    .iter()
+                    .zip(&layout.fields)
+                    .map(|(field, (name, field_type))| {
+                        Ok(format!(
+                            "{name}: {}",
+                            self.trace_value_text(field, field_type)?
+                        ))
+                    })
+                    .collect::<Result<Vec<String>, Trap>>()?;
+                format!(
+                    "{}{{{}}}",
+                    trace_display_name(&layout.name),
+                    parts.join(", ")
+                )
+            }
+            (Value::Variant { tag, payload }, IrType::Enum(enum_id)) => {
+                let layout = &self.module.enums[enum_id.0];
+                let variant = layout.variants.get(*tag).ok_or_else(|| {
+                    Trap::MalformedProgram(format!("variant {tag} does not exist"))
+                })?;
+                let parts = payload
+                    .iter()
+                    .zip(&variant.payload)
+                    .map(|(field, field_type)| self.trace_value_text(field, field_type))
+                    .collect::<Result<Vec<String>, Trap>>()?;
+                let name = trace_display_name(&layout.name);
+                if parts.is_empty() {
+                    format!("{name}.{}", variant.name)
+                } else {
+                    format!("{name}.{}({})", variant.name, parts.join(", "))
+                }
+            }
+            (Value::Elements(elements), IrType::Array(element_type)) => {
+                self.trace_elements_text(elements, element_type)?
+            }
+            (_, IrType::Array(element_type)) => {
+                let elements = self.array_elements(value)?;
+                self.trace_elements_text(elements, element_type)?
+            }
+            (Value::Function(function), _) => self
+                .module
+                .functions
+                .get(function.0)
+                .map_or_else(|| format!("{value}"), |function| function.name.clone()),
+            // Указатели и всё редкое — как есть; скаляры — обычным показом значения.
+            _ => show_value(value.clone(), value_type).unwrap_or_else(|_| format!("{value}")),
+        })
+    }
+
+    /// Элементы массива для отметки; длинный массив сокращается, чтобы одна отметка
+    /// не похоронила отчёт.
+    fn trace_elements_text(
+        &self,
+        elements: &[Value],
+        element_type: &IrType,
+    ) -> Result<String, Trap> {
+        const SHOWN_ELEMENTS: usize = 32;
+        let parts = elements
+            .iter()
+            .take(SHOWN_ELEMENTS)
+            .map(|element| self.trace_value_text(element, element_type))
+            .collect::<Result<Vec<String>, Trap>>()?;
+        let mut shown = parts.join(", ");
+        if elements.len() > SHOWN_ELEMENTS {
+            shown.push_str(&format!(", … ({} more)", elements.len() - SHOWN_ELEMENTS));
+        }
+        Ok(format!("[{shown}]"))
     }
 
     /// Откуда вызывалась функция, в которой случилась остановка: места вызовов
@@ -1537,6 +1650,41 @@ impl<'module> Machine<'module> {
                 }
                 Ok(Value::Unit)
             }
+            Operation::Trace { label, value } => {
+                // Без включённой записи отметка ничего не делает — как в машинном коде.
+                if self.trace.is_some() {
+                    let Value::Text(label_text) = get(values, *label)? else {
+                        return Err(Trap::MalformedProgram(
+                            "a trace label is not a text".to_string(),
+                        ));
+                    };
+                    let shown = match value {
+                        Some(value) => {
+                            let value_type = function.value_type(*value).clone();
+                            Some(self.trace_value_text(&get(values, *value)?, &value_type)?)
+                        }
+                        None => None,
+                    };
+                    let place = self
+                        .position
+                        .and_then(|position| self.module.describe_position(position));
+                    if shown.is_none() {
+                        let limit = self.trace.as_ref().map_or(0, |(limit, _)| *limit);
+                        if self.trace_hits >= limit {
+                            return Err(Trap::TraceLimitReached);
+                        }
+                        self.trace_hits += 1;
+                    }
+                    if let Some((_, events)) = &mut self.trace {
+                        events.push(TraceEvent {
+                            place,
+                            label: label_text.to_string(),
+                            value: shown,
+                        });
+                    }
+                }
+                Ok(Value::Unit)
+            }
             // Задачи не мешают друг другу, поэтому по очереди — тот же результат.
             Operation::Math {
                 function: math,
@@ -2306,6 +2454,16 @@ fn unary(operator: UnaryOperator, operand: Value, result_type: &IrType) -> Resul
 }
 
 /// Значение видом, как его показывает `Console.Print` (`text_format`).
+/// Имя типа для показа: без префикса модуля и аргументов обобщения — как в литерале
+/// (`Point`, а не `game.Point`; так же печатает `Console.Print`).
+fn trace_display_name(name: &str) -> &str {
+    let name = name.rsplit('.').next().unwrap_or(name);
+    match name.find('<') {
+        Some(at) => &name[..at],
+        None => name,
+    }
+}
+
 fn show_value(value: Value, value_type: &IrType) -> Result<String, Trap> {
     Ok(match value {
         Value::Integer(number) => text_format::format_integer(number),

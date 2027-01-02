@@ -426,6 +426,10 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
                 None => name.to_string(),
             }
         }
+        Operation::Trace { label, value } => match value {
+            Some(value) => format!("trace_value v{} v{}", label.0, value.0),
+            None => format!("trace_hit v{}", label.0),
+        },
         Operation::Parallel { calls } => {
             let calls: Vec<String> = calls
                 .iter()
