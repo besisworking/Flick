@@ -586,8 +586,7 @@ benchmark SquareMany
 
 Стандартная библиотека встроена в компилятор, подключается через `import standard.…`:
 `standard.collections` (`RingQueue`, `HashMap`, `FixedList`, `List` (растущий, `try list.Add(frame, x)`),
-`PriorityQueue`, `BitSet`,
-`SlotPool`, сортировки), `standard.text` (`TextBuilder`, поиск и разбиение текста, таблицы),
+`PriorityQueue`, `BitSet`, `SlotPool`, сортировки, запросы с лямбдами `Find`/`Any`/`All`/`CountWhere`/`Each`), `standard.text` (`TextBuilder`, поиск и разбиение текста, таблицы),
 `standard.math` (тригонометрия, кривые, шум, матрицы, кватернионы), `standard.concurrency`
 (`Channel`), `standard.time`, `standard.random`, `standard.bytes`, `standard.compression`,
 `standard.image`, `standard.font`, `standard.audio`, `standard.network`, `standard.json`,
