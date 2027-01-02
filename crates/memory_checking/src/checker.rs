@@ -1399,6 +1399,58 @@ impl<'a> FunctionChecker<'a> {
                 span: value.span,
             });
         }
+        // Захват лямбды — аргументы вызова (правило C на время вызова): читаемое как
+        // `shared`, изменяемое телом как `exclusive`. Место — сама переменная вызывающего;
+        // так захват конфликтует с другими аргументами и приёмником по тем же правилам.
+        for argument in arguments {
+            if !matches!(argument.value.kind, ExpressionKind::Lambda { .. }) {
+                continue;
+            }
+            let Some(captures) = self
+                .typed
+                .lambda_captures
+                .get(&self.location(argument.value.span))
+                .cloned()
+            else {
+                continue;
+            };
+            for capture in captures {
+                let origins = self
+                    .origins
+                    .get(&capture.symbol)
+                    .cloned()
+                    .unwrap_or_default();
+                let value_type = self.typed.local_types.get(&capture.symbol);
+                let passing = capture.is_mutated.then_some(PassingMode::Exclusive);
+                if capture.is_mutated {
+                    self.reject_frozen_change(
+                        &origins,
+                        argument.value.span,
+                        "the lambda changes its capture",
+                    );
+                }
+                // Число/boolean читаемого захвата — копия в регистре: места нет, как у
+                // обычного аргумента без слова. Изменяемое едет указателем — место есть.
+                let is_plain_copy = !capture.is_mutated
+                    && value_type.is_some_and(|value_type| self.is_number_like(value_type));
+                let place = (!is_plain_copy).then_some(Place {
+                    root: capture.symbol,
+                    path: Vec::new(),
+                });
+                let is_unchanging_text = !capture.is_mutated
+                    && value_type.is_some_and(|value_type| self.is_text(value_type));
+                all_origins.extend(origins.iter().copied());
+                checked.push(PassedArgument {
+                    place,
+                    origins,
+                    passing,
+                    is_region: false,
+                    is_unchanging_text,
+                    span: argument.value.span,
+                });
+                positions.push(None);
+            }
+        }
         self.check_exclusive_arguments(&checked);
         // Обязательства вызываемой функции: данные одного аргумента она кладёт в данные
         // другого.

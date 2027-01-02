@@ -813,3 +813,98 @@ fn texts_with_values_live_only_while_the_call_runs() {
         ]
     );
 }
+
+#[test]
+fn lambda_read_capture_conflicts_with_exclusive_argument() {
+    // Захват читает те же данные, что вызов меняет через exclusive-аргумент (правило C).
+    assert_eq!(
+        messages(&[
+            "realtime function int32 First(exclusive Array<int32> values, realtime function int32(int32) f)",
+            "{",
+            "    return f(values[0])",
+            "}",
+            "function int32 Run(exclusive Array<int32> values)",
+            "{",
+            "    return First(values, (a) => values[1] + a)",
+            "}",
+        ]),
+        vec!["9: `values` is passed as `exclusive` and also as another argument of the same call",]
+    );
+}
+
+#[test]
+fn lambda_mutating_capture_conflicts_with_exclusive_argument() {
+    // Захват меняется телом и те же данные переданы exclusive: два писателя (правило C).
+    assert_eq!(
+        messages(&[
+            "realtime function int32 First(exclusive Array<int32> values, realtime function int32(int32) f)",
+            "{",
+            "    return f(values[0])",
+            "}",
+            "function int32 Run(exclusive Array<int32> values)",
+            "{",
+            "    return First(values, (a) => {",
+            "        values[0] = a + 1",
+            "        return a",
+            "    })",
+            "}",
+        ]),
+        vec![
+            "9: `values` is passed as `exclusive` and also as another argument of the same call",
+            "9: `values` is passed as `exclusive` and also as another argument of the same call",
+        ]
+    );
+}
+
+#[test]
+fn parallel_tasks_with_conflicting_captures() {
+    // Захват, изменяемый лямбдой одной задачи, виден другой задаче того же parallel.
+    assert_eq!(
+        messages(&[
+            "task void Bump(exclusive Array<int32> target, realtime function int32(int32) f)",
+            "{",
+            "    target[0] = f(target[0])",
+            "}",
+            "task void Peek(shared Array<int32> values)",
+            "{",
+            "    let first = values[0]",
+            "}",
+            "function void Run(exclusive Array<int32> target, exclusive Array<int32> values)",
+            "{",
+            "    parallel",
+            "    {",
+            "        Bump(target, (a) => {",
+            "            values[0] = a + 1",
+            "            return a",
+            "        })",
+            "        Peek(values)",
+            "    }",
+            "}",
+        ]),
+        vec![
+            "15: `values` is changed by `Bump` and also used by `Peek` in the same `parallel` block",
+        ]
+    );
+}
+
+#[test]
+fn number_copy_alongside_mutating_capture_passes() {
+    // Число без слова — копия в регистре: изменение захвата не создаёт второго имени.
+    assert_eq!(
+        messages(&[
+            "realtime function int32 Apply(int32 x, realtime function int32(int32) f)",
+            "{",
+            "    return f(x)",
+            "}",
+            "function int32 Run()",
+            "{",
+            "    var count = 5",
+            "    return Apply(count, (a) => {",
+            "        count += 1",
+            "        return a + count",
+            "    })",
+            "}",
+        ]),
+        Vec::<String>::new()
+    );
+}
