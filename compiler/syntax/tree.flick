@@ -267,6 +267,8 @@ public enum NodeKind
     Try
     /// `first` — выражение в скобках.
     Parenthesized
+    /// `(a, b) => тело`: лямбда. `list` — параметры (имена), `first` — тело (выражение или блок).
+    Lambda
     /// `Vector3{1.0, 2.0, 3.0}`: `first` — тип, `list` — поля `Argument`.
     ValueLiteral
     /// `ok(значение)`: `first` — значение или нет.

@@ -504,6 +504,78 @@ extend Parser
         return ok(this.Push(argument))
     }
 
+    /// Пробный разбор лямбды `(a, b) => тело` (текущий токен — `(`). `None`, если это не
+    /// лямбда (нет `=>` после списка параметров) — тогда разбирается как скобочное выражение.
+    function Option<index> TryParseLambda(exclusive this)
+    {
+        let start = this.Current().start
+        let checkpoint = this.TakeCheckpoint()
+        this.Skip()
+        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth + 1
+        var parameters = NodeList{first: NoNode, last: NoNode}
+        if (!this.At(TokenKind.RightParenthesis))
+        {
+            loop
+            {
+                let name = match (this.ExpectIdentifier())
+                {
+                    Ok(found) => found
+                    Error(_) =>
+                    {
+                        this.Restore(checkpoint)
+                        return Option.None
+                    }
+                }
+                this.Append(parameters, name)
+                if (!this.Eat(TokenKind.Comma))
+                {
+                    break
+                }
+            }
+        }
+        if (!this.Eat(TokenKind.RightParenthesis))
+        {
+            this.Restore(checkpoint)
+            return Option.None
+        }
+        this.newlineInsensitiveDepth = this.newlineInsensitiveDepth - 1
+        if (!this.Eat(TokenKind.FatArrow))
+        {
+            this.Restore(checkpoint)
+            return Option.None
+        }
+        this.SkipLineBreaks()
+        mutable index body = NoNode
+        if (this.At(TokenKind.LeftBrace))
+        {
+            body = match (this.ParseBlock())
+            {
+                Ok(found) => found
+                Error(_) =>
+                {
+                    this.Restore(checkpoint)
+                    return Option.None
+                }
+            }
+        }
+        else
+        {
+            body = match (this.ParseExpression())
+            {
+                Ok(found) => found
+                Error(_) =>
+                {
+                    this.Restore(checkpoint)
+                    return Option.None
+                }
+            }
+        }
+        var lambda = Blank(NodeKind.Lambda, start, this.PreviousEnd())
+        lambda.list = parameters.first
+        lambda.first = body
+        return Option.Some(this.Push(lambda))
+    }
+
     // ----- Простые выражения -----
 
     function Result<index, ParseAbort> ParsePrimaryExpression(exclusive this)
@@ -536,6 +608,12 @@ extend Parser
             }
             LeftParenthesis =>
             {
+                // `(a, b) => …` — лямбда; иначе `(выражение)` — скобки.
+                match (this.TryParseLambda())
+                {
+                    Some(node) => return ok(node)
+                    None => {}
+                }
                 this.Skip()
                 this.newlineInsensitiveDepth = this.newlineInsensitiveDepth + 1
                 let result = this.ParseExpressionBeforeClose(TokenKind.RightParenthesis, "`)`")

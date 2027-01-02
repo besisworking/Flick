@@ -1,0 +1,10 @@
+module lambda
+
+import standard.collections.SortBy
+
+/// Лямбда (волна 3): короткая функция прямо в вызове, видит локальные переменные.
+/// Фронтенд (пакет 3.2): разбор, имена, типы; перевод в IR — продолжение 3.2.
+public function void SortByDepth(exclusive Array<int32> values, int32 limit)
+{
+    SortBy(values, (a, b) => a + b < limit)
+}

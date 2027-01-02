@@ -349,6 +349,28 @@ extend TreePrinter
             }
             // Скобки уже видны по порядку вычисления: узел печатается прозрачно.
             Parenthesized => this.WriteExpression(node.first, isTopLevel)
+            Lambda =>
+            {
+                this.Write("(")
+                mutable index parameter = node.list
+                mutable boolean firstParameter = true
+                while (parameter != NoNode)
+                {
+                    if (!firstParameter)
+                    {
+                        this.Write(", ")
+                    }
+                    firstParameter = false
+                    this.WriteNodeText(parameter)
+                    parameter = this.At(parameter).next
+                }
+                this.Write(") => ")
+                match (this.At(node.first).kind)
+                {
+                    Block => this.Write("{...}")
+                    _ => this.WriteExpression(node.first, true)
+                }
+            }
             ValueLiteral =>
             {
                 this.WriteType(node.first)
