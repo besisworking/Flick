@@ -286,8 +286,9 @@ impl Checker<'_> {
 
     /// Лямбда `(a, b) => тело`: типы параметров — из типа параметра-функции, куда она
     /// передаётся; тело проверяется как функция с этими параметрами и результатом. Захваченные
-    /// имена тела уже разрешены анализом имён во внешние локальные. Полный вывод эффектов и
-    /// проверка памяти захвата — шаг разворачивания (пакет 3.2, продолжение).
+    /// имена тела уже разрешены анализом имён во внешние локальные; изменение захваченного
+    /// в теле делает захват `exclusive` (указателем). Полный вывод эффектов и проверка памяти
+    /// захвата — продолжение пакета 3.2.
     fn lambda(
         &mut self,
         parameters: &[syntax_tree::Name],
@@ -346,20 +347,11 @@ impl Checker<'_> {
                 self.collect_captures_block(block, &parameter_symbols, &mut captures);
             }
         }
-        self.lambda_captures
-            .insert(self.location(span), captures.clone());
-        // Захваченное передаётся значениями (скрытые параметры развёрнутой функции): на время
-        // тела лямбды оно только для чтения. Изменение захваченного — следующий шаг пакета 3.2.
-        let saved_access: Vec<_> = captures
-            .iter()
-            .map(|&symbol| (symbol, self.local_access.get(&symbol).copied()))
-            .collect();
-        for &symbol in &captures {
-            self.local_access.insert(
-                symbol,
-                crate::checker::Access::ReadOnly(crate::checker::ReadOnlyReason::CapturedByLambda),
-            );
-        }
+        // Захваченное сохраняет доступ внешней переменной: изменение изменяемого (`var`,
+        // `exclusive`) разрешено и делает захват указателем; изменение `let` — ошибка с её
+        // причиной. Отметки изменений собирает `require_changeable` через кадр тела лямбды.
+        self.lambda_capture_frames
+            .push(captures.iter().map(|&symbol| (symbol, false)).collect());
         let saved_return = self.current_return_type.clone();
         self.current_return_type = function.return_type.clone();
         match body {
@@ -369,16 +361,18 @@ impl Checker<'_> {
             syntax_tree::LambdaBody::Block(block) => self.check_block(block),
         }
         self.current_return_type = saved_return;
-        for (symbol, access) in saved_access {
-            match access {
-                Some(access) => {
-                    self.local_access.insert(symbol, access);
-                }
-                None => {
-                    self.local_access.remove(&symbol);
-                }
-            }
-        }
+        let frame = self
+            .lambda_capture_frames
+            .pop()
+            .expect("кадр тела лямбды добавлен выше");
+        let captured: Vec<crate::CapturedVariable> = captures
+            .iter()
+            .map(|&symbol| crate::CapturedVariable {
+                symbol,
+                is_mutated: frame.get(&symbol).copied().unwrap_or(false),
+            })
+            .collect();
+        self.lambda_captures.insert(self.location(span), captured);
         expected.cloned().unwrap_or(Type::Error)
     }
 
@@ -482,14 +476,26 @@ impl Checker<'_> {
                     }
                 }
             }
-            ExpressionKind::Lambda { body, .. } => match body.as_ref() {
-                syntax_tree::LambdaBody::Expression(expression) => {
-                    self.collect_captures(expression, parameters, captures);
+            ExpressionKind::Lambda {
+                parameters: inner_parameters,
+                body,
+            } => {
+                // Параметры вложенной лямбды — её собственные, не захват внешней.
+                let mut inside = parameters.clone();
+                for parameter in inner_parameters {
+                    if let Some(symbol) = self.symbol_at(parameter.span) {
+                        inside.insert(symbol);
+                    }
                 }
-                syntax_tree::LambdaBody::Block(block) => {
-                    self.collect_captures_block(block, parameters, captures);
+                match body.as_ref() {
+                    syntax_tree::LambdaBody::Expression(expression) => {
+                        self.collect_captures(expression, &inside, captures);
+                    }
+                    syntax_tree::LambdaBody::Block(block) => {
+                        self.collect_captures_block(block, &inside, captures);
+                    }
                 }
-            },
+            }
             ExpressionKind::IntegerLiteral(_)
             | ExpressionKind::FloatLiteral(_)
             | ExpressionKind::StringLiteral(_)

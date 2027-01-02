@@ -91,9 +91,18 @@ pub(crate) struct LambdaSpecialization {
     /// Поднятая лямбда (со скрытыми параметрами захвата).
     pub(crate) function: FunctionId,
     /// Захваченные переменные с конкретными типами (в контексте исходного вызывающего).
-    pub(crate) captures: Vec<(SymbolId, Type)>,
-    /// Значения захваченного в этой копии (её скрытые параметры).
+    pub(crate) captures: Vec<LambdaCapture>,
+    /// Значения захваченного в этой копии (её скрытые параметры): указатели или значения.
     pub(crate) values: Vec<ValueId>,
+}
+
+/// Захват в специализированной копии: символ переменной, конкретный тип в контексте
+/// исходного вызывающего и передача указателем (тело лямбды её меняет — `exclusive`).
+#[derive(Clone)]
+pub(crate) struct LambdaCapture {
+    pub(crate) symbol: SymbolId,
+    pub(crate) value_type: Type,
+    pub(crate) is_mutated: bool,
 }
 
 /// Скорости изменения входа пиксельного шейдера: значения той же структуры, что вход,
@@ -137,7 +146,7 @@ struct PendingFunction {
 
 /// Специализация под захватывающую лямбду: (параметр-функция, поднятая лямбда,
 /// захваты с конкретными типами в контексте вызывающего).
-pub(crate) type LambdaBinding = (SymbolId, FunctionId, Vec<(SymbolId, Type)>);
+pub(crate) type LambdaBinding = (SymbolId, FunctionId, Vec<LambdaCapture>);
 
 pub(crate) struct Lowerer<'a> {
     pub(crate) files: &'a [ProgramFile<'a>],
@@ -654,7 +663,7 @@ impl<'a> Lowerer<'a> {
         substitution: &Substitution,
         lambda_param: SymbolId,
         lambda_function: FunctionId,
-        captures: &[(SymbolId, Type)],
+        captures: &[LambdaCapture],
     ) -> LoweringResult<FunctionId> {
         let parameters = self
             .typed
@@ -781,9 +790,9 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Лямбда lowering'ится в отдельную функцию: параметры — из типа параметра-функции,
-    /// захваченные переменные — скрытые параметры после явных (значениями, только чтение).
-    /// Без захвата в вызов передаётся её адрес как значение-функция; с захватом вызываемый
-    /// разворачивается под лямбду (`request_function_with_lambda`) и зовёт её прямо.
+    /// захваченные переменные — скрытые параметры после явных (читаемые значением, изменяемые
+    /// телом указателем). Без захвата в вызов передаётся её адрес как значение-функция;
+    /// с захватом вызываемый разворачивается под лямбду (`request_function_with_lambda`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn lower_lambda_function(
         &mut self,
@@ -791,7 +800,7 @@ impl<'a> Lowerer<'a> {
         parameters: &[syntax_tree::Name],
         body: &syntax_tree::LambdaBody,
         function: &type_checking::FunctionType,
-        captures: &[(SymbolId, Type)],
+        captures: &[LambdaCapture],
         substitution: &Substitution,
         span: Span,
     ) -> LoweringResult<FunctionId> {
@@ -812,10 +821,16 @@ impl<'a> Lowerer<'a> {
                 self.lower_type(parameter_type, span)?,
             ));
         }
-        // Захваченные переменные — скрытые параметры после явных (только чтение).
+        // Захваченные переменные — скрытые параметры после явных: читаемые значением,
+        // изменяемые телом указателем (`exclusive`), чтобы изменение дошло до вызывающего.
         let declared = parameter_types.len();
-        for (_, capture_type) in captures {
-            parameter_types.push(self.lower_type(capture_type, span)?);
+        for capture in captures {
+            let capture_type = self.lower_type(&capture.value_type, span)?;
+            parameter_types.push(if capture.is_mutated {
+                IrType::pointer_to(capture_type)
+            } else {
+                capture_type
+            });
         }
         let ir_return_type = self.lower_type(&function.return_type, span)?;
         let builder = FunctionBuilder::new(name, parameter_types, ir_return_type);
@@ -850,8 +865,13 @@ impl<'a> Lowerer<'a> {
                 state.locals.insert(symbol, local);
             }
         }
-        for ((capture, _), value) in captures.iter().zip(capture_values) {
-            state.locals.insert(*capture, Local::Value(value));
+        for (capture, value) in captures.iter().zip(capture_values) {
+            let local = if capture.is_mutated {
+                Local::Pointer(value)
+            } else {
+                Local::Value(value)
+            };
+            state.locals.insert(capture.symbol, local);
         }
         match body {
             syntax_tree::LambdaBody::Expression(expression) => {
@@ -904,8 +924,13 @@ impl<'a> Lowerer<'a> {
         // Специализация под захватывающую лямбду: захваченные переменные — скрытые параметры.
         let lambda_captures = lambda.as_ref().map(|(_, _, captures)| captures.clone());
         if let Some(captures) = &lambda_captures {
-            for (_, capture_type) in captures {
-                parameter_types.push(self.lower_type(capture_type, span)?);
+            for capture in captures {
+                let capture_type = self.lower_type(&capture.value_type, span)?;
+                parameter_types.push(if capture.is_mutated {
+                    IrType::pointer_to(capture_type)
+                } else {
+                    capture_type
+                });
             }
         }
         // Параметр-функция, заменённый лямбдой, имеет сигнатуру поднятой лямбды (со скрытыми
@@ -957,8 +982,13 @@ impl<'a> Lowerer<'a> {
                 captures: captures.clone(),
                 values: capture_values.clone(),
             });
-            for ((capture, _), value) in captures.iter().zip(capture_values.iter().copied()) {
-                state.locals.insert(*capture, Local::Value(value));
+            for (capture, value) in captures.iter().zip(capture_values.iter().copied()) {
+                let local = if capture.is_mutated {
+                    Local::Pointer(value)
+                } else {
+                    Local::Value(value)
+                };
+                state.locals.insert(capture.symbol, local);
             }
         }
 
