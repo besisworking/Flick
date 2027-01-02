@@ -5,4 +5,5 @@ __pycache__/
 benchmarks/csharp/bin/
 benchmarks/csharp/obj/
 /*.exe
+/run/hello.png
 /target-runtime
