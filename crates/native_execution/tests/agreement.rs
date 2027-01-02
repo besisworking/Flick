@@ -442,6 +442,43 @@ fn typed_literals_shorthand_fields_and_zero_filled_arrays() {
 }
 
 #[test]
+fn lambda_without_capture_runs_as_a_function_value() {
+    let module = compile_one(&[
+        "realtime function int32 Apply(int32 x, realtime function int32(int32) f)",
+        "{",
+        "    return f(x)",
+        "}",
+        "function int32 Check()",
+        "{",
+        "    return Apply(5, (a) => a * 2)",
+        "}",
+        "function int32 BlockBody()",
+        "{",
+        "    return Apply(7, (a) => { return a + 1 })",
+        "}",
+    ]);
+    assert_eq!(assert_agreement(&module, "game.Check", &[Vec::new()]), 1);
+    assert_eq!(
+        assert_agreement(&module, "game.BlockBody", &[Vec::new()]),
+        1
+    );
+    let mut machine = Machine::new(&module);
+    let check = module.function_by_name("game.Check").expect("функция есть");
+    assert_eq!(
+        machine.call(check, Vec::new()).expect("без остановки"),
+        Value::Integer(10)
+    );
+    let mut machine = Machine::new(&module);
+    let block = module
+        .function_by_name("game.BlockBody")
+        .expect("функция есть");
+    assert_eq!(
+        machine.call(block, Vec::new()).expect("без остановки"),
+        Value::Integer(8)
+    );
+}
+
+#[test]
 fn try_wraps_the_error_into_the_functions_single_variant() {
     let module = compile_one(&[
         "enum FileError",

@@ -688,6 +688,81 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Лямбда без захвата lowering'ится в отдельную функцию (параметры — из типа
+    /// параметра-функции), а в вызов передаётся её адрес как значение-функция. Захватывающие
+    /// лямбды требуют разворачивания вызывающего (продолжение пакета 3.2).
+    pub(crate) fn lower_lambda_function(
+        &mut self,
+        file: FileId,
+        parameters: &[syntax_tree::Name],
+        body: &syntax_tree::LambdaBody,
+        function: &type_checking::FunctionType,
+        span: Span,
+    ) -> LoweringResult<FunctionId> {
+        let id = FunctionId(self.module.functions.len());
+        let name = format!("lambda${}", id.0);
+        self.module.functions.push(Function {
+            name: name.clone(),
+            parameters: Vec::new(),
+            return_type: IrType::Unit,
+            blocks: Vec::new(),
+            value_types: Vec::new(),
+            constructs: Vec::new(),
+        });
+        let mut parameter_types = Vec::new();
+        for (passing, parameter_type) in &function.parameters {
+            parameter_types.push(passed_type(
+                *passing,
+                self.lower_type(parameter_type, span)?,
+            ));
+        }
+        let ir_return_type = self.lower_type(&function.return_type, span)?;
+        let builder = FunctionBuilder::new(name, parameter_types, ir_return_type);
+        let parameter_values: Vec<ValueId> = builder.parameters().to_vec();
+        let mut state = FunctionState {
+            builder,
+            file,
+            substitution: Substitution::new(),
+            locals: HashMap::new(),
+            loops: Vec::new(),
+            regions: Vec::new(),
+            return_type: function.return_type.clone(),
+            is_check: false,
+            cleanup_this: None,
+            wildcard_parts: None,
+            group: None,
+            in_segment: false,
+            context_locals: HashSet::new(),
+            gradients: None,
+            temporary_mark: None,
+        };
+        for ((parameter_name, (passing, _)), value) in parameters
+            .iter()
+            .zip(&function.parameters)
+            .zip(parameter_values)
+        {
+            if let Some(symbol) = self.symbol_at(file, parameter_name.span) {
+                let local = self.bind_parameter(&mut state, value, *passing);
+                state.locals.insert(symbol, local);
+            }
+        }
+        match body {
+            syntax_tree::LambdaBody::Expression(expression) => {
+                let value = self.lower_expression(&mut state, expression)?;
+                let returned = (*state.builder.return_type() != IrType::Unit).then_some(value);
+                state.builder.terminate(Terminator::Return(returned));
+            }
+            syntax_tree::LambdaBody::Block(block) => {
+                self.lower_block(&mut state, block)?;
+                if !state.builder.is_current_terminated() {
+                    state.builder.terminate(Terminator::Return(None));
+                }
+            }
+        }
+        self.module.functions[id.0] = state.builder.finish();
+        Ok(id)
+    }
+
     fn lower_function_body(
         &mut self,
         name: &str,

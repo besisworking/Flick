@@ -64,6 +64,8 @@ pub struct TypedProgram {
     pub zero_filled_arrays: BTreeSet<Location>,
     /// Неявное расширение без потерь: место выражения → целевой примитив.
     pub widening_conversions: BTreeMap<Location, Primitive>,
+    /// Лямбда (место) → захваченные локальные символы (свободные имена тела, не параметры).
+    pub lambda_captures: BTreeMap<Location, Vec<SymbolId>>,
     /// Имена параметров типа — для показа типов людям.
     pub type_parameter_names: HashMap<TypeParameter, String>,
     /// Поля структур в порядке объявления.

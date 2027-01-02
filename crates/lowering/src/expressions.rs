@@ -229,10 +229,42 @@ impl Lowerer<'_> {
                 when_true,
                 when_false,
             } => self.lower_conditional(state, condition, when_true, when_false, expression),
-            ExpressionKind::Lambda { .. } => unsupported(
-                expression.span,
-                "lambda lowering is not implemented yet (package 3.2 continues)",
-            ),
+            ExpressionKind::Lambda { parameters, body } => {
+                let location = name_resolution::Location {
+                    file: state.file,
+                    span: expression.span,
+                };
+                let captures = self
+                    .typed
+                    .lambda_captures
+                    .get(&location)
+                    .cloned()
+                    .unwrap_or_default();
+                if !captures.is_empty() {
+                    return unsupported(
+                        expression.span,
+                        "capturing lambda lowering is not implemented yet (package 3.2 continues)",
+                    );
+                }
+                let Type::Function(function) = self.expression_type(state, expression) else {
+                    return unsupported(expression.span, "a lambda without a function type");
+                };
+                let function_id = self.lower_lambda_function(
+                    state.file,
+                    parameters,
+                    body,
+                    &function,
+                    expression.span,
+                )?;
+                let value_type = self.expression_ir_type(state, expression)?;
+                Ok(self.append(
+                    state,
+                    Operation::FunctionAddress {
+                        function: function_id,
+                    },
+                    value_type,
+                ))
+            }
             ExpressionKind::Try(inner) => self.lower_try(state, inner, expression),
             ExpressionKind::Parenthesized(inner) => self.lower_expression(state, inner),
             ExpressionKind::ValueLiteral { fields, .. } => {

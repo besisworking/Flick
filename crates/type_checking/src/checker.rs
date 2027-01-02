@@ -202,6 +202,8 @@ pub(crate) struct Checker<'a> {
     /// Неявное расширение без потерь (синтаксис 1.2): место выражения → целевой примитив.
     /// Lowering вставляет `Convert Exact` там, где узкое значение идёт в широкий тип.
     pub(crate) widening_conversions: BTreeMap<Location, Primitive>,
+    /// Лямбда (место) → захваченные локальные символы.
+    pub(crate) lambda_captures: BTreeMap<Location, Vec<SymbolId>>,
     pub(crate) library: LibraryTypes,
     /// Типы локальных имён: параметров, переменных, переменных циклов и шаблонов.
     pub(crate) local_types: HashMap<SymbolId, Type>,
@@ -284,6 +286,7 @@ impl<'a> Checker<'a> {
             temporary_texts: BTreeSet::new(),
             zero_filled_arrays: BTreeSet::new(),
             widening_conversions: BTreeMap::new(),
+            lambda_captures: BTreeMap::new(),
             library: LibraryTypes::default(),
             local_types: HashMap::new(),
             local_access: HashMap::new(),
@@ -712,6 +715,7 @@ impl<'a> Checker<'a> {
             try_wrappings: self.try_wrappings,
             zero_filled_arrays: self.zero_filled_arrays,
             widening_conversions: self.widening_conversions,
+            lambda_captures: self.lambda_captures,
             type_parameter_names: self.type_parameter_names,
             struct_fields: self.struct_fields,
             field_defaults: self.field_defaults,

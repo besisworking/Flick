@@ -9,8 +9,8 @@ use diagnostics::codes;
 use name_resolution::{Resolution, SymbolId, SymbolKind};
 use source_files::Span;
 use syntax_tree::{
-    Argument, BinaryOperator, Expression, ExpressionKind, Name, TemplatePart, TypeReference,
-    UnaryOperator,
+    Argument, BinaryOperator, Expression, ExpressionKind, MatchArmBody, Name, StatementKind,
+    TemplatePart, TypeReference, UnaryOperator,
 };
 
 use crate::checker::{Checker, FieldInfo};
@@ -341,7 +341,202 @@ impl Checker<'_> {
             syntax_tree::LambdaBody::Block(block) => self.check_block(block),
         }
         self.current_return_type = saved_return;
+        // Захват: свободные имена тела — внешние локальные (не параметры лямбды).
+        let parameter_symbols: std::collections::HashSet<SymbolId> = parameters
+            .iter()
+            .filter_map(|parameter| self.symbol_at(parameter.span))
+            .collect();
+        let mut captures = Vec::new();
+        match body {
+            syntax_tree::LambdaBody::Expression(expression) => {
+                self.collect_captures(expression, &parameter_symbols, &mut captures);
+            }
+            syntax_tree::LambdaBody::Block(block) => {
+                self.collect_captures_block(block, &parameter_symbols, &mut captures);
+            }
+        }
+        self.lambda_captures.insert(self.location(span), captures);
         expected.cloned().unwrap_or(Type::Error)
+    }
+
+    /// Свободные локальные имена выражения (захват лямбды): локальные символы вне `parameters`.
+    fn collect_captures(
+        &mut self,
+        expression: &Expression,
+        parameters: &std::collections::HashSet<SymbolId>,
+        captures: &mut Vec<SymbolId>,
+    ) {
+        match &expression.kind {
+            ExpressionKind::Name(name) => {
+                if let Some(symbol) = self.symbol_at(name.span)
+                    && self.symbol_kind(symbol).is_local()
+                    && !parameters.contains(&symbol)
+                    && !captures.contains(&symbol)
+                {
+                    captures.push(symbol);
+                }
+            }
+            ExpressionKind::This => {
+                if let Some(Resolution::Reference(symbol)) = self.resolution(expression.span)
+                    && !parameters.contains(symbol)
+                    && !captures.contains(symbol)
+                {
+                    captures.push(*symbol);
+                }
+            }
+            ExpressionKind::Member { object, .. } => {
+                self.collect_captures(object, parameters, captures);
+            }
+            ExpressionKind::Index { object, index } => {
+                self.collect_captures(object, parameters, captures);
+                self.collect_captures(index, parameters, captures);
+            }
+            ExpressionKind::Call {
+                callee, arguments, ..
+            } => {
+                self.collect_captures(callee, parameters, captures);
+                for argument in arguments {
+                    self.collect_captures(&argument.value, parameters, captures);
+                }
+            }
+            ExpressionKind::Unary { operand, .. } => {
+                self.collect_captures(operand, parameters, captures);
+            }
+            ExpressionKind::Binary { left, right, .. } => {
+                self.collect_captures(left, parameters, captures);
+                self.collect_captures(right, parameters, captures);
+            }
+            ExpressionKind::Conditional {
+                condition,
+                when_true,
+                when_false,
+            } => {
+                self.collect_captures(condition, parameters, captures);
+                self.collect_captures(when_true, parameters, captures);
+                self.collect_captures(when_false, parameters, captures);
+            }
+            ExpressionKind::Try(inner) | ExpressionKind::Parenthesized(inner) => {
+                self.collect_captures(inner, parameters, captures);
+            }
+            ExpressionKind::ValueLiteral { fields, .. } => {
+                for field in fields {
+                    self.collect_captures(&field.value, parameters, captures);
+                }
+            }
+            ExpressionKind::Success(value) => {
+                if let Some(value) = value {
+                    self.collect_captures(value, parameters, captures);
+                }
+            }
+            ExpressionKind::Failure(value) => {
+                self.collect_captures(value, parameters, captures);
+            }
+            ExpressionKind::ArrayLiteral(elements) => {
+                for element in elements {
+                    self.collect_captures(element, parameters, captures);
+                }
+            }
+            ExpressionKind::TextTemplate(parts) => {
+                for value in ExpressionKind::template_values(parts) {
+                    self.collect_captures(value, parameters, captures);
+                }
+            }
+            ExpressionKind::Match(match_expression) => {
+                for scrutinee in &match_expression.scrutinees {
+                    self.collect_captures(scrutinee, parameters, captures);
+                }
+                for arm in &match_expression.arms {
+                    if let Some(guard) = &arm.guard {
+                        self.collect_captures(guard, parameters, captures);
+                    }
+                    match &arm.body {
+                        MatchArmBody::Expression(expression) => {
+                            self.collect_captures(expression, parameters, captures);
+                        }
+                        MatchArmBody::Block(block) => {
+                            self.collect_captures_block(block, parameters, captures);
+                        }
+                    }
+                }
+            }
+            ExpressionKind::Lambda { body, .. } => match body.as_ref() {
+                syntax_tree::LambdaBody::Expression(expression) => {
+                    self.collect_captures(expression, parameters, captures);
+                }
+                syntax_tree::LambdaBody::Block(block) => {
+                    self.collect_captures_block(block, parameters, captures);
+                }
+            },
+            ExpressionKind::IntegerLiteral(_)
+            | ExpressionKind::FloatLiteral(_)
+            | ExpressionKind::StringLiteral(_)
+            | ExpressionKind::BooleanLiteral(_) => {}
+        }
+    }
+
+    /// Захват в блоке тела лямбды: локальные объявления блока — не захват.
+    fn collect_captures_block(
+        &mut self,
+        block: &syntax_tree::Block,
+        parameters: &std::collections::HashSet<SymbolId>,
+        captures: &mut Vec<SymbolId>,
+    ) {
+        let mut inside = parameters.clone();
+        for statement in &block.statements {
+            match &statement.kind {
+                StatementKind::VariableDeclaration(declaration) => {
+                    self.collect_captures(&declaration.initializer, &inside, captures);
+                    if let Some(symbol) = self.symbol_at(declaration.name.span) {
+                        inside.insert(symbol);
+                    }
+                }
+                StatementKind::Assignment { target, value, .. } => {
+                    self.collect_captures(target, &inside, captures);
+                    self.collect_captures(value, &inside, captures);
+                }
+                StatementKind::Expression(expression) => {
+                    self.collect_captures(expression, &inside, captures);
+                }
+                StatementKind::If(if_statement) => {
+                    self.collect_captures(&if_statement.condition, &inside, captures);
+                    self.collect_captures_block(&if_statement.then_block, &inside, captures);
+                    match &if_statement.else_branch {
+                        Some(syntax_tree::ElseBranch::Block(block)) => {
+                            self.collect_captures_block(block, &inside, captures);
+                        }
+                        Some(syntax_tree::ElseBranch::If(inner)) => {
+                            self.collect_captures(&inner.condition, &inside, captures);
+                            self.collect_captures_block(&inner.then_block, &inside, captures);
+                        }
+                        None => {}
+                    }
+                }
+                StatementKind::For(for_statement) => {
+                    self.collect_captures(&for_statement.iterable, &inside, captures);
+                    let mut body_inside = inside.clone();
+                    if let Some(symbol) = self.symbol_at(for_statement.variable.name.span) {
+                        body_inside.insert(symbol);
+                    }
+                    self.collect_captures_block(&for_statement.body, &body_inside, captures);
+                }
+                StatementKind::While(while_statement) => {
+                    self.collect_captures(&while_statement.condition, &inside, captures);
+                    self.collect_captures_block(&while_statement.body, &inside, captures);
+                }
+                StatementKind::Loop(block)
+                | StatementKind::Hardware(block)
+                | StatementKind::Parallel(block) => {
+                    self.collect_captures_block(block, &inside, captures);
+                }
+                StatementKind::Region(region) => {
+                    self.collect_captures_block(&region.body, &inside, captures);
+                }
+                StatementKind::Return(Some(expression)) => {
+                    self.collect_captures(expression, &inside, captures);
+                }
+                _ => {}
+            }
+        }
     }
 
     // ----- Литералы -----

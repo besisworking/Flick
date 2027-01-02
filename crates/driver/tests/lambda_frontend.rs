@@ -53,14 +53,35 @@ fn lambda_outside_a_call_is_rejected() {
 }
 
 #[test]
-fn lambda_lowering_is_a_clear_not_yet() {
-    let program = "module lam\n\nimport standard.collections.SortBy\n\npublic function void SortThem(exclusive Array<int32> values)\n{\n    SortBy(values, (a, b) => a < b)\n}\n";
+fn capturing_lambda_lowering_is_a_clear_not_yet() {
+    // Лямбда без захвата уже исполняется; захватывающая требует разворачивания (продолжение).
+    let program = "module lam\n\nimport standard.collections.SortBy\n\npublic function void Near(exclusive Array<int32> values, int32 limit)\n{\n    SortBy(values, (a, b) => a + b < limit)\n}\n";
     let folder = program_folder("lower", program);
     let (_, errors, status) = run_flick(&folder, &["ir"]);
     let _ = std::fs::remove_dir_all(&folder);
     assert_ne!(status, 0);
     assert!(
-        errors.contains("lambda lowering is not implemented yet"),
+        errors.contains("capturing lambda lowering is not implemented yet"),
         "{errors}"
     );
+}
+
+#[test]
+fn lambda_without_capture_lowers_and_runs() {
+    let program = "module lam\n\nrealtime function int32 Apply(int32 x, realtime function int32(int32) f)\n{\n    return f(x)\n}\n\npublic function int32 Check()\n{\n    return Apply(5, (a) => a * 2)\n}\n";
+    let folder = program_folder("run", program);
+    let output = Command::new(env!("CARGO_BIN_EXE_flick"))
+        .args(["run"])
+        .arg(&folder)
+        .arg("lam.Check")
+        .output()
+        .expect("flick запускается");
+    let _ = std::fs::remove_dir_all(&folder);
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+    assert!(shown.contains("10"), "{shown}");
 }
