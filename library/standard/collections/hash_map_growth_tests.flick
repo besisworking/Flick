@@ -1,0 +1,98 @@
+module standard.collections
+
+// Проверки роста хеш-таблицы: `flick test library/standard`.
+
+test MapGrowsAndKeepsPairs
+{
+    region frame capacity 65536
+    {
+        var map = try HashMap.Create(frame, 2, index{0}, index{0})
+        for (let number in index{0}..index{5})
+        {
+            try map.Add(frame, number, number * 100)
+        }
+        Test.ExpectEqual(map.Count(), 5)
+        // 2 → 4 → 8: рост удваивает ёмкость.
+        Test.ExpectEqual(map.Capacity(), 8)
+        for (let number in index{0}..index{5})
+        {
+            match (map.Get(number))
+            {
+                Some(value) => Test.ExpectEqual(value, number * 100)
+                None => Test.Expect(false)
+            }
+        }
+        Test.Expect(!map.Contains(99))
+    }
+}
+
+test MapAddReplacesValue
+{
+    region frame capacity 4096
+    {
+        var map = try HashMap.Create(frame, 2, index{0}, index{0})
+        try map.Add(frame, 7, 1)
+        try map.Add(frame, 7, 2)
+        Test.ExpectEqual(map.Count(), 1)
+        match (map.Get(7))
+        {
+            Some(value) => Test.ExpectEqual(value, 2)
+            None => Test.Expect(false)
+        }
+    }
+}
+
+test MapGrowsWithTextKeys
+{
+    region frame capacity 65536
+    {
+        var map = try HashMap.Create(frame, 2, "", 0)
+        try map.Add(frame, "alpha", 1)
+        try map.Add(frame, "beta", 2)
+        try map.Add(frame, "gamma", 3)
+        try map.Add(frame, "delta", 4)
+        Test.ExpectEqual(map.Count(), 4)
+        match (map.Get("gamma"))
+        {
+            Some(value) => Test.ExpectEqual(value, 3)
+            None => Test.Expect(false)
+        }
+        match (map.Get("alpha"))
+        {
+            Some(value) => Test.ExpectEqual(value, 1)
+            None => Test.Expect(false)
+        }
+    }
+}
+
+test MapGrowthReportsRegionFull
+{
+    // Маленький регион: на новый блок места не находится — явный отказ, таблица цела.
+    region frame capacity 256
+    {
+        var map = try HashMap.Create(frame, 2, index{0}, index{0})
+        try map.Add(frame, 1, 10)
+        try map.Add(frame, 2, 20)
+        var failed = false
+        for (let number in index{3}..index{40})
+        {
+            match (map.Add(frame, number, number))
+            {
+                Ok(_) =>
+                {
+                }
+                Error(MemoryError.RegionFull) =>
+                {
+                    failed = true
+                    break
+                }
+            }
+        }
+        Test.Expect(failed)
+        match (map.Get(1))
+        {
+            Some(value) => Test.ExpectEqual(value, 10)
+            None => Test.Expect(false)
+        }
+    }
+}
