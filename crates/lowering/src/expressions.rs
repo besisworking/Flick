@@ -2616,19 +2616,24 @@ impl Lowerer<'_> {
             return Ok(self.constant(state, Constant::Unit, IrType::Unit));
         }
         if name == "Print" || name == "PrintLine" {
-            let value = match arguments.first() {
-                Some(argument) => Some(self.lower_expression(state, &argument.value)?),
-                None => None,
-            };
-            return Ok(self.append(
-                state,
-                Operation::Print {
-                    value,
-                    fraction_digits: None,
-                    newline: name == "PrintLine",
-                },
-                IrType::Unit,
-            ));
+            match arguments.first() {
+                Some(argument) => {
+                    let value = self.lower_expression(state, &argument.value)?;
+                    self.lower_print_value(state, value, None, name == "PrintLine")?;
+                }
+                None => {
+                    self.append(
+                        state,
+                        Operation::Print {
+                            value: None,
+                            fraction_digits: None,
+                            newline: true,
+                        },
+                        IrType::Unit,
+                    );
+                }
+            }
+            return Ok(self.constant(state, Constant::Unit, IrType::Unit));
         }
         if let SymbolKind::Method { owner } = self.program.symbol(method).kind
             && self.program.symbol(owner).location.is_none()

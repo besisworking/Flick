@@ -843,6 +843,52 @@ fn capturing_lambda_with_exclusive_parameter_changes_elements() {
 }
 
 #[test]
+fn printing_composite_values_runs_on_every_executor() {
+    let module = compile_one(&[
+        "struct Point",
+        "{",
+        "    int32 x",
+        "    int32 y",
+        "}",
+        "enum Shape",
+        "{",
+        "    Circle(float32)",
+        "    Rect(Point, Point)",
+        "    Empty",
+        "}",
+        "may_block function int32 Show(shared Region frame, Point point, Shape shape)",
+        "{",
+        "    var values = match (frame.NewArray(3, 0))",
+        "    {",
+        "        Ok(created) => created",
+        "        Error(_) => return -1",
+        "    }",
+        "    values[1] = 9",
+        "    Console.PrintLine(point)",
+        "    Console.PrintLine(shape)",
+        "    Console.PrintLine(values)",
+        "    Console.PrintLine(Option.Some(point))",
+        "    return point.x + point.y",
+        "}",
+        "function int32 Check()",
+        "{",
+        "    region frame capacity 4096",
+        "    {",
+        "        return Show(frame, Point{x: 2, y: 3}, Shape.Rect(Point{x: 1, y: 1}, Point{x: 4, y: 4}))",
+        "    }",
+        "}",
+    ]);
+    // Разложение печати исполняется без остановок на всех трёх; ответ — сумма полей.
+    assert_eq!(assert_agreement(&module, "game.Check", &[Vec::new()]), 1);
+    let mut machine = Machine::new(&module);
+    let check = module.function_by_name("game.Check").expect("функция есть");
+    assert_eq!(
+        machine.call(check, Vec::new()).expect("без остановки"),
+        Value::Integer(5)
+    );
+}
+
+#[test]
 fn try_wraps_the_error_into_the_functions_single_variant() {
     let module = compile_one(&[
         "enum FileError",

@@ -2676,7 +2676,7 @@ impl Checker<'_> {
                 let value_type = self.check_expression(&argument.value, None);
                 if !self.is_printable(&value_type) {
                     let message = format!(
-                        "`{callee}` shows numbers, `boolean`, `Text` and vectors, found `{}`",
+                        "`{callee}` shows numbers, `boolean`, `Text`, vectors, structs, enums and arrays, found `{}`",
                         self.describe(&value_type)
                     );
                     self.error(
@@ -2722,7 +2722,7 @@ impl Checker<'_> {
                     .is_some_and(Primitive::is_vector);
                 if is_vector
                     || !self.supports_equality(&actual_type)
-                    || !self.is_printable(&actual_type)
+                    || !self.is_text_value(&actual_type)
                 {
                     let message = format!(
                         "`{callee}` compares numbers, `boolean` and `Text`, found `{}`",
@@ -2865,7 +2865,55 @@ impl Checker<'_> {
 
     /// Можно ли показать значение человеку: число, `boolean`, текст, вектор (и `distinct`
     /// над ними).
+    /// Что можно показать человеку: числа, `boolean`, текст, векторы — и составные значения
+    /// (структуры, перечисления, массивы) из них. Составные печатаются видом литерала Flick
+    /// (разложение на части при переводе). Глубина ограничена: рекурсивные типы не печатаются.
     pub(crate) fn is_printable(&self, value_type: &Type) -> bool {
+        self.printable_within(value_type, 0)
+    }
+
+    fn printable_within(&self, value_type: &Type, depth: usize) -> bool {
+        if value_type.is_error() {
+            return true;
+        }
+        if depth > 16 {
+            return false;
+        }
+        if self.is_text_value(value_type) {
+            return true;
+        }
+        match self.underlying(value_type) {
+            Type::Named { symbol, arguments } => {
+                if Some(symbol) == self.library.array {
+                    return arguments
+                        .first()
+                        .is_some_and(|element| self.printable_within(element, depth + 1));
+                }
+                if let Some(fields) = self.struct_fields.get(&symbol) {
+                    return fields.iter().all(|field| {
+                        let field_type = field.field_type.substitute_parameters(symbol, &arguments);
+                        self.printable_within(&field_type, depth + 1)
+                    });
+                }
+                if let Some(variants) = self.enum_variants.get(&symbol) {
+                    return variants.iter().all(|variant| {
+                        variant.payload.iter().all(|field| {
+                            let field_type =
+                                field.field_type.substitute_parameters(symbol, &arguments);
+                            self.printable_within(&field_type, depth + 1)
+                        })
+                    });
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Что помещается в текст одной командой формата (`frame.TextOf`, `$"…{x}…"`):
+    /// числа, `boolean`, текст, векторы (и `distinct`-тип над ними). Составные значения
+    /// печатает `Console.Print` — разложением на части, без памяти под текст.
+    pub(crate) fn is_text_value(&self, value_type: &Type) -> bool {
         if value_type.is_error() {
             return true;
         }
@@ -2890,7 +2938,7 @@ impl Checker<'_> {
         };
         self.template_allowed_at = Some(argument.value.span);
         let value_type = self.check_expression(&argument.value, None);
-        if !self.is_printable(&value_type) {
+        if !self.is_text_value(&value_type) {
             let message = format!(
                 "`TextOf` shows numbers, `boolean`, `Text` and vectors, found `{}`",
                 self.describe(&value_type)
