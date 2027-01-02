@@ -727,6 +727,12 @@ impl<'a> EffectChecker<'a> {
                     }
                 }
             }
+            ExpressionKind::Lambda { body, .. } => match body.as_ref() {
+                syntax_tree::LambdaBody::Expression(expression) => {
+                    self.walk_expression(expression, context);
+                }
+                syntax_tree::LambdaBody::Block(block) => self.walk_block(block, context),
+            },
         }
     }
 

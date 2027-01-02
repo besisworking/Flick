@@ -267,6 +267,9 @@ impl Checker<'_> {
             ExpressionKind::Match(match_expression) => {
                 self.check_match(match_expression, expected, false)
             }
+            ExpressionKind::Lambda { parameters, body } => {
+                self.lambda(parameters, body, expected, expression.span)
+            }
             ExpressionKind::ArrayLiteral(elements) => {
                 self.array_literal(elements, expected, expression.span)
             }
@@ -279,6 +282,66 @@ impl Checker<'_> {
                 _ => Type::Error,
             },
         }
+    }
+
+    /// Лямбда `(a, b) => тело`: типы параметров — из типа параметра-функции, куда она
+    /// передаётся; тело проверяется как функция с этими параметрами и результатом. Захваченные
+    /// имена тела уже разрешены анализом имён во внешние локальные. Полный вывод эффектов и
+    /// проверка памяти захвата — шаг разворачивания (пакет 3.2, продолжение).
+    fn lambda(
+        &mut self,
+        parameters: &[syntax_tree::Name],
+        body: &syntax_tree::LambdaBody,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let function = match expected.map(|expected| self.underlying(expected)) {
+            Some(Type::Function(function)) => function,
+            _ => {
+                self.error(
+                    codes::INVALID_VALUE_LITERAL,
+                    span,
+                    "a lambda is only an argument to a function parameter".to_string(),
+                    Some("pass it where a function is expected, for example `SortBy(values, (a, b) => a < b)`".to_string()),
+                );
+                return Type::Error;
+            }
+        };
+        if function.parameters.len() != parameters.len() {
+            self.error(
+                codes::INVALID_VALUE_LITERAL,
+                span,
+                format!(
+                    "the function takes {} parameter(s), but the lambda has {}",
+                    function.parameters.len(),
+                    parameters.len()
+                ),
+                None,
+            );
+            return Type::Error;
+        }
+        for (parameter, (passing, parameter_type)) in parameters.iter().zip(&function.parameters) {
+            if let Some(symbol) = self.symbol_at(parameter.span) {
+                self.local_types.insert(symbol, parameter_type.clone());
+                self.local_access.insert(
+                    symbol,
+                    crate::statements::access_for_passing(
+                        *passing,
+                        crate::checker::ReadOnlyReason::SharedParameter,
+                    ),
+                );
+            }
+        }
+        let saved_return = self.current_return_type.clone();
+        self.current_return_type = function.return_type.clone();
+        match body {
+            syntax_tree::LambdaBody::Expression(expression) => {
+                self.check_expression_against(expression, &function.return_type);
+            }
+            syntax_tree::LambdaBody::Block(block) => self.check_block(block),
+        }
+        self.current_return_type = saved_return;
+        expected.cloned().unwrap_or(Type::Error)
     }
 
     // ----- Литералы -----

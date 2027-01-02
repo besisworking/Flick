@@ -229,6 +229,10 @@ impl Lowerer<'_> {
                 when_true,
                 when_false,
             } => self.lower_conditional(state, condition, when_true, when_false, expression),
+            ExpressionKind::Lambda { .. } => unsupported(
+                expression.span,
+                "lambda lowering is not implemented yet (package 3.2 continues)",
+            ),
             ExpressionKind::Try(inner) => self.lower_try(state, inner, expression),
             ExpressionKind::Parenthesized(inner) => self.lower_expression(state, inner),
             ExpressionKind::ValueLiteral { fields, .. } => {

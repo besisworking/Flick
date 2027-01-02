@@ -659,6 +659,19 @@ pub enum ExpressionKind {
     /// `$"Счёт: {score} из {total}"`: текст со значениями. Куски текста хранятся как
     /// написаны (с `\n` и другими; `{{` и `}}` — уже одной скобкой), между ними — выражения.
     TextTemplate(Vec<TemplatePart>),
+    /// `(a, b) => выражение` или `(a, b) => { … }`: лямбда без сохранения (волна 3).
+    /// Пишется только аргументом параметра-функции; типы параметров — из её типа.
+    Lambda {
+        parameters: Vec<Name>,
+        body: Box<LambdaBody>,
+    },
+}
+
+/// Тело лямбды: выражение или блок (с `return`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LambdaBody {
+    Expression(Expression),
+    Block(Block),
 }
 
 /// Часть текста со значениями.

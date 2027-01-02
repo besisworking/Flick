@@ -996,6 +996,16 @@ impl<'a> FunctionChecker<'a> {
             ExpressionKind::Match(match_expression) => {
                 self.match_origins(match_expression, regions)
             }
+            ExpressionKind::Lambda { body, .. } => {
+                // Значение-лямбда само данных региона не держит; тело обходится.
+                match body.as_ref() {
+                    syntax_tree::LambdaBody::Expression(expression) => {
+                        self.origins_of(expression, regions);
+                    }
+                    syntax_tree::LambdaBody::Block(block) => self.walk_block(block, regions),
+                }
+                BTreeSet::new()
+            }
             ExpressionKind::ArrayLiteral(elements) => {
                 for element in elements {
                     self.origins_of(element, regions);

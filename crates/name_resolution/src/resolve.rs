@@ -498,6 +498,21 @@ impl Resolver<'_> {
                 }
             }
             ExpressionKind::Match(match_expression) => self.resolve_match(match_expression),
+            ExpressionKind::Lambda { parameters, body } => {
+                // Параметры лямбды — новая область; свободные имена тела видят внешние
+                // локальные (захват). Типы параметров задаст проверка типов.
+                self.push_scope();
+                for parameter in parameters {
+                    self.declare_local(parameter, SymbolKind::Parameter, true);
+                }
+                match body.as_ref() {
+                    syntax_tree::LambdaBody::Expression(expression) => {
+                        self.resolve_expression(expression);
+                    }
+                    syntax_tree::LambdaBody::Block(block) => self.resolve_block(block),
+                }
+                self.pop_scope();
+            }
             ExpressionKind::This => self.resolve_this(expression.span),
         }
     }

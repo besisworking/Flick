@@ -454,6 +454,38 @@ impl Parser<'_> {
         })
     }
 
+    /// Пробный разбор лямбды `(a, b) => тело` (текущий токен — `(`). `None`, если это не
+    /// лямбда (нет `=>` после списка параметров) — тогда разбирается как скобочное выражение.
+    fn try_parse_lambda(&mut self) -> ParseResult<Option<ExpressionKind>> {
+        self.advance(); // `(`
+        let parameters = self.with_newlines_ignored(|parser| {
+            let mut parameters = Vec::new();
+            if !parser.at(TokenKind::RightParenthesis) {
+                loop {
+                    parameters.push(parser.expect_identifier()?);
+                    if parser.eat(TokenKind::Comma).is_none() {
+                        break;
+                    }
+                }
+            }
+            parser.expect(TokenKind::RightParenthesis, "`)`")?;
+            Ok(parameters)
+        })?;
+        if self.eat(TokenKind::FatArrow).is_none() {
+            return Ok(None);
+        }
+        self.skip_line_breaks();
+        let body = if self.at(TokenKind::LeftBrace) {
+            syntax_tree::LambdaBody::Block(self.parse_block()?)
+        } else {
+            syntax_tree::LambdaBody::Expression(self.parse_expression()?)
+        };
+        Ok(Some(ExpressionKind::Lambda {
+            parameters,
+            body: Box::new(body),
+        }))
+    }
+
     // ----- Простые выражения -----
 
     fn parse_primary_expression(&mut self) -> ParseResult<Expression> {
@@ -494,13 +526,18 @@ impl Parser<'_> {
                 ExpressionKind::Name(self.name_from_token(token))
             }
             TokenKind::LeftParenthesis => {
-                self.advance();
-                let inner = self.with_newlines_ignored(|parser| {
-                    let inner = parser.parse_expression()?;
-                    parser.expect(TokenKind::RightParenthesis, "`)`")?;
-                    Ok(inner)
-                })?;
-                ExpressionKind::Parenthesized(Box::new(inner))
+                // `(a, b) => …` — лямбда; иначе `(выражение)` — скобки.
+                if let Some(lambda) = self.speculate(|parser| parser.try_parse_lambda()) {
+                    lambda
+                } else {
+                    self.advance();
+                    let inner = self.with_newlines_ignored(|parser| {
+                        let inner = parser.parse_expression()?;
+                        parser.expect(TokenKind::RightParenthesis, "`)`")?;
+                        Ok(inner)
+                    })?;
+                    ExpressionKind::Parenthesized(Box::new(inner))
+                }
             }
             TokenKind::Keyword(Keyword::Ok) => {
                 self.advance();

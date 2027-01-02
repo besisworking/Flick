@@ -1082,7 +1082,7 @@ impl Checker<'_> {
 }
 
 /// `exclusive` и `owned` значения можно менять, `shared` (по умолчанию) — нельзя.
-fn access_for_passing(passing: Option<PassingMode>, reason: ReadOnlyReason) -> Access {
+pub(crate) fn access_for_passing(passing: Option<PassingMode>, reason: ReadOnlyReason) -> Access {
     match passing {
         Some(PassingMode::Exclusive | PassingMode::Owned) => Access::Changeable,
         Some(PassingMode::Shared) | None => Access::ReadOnly(reason),

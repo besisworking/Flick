@@ -175,6 +175,14 @@ pub fn render_expression(expression: &Expression) -> String {
             rendered.push('"');
             rendered
         }
+        ExpressionKind::Lambda { parameters, body } => {
+            let names: Vec<&str> = parameters.iter().map(|name| name.text.as_str()).collect();
+            let body = match body.as_ref() {
+                LambdaBody::Expression(expression) => render_top_level(expression),
+                LambdaBody::Block(_) => "{...}".to_string(),
+            };
+            format!("({}) => {}", names.join(", "), body)
+        }
     }
 }
 

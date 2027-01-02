@@ -707,6 +707,10 @@ impl Walker<'_> {
                     }
                 }
             }
+            ExpressionKind::Lambda { body, .. } => match body.as_ref() {
+                syntax_tree::LambdaBody::Expression(value) => self.expression(value),
+                syntax_tree::LambdaBody::Block(block) => self.block(block),
+            },
             ExpressionKind::Success(None)
             | ExpressionKind::Name(_)
             | ExpressionKind::This

@@ -557,6 +557,14 @@ impl EffectChecker<'_> {
                     }
                 }
             }
+            ExpressionKind::Lambda { body, .. } => match body.as_ref() {
+                syntax_tree::LambdaBody::Expression(value) => {
+                    self.gpu_expression(file, value, walk, name, found);
+                }
+                syntax_tree::LambdaBody::Block(block) => {
+                    self.gpu_block(file, block, walk, name, found);
+                }
+            },
             ExpressionKind::IntegerLiteral(_)
             | ExpressionKind::FloatLiteral(_)
             | ExpressionKind::StringLiteral(_)

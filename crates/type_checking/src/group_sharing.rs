@@ -403,6 +403,7 @@ impl Checker<'_> {
             | ExpressionKind::Success(_)
             | ExpressionKind::Failure(_)
             | ExpressionKind::Match(_)
+            | ExpressionKind::Lambda { .. }
             | ExpressionKind::ArrayLiteral(_) => false,
         }
     }

@@ -696,6 +696,12 @@ impl Checker<'_> {
                 self.record_cleanup(walk, CleanupPlace::Exit, expression.span, owners);
             }
             ExpressionKind::Parenthesized(inner) => self.walk_expression(walk, inner, takes),
+            ExpressionKind::Lambda { body, .. } => match body.as_ref() {
+                syntax_tree::LambdaBody::Expression(expression) => {
+                    self.walk_expression(walk, expression, false);
+                }
+                syntax_tree::LambdaBody::Block(block) => self.walk_block(walk, block),
+            },
             ExpressionKind::ValueLiteral { fields, .. } => {
                 let mut given: Option<Span> = None;
                 for field in fields {
