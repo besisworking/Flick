@@ -722,6 +722,40 @@ impl FunctionVerifier<'_> {
                     );
                 }
             }
+            Operation::RegionGrowArray {
+                region,
+                array,
+                count,
+                initial,
+                result,
+            } => {
+                self.expect_type(*region, &IrType::Region, "the region");
+                self.expect_type(
+                    *count,
+                    &IrType::Integer(crate::IntegerType::INDEX),
+                    "the count",
+                );
+                self.expect_result(&result_type, &IrType::Enum(*result));
+                let array_type = self.function.value_type(*array).clone();
+                if let IrType::Array(element) = &array_type {
+                    self.expect_type(*initial, element, "the filler");
+                } else {
+                    self.error(format!("v{} is not an array", array.0));
+                }
+                let ok_payload = self.module.enums.get(result.0).and_then(|layout| {
+                    layout
+                        .variants
+                        .iter()
+                        .find(|variant| variant.name == "Ok")
+                        .and_then(|variant| variant.payload.first().cloned())
+                });
+                if ok_payload.as_ref() != Some(&array_type) {
+                    self.error(
+                        "`region_grow_array` must give `Result<Array<T>, MemoryError>` for its array"
+                            .to_string(),
+                    );
+                }
+            }
             Operation::AtomicLoad { pointer, .. } => match self.value_type(*pointer).pointee() {
                 Some(cell) => {
                     let cell = cell.clone();

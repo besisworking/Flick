@@ -1,0 +1,116 @@
+module standard.collections
+
+/// Растущий список в регионе: элементы лежат подряд, `Add` кладёт в конец. Когда места
+/// нет, список растёт: если его массив — последнее выделение региона, он продлевается
+/// на месте (`frame.GrowArray`), иначе выделяется новый блок вдвое больше и элементы
+/// копируются (старый блок остаётся занятым до конца региона). Регион передаётся в `Add`:
+/// выделение памяти видно в вызове. Для частиц, снарядов, найденных объектов кадра.
+public struct List<T>
+{
+    Array<T> slots
+    index count
+    T filler
+}
+
+extend List<T>
+{
+    /// Пустой список на `capacity` элементов в регионе `frame`. `filler` заполняет свободные
+    /// места и новые места при росте (его никто не прочитает).
+    public function Result<List<T>, MemoryError> Create(
+        shared Region frame,
+        index capacity,
+        T filler
+    )
+    {
+        let slots = try frame.NewArray(capacity, filler)
+        return ok(List<T>{slots: slots, count: 0, filler: filler})
+    }
+
+    /// Сколько элементов сейчас лежит.
+    public realtime function index Count(this)
+    {
+        return this.count
+    }
+
+    /// Сколько элементов помещается без роста.
+    public realtime function index Capacity(this)
+    {
+        return this.slots.count
+    }
+
+    public realtime function boolean IsEmpty(this)
+    {
+        return this.count == 0
+    }
+
+    /// Все элементы — срез, по которому можно пройти `for` (и менять элементы через
+    /// `for (exclusive ...)`, если список изменяемый).
+    public realtime function Array<T> Items(this)
+    {
+        return this.slots[0..this.count]
+    }
+
+    /// Элемент по номеру; номер за пределами списка останавливает программу.
+    public realtime function T At(this, index position)
+    {
+        return this.slots[0..this.count][position]
+    }
+
+    /// Кладёт в конец; когда места нет, массив растёт (на месте, если он — последнее
+    /// выделение региона, иначе новый блок вдвое больше). `MemoryError.RegionFull` —
+    /// в регионе не хватило места даже на новый блок.
+    public realtime function Result<void, MemoryError> Add(
+        exclusive this,
+        shared Region frame,
+        T value
+    )
+    {
+        if (this.count == this.slots.count)
+        {
+            let doubled = this.slots.count * 2
+            let wanted = doubled < 4 ? index{4} : doubled
+            match (frame.GrowArray(this.slots, wanted, this.filler))
+            {
+                Ok(bigger) => this.slots = bigger
+                Error(_) =>
+                {
+                    var bigger = try frame.NewArray(wanted, this.filler)
+                    for (let position in 0..this.count)
+                    {
+                        bigger[position] = this.slots[position]
+                    }
+                    this.slots = bigger
+                }
+            }
+        }
+        this.slots[this.count] = value
+        this.count += 1
+        return ok()
+    }
+
+    /// Убирает последний элемент; `None`, если список пуст.
+    public realtime function Option<T> RemoveLast(exclusive this)
+    {
+        if (this.count == 0)
+        {
+            return Option.None
+        }
+        this.count -= 1
+        return Option.Some(this.slots[this.count])
+    }
+
+    /// Убирает элемент по номеру за постоянное время: на его место встаёт последний.
+    /// Порядок элементов меняется — для частиц и снарядов это неважно.
+    public realtime function T RemoveBySwap(exclusive this, index position)
+    {
+        let removed = this.slots[0..this.count][position]
+        this.count -= 1
+        this.slots[position] = this.slots[this.count]
+        return removed
+    }
+
+    public realtime function void Clear(exclusive this)
+    {
+        this.count = 0
+    }
+}

@@ -1,0 +1,111 @@
+module standard.collections
+
+// Проверки растущего списка: `flick test library/standard`.
+
+test ListGrowsAndKeepsElements
+{
+    region frame capacity 4096
+    {
+        var list = try List.Create(frame, 2, index{0})
+        Test.Expect(list.IsEmpty())
+        for (let number in index{0}..index{5})
+        {
+            try list.Add(frame, number * 10)
+        }
+        Test.ExpectEqual(list.Count(), 5)
+        // 2 → 4 → 8: рост удваивает ёмкость.
+        Test.ExpectEqual(list.Capacity(), 8)
+        for (let position in index{0}..index{5})
+        {
+            Test.ExpectEqual(list.At(position), position * 10)
+        }
+        var sum = index{0}
+        for (let value in list.Items())
+        {
+            sum += value
+        }
+        Test.ExpectEqual(sum, 100)
+    }
+}
+
+test ListGrowsWithNewBlockWhenNotLast
+{
+    region frame capacity 4096
+    {
+        var list = try List.Create(frame, 1, index{0})
+        try list.Add(frame, 7)
+        // Массив после списка: список больше не последнее выделение региона,
+        // рост идёт новым блоком с копированием элементов.
+        var tail = try frame.NewArray(4, 0)
+        for (let number in index{1}..index{6})
+        {
+            try list.Add(frame, number * 10)
+        }
+        Test.ExpectEqual(list.Count(), 6)
+        Test.ExpectEqual(list.At(0), 7)
+        for (let position in index{1}..index{6})
+        {
+            Test.ExpectEqual(list.At(position), position * 10)
+        }
+        tail[0] = 1
+        Test.ExpectEqual(tail[0], 1)
+    }
+}
+
+test ListGrowsFromEmptyCapacity
+{
+    region frame capacity 4096
+    {
+        var list = try List.Create(frame, 0, index{0})
+        try list.Add(frame, 3)
+        try list.Add(frame, 4)
+        Test.ExpectEqual(list.Count(), 2)
+        Test.ExpectEqual(list.At(0), 3)
+        Test.ExpectEqual(list.At(1), 4)
+    }
+}
+
+test ListRemoveAndClear
+{
+    region frame capacity 4096
+    {
+        var list = try List.Create(frame, 4, index{0})
+        try list.Add(frame, 1)
+        try list.Add(frame, 2)
+        try list.Add(frame, 3)
+        match (list.RemoveLast())
+        {
+            Some(value) => Test.ExpectEqual(value, 3)
+            None => Test.Expect(false)
+        }
+        Test.ExpectEqual(list.RemoveBySwap(0), 1)
+        Test.ExpectEqual(list.Count(), 1)
+        Test.ExpectEqual(list.At(0), 2)
+        list.Clear()
+        Test.Expect(list.IsEmpty())
+        match (list.RemoveLast())
+        {
+            Some(_) => Test.Expect(false)
+            None => Test.Expect(true)
+        }
+    }
+}
+
+test ListReportsRegionFull
+{
+    // 64 байта: 8 чисел `index` помещаются (рост 4 → 8), на 9-е место не находится.
+    region frame capacity 64
+    {
+        var list = try List.Create(frame, 4, index{0})
+        for (let number in index{0}..index{8})
+        {
+            try list.Add(frame, number)
+        }
+        match (list.Add(frame, 9))
+        {
+            Ok(_) => Test.Expect(false)
+            Error(MemoryError.RegionFull) => Test.Expect(true)
+        }
+        Test.ExpectEqual(list.Count(), 8)
+    }
+}

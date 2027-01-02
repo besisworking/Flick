@@ -1889,7 +1889,7 @@ impl Checker<'_> {
                     },
                 });
             }
-            "NewArray" | "CopyOf" | "NewAtomic" | "NewColumns" => {}
+            "NewArray" | "CopyOf" | "NewAtomic" | "NewColumns" | "GrowArray" => {}
             _ => return None,
         }
         let element_parameter = TypeParameter {
@@ -1915,6 +1915,14 @@ impl Checker<'_> {
             // исходный массив — постоянная таблица.
             parameters: if self.symbol_name(method) == "CopyOf" {
                 vec![FieldInfo::new(Some("array".to_string()), array.clone())]
+            } else if self.symbol_name(method) == "GrowArray" {
+                // `frame.GrowArray(array, count, filler)`: продлить на месте, если массив —
+                // последнее выделение региона; новые элементы — копии `filler`.
+                vec![
+                    FieldInfo::new(Some("array".to_string()), array.clone()),
+                    FieldInfo::new(Some("count".to_string()), Type::index()),
+                    FieldInfo::new(Some("filler".to_string()), element.clone()),
+                ]
             } else if self.symbol_name(method) == "NewAtomic" {
                 vec![FieldInfo::new(Some("initial".to_string()), element.clone())]
             } else {

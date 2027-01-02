@@ -343,6 +343,15 @@ fn render_operation(module: &Module, operation: &Operation) -> String {
         Operation::RegionCopyArray { region, array, .. } => {
             format!("region_copy_array v{}, v{}", region.0, array.0)
         }
+        Operation::RegionGrowArray {
+            region,
+            array,
+            count,
+            ..
+        } => format!(
+            "region_grow_array v{}, v{}, v{}",
+            region.0, array.0, count.0
+        ),
         Operation::Call {
             function,
             arguments,
