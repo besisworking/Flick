@@ -876,3 +876,99 @@ fn textures_follow_the_own_point_rule() {
         ]
     );
 }
+
+#[test]
+fn lambda_effects_must_fit_the_parameter() {
+    // Ожидание в лямбде для realtime-параметра — ошибка, даже если вызывающий может ждать.
+    assert_eq!(
+        short(messages_of(&[
+            "realtime function int32 Apply(int32 x, realtime function int32(int32) f)",
+            "{",
+            "    return f(x)",
+            "}",
+            "may_block function int32 Caller()",
+            "{",
+            "    return Apply(5, (a) => {",
+            "        Console.PrintLine(a)",
+            "        return a",
+            "    })",
+            "}",
+        ])),
+        vec![
+            "error: a lambda for a `realtime` parameter cannot call `Console.PrintLine`: it may block",
+        ]
+    );
+}
+
+#[test]
+fn lambda_for_realtime_parameter_needs_bounded_loops() {
+    // Вызывающий не realtime, но параметр обещает ограниченное время: предел обязателен.
+    assert_eq!(
+        short(messages_of(&[
+            "realtime function int32 Apply(int32 x, realtime function int32(int32) f)",
+            "{",
+            "    return f(x)",
+            "}",
+            "function int32 Caller()",
+            "{",
+            "    return Apply(5, (a) => {",
+            "        var total = a",
+            "        while (total > 0)",
+            "        {",
+            "            total -= 1",
+            "        }",
+            "        return total",
+            "    })",
+            "}",
+        ])),
+        vec!["error: `while` in `realtime` code needs `maximum_iterations`"]
+    );
+}
+
+#[test]
+fn blocking_lambda_lifts_may_block_to_the_caller() {
+    // Лямбда ждёт внутри вызова: ожидание видно и у вызывающего (подъём эффекта).
+    let messages = short(messages_of(&[
+        "may_block function int32 Apply(int32 x, may_block function int32(int32) f)",
+        "{",
+        "    return f(x)",
+        "}",
+        "function int32 Caller()",
+        "{",
+        "    return Apply(5, (a) => {",
+        "        Console.PrintLine(a)",
+        "        return a",
+        "    })",
+        "}",
+    ]));
+    assert!(
+        messages.iter().any(|message| message
+            .contains("`Console.PrintLine` may block, so `Caller` must be marked `may_block`")),
+        "{messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|message| message
+                .contains("`Apply` may block, so `Caller` must be marked `may_block`")),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn realtime_lambda_for_realtime_parameter_passes() {
+    assert_eq!(
+        messages_of(&[
+            "realtime function int32 Apply(int32 x, realtime function int32(int32) f)",
+            "{",
+            "    return f(x)",
+            "}",
+            "realtime function int32 Caller()",
+            "{",
+            "    let limit = 7",
+            "    return Apply(5, (a) => a + limit)",
+            "}",
+        ]),
+        Vec::<String>::new()
+    );
+}

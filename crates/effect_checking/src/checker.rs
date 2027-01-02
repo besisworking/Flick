@@ -31,6 +31,13 @@ struct FunctionEntry<'a> {
 enum Context<'a> {
     Function(usize),
     Constant(&'a str),
+    /// Тело лямбды: `effects` — эффекты параметра-функции, куда она передаётся (тело должно
+    /// укладываться в них), `caller` — функция, в чьём теле написана лямбда (её эффекты
+    /// поднимаются к вызывающему: он ждёт вызов). Тело обходится и контекстом вызывающего.
+    Lambda {
+        caller: usize,
+        effects: EffectSet,
+    },
 }
 
 pub(crate) struct EffectChecker<'a> {
@@ -78,7 +85,18 @@ impl<'a> EffectChecker<'a> {
 
     pub(crate) fn finish(mut self) -> Vec<Vec<Diagnostic>> {
         for file_diagnostics in &mut self.diagnostics {
-            file_diagnostics.sort_by_key(|diagnostic| diagnostic.span.start);
+            file_diagnostics.sort_by_key(|diagnostic| {
+                (
+                    diagnostic.span.start,
+                    diagnostic.span.end,
+                    diagnostic.code.name(),
+                    diagnostic.message.clone(),
+                )
+            });
+            // Тело лямбды обходится дважды (контекстом вызывающего и параметра): одинаковые
+            // сообщения — одно.
+            file_diagnostics
+                .dedup_by(|a, b| a.code == b.code && a.span == b.span && a.message == b.message);
         }
         self.diagnostics
     }
@@ -634,8 +652,16 @@ impl<'a> EffectChecker<'a> {
                         // Значение-обработчик — вход для процессора (`iretq` в конце): его
                         // нельзя вызвать даже в проверке, только сам обработчик по имени
                         // (вне проверок об этом скажет `check_call_effects`).
-                        let in_test = matches!(context, Context::Function(caller)
-                            if self.functions[caller].declaration.kind == syntax_tree::FunctionKind::Test);
+                        let caller_index = match context {
+                            Context::Function(caller) | Context::Lambda { caller, .. } => {
+                                Some(caller)
+                            }
+                            Context::Constant(_) => None,
+                        };
+                        let in_test = caller_index.is_some_and(|caller| {
+                            self.functions[caller].declaration.kind
+                                == syntax_tree::FunctionKind::Test
+                        });
                         if function.effects.interrupt_handler && in_test {
                             self.error(codes::INTERRUPT_HANDLER,
                                 expression.span,
@@ -652,10 +678,14 @@ impl<'a> EffectChecker<'a> {
                             value_name,
                             context,
                         );
-                        if let Context::Function(caller) = context
-                            && self.functions[caller].effects.is_bounded()
-                        {
-                            self.bounded_value_callers.push(caller);
+                        if let Some(caller) = caller_index {
+                            let bounded = match context {
+                                Context::Lambda { effects, .. } => effects.is_bounded(),
+                                _ => self.functions[caller].effects.is_bounded(),
+                            };
+                            if bounded {
+                                self.bounded_value_callers.push(caller);
+                            }
                         }
                     }
                     self.walk_expression(callee, context);
@@ -727,12 +757,46 @@ impl<'a> EffectChecker<'a> {
                     }
                 }
             }
-            ExpressionKind::Lambda { body, .. } => match body.as_ref() {
-                syntax_tree::LambdaBody::Expression(expression) => {
-                    self.walk_expression(expression, context);
+            ExpressionKind::Lambda { body, .. } => {
+                // Эффекты лямбды выводятся по телу: проход контекстом вызывающего поднимает
+                // эффекты к нему (он ждёт вызов), проход контекстом лямбды проверяет, что тело
+                // укладывается в эффекты параметра-функции. Одинаковые сообщения убираются.
+                let location = Location {
+                    file: self.current_file,
+                    span: expression.span,
+                };
+                let parameter = match self.typed.expression_types.get(&location) {
+                    Some(type_checking::Type::Function(function)) => EffectSet {
+                        realtime: function.effects.realtime,
+                        may_block: function.effects.may_block,
+                        touches_hardware: function.effects.touches_hardware,
+                        interrupt_handler: function.effects.interrupt_handler,
+                        ..EffectSet::default()
+                    },
+                    _ => EffectSet::default(),
+                };
+                let inner = match context {
+                    Context::Function(caller) | Context::Lambda { caller, .. } => Context::Lambda {
+                        caller,
+                        effects: parameter,
+                    },
+                    Context::Constant(_) => context,
+                };
+                match body.as_ref() {
+                    syntax_tree::LambdaBody::Expression(expression) => {
+                        self.walk_expression(expression, context);
+                        if !matches!(context, Context::Constant(_)) {
+                            self.walk_expression(expression, inner);
+                        }
+                    }
+                    syntax_tree::LambdaBody::Block(block) => {
+                        self.walk_block(block, context);
+                        if !matches!(context, Context::Constant(_)) {
+                            self.walk_block(block, inner);
+                        }
+                    }
                 }
-                syntax_tree::LambdaBody::Block(block) => self.walk_block(block, context),
-            },
+            }
         }
     }
 
@@ -741,6 +805,7 @@ impl<'a> EffectChecker<'a> {
     fn effects_of(&self, context: Context) -> EffectSet {
         match context {
             Context::Function(index) => self.functions[index].effects,
+            Context::Lambda { effects, .. } => effects,
             // Константу вычисляет компилятор: для неё действуют правила `compile_time`.
             Context::Constant(_) => EffectSet {
                 compile_time: true,
@@ -958,6 +1023,44 @@ impl<'a> EffectChecker<'a> {
         callee_name: String,
         context: Context,
     ) {
+        // Тело лямбды против эффектов параметра-функции: обещание ограниченного времени
+        // должно сдерживаться. Подъём эффектов к вызывающему делает проход его контекстом.
+        if let Context::Lambda { caller, effects } = context {
+            if effects.is_bounded() {
+                let word = if effects.realtime {
+                    "realtime"
+                } else {
+                    "interrupt_handler"
+                };
+                if callee.may_block {
+                    self.error(
+                        codes::REALTIME_VIOLATION,
+                        span,
+                        format!(
+                            "a lambda for a `{word}` parameter cannot call `{callee_name}`: it may block"
+                        ),
+                        Some(
+                            "the parameter's type promises bounded time; move the waiting out of the lambda"
+                                .to_string(),
+                        ),
+                    );
+                } else if !callee.is_bounded() {
+                    self.error(
+                        codes::REALTIME_VIOLATION,
+                        span,
+                        format!(
+                            "a lambda for a `{word}` parameter cannot call `{callee_name}`, which is not `{word}`"
+                        ),
+                        Some(format!(
+                            "mark `{callee_name}` as `realtime` if it always finishes in bounded time"
+                        )),
+                    );
+                } else if let Some(callee_index) = callee_index {
+                    self.bounded_calls.push((caller, callee_index));
+                }
+            }
+            return;
+        }
         let Context::Function(caller_index) = context else {
             if let Context::Constant(constant_name) = context
                 && !callee.compile_time
@@ -1057,6 +1160,23 @@ impl<'a> EffectChecker<'a> {
 
     /// Блок `hardware` — только в функции `touches_hardware` и в модуле с манифестом разрешений.
     fn check_hardware_block(&mut self, span: Span, context: Context) {
+        // В теле лямбды — против эффектов параметра; манифест и подъём к вызывающему
+        // проверяет проход контекстом функции.
+        if let Context::Lambda { effects, .. } = context {
+            if !effects.touches_hardware {
+                self.error(
+                    codes::MISSING_EFFECT,
+                    span,
+                    "the lambda uses `hardware`, but its parameter's type does not promise `touches_hardware`"
+                        .to_string(),
+                    Some(
+                        "use a parameter typed `touches_hardware function ...`, or move the hardware work out of the lambda"
+                            .to_string(),
+                    ),
+                );
+            }
+            return;
+        }
         let Context::Function(index) = context else {
             return;
         };
