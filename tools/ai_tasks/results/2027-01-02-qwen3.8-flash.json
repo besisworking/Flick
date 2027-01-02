@@ -1,0 +1,401 @@
+{
+  "summary": {
+    "model": "qwen3.8-flash",
+    "date": "2027-01-02",
+    "tasks": 40,
+    "first_try": 35,
+    "passed": 40,
+    "average_rounds": 0.125,
+    "output_tokens": 211545,
+    "first_error_codes": {
+      "cannot-assign": 2,
+      "invalid-arguments": 2,
+      "not-public": 1,
+      "type-mismatch": 1,
+      "unknown-variant": 1,
+      "unknown-member": 1,
+      "invalid-loop": 1
+    },
+    "notes": "Задачи 5, 27, 28, 39 перезапущены: в первом прогоне 5 и 39 — таймаут API (300 с), 27 — таймаут в круге исправления, 28 — выдуманный `frame.NewRingQueue`. Задача 5 перезапущена с той же карточкой (таймаут 600 с); 27, 28, 39 — после правки карточки (пример создания коллекций, таймаут 900 с)."
+  },
+  "results": [
+    {
+      "id": 1,
+      "name": "Add",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 222,
+      "first_codes": []
+    },
+    {
+      "id": 2,
+      "name": "MaxOfThree",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 676,
+      "first_codes": []
+    },
+    {
+      "id": 3,
+      "name": "Sign",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 910,
+      "first_codes": []
+    },
+    {
+      "id": 4,
+      "name": "SumTo",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 13062,
+      "first_codes": []
+    },
+    {
+      "id": 5,
+      "name": "Factorial",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 3388,
+      "first_codes": [],
+      "rerun": "повтор после сбоя API (таймаут), карточка без изменений"
+    },
+    {
+      "id": 6,
+      "name": "CountEqual",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 782,
+      "first_codes": []
+    },
+    {
+      "id": 7,
+      "name": "ReverseInPlace",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 7353,
+      "first_codes": []
+    },
+    {
+      "id": 8,
+      "name": "Sum",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 623,
+      "first_codes": []
+    },
+    {
+      "id": 9,
+      "name": "MaximumOption",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 1743,
+      "first_codes": []
+    },
+    {
+      "id": 10,
+      "name": "LengthSquared",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 471,
+      "first_codes": []
+    },
+    {
+      "id": 11,
+      "name": "ShapeArea",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 829,
+      "first_codes": []
+    },
+    {
+      "id": 12,
+      "name": "ParseDoubled",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 5352,
+      "first_codes": []
+    },
+    {
+      "id": 13,
+      "name": "Divide",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 733,
+      "first_codes": []
+    },
+    {
+      "id": 14,
+      "name": "CharacterCount",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 1721,
+      "first_codes": []
+    },
+    {
+      "id": 15,
+      "name": "IsPalindrome",
+      "first_try": false,
+      "passed": true,
+      "rounds": 1,
+      "output_tokens": 26781,
+      "first_codes": [
+        "cannot-assign"
+      ]
+    },
+    {
+      "id": 16,
+      "name": "Fibonacci",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 1324,
+      "first_codes": []
+    },
+    {
+      "id": 17,
+      "name": "CollatzSteps",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 3774,
+      "first_codes": []
+    },
+    {
+      "id": 18,
+      "name": "OnesCount",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 11499,
+      "first_codes": []
+    },
+    {
+      "id": 19,
+      "name": "ChecksumWrapping",
+      "first_try": false,
+      "passed": true,
+      "rounds": 1,
+      "output_tokens": 1300,
+      "first_codes": [
+        "cannot-assign"
+      ]
+    },
+    {
+      "id": 20,
+      "name": "Clamp",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 1308,
+      "first_codes": []
+    },
+    {
+      "id": 21,
+      "name": "AdvancePositions",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 1351,
+      "first_codes": []
+    },
+    {
+      "id": 22,
+      "name": "SquaresInRegion",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 10959,
+      "first_codes": []
+    },
+    {
+      "id": 23,
+      "name": "ScaledCopy",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 2031,
+      "first_codes": []
+    },
+    {
+      "id": 24,
+      "name": "ScoreText",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 1153,
+      "first_codes": []
+    },
+    {
+      "id": 25,
+      "name": "JoinWithSpace",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 1297,
+      "first_codes": []
+    },
+    {
+      "id": 26,
+      "name": "WeekdayName",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 2095,
+      "first_codes": []
+    },
+    {
+      "id": 27,
+      "name": "WordCounts",
+      "first_try": false,
+      "passed": true,
+      "rounds": 1,
+      "output_tokens": 23016,
+      "first_codes": [
+        "invalid-arguments",
+        "not-public",
+        "type-mismatch"
+      ],
+      "rerun": "повтор после правки карточки (создание коллекций), таймаут 900 с"
+    },
+    {
+      "id": 28,
+      "name": "QueueSum",
+      "first_try": false,
+      "passed": true,
+      "rounds": 1,
+      "output_tokens": 34978,
+      "first_codes": [
+        "invalid-arguments",
+        "unknown-variant",
+        "unknown-member"
+      ],
+      "rerun": "повтор после правки карточки (создание коллекций), таймаут 900 с"
+    },
+    {
+      "id": 29,
+      "name": "SortWithLibrary",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 725,
+      "first_codes": []
+    },
+    {
+      "id": 30,
+      "name": "SortByHand",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 1476,
+      "first_codes": []
+    },
+    {
+      "id": 31,
+      "name": "BinarySearch",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 1713,
+      "first_codes": []
+    },
+    {
+      "id": 32,
+      "name": "LargestGeneric",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 4837,
+      "first_codes": []
+    },
+    {
+      "id": 33,
+      "name": "Counter",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 2190,
+      "first_codes": []
+    },
+    {
+      "id": 34,
+      "name": "MetersAdd",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 2760,
+      "first_codes": []
+    },
+    {
+      "id": 35,
+      "name": "TotalAreaContract",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 2388,
+      "first_codes": []
+    },
+    {
+      "id": 36,
+      "name": "ApplyTwice",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 699,
+      "first_codes": []
+    },
+    {
+      "id": 37,
+      "name": "ParallelFill",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 5914,
+      "first_codes": []
+    },
+    {
+      "id": 38,
+      "name": "IncrementAllSplit",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 1563,
+      "first_codes": []
+    },
+    {
+      "id": 39,
+      "name": "CountParallel",
+      "first_try": true,
+      "passed": true,
+      "rounds": 0,
+      "output_tokens": 16569,
+      "first_codes": [],
+      "rerun": "повтор после правки карточки (создание коллекций), таймаут 900 с"
+    },
+    {
+      "id": 40,
+      "name": "ColumnsTravelled",
+      "first_try": false,
+      "passed": true,
+      "rounds": 1,
+      "output_tokens": 9980,
+      "first_codes": [
+        "invalid-loop"
+      ]
+    }
+  ]
+}
